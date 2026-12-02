@@ -10459,6 +10459,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   context.tools.values().some(isRunningCommand) &&
                   !hasDeferredBackgroundWork(context, isRunningCommand)
                 ) {
+                  const expiredGeneration = context.backgroundFinalizeGeneration;
+                  const expiredProgressAt = context.lastProgressAt;
                   const settle = yield* heldTurnSettlement(context, "command_hold_expired");
                   if (settle === undefined) {
                     yield* finalizeTurn(context, context.promptSettledStatus ?? "completed");
@@ -10467,6 +10469,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   yield* runHeldTurnSettlement(
                     settle,
                     () =>
+                      context.backgroundFinalizeGeneration === expiredGeneration &&
+                      context.lastProgressAt === expiredProgressAt &&
                       context.promptSettled &&
                       !context.finalized &&
                       !context.interrupted &&

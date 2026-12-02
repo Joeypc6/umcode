@@ -19,6 +19,7 @@ type ElicitationHandler = Parameters<RuntimeService["handleElicitation"]>[0];
 const REQUEST_CONTEXT = { requestId: "request-1", method: "session/request_permission" };
 
 export interface FakePromptCall {
+  readonly released: Deferred.Deferred<void> | undefined;
   readonly result: Deferred.Deferred<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
 }
 
@@ -45,13 +46,13 @@ const makeFakeRuntime = (
     loadSession: (id: string) => started(id),
     resumeSession: (id: string) => started(id),
     forkSession: () => started(`${sessionId}-fork`),
-    prompt: () =>
+    prompt: (_payload: unknown, promptOptions?: { readonly released?: Deferred.Deferred<void> }) =>
       Effect.gen(function* () {
         const result = yield* Deferred.make<
           EffectAcpSchema.PromptResponse,
           EffectAcpErrors.AcpError
         >();
-        calls.push({ result });
+        calls.push({ released: promptOptions?.released, result });
         events.push("prompt");
         return yield* Deferred.await(result);
       }),

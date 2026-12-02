@@ -3,12 +3,13 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import { makeAntigravityPromptFailure } from "./antigravityPromptFailure.ts";
 import { makeAntigravityRegistry } from "./antigravityRuntimeRecord.ts";
-import { flush, makeTrackedFake } from "./testing/fakeAntigravityRuntime.ts";
+import { FORM_ELICITATION, flush, makeTrackedFake } from "./testing/fakeAntigravityRuntime.ts";
 
 const PAYLOAD = { prompt: [{ type: "text", text: "go" }] } as const;
 const busyError = () =>
@@ -26,10 +27,18 @@ const setup = Effect.fn("setup")(function* (options?: { readonly gated?: boolean
     ...(cancelGate === undefined ? {} : { cancelGate }),
   });
   const p1 = yield* tracked.wrapped
-    .prompt(PAYLOAD)
+    .prompt(PAYLOAD, { released: yield* Deferred.make<void>() })
     .pipe(Effect.forkScoped({ startImmediately: true }));
   yield* flush;
   return { registry, tracked, cancelGate, p1, failure: makeAntigravityPromptFailure(registry) };
+});
+
+// The adapter releases the prompt ahead once the steer is queued, which lets the steer go out.
+const releaseFirst = Effect.fn("releaseFirst")(function* (
+  tracked: Effect.Success<ReturnType<typeof makeTrackedFake>>,
+) {
+  yield* Deferred.succeed(tracked.calls[0]!.released!, undefined);
+  yield* flush;
 });
 
 const rejectSecondPrompt = Effect.fn("rejectSecondPrompt")(function* (
@@ -39,7 +48,7 @@ const rejectSecondPrompt = Effect.fn("rejectSecondPrompt")(function* (
   const p2 = yield* tracked.wrapped
     .prompt(PAYLOAD)
     .pipe(Effect.forkScoped({ startImmediately: true }));
-  yield* flush;
+  yield* releaseFirst(tracked);
   yield* Deferred.fail(tracked.calls[1]!.result, error);
   return { p2, error };
 });
@@ -214,6 +223,134 @@ describe("antigravity orphan recovery", () => {
       yield* Deferred.succeed(tracked.calls[0]!.result, { stopReason: "cancelled" });
       yield* Fiber.join(stop);
       assert.equal(tracked.cancels(), 1);
+    }),
+  );
+
+  it.effect("never takes a newer prompt that already went out for an orphan", () =>
+    Effect.gen(function* () {
+      const { tracked, p1 } = yield* setup();
+      yield* tracked.wrapped
+        .prompt(PAYLOAD, { released: yield* Deferred.make<void>() })
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* releaseFirst(tracked);
+      yield* tracked.wrapped.prompt(PAYLOAD).pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.succeed(tracked.calls[1]!.released!, undefined);
+      yield* flush;
+      assert.equal(tracked.calls.length, 3, "the newest prompt is on the wire behind the second");
+
+      yield* Deferred.fail(tracked.calls[1]!.result, busyError());
+      yield* flush;
+      assert.equal(tracked.cancels(), 1);
+      yield* Deferred.succeed(tracked.calls[0]!.result, { stopReason: "cancelled" });
+      yield* Fiber.join(p1);
+      yield* flush;
+      assert.isUndefined(tracked.record().recovery);
+      yield* TestClock.adjust("15 seconds");
+      assert.lengthOf(tracked.terminations, 0, "recovery did not wait on the newest prompt");
+    }),
+  );
+
+  it.effect("holds a newer prompt back from the agent until the rejection is handed on", () =>
+    Effect.gen(function* () {
+      const { tracked } = yield* setup({ gated: true });
+      const p2 = yield* tracked.wrapped
+        .prompt(PAYLOAD)
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* releaseFirst(tracked);
+      const newer = yield* tracked.wrapped
+        .prompt(PAYLOAD)
+        .pipe(Effect.flip, Effect.forkScoped({ startImmediately: true }));
+      yield* flush;
+      assert.equal(tracked.calls.length, 2, "the newer prompt waits behind the second");
+
+      const error = busyError();
+      yield* Deferred.fail(tracked.calls[1]!.result, error);
+      yield* flush;
+      assert.strictEqual(yield* Fiber.join(newer), error);
+      assert.isTrue(Exit.isFailure(yield* Fiber.await(p2)));
+      assert.equal(tracked.calls.length, 2, "the newer prompt never reaches the agent");
+    }),
+  );
+
+  it.effect("joins a Stop that is already writing the cancel instead of sending another", () =>
+    Effect.gen(function* () {
+      const { tracked, cancelGate, p1 } = yield* setup({ gated: true });
+      const stop = yield* tracked.wrapped.cancel.pipe(
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* flush;
+      assert.equal(tracked.cancels(), 1);
+      const { p2 } = yield* rejectSecondPrompt(tracked);
+      yield* flush;
+      assert.isDefined(tracked.record().recovery);
+      assert.equal(tracked.cancels(), 1, "recovery waits on the Stop's cancel");
+      assert.isUndefined(stop.pollUnsafe());
+
+      yield* Deferred.succeed(cancelGate!, undefined);
+      yield* Fiber.join(stop);
+      yield* Deferred.succeed(tracked.calls[0]!.result, { stopReason: "cancelled" });
+      yield* Fiber.join(p1);
+      yield* Fiber.await(p2);
+      yield* flush;
+      assert.equal(tracked.cancels(), 1);
+      assert.isUndefined(tracked.record().recovery);
+      assert.lengthOf(tracked.terminations, 0);
+    }),
+  );
+
+  it.effect("answers a request that arrives after the cancel as cancelled at once", () =>
+    Effect.gen(function* () {
+      const { tracked, cancelGate, p1 } = yield* setup({ gated: true });
+      yield* tracked.wrapped.handleRequestPermission(() => Effect.never);
+      yield* tracked.wrapped.handleElicitation(() => Effect.never);
+      yield* rejectSecondPrompt(tracked);
+      yield* flush;
+      yield* Deferred.succeed(cancelGate!, undefined);
+      yield* flush;
+      assert.isDefined(tracked.record().recovery, "the orphan has not settled yet");
+
+      const permission = yield* tracked
+        .askPermission()
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      const elicitation = yield* tracked
+        .askElicitation(FORM_ELICITATION)
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      assert.deepEqual(permission.pollUnsafe() && (yield* Fiber.join(permission)), {
+        outcome: { outcome: "cancelled" },
+      });
+      assert.deepEqual(elicitation.pollUnsafe() && (yield* Fiber.join(elicitation)), {
+        action: "cancel",
+      });
+      assert.equal(tracked.record().openRequests, 0);
+
+      yield* Deferred.succeed(tracked.calls[0]!.result, { stopReason: "cancelled" });
+      yield* Fiber.join(p1);
+      yield* flush;
+      assert.isUndefined(tracked.record().recovery);
+      const later = yield* tracked
+        .askPermission()
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* flush;
+      assert.isUndefined(later.pollUnsafe(), "requests are handled normally once recovery ends");
+    }),
+  );
+
+  it.effect("clears the recovery when its scope was already closed", () =>
+    Effect.gen(function* () {
+      const { tracked, p1 } = yield* setup();
+      const p2 = yield* tracked.wrapped
+        .prompt(PAYLOAD)
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* releaseFirst(tracked);
+      yield* Scope.close(tracked.scope, Exit.void);
+      const error = busyError();
+      yield* Deferred.fail(tracked.calls[1]!.result, error);
+      yield* flush;
+      assert.strictEqual(yield* Fiber.join(p2).pipe(Effect.flip), error);
+      assert.isUndefined(tracked.record().recovery);
+      yield* tracked.wrapped.cancel;
+      yield* Deferred.succeed(tracked.calls[0]!.result, { stopReason: "cancelled" });
+      yield* Fiber.join(p1);
     }),
   );
 });

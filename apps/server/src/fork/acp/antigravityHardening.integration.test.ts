@@ -18,6 +18,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -317,6 +318,17 @@ const makeHarness = Effect.fn("makeHarness")(function* (options: HarnessOptions 
     waitForQuestion: waitFor(() => seen.some((event) => event.type === "runtime_request.updated")),
     waitForTerminals: (count: number) => waitFor(() => terminals().length >= count),
     waitForWire: (label: string) => waitFor(() => wire().includes(label)),
+    releaseOrphan: Effect.suspend(() =>
+      live.runtime === undefined
+        ? Effect.die("no runtime yet")
+        : live.runtime.request("_wedge/release-orphan", {}),
+    ),
+    commandUpdates: () =>
+      seen.filter(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.nativeItemRef?.nativeId === COMMAND_ID,
+      ).length,
     commandStatus: () => {
       const item = seen.findLast(
         (event) =>
@@ -418,13 +430,21 @@ describe("antigravity hardening", () => {
       Effect.gen(function* () {
         const h = yield* makeHarness({
           unguarded: true,
-          env: { ...ASKING, WEDGE_SETTLE_DELAY_MS: "500" },
+          env: { ...ASKING, WEDGE_HOLD_ORPHAN: "1" },
         });
         yield* h.startTurn(1);
         yield* h.waitForQuestion;
         yield* h.steer(2).pipe(Effect.exit);
         yield* h.waitForTerminals(1);
-        yield* h.startTurn(2);
+        yield* h.waitForWire("answer:cancelled");
+        const next = yield* h.startTurn(2).pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* h.settle;
+        const held = h.wire();
+        assert.isFalse(held.includes("prompt#3"), "the next prompt waits while the orphan is open");
+        assert.isFalse(held.includes("prompt#1:response"));
+
+        yield* h.releaseOrphan;
+        yield* Fiber.join(next);
         yield* h.waitForTerminals(2);
         assert.equal(h.terminals()[1]?.status, "completed");
         const wire = h.wire();
@@ -456,23 +476,30 @@ describe("antigravity hardening", () => {
     );
 
     // Stop waits on a native-response timer, which only a real clock fires.
-    it.live("sends one cancel and never wedges when Stop lands with the steer", () =>
+    it.live("sends one cancel when Stop is already writing it as the steer is rejected", () =>
       Effect.gen(function* () {
-        const h = yield* makeHarness({ unguarded: true, env: ASKING });
+        const h = yield* makeHarness({
+          unguarded: true,
+          env: { ...ASKING, WEDGE_HOLD_REJECT_UNTIL_CANCEL: "1", WEDGE_HOLD_ORPHAN: "1" },
+        });
         yield* h.startTurn(1);
         yield* h.waitForQuestion;
-        yield* Effect.all([h.steer(2).pipe(Effect.exit), h.stop().pipe(Effect.exit)], {
-          concurrency: "unbounded",
-        });
-        yield* h.waitForTerminals(1);
-        const first = h.terminals()[0];
-        assert.isTrue(
-          first?.status === "interrupted" ||
-            (first?.status === "failed" && first.failure?.message === BUSY),
-          `terminal ${first?.status} ${first?.failure?.message}`,
-        );
+        const steer = yield* h
+          .steer(2)
+          .pipe(Effect.exit, Effect.forkScoped({ startImmediately: true }));
+        yield* h.waitForWire("prompt#2");
+        const stop = yield* h
+          .stop()
+          .pipe(Effect.exit, Effect.forkScoped({ startImmediately: true }));
+        yield* h.waitForWire(`prompt#2:error:${BUSY}`);
+        assert.isFalse(h.wire().includes("prompt#1:response"), "the orphan is still open");
+
+        yield* h.releaseOrphan;
+        yield* Fiber.join(stop);
+        yield* Fiber.join(steer);
         yield* h.waitForWire("prompt#1:response");
         assert.equal(countOf(h.wire(), "cancel"), 1);
+        yield* h.waitForTerminals(1);
 
         yield* h.startTurn(2);
         yield* h.waitForTerminals(2);
@@ -613,6 +640,37 @@ describe("antigravity hardening", () => {
         yield* TestClock.adjust("2 minutes");
         yield* h.waitForTerminals(1);
         assert.equal(h.terminals()[0]?.status, "completed");
+      }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect("does not fail a command that kept making progress while the hook was parked", () =>
+      Effect.gen(function* () {
+        const reached = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const h = yield* makeHarness({
+          env: COMMAND,
+          delegated: true,
+          beforeSettleDecision: Deferred.succeed(reached, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+          ),
+        });
+        yield* holdThroughCommandExpiry(h);
+        yield* Deferred.await(reached);
+
+        const runtime = h.live.runtime;
+        assert.isDefined(runtime);
+        const before = h.commandUpdates();
+        yield* runtime!.request("_wedge/progress", {});
+        yield* h.waitFor(() => h.commandUpdates() > before);
+        yield* Deferred.succeed(release, undefined);
+        yield* h.settle;
+        assert.equal(h.commandStatus(), "running");
+        assert.lengthOf(h.terminals(), 0);
+
+        yield* TestClock.adjust("31 minutes");
+        yield* h.waitForTerminals(1);
+        assert.equal(h.terminals()[0]?.status, "failed");
+        assert.equal(h.commandStatus(), "failed");
       }).pipe(Effect.provide(layerSession)),
     );
   });

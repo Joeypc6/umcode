@@ -41,11 +41,20 @@ export const startAntigravityOrphanRecovery = (input: AntigravityOrphanRecoveryI
       reported: false,
     };
     record.recovery = recovery;
+    // Runs from the fiber's exit and its observer, so a fiber forked into a closed scope still ends it.
+    const finish = () => {
+      if (record.recovery === recovery) {
+        record.recovery = undefined;
+        // The completed abandon signal stays through the recovery so late requests answer cancelled.
+        if (record.retirement === undefined && Deferred.isDoneUnsafe(record.abandon)) {
+          record.abandon = Deferred.makeUnsafe<void>();
+        }
+      }
+      Deferred.doneUnsafe(recovery.done, Effect.void);
+    };
     return Effect.gen(function* () {
       yield* input.cancel.pipe(Effect.ignore);
-      const previous = record.abandon;
-      record.abandon = yield* Deferred.make<void>();
-      yield* Deferred.succeed(previous, undefined);
+      yield* Deferred.succeed(record.abandon, undefined);
       const settled = yield* Effect.forEach(
         input.orphans,
         (orphan) => Deferred.await(orphan.settled),
@@ -58,12 +67,9 @@ export const startAntigravityOrphanRecovery = (input: AntigravityOrphanRecoveryI
       // Closing the scope interrupts this fiber, so the close runs detached.
       yield* Effect.forkDetach(Scope.close(input.scope, Exit.void));
     }).pipe(
-      Effect.ensuring(
-        Effect.sync(() => {
-          if (record.recovery === recovery) record.recovery = undefined;
-        }).pipe(Effect.andThen(Deferred.succeed(recovery.done, undefined))),
-      ),
+      Effect.ensuring(Effect.sync(finish)),
       Effect.forkIn(input.scope),
+      Effect.tap((fiber) => Effect.sync(() => void fiber.addObserver(finish))),
       Effect.asVoid,
     );
   });

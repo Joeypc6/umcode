@@ -10,6 +10,8 @@ const askEnabled = process.env.WEDGE_ASK_ON_FIRST_PROMPT === "1";
 const rejectWhileAsking = process.env.WEDGE_REJECT_WHILE_ASKING === "1";
 const onCancel = process.env.WEDGE_ON_CANCEL ?? "settle";
 const settleDelayMs = Number(process.env.WEDGE_SETTLE_DELAY_MS ?? "0");
+const holdRejectUntilCancel = process.env.WEDGE_HOLD_REJECT_UNTIL_CANCEL === "1";
+const holdOrphan = process.env.WEDGE_HOLD_ORPHAN === "1";
 const commandOnFirstPrompt = process.env.WEDGE_COMMAND_ON_FIRST_PROMPT === "1";
 
 const COMMAND_TOOL_CALL = {
@@ -89,6 +91,8 @@ const sessionSetup = () => ({
 let promptCount = 0;
 let asking = false;
 let cancelRequested = false;
+const cancelSeen = Promise.withResolvers<void>();
+const orphanReleased = Promise.withResolvers<void>();
 let askCount = 0;
 const answers = new Map<string, (result: Json) => void>();
 
@@ -115,7 +119,10 @@ const onPrompt = async (id: unknown, params: Json) => {
   const target = String(params.sessionId ?? sessionId);
   promptCount += 1;
   const ordinal = promptCount;
-  if (rejectWhileAsking && asking) return fail(id, -32603, "busy waiting for user input");
+  if (rejectWhileAsking && asking) {
+    if (holdRejectUntilCancel) await cancelSeen.promise;
+    return fail(id, -32603, "busy waiting for user input");
+  }
   if (askOnFirstPrompt && ordinal === 1) {
     asking = true;
     const answer = await ask(target);
@@ -124,6 +131,7 @@ const onPrompt = async (id: unknown, params: Json) => {
     if (cancelRequested || outcome === "cancelled") {
       if (onCancel === "ignore") return;
       if (settleDelayMs > 0) await sleep(settleDelayMs);
+      if (holdOrphan) await orphanReleased.promise;
       return respond(id, { stopReason: "cancelled" });
     }
   }
@@ -157,6 +165,17 @@ const onRequest = async (id: unknown, method: string, params: Json) => {
       return respond(id, {});
     case "session/prompt":
       return onPrompt(id, params);
+    case "_wedge/release-orphan":
+      orphanReleased.resolve();
+      return respond(id, {});
+    case "_wedge/progress":
+      notify({
+        sessionUpdate: "tool_call_update",
+        status: "in_progress",
+        ...COMMAND_TOOL_CALL,
+        rawOutput: { output: "still running" },
+      });
+      return respond(id, {});
     case "_wedge/complete-command":
       notify({
         sessionUpdate: "tool_call_update",
@@ -185,7 +204,10 @@ NodeReadline.createInterface({ input: process.stdin }).on("line", (line) => {
     return;
   }
   if (message.id === undefined) {
-    if (message.method === "session/cancel") cancelRequested = true;
+    if (message.method === "session/cancel") {
+      cancelRequested = true;
+      cancelSeen.resolve();
+    }
     return;
   }
   void onRequest(message.id, message.method, message.params ?? {});
