@@ -14,7 +14,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { WorkflowDefinitions } from "../../workflows/WorkflowRuntime.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
-import { kickDrivers, realmHooks, whileAdmitting } from "./driver.ts";
+import { kickDrivers, needsPerson, realmHooks, turnsUsage, whileAdmitting } from "./driver.ts";
 import { reservedNotes } from "./host.ts";
 import { doneWait, hashOf, jsonText } from "./names.ts";
 import * as Schemas from "./schema.ts";
@@ -1335,5 +1335,301 @@ it.effect("decodes a legacy v1 admission without a wait field", () =>
     const legacy: unknown = { ok: true };
     const decoded = yield* decodeScriptAdmission(legacy);
     expect(decoded).toEqual({ ok: true });
+  }),
+);
+
+const eventsOf = (kit: Kit, runId: string) =>
+  kit.inspect((store) => store.events(runId)).pipe(Effect.orDie);
+
+const usageTurn = (input: number, output: number) => ({
+  tokenUsage: { usedTokens: 1, inputTokens: input, outputTokens: output, updatedAt: "now" },
+});
+
+it.effect("tags children and logs with the active phase, and records each log once", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    const gate = kit.agents.hold("work");
+    const script = `
+      log("start", { n: 1 });
+      await phase("Build", async () => {
+        log("inside");
+        return await agent("work", { label: "w" });
+      });
+      phase("Ship");
+      log("after");
+      return await agent("ship", { label: "s" });
+    `;
+    const first = yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const submitted = yield* kit.submit(script);
+        yield* until(() => kit.agents.countFor("work") === 1);
+        return submitted;
+      }),
+    );
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        yield* gate.release({ reply: "built" });
+        expect(yield* finished(first.runId)).toMatchObject({ status: "completed", result: "PONG" });
+        const workflows = yield* Workflows.Workflows;
+        expect(yield* workflows.list({ tag: "phase:Build" })).toHaveLength(1);
+        expect(yield* workflows.list({ tag: "phase:Ship" })).toHaveLength(1);
+      }),
+    );
+    const logs = (yield* eventsOf(kit, first.runId)).filter((event) => event.kind === "log");
+    expect(logs.map((event) => event.body)).toMatchObject([
+      { text: 'start {"n":1}', phase: null },
+      { text: "inside", phase: "Build" },
+      { text: "after", phase: "Ship" },
+    ]);
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("starts at most `concurrency` agents of one script at a time", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    const gate = kit.agents.hold("a");
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(
+          `return await parallel(["a", "b", "c"], (prompt) => agent(prompt));`,
+          { concurrency: 1 },
+        );
+        yield* until(() => kit.agents.countFor("a") === 1);
+        yield* real(300);
+        expect(kit.agents.countFor("b")).toBe(0);
+        yield* gate.release({ reply: "first" });
+        expect(yield* finished(runId)).toMatchObject({
+          status: "completed",
+          result: ["first", "PONG", "PONG"],
+        });
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("sums the child's input and output tokens and refuses agent() past the budget", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.usage.set("p1", [usageTurn(60, 50)]);
+    const script = `
+      await agent("p1", { label: "one" });
+      const seen = [budget.total, budget.spent(), budget.remaining(), budget.exceeded()];
+      let refused = null;
+      try { await agent("p2", { label: "two" }); } catch (error) { refused = [error.name, error.message]; }
+      return { seen, refused };
+    `;
+    const { runId } = yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const submitted = yield* kit.submit(script, { tokenBudget: 100 });
+        const done = yield* finished(submitted.runId);
+        expect(done.status).toBe("completed");
+        const result = done.result as { seen: Array<unknown>; refused: Array<string> };
+        expect(result.seen).toEqual([100, 110, 0, true]);
+        expect(result.refused[0]).toBe("LimitError");
+        expect(result.refused[1]).toContain("BudgetExceeded");
+        return submitted;
+      }),
+    );
+    expect(kit.agents.countFor("p2")).toBe(0);
+    const events = yield* eventsOf(kit, runId);
+    expect(events.filter((event) => event.kind === "budget").map((event) => event.body)).toEqual([
+      expect.objectContaining({ spent: 110, delta: 110, usageUnknown: false }),
+    ]);
+    const refused = events.find(
+      (event) => event.kind === "call" && event.callName?.startsWith("two"),
+    );
+    expect(refused?.body).toMatchObject({ refused: { name: "LimitError" } });
+    expect(refused?.childRunId).toBeNull();
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("replays budget.spent() from the recorded events across a restart", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.usage.set("p1", [usageTurn(60, 50)]);
+    kit.usage.set("p2", [usageTurn(3, 2)]);
+    const gate = kit.agents.hold("p2");
+    const script = `
+      await agent("p1", { label: "one" });
+      const first = budget.spent();
+      await agent("p2", { label: "two" });
+      return [first, budget.spent()];
+    `;
+    const first = yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const submitted = yield* kit.submit(script, { tokenBudget: 1000 });
+        yield* until(() => kit.agents.countFor("p2") === 1);
+        return submitted;
+      }),
+    );
+    kit.usage.set("p1", [usageTurn(1, 1)]);
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        yield* gate.release({});
+        expect(yield* finished(first.runId)).toMatchObject({
+          status: "completed",
+          result: [110, 115],
+        });
+      }),
+    );
+    const budgets = (yield* eventsOf(kit, first.runId)).filter((event) => event.kind === "budget");
+    expect(budgets).toHaveLength(2);
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("counts a child with no reported usage as zero and flags it unknown", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(`await agent("quiet"); return budget.spent();`, {
+          tokenBudget: 50,
+        });
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: 0 });
+        const budgets = (yield* eventsOf(kit, runId)).filter((event) => event.kind === "budget");
+        expect(budgets.map((event) => event.body)).toMatchObject([
+          { spent: 0, delta: 0, usageUnknown: true },
+        ]);
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("sums turn usage, preferring the per-turn counts, and skips dropped prompts", () =>
+  Effect.sync(() => {
+    expect(turnsUsage([])).toEqual({ tokens: 0, unknown: true });
+    expect(turnsUsage([usageTurn(10, 5), usageTurn(1, 1)])).toEqual({ tokens: 17, unknown: false });
+    expect(
+      turnsUsage([
+        {
+          turnTokenUsage: {
+            usageStatus: "complete",
+            inputTokens: 7,
+            outputTokens: 3,
+            otherUsage: { inputTokens: 2, outputTokens: 1 },
+          },
+          tokenUsage: { inputTokens: 999, outputTokens: 999 },
+        },
+      ]),
+    ).toEqual({ tokens: 13, unknown: false });
+    expect(turnsUsage([{ turnTokenUsage: { usageStatus: "partial", inputTokens: 4 } }])).toEqual({
+      tokens: 4,
+      unknown: true,
+    });
+    expect(turnsUsage([{ promptDropped: true }, usageTurn(1, 1)])).toEqual({
+      tokens: 2,
+      unknown: false,
+    });
+    expect(turnsUsage([{ tokenUsage: {} }])).toEqual({ tokens: 0, unknown: true });
+  }),
+);
+
+const RESUME_SCRIPT = `return [await agent("one", { label: "one" }), await agent("two", { label: "two" })];`;
+
+it.effect("reuses completed children of the source run and re-runs failed or changed calls", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.agents.answer("two", { ending: "failed", detail: "nope" });
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const source = yield* kit.submit(RESUME_SCRIPT);
+        expect(yield* finished(source.runId)).toMatchObject({ result: ["PONG", null] });
+        yield* until(() => kit.threads.sent.length === 1);
+        const twoBefore = kit.agents.countFor("two");
+        kit.agents.answer("two", { ending: "completed", reply: "second" });
+        const again = yield* kit.submit(RESUME_SCRIPT, { resumeFromRunId: source.runId });
+        expect(yield* finished(again.runId)).toMatchObject({ result: ["PONG", "second"] });
+        expect(kit.agents.countFor("one")).toBe(1);
+        expect(kit.agents.countFor("two")).toBe(twoBefore + 1);
+        const calls = (yield* eventsOf(kit, again.runId)).filter((event) => event.kind === "call");
+        expect(calls.map((event) => (event.body as { reused?: unknown }).reused)).toMatchObject([
+          { fromRunId: source.runId },
+          undefined,
+        ]);
+        const moved = yield* kit.submit(
+          `return await phase("Other", () => agent("one", { label: "one" }));`,
+          { resumeFromRunId: source.runId },
+        );
+        expect(yield* finished(moved.runId)).toMatchObject({ result: "PONG" });
+        expect(kit.agents.countFor("one")).toBe(2);
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("does not reuse results of another thread's run", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const source = yield* kit.submit(`return await agent("one", { label: "one" });`, {
+          callerThreadId: "thread-other",
+        });
+        yield* finished(source.runId);
+        const again = yield* kit.submit(`return await agent("one", { label: "one" });`, {
+          resumeFromRunId: source.runId,
+        });
+        yield* finished(again.runId);
+        expect(kit.agents.countFor("one")).toBe(2);
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("tells the caller once when a child pauses for a person, across a restart", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.faults.failCallReads = 4;
+    const pauseNotices = () =>
+      kit.threads.sent.filter((message) => message.text.includes("paused"));
+    const first = yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const submitted = yield* kit.submit(`return await agent("x", { label: "worker" });`);
+        yield* until(() => pauseNotices().length === 1);
+        return submitted;
+      }),
+    );
+    const [child] = (yield* kit
+      .inspect((store) => store.calls(first.runId))
+      .pipe(Effect.orDie)).map((event) => event.childRunId!);
+    expect(pauseNotices()[0]?.text).toContain(`umcode workflow resume ${child}`);
+    expect(pauseNotices()[0]?.text).toContain(`umcode workflow cancel ${child}`);
+    expect(pauseNotices()[0]?.text).toContain('agent "worker"');
+    expect(pauseNotices()[0]?.commandId).toMatch(new RegExp(`^fork-wf:${child}:pause:[0-9]+$`));
+    kit.faults.failCallReads = 0;
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        yield* real(300);
+        expect(pauseNotices()).toHaveLength(1);
+        const workflows = yield* Workflows.Workflows;
+        yield* workflows.resume(child!);
+        expect(yield* finished(first.runId)).toMatchObject({ status: "completed", result: "PONG" });
+        yield* until(() => kit.threads.sent.length === 2);
+      }),
+    );
+    expect(pauseNotices()).toHaveLength(1);
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("tells a person only about a held pause that is new", () =>
+  Effect.sync(() => {
+    const run = (over: Record<string, unknown>) =>
+      ({ status: "paused", resumesAt: null, pauses: 1, ...over }) as never;
+    expect(needsPerson(run({}), 0)).toBe(true);
+    expect(needsPerson(run({}), 1)).toBe(false);
+    expect(needsPerson(run({ pauses: 2 }), 1)).toBe(true);
+    expect(needsPerson(run({ resumesAt: "2030-01-01T00:00:00.000Z" }), 0)).toBe(false);
+    expect(needsPerson(run({ status: "running" }), 0)).toBe(false);
   }),
 );

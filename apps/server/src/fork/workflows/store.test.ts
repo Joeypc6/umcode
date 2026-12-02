@@ -58,7 +58,7 @@ it.effect("migrates a fresh file and a second open of it", () =>
         Layer.mergeAll(Store.layerFile(filename), NodeSqliteClient.layer({ filename })),
       ),
     );
-    expect(after.version).toBe(2);
+    expect(after.version).toBe(3);
     expect(after.job?.state).toBe("admitted");
     expect(after.job?.doneToken).toMatch(/^[0-9a-f]{64}$/);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
@@ -278,4 +278,134 @@ it.effect("backs a failed wake off, then records it as sent", () =>
       expect(abandoned?.state).toBe("sent");
     }),
   ),
+);
+
+it.effect("records a log line once per ordinal, however often the replay offers it", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* running(store, "a", "run-a");
+      yield* store.appendLog("run-a", { n: 1, text: "one", phase: null });
+      yield* store.appendLog("run-a", { n: 1, text: "one", phase: null });
+      yield* store.appendLog("run-a", { n: 2, text: "two", phase: "P" });
+      yield* store.appendLog("run-b", { n: 1, text: "other run", phase: null });
+      const logs = yield* store.recentLogs("run-a", 50);
+      expect(logs.map((event) => (event.body as { text: string }).text)).toEqual(["one", "two"]);
+      expect(logs[0]?.at).toMatch(/^\d{4}-/);
+    }),
+  ),
+);
+
+it.effect("returns the last N log lines in order", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* running(store, "a", "run-a");
+      for (let n = 1; n <= 60; n++) yield* store.appendLog("run-a", { n, text: `line ${n}` });
+      yield* store.appendSettle("run-a", "x", { outcome: 1 });
+      const logs = yield* store.recentLogs("run-a", 50);
+      expect(logs).toHaveLength(50);
+      expect(logs.map((event) => (event.body as { n: number }).n)).toEqual(
+        Array.from({ length: 50 }, (_, index) => index + 11),
+      );
+    }),
+  ),
+);
+
+it.effect("records one budget event per call and keeps the first", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* running(store, "a", "run-a");
+      const first = yield* store.appendBudget("run-a", "x", { spent: 5, delta: 5 });
+      const again = yield* store.appendBudget("run-a", "x", { spent: 99, delta: 99 });
+      expect(again.seq).toBe(first.seq);
+      expect(again.body).toEqual({ spent: 5, delta: 5 });
+      yield* store.appendBudget("run-a", "y", { spent: 9, delta: 4 });
+      expect((yield* store.budgets("run-a")).map((event) => event.callName)).toEqual(["x", "y"]);
+    }),
+  ),
+);
+
+it.effect("reads calls, one settle and the settle summaries", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* running(store, "a", "run-a");
+      yield* store.appendCall("run-a", "x", { n: 1 });
+      yield* store.appendCall("run-a", "y", { n: 2 });
+      yield* store.appendCall("run-a", "z", { n: 3 });
+      yield* store.appendSettle("run-a", "x", { outcome: { ok: true, value: 1 } });
+      yield* store.appendSettle("run-a", "y", { outcome: { ok: false, reason: "no" } });
+      yield* store.appendSettle("run-a", "z", { error: { name: "LimitError", message: "cap" } });
+      expect((yield* store.calls("run-a")).map((event) => event.callName)).toEqual(["x", "y", "z"]);
+      expect((yield* store.settleOf("run-a", "x"))?.body).toEqual({
+        outcome: { ok: true, value: 1 },
+      });
+      expect(yield* store.settleOf("run-a", "none")).toBeNull();
+      expect(yield* store.settleSummaries("run-a")).toEqual([
+        { callName: "x", ok: true, message: null },
+        { callName: "y", ok: false, message: "no" },
+        { callName: "z", ok: null, message: "cap" },
+      ]);
+    }),
+  ),
+);
+
+it.effect("keeps one notice per command id and lets one script hold several", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* running(store, "a", "run-a");
+      const notice = (pauses: number) => ({
+        commandId: `fork-wf:child:pause:${pauses}`,
+        messageId: `fork-wf-msg:child:pause:${pauses}`,
+        runId: "run-a",
+        threadId: "thread-a",
+        projectId: "project-a",
+        text: `paused ${pauses}`,
+      });
+      expect(yield* store.notice(notice(1))).toBe(true);
+      expect(yield* store.notice(notice(1))).toBe(false);
+      expect(yield* store.notice(notice(2))).toBe(true);
+      yield* store.ended("run-a", "completed", null, wake("run-a"));
+      expect(yield* store.pendingWakes("9999-01-01T00:00:00.000Z")).toHaveLength(3);
+      expect((yield* store.wake("fork-wf:child:pause:1"))?.text).toBe("paused 1");
+    }),
+  ),
+);
+
+it.effect("migrates wakes written under the one-wake-per-run table, keeping them", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "fork-wf-store-" });
+    const filename = path.join(directory, "workflows.sqlite");
+    yield* Effect.gen(function* () {
+      const store = yield* Store.WorkflowsJobStore;
+      yield* store.admit(job("a"));
+    }).pipe(Effect.provide(Store.layerFile(filename)));
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql.unsafe("DROP TABLE fork_wf_wakes");
+      yield* sql.unsafe(`CREATE TABLE fork_wf_wakes (
+        command_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, run_id TEXT NOT NULL UNIQUE,
+        thread_id TEXT NOT NULL, project_id TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL,
+        delivery TEXT, last_error TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+      yield* sql.unsafe(`INSERT INTO fork_wf_wakes VALUES ('c', 'm', 'run-a', 't', 'p', 'text',
+        'sent', 'started', NULL, 1, 'x', 'x', 'x')`);
+      yield* sql.unsafe("PRAGMA user_version = 2");
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
+    const migrated = yield* Effect.gen(function* () {
+      const store = yield* Store.WorkflowsJobStore;
+      const kept = yield* store.wake("c");
+      const second = yield* store.notice({
+        commandId: "c2",
+        messageId: "m2",
+        runId: "run-a",
+        threadId: "t",
+        projectId: "p",
+        text: "again",
+      });
+      return { kept, second };
+    }).pipe(Effect.provide(Store.layerFile(filename)));
+    expect(migrated.kept).toMatchObject({ state: "sent", delivery: "started", attempts: 1 });
+    expect(migrated.second).toBe(true);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

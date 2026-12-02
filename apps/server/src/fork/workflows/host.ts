@@ -35,6 +35,7 @@ const hostEngine = <E, R>(
   definitions: ReadonlyArray<WorkflowDefinition>,
   store: WorkflowsJobStore["Service"],
   wakes: WakeNotifier,
+  threads: ThreadManagementService.ThreadManagementService["Service"],
 ) => {
   const dropped = definitions.filter((definition) => RESERVED.has(definition.name));
   const kept = definitions.filter((definition) => !RESERVED.has(definition.name));
@@ -57,7 +58,7 @@ const hostEngine = <E, R>(
             reservedNotes.names = [];
           }),
       );
-      yield* makeDriver({ store, workflows, wakes, scope }).boot;
+      yield* makeDriver({ store, workflows, wakes, threads, scope }).boot;
     }),
   );
   return driver.pipe(Layer.provideMerge(filtered));
@@ -80,7 +81,7 @@ const hostedMake = Effect.fn("forkWorkflows.hosted")(function* <E, R, RS>(
     Effect.map(
       engine,
       (factory) => (definitions: ReadonlyArray<WorkflowDefinition>) =>
-        hostEngine(factory, definitions, jobs, wakes),
+        hostEngine(factory, definitions, jobs, wakes, threads),
     ),
     where,
     Effect.as(kept, true),

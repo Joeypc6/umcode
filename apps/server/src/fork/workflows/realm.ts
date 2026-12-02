@@ -1,7 +1,9 @@
 import * as NodeWorkerThreads from "node:worker_threads";
 
+import { parseWorkflowMeta } from "./meta.ts";
 import {
   type FromRealm,
+  MAX_ITEMS,
   MAX_SCRIPT_BYTES,
   MAX_START_BYTES,
   SLICE_WATCHDOG_MS,
@@ -83,7 +85,18 @@ const SHIM_SOURCE = String.raw`(function () {
   const E = Error;
   const S = String;
   const pending = new Map();
+  const gate = [];
+  const all = P.all.bind(P);
+  const isArray = Array.isArray;
+  const min = Math.min;
+  const max = Math.max;
+  const MAX_ITEMS = ${MAX_ITEMS};
   let nextId = 0;
+  let inFlight = 0;
+  let concurrency = Infinity;
+  let budgetTotal = null;
+  let spentNow = 0;
+  let phaseNow;
   const RealDate = Date;
   function SafeDate() {
     if (!new.target) throw new TypeError("Date() is not available in a workflow script");
@@ -126,27 +139,172 @@ const SHIM_SOURCE = String.raw`(function () {
       return "The script failed with a value that has no text.";
     }
   };
+  const show = (value) => {
+    if (typeof value === "string") return value;
+    try {
+      if (value !== null && typeof value === "object") {
+        const text = stringify(value);
+        if (text !== undefined) return text;
+      }
+      return S(value);
+    } catch (ignored) {
+      return "[unprintable]";
+    }
+  };
+  const release = () => {
+    inFlight -= 1;
+    while (inFlight < concurrency && gate.length > 0) {
+      inFlight += 1;
+      gate.shift()();
+    }
+  };
   const agent = function agent(prompt, opts) {
     return new P((resolve, reject) => {
       if (typeof prompt !== "string") throw new TypeError("agent(prompt, opts): prompt must be a string");
       const id = ++nextId;
       let text;
       try {
-        text = stringify({ t: "call", id: id, prompt: prompt, opts: opts === undefined ? {} : opts });
+        text = stringify({ t: "call", id: id, prompt: prompt, opts: opts === undefined ? {} : opts, phase: phaseNow });
       } catch (ignored) {
         throw new TypeError("agent(prompt, opts): opts must be JSON");
       }
-      pending.set(id, { resolve: resolve, reject: reject });
-      post(text);
+      const send = () => {
+        pending.set(id, { resolve: resolve, reject: reject });
+        post(text);
+      };
+      if (inFlight < concurrency) {
+        inFlight += 1;
+        send();
+      } else gate.push(send);
     });
   };
   const log = function log() {
     const parts = [];
-    for (let index = 0; index < arguments.length; index++) parts.push(S(arguments[index]));
-    post(stringify({ t: "log", text: parts.join(" ").slice(0, 4000) }));
+    for (let index = 0; index < arguments.length; index++) parts.push(show(arguments[index]));
+    post(stringify({ t: "log", text: parts.join(" ").slice(0, 4000), phase: phaseNow }));
   };
-  freeze(agent);
-  freeze(log);
+  const isLimit = (error) => error instanceof E && error.name === "LimitError";
+  const lanes = async (count, workers, run) => {
+    const results = new Array(count);
+    let next = 0;
+    let limit = null;
+    const lane = async () => {
+      while (limit === null) {
+        const index = next++;
+        if (index >= count) return;
+        try {
+          results[index] = await run(index);
+        } catch (error) {
+          if (isLimit(error)) limit = error;
+          else results[index] = null;
+        }
+      }
+    };
+    const started = [];
+    for (let worker = 0; worker < min(workers, count); worker++) started.push(lane());
+    await all(started);
+    if (limit !== null) throw limit;
+    return results;
+  };
+  const workersOf = (options) => {
+    if (options === undefined || options === null || typeof options !== "object") return concurrency;
+    const asked = options.concurrency;
+    if (asked === undefined) return concurrency;
+    if (typeof asked !== "number" || !Number.isInteger(asked) || asked < 1) {
+      throw new TypeError("concurrency must be a positive integer");
+    }
+    return asked;
+  };
+  const copyItems = (name, items) => {
+    if (!isArray(items)) throw new TypeError(name + "() requires an array");
+    if (items.length > MAX_ITEMS) throw mkError("LimitError", name + "() accepts at most " + MAX_ITEMS + " items");
+    const copy = [];
+    for (let index = 0; index < items.length; index++) copy.push(items[index]);
+    return copy;
+  };
+  const parallel = function parallel(items, fn, opts) {
+    return (async () => {
+      const list = copyItems("parallel", items);
+      if (typeof fn === "function") {
+        return await lanes(list.length, workersOf(opts), (index) => fn(list[index], index));
+      }
+      for (let index = 0; index < list.length; index++) {
+        if (typeof list[index] !== "function") {
+          throw new TypeError("parallel() item at index " + index + " must be a function");
+        }
+      }
+      return await lanes(list.length, workersOf(fn), (index) => list[index]());
+    })();
+  };
+  const pipeline = function pipeline(items) {
+    return (async () => {
+      const list = copyItems("pipeline", items);
+      const rest = [];
+      for (let index = 1; index < arguments.length; index++) rest.push(arguments[index]);
+      if (rest.length === 0 && list.length > 0 && list.every((step) => typeof step === "function")) {
+        let current;
+        for (let index = 0; index < list.length; index++) current = await list[index](current, index);
+        return current;
+      }
+      let options;
+      if (rest.length > 0 && typeof rest[rest.length - 1] !== "function" && !isArray(rest[rest.length - 1])) {
+        options = rest.pop();
+      }
+      const stages = rest.length === 1 && isArray(rest[0]) ? rest[0] : rest;
+      if (stages.length === 0) throw new TypeError("pipeline() requires at least one stage function");
+      for (let index = 0; index < stages.length; index++) {
+        if (typeof stages[index] !== "function") {
+          throw new TypeError("pipeline() stage at index " + index + " must be a function");
+        }
+      }
+      return await lanes(list.length, workersOf(options), async (index) => {
+        let current = list[index];
+        for (let stage = 0; stage < stages.length; stage++) {
+          current = await stages[stage](current, list[index], index);
+        }
+        return current;
+      });
+    })();
+  };
+  const phase = function phase(title, fn) {
+    if (typeof title !== "string" || title.trim().length === 0) {
+      throw new TypeError("phase(title, fn): title must be a non-empty string");
+    }
+    const label = title.trim().slice(0, 80);
+    if (fn === undefined) {
+      phaseNow = label;
+      return undefined;
+    }
+    if (typeof fn !== "function") throw new TypeError("phase(title, fn): fn must be a function");
+    const saved = phaseNow;
+    phaseNow = label;
+    let out;
+    try {
+      out = fn();
+    } catch (error) {
+      phaseNow = saved;
+      throw error;
+    }
+    return new P((resolve, reject) => {
+      P.resolve(out).then(
+        (value) => { phaseNow = saved; resolve(value); },
+        (error) => { phaseNow = saved; reject(error); },
+      );
+    });
+  };
+  const spent = function spent() { return spentNow; };
+  const remaining = function remaining() {
+    return budgetTotal === null ? Infinity : max(0, budgetTotal - spentNow);
+  };
+  const exceeded = function exceeded() { return budgetTotal !== null && spentNow >= budgetTotal; };
+  const budget = {
+    get total() { return budgetTotal; },
+    spent: spent,
+    remaining: remaining,
+    exceeded: exceeded,
+  };
+  for (const fn of [agent, log, parallel, pipeline, phase, spent, remaining, exceeded]) freeze(fn);
+  freeze(budget);
   const finish = (ok, value) => {
     let text;
     try {
@@ -163,8 +321,10 @@ const SHIM_SOURCE = String.raw`(function () {
     if (message.t === "start") {
       const main = globalThis.__umcodeMain;
       delete globalThis.__umcodeMain;
-      defineProperty(globalThis, "agent", { value: agent, enumerable: true });
-      defineProperty(globalThis, "log", { value: log, enumerable: true });
+      if (typeof message.concurrency === "number" && message.concurrency >= 1) concurrency = message.concurrency;
+      if (typeof message.budget === "number") budgetTotal = message.budget;
+      const frozen = { agent: agent, log: log, parallel: parallel, pipeline: pipeline, phase: phase, budget: budget };
+      for (const name of keysOf(frozen)) defineProperty(globalThis, name, { value: frozen[name], enumerable: true });
       defineProperty(globalThis, "args", { value: deepFreeze(parse(message.args)), enumerable: true });
       main().then(
         (value) => finish(true, value),
@@ -172,6 +332,7 @@ const SHIM_SOURCE = String.raw`(function () {
       );
       return;
     }
+    if (typeof message.spent === "number") spentNow = message.spent;
     const waiter = pending.get(message.id);
     if (waiter === undefined) return;
     pending.delete(message.id);
@@ -180,6 +341,7 @@ const SHIM_SOURCE = String.raw`(function () {
       waiter.resolve(outcome.ok === true ? outcome.value : null);
     }
     else if (message.t === "reject") waiter.reject(mkError(message.name, message.message));
+    release();
   };
 })()`;
 
@@ -241,7 +403,7 @@ const handle = (text) => {
     fatal(compileProblem(error));
     return;
   }
-  deliver(JSON.stringify({ t: "start", args: message.args }));
+  deliver(JSON.stringify({ t: "start", args: message.args, concurrency: message.concurrency, budget: message.budget }));
 };
 process.on("unhandledRejection", () => fatal("A rejected agent() call was not handled by the script."));
 parentPort.on("message", (text) => {
@@ -300,15 +462,24 @@ const readScriptMessage = (text: string): ScriptMessage | undefined => {
   if (!isRecord(parsed)) return undefined;
   if (parsed.t === "call") {
     const { id, prompt, opts } = parsed;
-    return typeof id === "number" &&
-      Number.isSafeInteger(id) &&
-      id > 0 &&
-      typeof prompt === "string"
-      ? { t: "call", id, prompt, opts }
-      : undefined;
+    if (
+      typeof id !== "number" ||
+      !Number.isSafeInteger(id) ||
+      id < 1 ||
+      typeof prompt !== "string"
+    ) {
+      return undefined;
+    }
+    return typeof parsed.phase === "string"
+      ? { t: "call", id, prompt, opts, phase: parsed.phase }
+      : { t: "call", id, prompt, opts };
   }
-  if (parsed.t === "log")
-    return typeof parsed.text === "string" ? { t: "log", text: parsed.text } : undefined;
+  if (parsed.t === "log") {
+    if (typeof parsed.text !== "string") return undefined;
+    return typeof parsed.phase === "string"
+      ? { t: "log", text: parsed.text, phase: parsed.phase }
+      : { t: "log", text: parsed.text };
+  }
   if (parsed.t === "done") {
     if (parsed.ok === true && "result" in parsed)
       return { t: "done", ok: true, result: parsed.result };
@@ -322,6 +493,8 @@ const readScriptMessage = (text: string): ScriptMessage | undefined => {
 export const runWorkflowScript = (input: {
   readonly script: string;
   readonly args: unknown;
+  readonly concurrency?: number | undefined;
+  readonly budget?: number | undefined;
   readonly host: RealmHost;
   readonly signal?: AbortSignal | undefined;
 }): RealmSession => {
@@ -369,7 +542,10 @@ export const runWorkflowScript = (input: {
   } catch {
     return refuseStart("The script's args are not JSON.");
   }
-  const problem = startProblem(input.script, argsText);
+  const scanned = parseWorkflowMeta(input.script);
+  if (!scanned.ok) return refuseStart(scanned.message);
+  const script = scanned.body;
+  const problem = startProblem(script, argsText);
   if (problem !== undefined) return refuseStart(problem);
   const created = new NodeWorkerThreads.Worker(REALM_SOURCE, REALM_WORKER_OPTIONS);
   worker = created;
@@ -399,6 +575,12 @@ export const runWorkflowScript = (input: {
   created.on("error", (error) => died(`The realm failed: ${error.message}`));
   created.on("exit", () => died("The realm exited."));
   input.signal?.addEventListener("abort", () => void stop(), { once: true });
-  send({ t: "start", script: input.script, args: argsText });
+  send({
+    t: "start",
+    script,
+    args: argsText,
+    concurrency: input.concurrency,
+    budget: input.budget,
+  });
   return { send, terminate: stop };
 };

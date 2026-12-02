@@ -54,6 +54,13 @@ export interface EventRow {
   readonly callName: string | null;
   readonly childRunId: string | null;
   readonly body: unknown;
+  readonly at: string;
+}
+
+export interface SettleSummary {
+  readonly callName: string;
+  readonly ok: boolean | null;
+  readonly message: string | null;
 }
 
 export interface WakeInput {
@@ -62,6 +69,10 @@ export interface WakeInput {
   readonly threadId: string;
   readonly projectId: string;
   readonly text: string;
+}
+
+export interface PauseNotice extends WakeInput {
+  readonly runId: string;
 }
 
 export interface WakeRow extends WakeInput {
@@ -118,6 +129,22 @@ export class WorkflowsJobStore extends Context.Service<
       body: unknown,
     ) => Effect.Effect<EventRow, Failure>;
     readonly appendLog: (runId: string, body: unknown) => Effect.Effect<void, Failure>;
+    readonly appendBudget: (
+      runId: string,
+      name: string,
+      body: unknown,
+    ) => Effect.Effect<EventRow, Failure>;
+    readonly settleOf: (runId: string, name: string) => Effect.Effect<EventRow | null, Failure>;
+    readonly calls: (runId: string) => Effect.Effect<ReadonlyArray<EventRow>, Failure>;
+    readonly settleSummaries: (
+      runId: string,
+    ) => Effect.Effect<ReadonlyArray<SettleSummary>, Failure>;
+    readonly budgets: (runId: string) => Effect.Effect<ReadonlyArray<EventRow>, Failure>;
+    readonly recentLogs: (
+      runId: string,
+      limit: number,
+    ) => Effect.Effect<ReadonlyArray<EventRow>, Failure>;
+    readonly notice: (wake: PauseNotice) => Effect.Effect<boolean, Failure>;
     readonly transition: (
       runId: string,
       from: ReadonlyArray<JobState>,
@@ -202,6 +229,32 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
       `UPDATE fork_wf_jobs SET done_token = lower(hex(randomblob(32))) WHERE done_token IS NULL`,
     ],
   ],
+  [
+    3,
+    [
+      `CREATE TABLE fork_wf_wakes_v3 (
+        command_id  TEXT PRIMARY KEY,
+        message_id  TEXT NOT NULL,
+        run_id      TEXT NOT NULL,
+        thread_id   TEXT NOT NULL,
+        project_id  TEXT NOT NULL,
+        text        TEXT NOT NULL,
+        state       TEXT NOT NULL CHECK (state IN ('pending','sent','abandoned')),
+        delivery    TEXT CHECK (delivery IN ('started','queued','steered','restarted','receipt')),
+        last_error  TEXT,
+        attempts    INTEGER NOT NULL DEFAULT 0,
+        next_at     TEXT NOT NULL,
+        created_at  TEXT NOT NULL,
+        updated_at  TEXT NOT NULL
+      )`,
+      `INSERT INTO fork_wf_wakes_v3 SELECT command_id, message_id, run_id, thread_id, project_id, text,
+        state, delivery, last_error, attempts, next_at, created_at, updated_at FROM fork_wf_wakes`,
+      `DROP TABLE fork_wf_wakes`,
+      `ALTER TABLE fork_wf_wakes_v3 RENAME TO fork_wf_wakes`,
+      `CREATE INDEX fork_wf_wakes_pending ON fork_wf_wakes (next_at) WHERE state = 'pending'`,
+      `CREATE INDEX fork_wf_wakes_run ON fork_wf_wakes (run_id)`,
+    ],
+  ],
 ];
 
 const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
@@ -228,6 +281,7 @@ interface EventDbRow {
   readonly call_name: string | null;
   readonly child_run_id: string | null;
   readonly body_json: string;
+  readonly at: string;
 }
 
 interface WakeDbRow {
@@ -267,6 +321,7 @@ const toEvent = (row: EventDbRow): EventRow => ({
   callName: row.call_name,
   childRunId: row.child_run_id,
   body: parseJson(row.body_json),
+  at: row.at,
 });
 
 const toWake = (row: WakeDbRow): WakeRow => ({
@@ -363,7 +418,7 @@ const make = Effect.gen(function* () {
     const seq = yield* nextSeq(runId);
     yield* sql`INSERT INTO fork_wf_events (run_id, seq, kind, call_name, child_run_id, body_json, at)
       VALUES (${runId}, ${seq}, ${kind}, ${name}, NULL, ${jsonText(body)}, ${at})`;
-    const row: EventRow = { runId, seq, kind, callName: name, childRunId: null, body };
+    const row: EventRow = { runId, seq, kind, callName: name, childRunId: null, body, at };
     return row;
   });
 
@@ -454,9 +509,71 @@ const make = Effect.gen(function* () {
       }),
     );
 
+  const settleRow = (runId: string, name: string) =>
+    sql<EventDbRow>`SELECT * FROM fork_wf_events
+      WHERE run_id = ${runId} AND call_name = ${name} AND kind = 'settle'`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toEvent(rows[0]))),
+    );
+
+  const settleOf = read("Could not read a workflow settle.", settleRow);
+  const calls = read("Could not read workflow calls.", (runId: string) =>
+    sql<EventDbRow>`SELECT * FROM fork_wf_events WHERE run_id = ${runId} AND kind = 'call'
+      ORDER BY seq`.pipe(Effect.map((rows) => rows.map(toEvent))),
+  );
+  const budgets = read("Could not read workflow budget events.", (runId: string) =>
+    sql<EventDbRow>`SELECT * FROM fork_wf_events WHERE run_id = ${runId} AND kind = 'budget'
+      ORDER BY seq`.pipe(Effect.map((rows) => rows.map(toEvent))),
+  );
+  const recentLogs = read("Could not read workflow logs.", (runId: string, limit: number) =>
+    sql<EventDbRow>`SELECT * FROM (SELECT * FROM fork_wf_events
+      WHERE run_id = ${runId} AND kind = 'log' ORDER BY seq DESC LIMIT ${limit}) ORDER BY seq`.pipe(
+      Effect.map((rows) => rows.map(toEvent)),
+    ),
+  );
+  const settleSummaries = read("Could not read workflow settles.", (runId: string) =>
+    sql<{
+      readonly call_name: string;
+      readonly ok: number | null;
+      readonly reason: string | null;
+      readonly error: string | null;
+    }>`SELECT call_name, json_extract(body_json, '$.outcome.ok') AS ok,
+        json_extract(body_json, '$.outcome.reason') AS reason,
+        json_extract(body_json, '$.error.message') AS error
+      FROM fork_wf_events WHERE run_id = ${runId} AND kind = 'settle' ORDER BY seq`.pipe(
+      Effect.map((rows) =>
+        rows.map((row) => ({
+          callName: row.call_name,
+          ok: row.ok === null ? null : row.ok === 1,
+          message: row.reason ?? row.error,
+        })),
+      ),
+    ),
+  );
+
+  const appendBudget: WorkflowsJobStore["Service"]["appendBudget"] = (runId, name, body) =>
+    tx(
+      "Could not record a workflow budget.",
+      Effect.gen(function* () {
+        const [existing] = yield* sql<EventDbRow>`SELECT * FROM fork_wf_events
+          WHERE run_id = ${runId} AND call_name = ${name} AND kind = 'budget'`;
+        return existing === undefined
+          ? yield* insertEvent(runId, "budget", name, body)
+          : toEvent(existing);
+      }),
+    );
+
   const appendLog: WorkflowsJobStore["Service"]["appendLog"] = (runId, body) =>
-    tx("Could not record a workflow log.", insertEvent(runId, "log", null, body)).pipe(
-      Effect.asVoid,
+    tx(
+      "Could not record a workflow log.",
+      Effect.gen(function* () {
+        const n = (body as { readonly n?: unknown } | null)?.n;
+        if (typeof n === "number") {
+          const seen = yield* sql`SELECT 1 FROM fork_wf_events WHERE run_id = ${runId}
+            AND kind = 'log' AND json_extract(body_json, '$.n') = ${n}`;
+          if (seen.length > 0) return;
+        }
+        yield* insertEvent(runId, "log", null, body);
+      }),
     );
 
   const transition: WorkflowsJobStore["Service"]["transition"] = (runId, from, to) =>
@@ -491,6 +608,15 @@ const make = Effect.gen(function* () {
   const finish: WorkflowsJobStore["Service"]["finish"] = (runId) =>
     transition(runId, ["stopping"], "finishing");
 
+  const insertWake = (runId: string, wake: WakeInput, at: string) =>
+    sql<{
+      readonly command_id: string;
+    }>`INSERT OR IGNORE INTO fork_wf_wakes (command_id, message_id, run_id, thread_id,
+      project_id, text, state, attempts, next_at, created_at, updated_at)
+      VALUES (${wake.commandId}, ${wake.messageId}, ${runId}, ${wake.threadId},
+      ${wake.projectId}, ${wake.text}, 'pending', 0, ${at}, ${at}, ${at})
+      RETURNING command_id`.pipe(Effect.map((rows) => rows.length > 0));
+
   const ended: WorkflowsJobStore["Service"]["ended"] = (runId, outcome, detail, wake) =>
     tx(
       "Could not end a workflow script.",
@@ -499,14 +625,15 @@ const make = Effect.gen(function* () {
         yield* sql`UPDATE fork_wf_jobs SET state = 'ended', outcome = ${outcome},
           outcome_detail = ${detail}, updated_at = ${at}
           WHERE run_id = ${runId} AND state <> 'ended'`;
-        const inserted = yield* sql<{
-          readonly command_id: string;
-        }>`INSERT OR IGNORE INTO fork_wf_wakes (command_id, message_id, run_id, thread_id,
-          project_id, text, state, attempts, next_at, created_at, updated_at)
-          VALUES (${wake.commandId}, ${wake.messageId}, ${runId}, ${wake.threadId},
-          ${wake.projectId}, ${wake.text}, 'pending', 0, ${at}, ${at}, ${at})
-          RETURNING command_id`;
-        return inserted.length > 0;
+        return yield* insertWake(runId, wake, at);
+      }),
+    );
+
+  const notice: WorkflowsJobStore["Service"]["notice"] = (wake) =>
+    tx(
+      "Could not record a workflow notice.",
+      Effect.gen(function* () {
+        return yield* insertWake(wake.runId, wake, yield* now);
       }),
     );
 
@@ -557,6 +684,13 @@ const make = Effect.gen(function* () {
     patchCall,
     appendSettle,
     appendLog,
+    appendBudget,
+    settleOf,
+    calls,
+    settleSummaries,
+    budgets,
+    recentLogs,
+    notice,
     transition,
     stopping,
     finish,

@@ -95,6 +95,10 @@ const fakeAgents = () => {
     }),
     starts,
     interrupted,
+    promptOfThread: (threadId: string) => {
+      const key = [...turns].find(([, turn]) => turn.threadId === threadId)?.[0];
+      return key === undefined ? undefined : inputs.get(key)?.prompt;
+    },
     countFor: (prompt: string) => starts.filter((input) => input.prompt === prompt).length,
     hold: (prompt: string) => {
       const gate = Deferred.makeUnsafe<AgentResult>();
@@ -138,12 +142,14 @@ export const fakeThreads = (threadId: string) => {
     deleted: false,
     failReceiptRead: false,
     afterCommit: () => {},
+    turnsFor: ((_id: string) => undefined) as (id: string) => ReadonlyArray<unknown> | undefined,
     onSend: Effect.void as Effect.Effect<void>,
   };
   const sent: Array<SentMessage> = [];
   const receipts = new Set<string>();
   const rejected = new Set<string>();
   const attempts: Array<string> = [];
+  const turns = new Map<string, ReadonlyArray<unknown>>();
   const failure = (tag: string) => ({ _tag: tag, message: tag, threadId });
   const layer = Layer.mock(ThreadManagement.ThreadManagementService)({
     getThreadShell: (id) =>
@@ -159,11 +165,12 @@ export const fakeThreads = (threadId: string) => {
       state.failReceiptRead
         ? Effect.fail(failure("OrchestratorProjectionError") as never)
         : Effect.succeed(receipts.has(commandId) || rejected.has(commandId)),
-    getThreadRecords: (_threadId, _fields, filter) =>
+    getThreadRecords: (id, _fields, filter) =>
       Effect.succeed({
         messages: sent
           .filter((message) => filter?.messageIds?.includes(message.messageId as never) ?? true)
           .map((message) => ({ id: message.messageId })),
+        providerTurns: turns.get(id) ?? state.turnsFor(id) ?? [],
       }) as never,
     sendToThread: (input) =>
       Effect.gen(function* () {
@@ -198,7 +205,7 @@ export const fakeThreads = (threadId: string) => {
     receipts.add(commandId);
     sent.push({ commandId, messageId, text: "", mode: "queue" });
   };
-  return { layer, state, sent, receipts, rejected, attempts, accept };
+  return { layer, state, sent, receipts, rejected, attempts, accept, turns };
 };
 
 export type FakeThreads = ReturnType<typeof fakeThreads>;
@@ -210,6 +217,7 @@ export interface Faults {
   dieEventsOnce: boolean;
   failAgentStart: number;
   dieAppendSettle: boolean;
+  failCallReads: number;
 }
 
 export interface KitOptions {
@@ -240,6 +248,11 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
   const threadId = options.threadId ?? "thread-caller";
   const agents = fakeAgents();
   const threads = fakeThreads(threadId);
+  const usage = new Map<string, ReadonlyArray<unknown>>();
+  threads.state.turnsFor = (id) => {
+    const prompt = agents.promptOfThread(id);
+    return prompt === undefined ? undefined : usage.get(prompt);
+  };
   const crashes = new Set(options.crashOnce ?? []);
   const crashingStore = Layer.effect(
     WorkflowStore.WorkflowStore,
@@ -260,6 +273,7 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
     dieEventsOnce: false,
     failAgentStart: 0,
     dieAppendSettle: false,
+    failCallReads: 0,
   };
   const faulty = Layer.effect(
     Workflows.Workflows,
@@ -303,6 +317,10 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
     Effect.map(Effect.service(Store.WorkflowsJobStore), (store) =>
       Store.WorkflowsJobStore.of({
         ...store,
+        call: (...input) =>
+          faults.failCallReads > 0
+            ? Effect.fail(new Store.WorkflowsStoreError({ message: "injected call read failure" }))
+            : store.call(...input),
         setChild: (...input) =>
           faults.dieSetChild ? Effect.die("injected setChild crash") : store.setChild(...input),
         appendSettle: (...input) => {
@@ -362,7 +380,7 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
             store.admit({
               startKey,
               hostVersion: HOST_SCRIPT_VERSION,
-              callerThreadId: threadId,
+              callerThreadId: payload.callerThreadId,
               projectId: payload.projectId,
               payloadJson: jsonText(payload),
             }),
@@ -395,6 +413,7 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
       }
     }).pipe(Effect.provide(WorkflowStore.layer.pipe(Layer.provide(database))));
   return {
+    usage,
     seedRuns,
     crashes,
     faults,

@@ -1,9 +1,11 @@
 import {
   isRuntimeModeAbove,
   OrchestratorMcpFailure,
+  PositiveInt,
   ProviderInteractionMode,
   RuntimeMode,
 } from "@t3tools/contracts";
+import * as NodeOS from "node:os";
 import * as Cause from "effect/Cause";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -23,12 +25,16 @@ import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
 import { kickDrivers, whileAdmitting } from "./driver.ts";
 import { isClaudeSessionBypassingPermissions } from "./claudePermissions.ts";
+import { parseWorkflowMeta } from "./meta.ts";
 import { jsonText } from "./names.ts";
 import { reservedNotes } from "./host.ts";
+import { scriptStatus } from "./status.ts";
 import { storeLayer, WorkflowsJobStore } from "./store.ts";
 import {
+  defaultConcurrency,
   HOST_SCRIPT,
   HOST_SCRIPT_VERSION,
+  MAX_CONCURRENCY,
   type ScriptPayload,
   ScriptTarget,
   startProblem,
@@ -39,24 +45,61 @@ export const SCRIPT_ACCESS_REFUSAL =
   "Workflow scripts run in-process and are not isolated from this server's user. Only a thread whose provider session runs in full-access/default, with no administrator limit below full access, can run them. Ask the owner, or run the agents yourself.";
 
 export const WorkflowScriptInput = Schema.Struct({
-  action: Schema.Literal("run"),
-  script: Schema.String,
+  action: Schema.Literals(["run", "status", "stop"]),
+  script: Schema.optionalKey(Schema.String),
   args: Schema.optionalKey(Schema.Json),
   target: Schema.optionalKey(ScriptTarget),
   runtimeMode: Schema.optionalKey(RuntimeMode),
   interactionMode: Schema.optionalKey(ProviderInteractionMode),
+  concurrency: Schema.optionalKey(PositiveInt),
+  tokenBudget: Schema.optionalKey(PositiveInt),
+  resumeFromRunId: Schema.optionalKey(Schema.String),
+  runId: Schema.optionalKey(Schema.String),
 });
 export type WorkflowScriptInput = typeof WorkflowScriptInput.Type;
 
+const Child = Schema.Struct({
+  callName: Schema.String,
+  label: Schema.NullOr(Schema.String),
+  childRunId: Schema.NullOr(Schema.String),
+  threadId: Schema.NullOr(Schema.String),
+  status: Schema.String,
+  outcome: Schema.optionalKey(Schema.Literals(["completed", "failed"])),
+  reason: Schema.optionalKey(Schema.String),
+});
+
 export const WorkflowScriptResult = Schema.Struct({
   runId: Schema.String,
-  status: Schema.Literal("running"),
-  next: Schema.String,
+  status: Schema.String,
+  next: Schema.optionalKey(Schema.String),
+  name: Schema.optionalKey(Schema.String),
+  jobState: Schema.optionalKey(Schema.String),
+  phases: Schema.optionalKey(
+    Schema.Array(Schema.Struct({ phase: Schema.String, children: Schema.Array(Child) })),
+  ),
+  logs: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        phase: Schema.NullOr(Schema.String),
+        text: Schema.String,
+        at: Schema.String,
+      }),
+    ),
+  ),
+  budget: Schema.optionalKey(
+    Schema.Struct({
+      total: Schema.NullOr(Schema.Number),
+      spent: Schema.Number,
+      usageUnknown: Schema.Boolean,
+    }),
+  ),
+  result: Schema.optionalKey(Schema.Json),
+  error: Schema.optionalKey(Schema.String),
 });
 
 export const WorkflowScriptTool = Tool.make("t3_workflow_script", {
   description:
-    "Run a JavaScript workflow script in the background. The script is the body of an async function with `agent(prompt, { label?, schema?, model? })` (resolves the agent's reply, the JSON matching `schema`, or null when the agent failed), `log(...)` and `args`. It has no clock, timers, randomness or I/O. This thread is woken once with the outcome; do not poll.",
+    "Run a JavaScript workflow script in the background (`action: \"run\"`, the default use), or inspect (`status`) or stop (`stop`) one of this thread's runs by `runId`. The script is the body of an async function, optionally led by `export const meta = { name, description?, concurrency?, tokenBudget? }`. It has `agent(prompt, { label?, phase?, schema?, model? })` (resolves the agent's reply, the JSON matching `schema`, or null when the agent failed), `parallel(items, fn, { concurrency? })` or `parallel([fn, ...])`, `pipeline(items, ...stages)` or `pipeline([step, ...])`, `phase(title, fn)`, `log(...)`, `budget` (`total`, `spent()`, `remaining()`, `exceeded()`) and `args`. Phases are sequential; pass `phase` in agent options to tag concurrent work. It has no clock, timers, randomness or I/O. `tokenBudget` caps the agents' input plus output tokens: past it, `agent()` rejects with a LimitError. `resumeFromRunId` reuses the completed agent results of an ended run of this thread. This thread is woken once with the outcome, and told when an agent pauses for a person; do not poll.",
   parameters: WorkflowScriptInput,
   success: WorkflowScriptResult,
   failure: OrchestratorMcpFailure,
@@ -135,7 +178,10 @@ const assertScriptAccess = Effect.fn("forkWorkflows.assertScriptAccess")(functio
   yield* assertActiveTurn(caller, caller.caller, provider.driver, thread.providerSessionId);
 });
 
-const handle = Effect.fn("forkWorkflows.handle")(function* (
+const STOP_REASON = "stopped by calling thread";
+const NOT_YOURS = "This thread has no workflow script run with that id.";
+
+const handleRun = Effect.fn("forkWorkflows.handleRun")(function* (
   input: WorkflowScriptInput,
   modes: McpToolAccess.StartedModes,
 ) {
@@ -146,9 +192,25 @@ const handle = Effect.fn("forkWorkflows.handle")(function* (
   if (caller.caller === undefined || scope.thread === undefined) {
     return yield* invalid("t3_workflow_script runs for a calling thread.");
   }
-  const tooLarge = startProblem(input.script, jsonText(input.args ?? null));
+  if (input.script === undefined) return yield* invalid("run needs a script.");
+  const script = input.script;
+  if (input.concurrency !== undefined && input.concurrency > MAX_CONCURRENCY) {
+    return yield* invalid(`concurrency is at most ${MAX_CONCURRENCY}.`);
+  }
+  const tooLarge = startProblem(script, jsonText(input.args ?? null));
   if (tooLarge !== undefined) return yield* invalid(tooLarge);
+  const scanned = parseWorkflowMeta(script);
+  if (!scanned.ok) return yield* invalid(scanned.message);
+  const meta = scanned.meta ?? { name: "script" };
   const store = yield* WorkflowsJobStore;
+  if (input.resumeFromRunId !== undefined) {
+    const source = yield* store
+      .jobByRun(input.resumeFromRunId)
+      .pipe(Effect.mapError((error) => invalid(error.message)));
+    if (source === null || source.callerThreadId !== scope.thread.threadId) {
+      return yield* denied(NOT_YOURS);
+    }
+  }
   const workflows = yield* Workflows.Workflows;
   const random = yield* SecureRandom.SecureRandom;
   const startKey = `script:${yield* random.uuidV4()}`;
@@ -156,12 +218,16 @@ const handle = Effect.fn("forkWorkflows.handle")(function* (
     startKey,
     callerThreadId: scope.thread.threadId,
     projectId: caller.caller.projectId,
-    script: input.script,
+    script,
     args: input.args ?? null,
-    meta: { name: "script" },
+    meta,
     ...(input.target === undefined ? {} : { target: input.target }),
     runtimeMode: modes.runtimeMode,
     interactionMode: modes.interactionMode,
+    concurrency:
+      input.concurrency ?? meta.concurrency ?? defaultConcurrency(NodeOS.availableParallelism()),
+    ...(input.tokenBudget === undefined ? {} : { tokenBudget: input.tokenBudget }),
+    ...(input.resumeFromRunId === undefined ? {} : { resumeFromRunId: input.resumeFromRunId }),
   };
   const started = yield* whileAdmitting(
     startKey,
@@ -214,14 +280,43 @@ const handle = Effect.fn("forkWorkflows.handle")(function* (
   };
 });
 
+const handleControl = Effect.fn("forkWorkflows.handleControl")(function* (
+  input: WorkflowScriptInput,
+) {
+  const scope = yield* McpInvocationContext.McpInvocationContext;
+  if (scope.thread === undefined) {
+    return yield* invalid("t3_workflow_script runs for a calling thread.");
+  }
+  if (scope.workflows !== true) return yield* invalid(Workflows.OFF);
+  if (input.runId === undefined) return yield* invalid(`${input.action} needs a runId.`);
+  const store = yield* WorkflowsJobStore;
+  const job = yield* store
+    .jobByRun(input.runId)
+    .pipe(Effect.mapError((error) => invalid(error.message)));
+  if (job === null || job.callerThreadId !== scope.thread.threadId) return yield* denied(NOT_YOURS);
+  if (input.action === "status") {
+    return yield* scriptStatus(job).pipe(Effect.mapError((error) => invalid(error.message)));
+  }
+  if (job.state === "ended") return { runId: input.runId, status: job.outcome ?? "ended" };
+  const workflows = yield* Workflows.Workflows;
+  yield* workflows
+    .cancel(input.runId, STOP_REASON)
+    .pipe(Effect.mapError((error) => invalid(error.message)));
+  return { runId: input.runId, status: "cancelling" };
+});
+
 export const handlersLayer = McpToolAccess.toLayer(WorkflowScriptToolkit, {
-  t3_workflow_script: McpToolAccess.startsThreads(
-    (input: WorkflowScriptInput) => ({
-      runtimeMode: input.runtimeMode,
-      interactionMode: input.interactionMode,
-    }),
-    handle,
-    { refused: "run workflow scripts for a linked environment" },
+  t3_workflow_script: McpToolAccess.either(
+    (input: WorkflowScriptInput) => input.action === "run",
+    McpToolAccess.startsThreads(
+      (input: WorkflowScriptInput) => ({
+        runtimeMode: input.runtimeMode,
+        interactionMode: input.interactionMode,
+      }),
+      handleRun,
+      { refused: "run workflow scripts for a linked environment" },
+    ),
+    McpToolAccess.actsAsCaller(handleControl),
   ),
 });
 

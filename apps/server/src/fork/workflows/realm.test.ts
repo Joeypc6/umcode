@@ -16,7 +16,11 @@ interface Probe {
   readonly until: (predicate: (message: FromRealm) => boolean) => Promise<FromRealm>;
 }
 
-const open = (script: string, args: unknown = null): Probe => {
+const open = (
+  script: string,
+  args: unknown = null,
+  settings: { concurrency?: number; budget?: number } = {},
+): Probe => {
   const messages: Array<FromRealm> = [];
   const waiters: Array<{
     predicate: (message: FromRealm) => boolean;
@@ -25,6 +29,7 @@ const open = (script: string, args: unknown = null): Probe => {
   const session = runWorkflowScript({
     script,
     args,
+    ...settings,
     host: {
       onMessage: (message) => {
         messages.push(message);
@@ -61,11 +66,22 @@ const resultOf = async (script: string, args?: unknown): Promise<any> => {
   return message.result;
 };
 
-const settle = (id: number, outcome: unknown): ToRealm => ({
+const settle = (id: number, outcome: unknown, spent?: number): ToRealm => ({
   t: "settle",
   id,
   value: JSON.stringify(outcome),
+  ...(spent === undefined ? {} : { spent }),
 });
+
+const callsOf = (probe: Probe) =>
+  probe.messages.filter(
+    (message): message is Extract<FromRealm, { t: "call" }> => message.t === "call",
+  );
+
+const quiet = async (probe: Probe) => {
+  const before = probe.messages.length;
+  await probe.until((message) => probe.messages.indexOf(message) >= before && isIdle(message));
+};
 
 it("blocks every known way back to the worker realm", async () => {
   const probes = await resultOf(`
@@ -77,7 +93,9 @@ it("blocks every known way back to the worker realm", async () => {
     out.post = typeof globalThis.post;
     out.main = typeof globalThis.__umcodeMain;
     out.names = Object.getOwnPropertyNames(globalThis);
-    out.agentFrozen = Object.isFrozen(agent) && Object.isFrozen(log);
+    out.agentFrozen = [agent, log, parallel, pipeline, phase, budget, budget.spent, budget.remaining, budget.exceeded].every((value) => Object.isFrozen(value));
+    out.newCtors = [parallel, pipeline, phase, budget.spent].map((fn) => { try { return fn.constructor.constructor("return process")(); } catch (error) { return error.name; } });
+    out.newAsync = (() => { try { return parallel([]).constructor.constructor("return process")(); } catch (error) { return error.name; } })();
     return out;
   `);
   expect(probes.ctor).toBe("EvalError");
@@ -87,9 +105,20 @@ it("blocks every known way back to the worker realm", async () => {
   expect(probes.post).toBe("undefined");
   expect(probes.main).toBe("undefined");
   expect(probes.agentFrozen).toBe(true);
-  const allowed = new Set([...GLOBAL_ALLOWLIST, "agent", "log", "args"]);
+  expect(probes.newCtors).toEqual(["EvalError", "EvalError", "EvalError", "EvalError"]);
+  expect(probes.newAsync).toBe("EvalError");
+  const allowed = new Set([
+    ...GLOBAL_ALLOWLIST,
+    "agent",
+    "log",
+    "args",
+    "parallel",
+    "pipeline",
+    "phase",
+    "budget",
+  ]);
   expect(probes.names.filter((name: string) => !allowed.has(name))).toEqual([]);
-  for (const name of ["agent", "log", "args", "Promise", "JSON"])
+  for (const name of ["agent", "log", "args", "parallel", "pipeline", "phase", "budget", "Promise"])
     expect(probes.names).toContain(name);
 });
 
@@ -364,4 +393,186 @@ it("refuses loudly a start whose script and args fit alone but not together", as
 it("takes a script and args that fill the cap exactly", async () => {
   const result = await resultOf(`return args.length;`, "é".repeat(MAX_SCRIPT_BYTES / 2 - 1));
   expect(result).toBe(MAX_SCRIPT_BYTES / 2 - 1);
+});
+
+it("maps parallel() over items in order, turning a failed item into null", async () => {
+  const result = await resultOf(`
+    const mapped = await parallel([1, 2, 3], async (n, index) => {
+      if (n === 2) throw new Error("no");
+      return n * 10 + index;
+    });
+    const thunks = await parallel([() => "a", async () => "b", () => { throw new Error("x"); }]);
+    return [mapped, thunks, await parallel([])];
+  `);
+  expect(result).toEqual([[10, null, 32], ["a", "b", null], []]);
+});
+
+it("bounds the thunks of one parallel() by its concurrency option", async () => {
+  const probe = open(
+    `return await parallel([1, 2, 3, 4], (n) => agent("p" + n), { concurrency: 2 });`,
+  );
+  await probe.until(isIdle);
+  expect(callsOf(probe).map((call) => call.prompt)).toEqual(["p1", "p2"]);
+  probe.session.send(settle(1, { ok: true, value: "r1" }));
+  await quiet(probe);
+  expect(callsOf(probe).map((call) => call.prompt)).toEqual(["p1", "p2", "p3"]);
+  for (const id of [2, 3]) {
+    probe.session.send(settle(id, { ok: true, value: `r${id}` }));
+    await quiet(probe);
+  }
+  probe.session.send(settle(4, { ok: true, value: "r4" }));
+  const done = await probe.until(isDone);
+  await probe.session.terminate();
+  expect(done).toMatchObject({ ok: true, result: ["r1", "r2", "r3", "r4"] });
+});
+
+it("holds back agent() calls past the script's concurrency", async () => {
+  const probe = open(`return await Promise.all([agent("a"), agent("b"), agent("c")]);`, null, {
+    concurrency: 1,
+  });
+  await probe.until(isIdle);
+  expect(callsOf(probe).map((call) => call.prompt)).toEqual(["a"]);
+  for (const [id, prompt] of [
+    [1, "b"],
+    [2, "c"],
+  ] as const) {
+    probe.session.send(settle(id, { ok: true, value: "x" }));
+    await quiet(probe);
+    expect(callsOf(probe).at(-1)?.prompt).toBe(prompt);
+    expect(callsOf(probe)).toHaveLength(id + 1);
+  }
+  probe.session.send(settle(3, { ok: true, value: "x" }));
+  expect(await probe.until(isDone)).toMatchObject({ ok: true, result: ["x", "x", "x"] });
+  await probe.session.terminate();
+});
+
+it("refuses more than 4096 items with a LimitError", async () => {
+  const result = await resultOf(`
+    const out = [];
+    for (const call of [() => parallel(new Array(4097).fill(1), (n) => n), () => pipeline(new Array(4097).fill(1), (n) => n)]) {
+      try { await call(); out.push("ran"); } catch (error) { out.push(error.name); }
+    }
+    out.push((await parallel(new Array(4096).fill(1), (n) => n)).length);
+    return out;
+  `);
+  expect(result).toEqual(["LimitError", "LimitError", 4096]);
+});
+
+it("runs pipeline() stages per item, in steps, and turns a failure into null", async () => {
+  const result = await resultOf(`
+    const items = await pipeline([1, 2, 3], (n) => n + 1, async (n, item, index) => {
+      if (item === 2) throw new Error("no");
+      return [n * 2, item, index];
+    });
+    const steps = await pipeline([() => 1, (previous) => previous + 1, async (previous) => previous * 10]);
+    const listed = await pipeline([5], [(n) => n + 1], { concurrency: 1 });
+    return [items, steps, listed];
+  `);
+  expect(result).toEqual([[[4, 1, 0], null, [8, 3, 2]], 20, [6]]);
+});
+
+it("lets a LimitError out of parallel() but swallows other failures", async () => {
+  const probe = open(`
+    try { await parallel([1, 2], (n) => agent("p" + n)); return "ran"; } catch (error) { return [error.name, error.message]; }
+  `);
+  await probe.until(isIdle);
+  probe.session.send({ t: "reject", id: 1, name: "LimitError", message: "BudgetExceeded: no" });
+  await quiet(probe);
+  probe.session.send({ t: "reject", id: 2, name: "AgentSchemaError", message: "bad" });
+  const done = await probe.until(isDone);
+  await probe.session.terminate();
+  expect(done).toMatchObject({ ok: true, result: ["LimitError", "BudgetExceeded: no"] });
+});
+
+it("tags agent() calls and log lines with the active phase, nested and in turn", async () => {
+  const probe = open(`
+    agent("none");
+    await phase("A", async () => {
+      agent("in-a");
+      await phase("B", async () => { log("in b"); agent("in-b", { phase: "Z" }); });
+      log("back in a");
+    });
+    phase("C");
+    log("marked");
+    agent("in-c");
+    log("a", 1, { b: 2 }, null, undefined);
+    return "done";
+  `);
+  const done = await probe.until(isDone);
+  await probe.session.terminate();
+  expect(done).toMatchObject({ ok: true, result: "done" });
+  const seen = probe.messages.flatMap((message) =>
+    message.t === "call"
+      ? [`call ${message.prompt} ${message.phase ?? "-"}`]
+      : message.t === "log"
+        ? [`log ${message.text} ${message.phase ?? "-"}`]
+        : [],
+  );
+  expect(seen).toEqual([
+    "call none -",
+    "call in-a A",
+    "log in b B",
+    "call in-b B",
+    "log back in a A",
+    "log marked C",
+    "call in-c C",
+    'log a 1 {"b":2} null undefined C',
+  ]);
+  expect(callsOf(probe).find((call) => call.prompt === "in-b")?.opts).toEqual({ phase: "Z" });
+});
+
+it("restores the phase when a phase function throws", async () => {
+  const result = await resultOf(`
+    const out = [];
+    try { await phase("A", () => { throw new Error("x"); }); } catch (error) { out.push(error.message); }
+    try { phase("", () => 1); } catch (error) { out.push(error.name); }
+    log("plain");
+    return out;
+  `);
+  expect(result).toEqual(["x", "TypeError"]);
+});
+
+it("feeds budget from the spent value carried by each settle", async () => {
+  const probe = open(
+    `
+    const seen = [[budget.total, budget.spent(), budget.remaining(), budget.exceeded()]];
+    await agent("a");
+    seen.push([budget.spent(), budget.remaining(), budget.exceeded()]);
+    try { await agent("b"); } catch (error) { seen.push(error.name); }
+    seen.push([budget.spent(), budget.remaining(), budget.exceeded()]);
+    return seen;
+  `,
+    null,
+    { budget: 100 },
+  );
+  await probe.until(isIdle);
+  probe.session.send(settle(1, { ok: true, value: "x" }, 40));
+  await quiet(probe);
+  probe.session.send({ t: "reject", id: 2, name: "LimitError", message: "m", spent: 130 });
+  const done = await probe.until(isDone);
+  await probe.session.terminate();
+  expect(done).toMatchObject({
+    ok: true,
+    result: [[100, 0, 100, false], [40, 60, false], "LimitError", [130, 0, true]],
+  });
+});
+
+it("has an open budget when none is set", async () => {
+  expect(
+    await resultOf(
+      `return [budget.total, budget.spent(), budget.remaining() === Infinity, budget.exceeded()];`,
+    ),
+  ).toEqual([null, 0, true, false]);
+});
+
+it("reads a leading meta as data, blanks it, and keeps line numbers", async () => {
+  expect(
+    await resultOf(
+      `export const meta = { name: "x", concurrency: 2 }\nreturn new Error("a").stack.includes("workflow-script.js:3");`,
+    ),
+  ).toBe(true);
+  expect(await resultOf(`export const meta = { name: "x" };\nreturn 5;`)).toBe(5);
+  const bad = await finished(`export const meta = { name: process.exit() };\nreturn 1;`);
+  expect(bad).toMatchObject({ t: "died" });
+  expect(reasonOf(bad)).toContain("pure literal");
 });

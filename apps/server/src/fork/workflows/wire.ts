@@ -13,6 +13,13 @@ export const RESERVED: ReadonlySet<string> = new Set([HOST_SCRIPT, HOST_AGENT]);
 
 export const MAX_SCRIPT_BYTES = 4 * 1024 * 1024;
 export const MAX_CALLS = 1000;
+export const MAX_ITEMS = 4096;
+export const MAX_LOGS = 2000;
+export const MAX_CONCURRENCY = 64;
+export const STATUS_LOG_LINES = 50;
+
+export const defaultConcurrency = (cpus: number): number =>
+  Number.isFinite(cpus) ? Math.min(16, Math.max(1, Math.trunc(cpus) - 2)) : 1;
 export const SLICE_WATCHDOG_MS = 5000;
 export const MAX_SCHEMA_CHARS = 32_000;
 export const AGENT_CONCURRENCY = 16;
@@ -20,7 +27,15 @@ export const CHILD_DRAIN_MS = 120_000;
 export const BACKSTOP_MS = 15_000;
 export const WAKE_GIVE_UP_MS = 24 * 60 * 60 * 1000;
 
-export const ScriptMeta = Schema.Struct({ name: Schema.String });
+const PositiveInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
+
+export const ScriptMeta = Schema.Struct({
+  name: Schema.String,
+  description: Schema.optionalKey(Schema.String),
+  concurrency: Schema.optionalKey(PositiveInt),
+  tokenBudget: Schema.optionalKey(PositiveInt),
+});
+export type ScriptMeta = typeof ScriptMeta.Type;
 
 export const ScriptTarget = Schema.Struct({
   project: Schema.optional(Schema.String),
@@ -38,8 +53,17 @@ export const ScriptPayload = Schema.Struct({
   target: Schema.optional(ScriptTarget),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
+  concurrency: Schema.optionalKey(PositiveInt),
+  tokenBudget: Schema.optionalKey(PositiveInt),
+  resumeFromRunId: Schema.optionalKey(Schema.String),
 });
 export type ScriptPayload = typeof ScriptPayload.Type;
+
+export const effectiveConcurrency = (payload: ScriptPayload): number | undefined =>
+  payload.concurrency ?? payload.meta.concurrency;
+
+export const effectiveBudget = (payload: ScriptPayload): number | undefined =>
+  payload.tokenBudget ?? payload.meta.tokenBudget;
 
 export const ScriptDone = Schema.Union([
   Schema.Struct({ ok: Schema.Literal(true), result: Schema.Json }),
@@ -99,19 +123,37 @@ export const startProblem = (script: string, argsText: string): string | undefin
 export type ErrorName = "AgentSchemaError" | "ScriptStopping" | "LimitError";
 
 export type ToRealm =
-  | { readonly t: "start"; readonly script: string; readonly args: string }
-  | { readonly t: "settle"; readonly id: number; readonly value: string }
+  | {
+      readonly t: "start";
+      readonly script: string;
+      readonly args: string;
+      readonly concurrency?: number | undefined;
+      readonly budget?: number | undefined;
+    }
+  | {
+      readonly t: "settle";
+      readonly id: number;
+      readonly value: string;
+      readonly spent?: number | undefined;
+    }
   | {
       readonly t: "reject";
       readonly id: number;
       readonly name: ErrorName;
       readonly message: string;
+      readonly spent?: number | undefined;
     }
   | { readonly t: "abort" };
 
 export type FromRealm =
-  | { readonly t: "call"; readonly id: number; readonly prompt: string; readonly opts: unknown }
-  | { readonly t: "log"; readonly text: string }
+  | {
+      readonly t: "call";
+      readonly id: number;
+      readonly prompt: string;
+      readonly opts: unknown;
+      readonly phase?: string | undefined;
+    }
+  | { readonly t: "log"; readonly text: string; readonly phase?: string | undefined }
   | { readonly t: "idle" }
   | { readonly t: "done"; readonly ok: true; readonly result: unknown }
   | { readonly t: "done"; readonly ok: false; readonly error: string }

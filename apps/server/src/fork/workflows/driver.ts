@@ -1,3 +1,4 @@
+import { ThreadId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -9,6 +10,7 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
+import type * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { subjectReference } from "../../workflows/WorkflowForge.ts";
 import type * as Workflows from "../../workflows/Workflows.ts";
 import type { WorkflowRun } from "../../workflows/WorkflowStore.ts";
@@ -22,12 +24,15 @@ import {
   BACKSTOP_MS,
   CHILD_DRAIN_MS,
   type AgentCall,
+  effectiveBudget,
+  effectiveConcurrency,
   type ErrorName,
   type FromRealm,
   HOST_AGENT,
   HOST_AGENT_VERSION,
   HOST_SCRIPT,
   MAX_CALLS,
+  MAX_LOGS,
   MAX_SCRIPT_BYTES,
   type ScriptDone,
   type ScriptPayload,
@@ -59,6 +64,7 @@ export interface DriverEnv {
   readonly store: WorkflowsJobStore["Service"];
   readonly workflows: Workflows.Workflows["Service"];
   readonly wakes: WakeNotifier;
+  readonly threads: ThreadManagementService.ThreadManagementService["Service"];
   readonly scope: Scope.Scope;
 }
 
@@ -69,9 +75,23 @@ type SettleBody =
 interface SettleEntry {
   readonly name: string;
   readonly body: SettleBody;
+  readonly child?: string;
 }
 
-interface CallBody {
+interface Usage {
+  readonly tokens: number;
+  readonly unknown: boolean;
+  readonly threadId?: string;
+}
+
+export interface BudgetBody {
+  readonly spent: number;
+  readonly delta: number;
+  readonly usageUnknown: boolean;
+  readonly threadId?: string;
+}
+
+export interface CallBody {
   readonly hash: string;
   readonly label: string | undefined;
   readonly phase: string | undefined;
@@ -79,7 +99,60 @@ interface CallBody {
   readonly call: AgentCall;
   readonly refused?: { readonly name: ErrorName; readonly message: string };
   readonly startRefused?: { readonly reason: string };
+  readonly reused?: { readonly fromRunId: string };
 }
+
+export interface UsageTurn {
+  readonly promptDropped?: boolean | undefined;
+  readonly turnTokenUsage?:
+    | {
+        readonly usageStatus: string;
+        readonly inputTokens?: number | undefined;
+        readonly outputTokens?: number | undefined;
+        readonly otherUsage?:
+          | { readonly inputTokens: number; readonly outputTokens: number }
+          | undefined;
+      }
+    | undefined;
+  readonly tokenUsage?:
+    | { readonly inputTokens?: number | undefined; readonly outputTokens?: number | undefined }
+    | undefined;
+}
+
+// Counts main-agent input plus output per delivered turn; a turn with no counts marks the total unknown.
+export const turnsUsage = (turns: ReadonlyArray<UsageTurn>) => {
+  let tokens = 0;
+  let unknown = turns.length === 0;
+  for (const turn of turns) {
+    if (turn.promptDropped === true) continue;
+    const exact = turn.turnTokenUsage;
+    if (
+      exact !== undefined &&
+      exact.usageStatus !== "unavailable" &&
+      (exact.inputTokens !== undefined || exact.outputTokens !== undefined)
+    ) {
+      tokens += (exact.inputTokens ?? 0) + (exact.outputTokens ?? 0);
+      tokens += (exact.otherUsage?.inputTokens ?? 0) + (exact.otherUsage?.outputTokens ?? 0);
+      unknown ||= exact.usageStatus !== "complete";
+      continue;
+    }
+    const snapshot = turn.tokenUsage;
+    if (
+      snapshot !== undefined &&
+      (snapshot.inputTokens !== undefined || snapshot.outputTokens !== undefined)
+    ) {
+      tokens += (snapshot.inputTokens ?? 0) + (snapshot.outputTokens ?? 0);
+    } else unknown = true;
+  }
+  return { tokens, unknown };
+};
+
+// A child paused with no auto-resume waits for a person; each new pause is told once.
+export const needsPerson = (run: WorkflowRun, notified: number): boolean =>
+  run.status === "paused" && run.resumesAt === null && run.pauses > notified;
+
+const isChildless = (body: CallBody): boolean =>
+  body.refused !== undefined || body.startRefused !== undefined || body.reused !== undefined;
 
 type CallMessage = Extract<FromRealm, { readonly t: "call" }>;
 type Inbox = FromRealm | { readonly t: "settleReady" };
@@ -129,18 +202,74 @@ const openCalls = (events: ReadonlyArray<EventRow>) => {
   );
   return events.filter(
     (event) =>
-      event.kind === "call" &&
-      (event.body as CallBody).refused === undefined &&
-      (event.body as CallBody).startRefused === undefined &&
-      !settled.has(event.callName),
+      event.kind === "call" && !isChildless(event.body as CallBody) && !settled.has(event.callName),
   );
 };
 
 const ended = (run: WorkflowRun) => run.endedAt !== null;
 
+const pauseText = (
+  scriptName: string,
+  scriptRunId: string,
+  childRunId: string,
+  run: WorkflowRun,
+  label: string | undefined,
+): string => {
+  const who = label === undefined ? "an agent" : `agent "${label}"`;
+  const why = run.detail === null || run.detail === "" ? "" : `: ${run.detail.slice(0, 300)}`;
+  return `Workflow script "${scriptName}" (run ${scriptRunId}): ${who} (run ${childRunId}) is paused and needs you${why}. Resume it with \`umcode workflow resume ${childRunId}\` or stop it with \`umcode workflow cancel ${childRunId}\`.`;
+};
+
+interface Reusable {
+  readonly fromRunId: string;
+  readonly callHash: string;
+  readonly outcome: AgentOutcome;
+}
+
 export const makeDriver = (env: DriverEnv) => {
-  const { store, workflows, wakes, scope } = env;
+  const { store, workflows, wakes, threads, scope } = env;
   const driving = new Set<string>();
+
+  const usageOf = Effect.fn("forkWorkflows.usageOf")(function* (
+    childRunId: string,
+  ): Effect.fn.Return<Usage> {
+    const detail = yield* workflows.get(childRunId).pipe(Effect.result);
+    if (Result.isFailure(detail)) return { tokens: 0, unknown: true };
+    const threadId = detail.success.steps.find((step) => step.threadId !== null)?.threadId;
+    if (threadId === null || threadId === undefined) return { tokens: 0, unknown: false };
+    const records = yield* threads
+      .getThreadRecords(ThreadId.make(threadId), ["providerTurns"])
+      .pipe(Effect.result);
+    if (Result.isFailure(records)) return { tokens: 0, unknown: true, threadId };
+    return { ...turnsUsage(records.success.providerTurns), threadId };
+  });
+
+  const reusableOf = Effect.fn("forkWorkflows.reusableOf")(function* (
+    job: JobRow,
+    payload: ScriptPayload,
+  ) {
+    const found = new Map<string, Reusable>();
+    const from = payload.resumeFromRunId;
+    if (from === undefined) return found;
+    const sourceJob = yield* db(store.jobByRun(from));
+    if (sourceJob === null || sourceJob.callerThreadId !== job.callerThreadId) return found;
+    const events = yield* db(store.events(from));
+    const outcomes = new Map<string, AgentOutcome>();
+    for (const event of events) {
+      const outcome = (event.body as { readonly outcome?: unknown }).outcome;
+      if (event.kind === "settle" && event.callName !== null && isOutcome(outcome) && outcome.ok) {
+        outcomes.set(event.callName, outcome);
+      }
+    }
+    for (const event of events) {
+      const outcome = event.callName === null ? undefined : outcomes.get(event.callName);
+      const callHash = (event.body as CallBody).callHash;
+      if (event.kind === "call" && outcome !== undefined && typeof callHash === "string") {
+        found.set(event.callName!, { fromRunId: from, callHash, outcome });
+      }
+    }
+    return found;
+  });
 
   const startAgent = (call: AgentCall) =>
     workflows
@@ -166,9 +295,16 @@ export const makeDriver = (env: DriverEnv) => {
     payload: ScriptPayload,
   ) {
     const runId = job.runId!;
-    const recorded = (yield* db(store.events(runId))).filter(
-      (event) => event.kind === "call" || event.kind === "settle",
+    const everything = yield* db(store.events(runId));
+    const recorded = everything.filter((event) => event.kind === "call" || event.kind === "settle");
+    const budgetOf = new Map(
+      everything
+        .filter((event) => event.kind === "budget" && event.callName !== null)
+        .map((event) => [event.callName!, event.body as BudgetBody] as const),
     );
+    const recordedLogs = everything.filter((event) => event.kind === "log").length;
+    const total = effectiveBudget(payload);
+    const reusable = yield* reusableOf(job, payload);
     const settledNames = new Set(
       recorded.filter((event) => event.kind === "settle").map((event) => event.callName),
     );
@@ -177,10 +313,39 @@ export const makeDriver = (env: DriverEnv) => {
     const inbox = yield* Queue.unbounded<Inbox>();
     const stopped = yield* Deferred.make<void>();
     const settleQ: Array<SettleEntry> = [];
+    const chargeBudget = Effect.fn("forkWorkflows.chargeBudget")(function* (
+      name: string,
+      child: string,
+    ) {
+      const known = budgetOf.get(name);
+      if (known !== undefined) {
+        state.spent = known.spent;
+        return;
+      }
+      const usage = yield* usageOf(child);
+      const body: BudgetBody = {
+        delta: usage.tokens,
+        spent: state.spent + usage.tokens,
+        usageUnknown: usage.unknown,
+        ...(usage.threadId === undefined ? {} : { threadId: usage.threadId }),
+      };
+      const saved = (yield* db(store.appendBudget(runId, name, body))).body as BudgetBody;
+      budgetOf.set(name, saved);
+      state.spent = saved.spent;
+    });
     const idOf = new Map<string, number>();
+    const labelOf = new Map<string, string>();
     const childOf = new Map<string, string>();
     const occurrences = new Map<string, number>();
-    const state = { cursor: 0, idle: false, live: false, closed: false, calls: 0 };
+    const state = {
+      cursor: 0,
+      idle: false,
+      live: false,
+      closed: false,
+      calls: 0,
+      logs: 0,
+      spent: 0,
+    };
 
     const stopLocked = Effect.fn("forkWorkflows.stopLocked")(function* (
       reason: DrainReason,
@@ -201,6 +366,8 @@ export const makeDriver = (env: DriverEnv) => {
         realmHooks.open({
           script: payload.script,
           args: payload.args,
+          concurrency: effectiveConcurrency(payload),
+          budget: total,
           host: { onMessage: (message) => void Queue.offerUnsafe(inbox, message) },
         }),
       ),
@@ -208,16 +375,66 @@ export const makeDriver = (env: DriverEnv) => {
     );
 
     const wakeInbox = Queue.offer(inbox, { t: "settleReady" });
-    const watchChild = (name: string, childRunId: string) =>
+    const tellPause = Effect.fn("forkWorkflows.tellPause")(function* (
+      name: string,
+      childRunId: string,
+      run: WorkflowRun,
+    ) {
+      const commandId = `fork-wf:${childRunId}:pause:${run.pauses}`;
+      const text = pauseText(payload.meta.name, runId, childRunId, run, labelOf.get(name));
+      yield* db(
+        store.notice({
+          commandId,
+          messageId: `fork-wf-msg:${childRunId}:pause:${run.pauses}`,
+          runId,
+          threadId: job.callerThreadId,
+          projectId: job.projectId,
+          text,
+        }),
+      );
+      const row = yield* db(store.wake(commandId));
+      if (row !== null) yield* wakes.deliver(row);
+    });
+    const watchPauses = (name: string, childRunId: string) =>
       Effect.forkIn(
+        Effect.gen(function* () {
+          let notified = 0;
+          for (;;) {
+            const run = yield* workflows.waitFor(
+              childRunId,
+              (candidate) => ended(candidate) || needsPerson(candidate, notified),
+            );
+            if (ended(run)) return;
+            notified = run.pauses;
+            yield* tellPause(name, childRunId, run).pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.failCause(cause as Cause.Cause<never>)
+                  : Effect.logWarning("A workflow pause notice failed.", {
+                      childRunId,
+                      cause: Cause.pretty(cause),
+                    }),
+              ),
+            );
+          }
+        }),
+        phase,
+      );
+    const watchChild = Effect.fn("forkWorkflows.watchChild")(function* (
+      name: string,
+      childRunId: string,
+    ) {
+      yield* Effect.forkIn(
         workflows.waitFor(childRunId, ended).pipe(
           Effect.flatMap((run) => {
-            settleQ.push({ name, body: { outcome: outcomeOf(run) } });
+            settleQ.push({ name, body: { outcome: outcomeOf(run) }, child: childRunId });
             return wakeInbox;
           }),
         ),
         phase,
       );
+      yield* watchPauses(name, childRunId);
+    });
 
     const nameFor = (message: CallMessage) => {
       const opts = isRecord(message.opts) ? message.opts : {};
@@ -240,7 +457,7 @@ export const makeDriver = (env: DriverEnv) => {
         typeof opts.model.model === "string"
           ? { instanceId: opts.model.instanceId, model: opts.model.model }
           : payload.target?.model;
-      const phaseTitle = typeof opts.phase === "string" ? opts.phase : undefined;
+      const phaseTitle = typeof opts.phase === "string" ? opts.phase : message.phase;
       return {
         scriptRunId: runId,
         name,
@@ -306,6 +523,7 @@ export const makeDriver = (env: DriverEnv) => {
           idOf.set(name, message.id);
           const call = callOf(message, name, opts, label);
           const body = bodyOf(call, message);
+          labelOf.set(name, call.label ?? call.brief.slice(0, 60));
           if (state.calls > MAX_CALLS) {
             return yield* refuse(
               name,
@@ -332,6 +550,28 @@ export const makeDriver = (env: DriverEnv) => {
           const parent = yield* workflows.get(runId).pipe(Effect.result);
           if (Result.isFailure(parent) || ended(parent.success.run)) {
             return yield* stopLocked("cancelled", null);
+          }
+          const prior = reusable.get(name);
+          if (
+            prior !== undefined &&
+            prior.callHash === hashOf({ ...admitted, scriptRunId: prior.fromRunId })
+          ) {
+            yield* db(
+              store.appendCall(runId, name, {
+                ...bodyOf(admitted, message),
+                reused: { fromRunId: prior.fromRunId },
+              }),
+            );
+            settleQ.push({ name, body: { outcome: prior.outcome } });
+            return yield* wakeInbox;
+          }
+          if (total !== undefined && state.spent >= total) {
+            return yield* refuse(
+              name,
+              body,
+              "LimitError",
+              `BudgetExceeded: the token budget of ${total} is spent (${state.spent} used).`,
+            );
           }
           yield* db(store.appendCall(runId, name, bodyOf(admitted, message)));
           yield* startChild(name, admitted);
@@ -373,13 +613,8 @@ export const makeDriver = (env: DriverEnv) => {
           state.cursor += 1;
           idOf.set(name, message.id);
           const body = event.body as CallBody;
-          if (
-            body.refused === undefined &&
-            body.startRefused === undefined &&
-            !settledNames.has(name)
-          ) {
-            yield* repair(event, body);
-          }
+          labelOf.set(name, body.call.label ?? body.call.brief.slice(0, 60));
+          if (!isChildless(body) && !settledNames.has(name)) yield* repair(event, body);
         }),
       );
 
@@ -392,16 +627,22 @@ export const makeDriver = (env: DriverEnv) => {
     const sendSettle = (name: string, body: SettleBody) => {
       const id = idOf.get(name);
       if (id === undefined) return Effect.succeed(false);
+      const spent = state.spent;
       if ("error" in body) {
-        return post({ t: "reject", id, name: body.error.name, message: body.error.message }).pipe(
-          Effect.as(true),
-        );
+        return post({
+          t: "reject",
+          id,
+          name: body.error.name,
+          message: body.error.message,
+          spent,
+        }).pipe(Effect.as(true));
       }
-      return post({ t: "settle", id, value: jsonText(body.outcome) }).pipe(Effect.as(true));
+      return post({ t: "settle", id, value: jsonText(body.outcome), spent }).pipe(Effect.as(true));
     };
 
     const startLive = Effect.gen(function* () {
       state.live = true;
+      for (const known of budgetOf.values()) state.spent = Math.max(state.spent, known.spent);
       for (const event of recorded) {
         const name = event.callName;
         if (event.kind !== "call" || name === null || settledNames.has(name)) continue;
@@ -414,6 +655,16 @@ export const makeDriver = (env: DriverEnv) => {
           settleQ.push({
             name,
             body: { outcome: { ok: false, reason: body.startRefused.reason } },
+          });
+          continue;
+        }
+        if (body.reused !== undefined) {
+          const prior = reusable.get(name);
+          settleQ.push({
+            name,
+            body: {
+              outcome: prior?.outcome ?? { ok: false, reason: "the resumed result is gone" },
+            },
           });
           continue;
         }
@@ -432,6 +683,7 @@ export const makeDriver = (env: DriverEnv) => {
           );
         }
         state.cursor += 1;
+        state.spent = budgetOf.get(event.callName)?.spent ?? state.spent;
         const delivered = yield* sendSettle(event.callName, event.body as SettleBody);
         if (!delivered) {
           return yield* diverge(`the log settles ${event.callName}, which the script never called`);
@@ -444,6 +696,7 @@ export const makeDriver = (env: DriverEnv) => {
       const body: SettleBody = oversized(entry.body)
         ? { outcome: { ok: false, reason: "The result is larger than 4 MiB." } }
         : entry.body;
+      if (entry.child !== undefined) yield* chargeBudget(entry.name, entry.child);
       yield* db(store.appendSettle(runId, entry.name, body));
       yield* sendSettle(entry.name, body);
     });
@@ -452,8 +705,12 @@ export const makeDriver = (env: DriverEnv) => {
       switch (message.t) {
         case "call":
           return state.cursor < recorded.length ? replayCall(message) : liveCall(message);
-        case "log":
-          return Effect.void;
+        case "log": {
+          state.logs += 1;
+          if (state.logs <= recordedLogs || state.logs > MAX_LOGS) return Effect.void;
+          const line = { n: state.logs, text: message.text, phase: message.phase ?? null };
+          return db(store.appendLog(runId, line));
+        }
         case "idle":
           state.idle = true;
           return maybeDeliver;

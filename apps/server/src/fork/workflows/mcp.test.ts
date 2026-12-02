@@ -52,6 +52,8 @@ interface Caller {
   readonly providerMissing?: boolean;
   readonly linked?: boolean;
   readonly readFails?: boolean;
+  readonly get?: Workflows.Workflows["Service"]["get"];
+  readonly cancel?: Workflows.Workflows["Service"]["cancel"];
 }
 
 const started: Array<{ readonly name: string; readonly key: string; readonly version?: number }> =
@@ -125,6 +127,8 @@ const provide = (caller: Caller) => {
         });
         return Effect.succeed({ runId: "run-1" });
       }),
+    ...(caller.get === undefined ? {} : { get: caller.get }),
+    ...(caller.cancel === undefined ? {} : { cancel: caller.cancel }),
   });
   return Layer.mergeAll(
     Layer.succeed(McpInvocationContext.McpInvocationContext, scope),
@@ -275,7 +279,18 @@ it.effect("caps what the script's agents may do at what the caller asked for", (
 it.effect("takes no script path", () =>
   Effect.sync(() => {
     expect(Object.keys(WorkflowScriptInput.fields).sort()).toEqual(
-      ["action", "args", "interactionMode", "runtimeMode", "script", "target"].sort(),
+      [
+        "action",
+        "args",
+        "concurrency",
+        "interactionMode",
+        "resumeFromRunId",
+        "runId",
+        "runtimeMode",
+        "script",
+        "target",
+        "tokenBudget",
+      ].sort(),
     );
   }),
 );
@@ -425,4 +440,320 @@ it.effect("verifies Claude's live permission state and ignores historical downgr
       });
     }),
   ),
+);
+
+const session = (caller: Caller) =>
+  Effect.gen(function* () {
+    const context = yield* Layer.build(
+      McpToolAccess.HandlersLayer.layer(handlersLayer).pipe(
+        Layer.provideMerge(Layer.mergeAll(provide(caller), Store.layerMemory)),
+      ),
+    );
+    const call = (params: Record<string, unknown>) =>
+      Effect.gen(function* () {
+        const toolkit = yield* WorkflowScriptToolkit;
+        return yield* toolkit.handle("t3_workflow_script", params as never).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result as Reply),
+        );
+      }).pipe(Effect.provide(context));
+    const store = Effect.service(Store.WorkflowsJobStore).pipe(Effect.provide(context));
+    return { call, store };
+  });
+
+const seedJob = (
+  store: Store.WorkflowsJobStore["Service"],
+  runId: string,
+  over: { callerThreadId?: string; payload?: object } = {},
+) =>
+  Effect.gen(function* () {
+    const startKey = `script:${runId}`;
+    yield* store.admit({
+      startKey,
+      hostVersion: 1,
+      callerThreadId: over.callerThreadId ?? threadId,
+      projectId: "project-a",
+      payloadJson: JSON.stringify({
+        meta: { name: "review", tokenBudget: 500 },
+        ...over.payload,
+      }),
+    });
+    yield* store.started(startKey, runId);
+  });
+
+const runRecord = (over: Record<string, unknown> = {}) =>
+  ({
+    run: { status: "running", detail: null, result: null, endedAt: null, ...over },
+    steps: [],
+    references: [],
+  }) as never;
+
+it.effect("reads status grouped by phase, with the last 50 logs and the budget", () =>
+  Effect.gen(function* () {
+    const { call, store: getStore } = yield* session({
+      get: (id) =>
+        Effect.succeed(
+          id === "run-s"
+            ? runRecord()
+            : ({
+                run: { status: "paused", detail: "needs you", endedAt: null },
+                steps: [{ kind: "agent", threadId: "thread-live" }],
+                references: [],
+              } as never),
+        ),
+    });
+    const store = yield* getStore;
+    yield* seedJob(store, "run-s");
+    const callBody = (label: string, phase: string | undefined) => ({
+      label,
+      ...(phase === undefined ? {} : { phase }),
+      callHash: "h",
+      call: {},
+    });
+    yield* store.appendCall("run-s", "a·1", callBody("A", "Plan"));
+    yield* store.setChild("run-s", "a·1", "child-a");
+    yield* store.appendCall("run-s", "b·1", callBody("B", "Plan"));
+    yield* store.setChild("run-s", "b·1", "child-b");
+    yield* store.appendCall("run-s", "c·1", callBody("C", "Ship"));
+    yield* store.appendCall("run-s", "d·1", {
+      ...callBody("D", undefined),
+      refused: { name: "LimitError", message: "BudgetExceeded" },
+    });
+    yield* store.appendBudget("run-s", "a·1", {
+      spent: 120,
+      delta: 120,
+      usageUnknown: false,
+      threadId: "thread-a",
+    });
+    yield* store.appendBudget("run-s", "x", { spent: 130, delta: 10, usageUnknown: true });
+    yield* store.appendSettle("run-s", "a·1", { outcome: { ok: true, value: "done" } });
+    yield* store.appendSettle("run-s", "d·1", {
+      error: { name: "LimitError", message: "BudgetExceeded" },
+    });
+    for (let n = 1; n <= 60; n++) {
+      yield* store.appendLog("run-s", { n, text: `line ${n}`, phase: n > 55 ? "Plan" : null });
+    }
+    const reply = yield* call({ action: "status", runId: "run-s" });
+    expect(reply).toMatchObject({
+      runId: "run-s",
+      name: "review",
+      status: "running",
+      jobState: "running",
+      budget: { total: 500, spent: 130, usageUnknown: true },
+    });
+    expect(reply.phases.map((group: { phase: string }) => group.phase)).toEqual([
+      "Plan",
+      "Ship",
+      "(no phase)",
+    ]);
+    const [plan, ship, none] = reply.phases;
+    expect(plan.children).toMatchObject([
+      {
+        callName: "a·1",
+        label: "A",
+        childRunId: "child-a",
+        threadId: "thread-a",
+        status: "settled",
+        outcome: "completed",
+      },
+      {
+        callName: "b·1",
+        childRunId: "child-b",
+        threadId: "thread-live",
+        status: "paused",
+        reason: "needs you",
+      },
+    ]);
+    expect(ship.children).toMatchObject([{ callName: "c·1", status: "starting", threadId: null }]);
+    expect(none.children).toMatchObject([{ status: "refused", reason: "BudgetExceeded" }]);
+    expect(reply.logs).toHaveLength(50);
+    expect(reply.logs[0]).toMatchObject({ text: "line 11", phase: null });
+    expect(reply.logs.at(-1)).toMatchObject({ text: "line 60", phase: "Plan" });
+    expect(typeof reply.logs[0].at).toBe("string");
+  }),
+);
+
+it.effect("reads the result or error of a run that ended", () =>
+  Effect.gen(function* () {
+    let record = runRecord({ status: "completed", result: { ok: 1 }, endedAt: "now" });
+    const { call, store: getStore } = yield* session({ get: () => Effect.succeed(record) });
+    yield* seedJob(yield* getStore, "run-e");
+    expect(yield* call({ action: "status", runId: "run-e" })).toMatchObject({
+      status: "completed",
+      result: { ok: 1 },
+    });
+    record = runRecord({ status: "stopped", detail: "boom", endedAt: "now" });
+    const failed = yield* call({ action: "status", runId: "run-e" });
+    expect(failed).toMatchObject({ status: "stopped", error: "boom" });
+    expect(failed.result).toBeUndefined();
+  }),
+);
+
+it.effect("refuses status and stop of a run another thread started, or an unknown run", () =>
+  Effect.gen(function* () {
+    const cancelled: Array<string> = [];
+    const { call, store: getStore } = yield* session({
+      get: () => Effect.succeed(runRecord()),
+      cancel: (id) => Effect.sync(() => void cancelled.push(id)),
+    });
+    yield* seedJob(yield* getStore, "run-other", { callerThreadId: "thread:other" });
+    for (const action of ["status", "stop"]) {
+      for (const runId of ["run-other", "run-none"]) {
+        const reply = yield* call({ action, runId });
+        expect(reply).toMatchObject({ code: "capability_denied" });
+        expect(reply.message).toBe("This thread has no workflow script run with that id.");
+      }
+      expect(yield* call({ action })).toMatchObject({ code: "invalid_request" });
+    }
+    expect(cancelled).toEqual([]);
+  }),
+);
+
+it.effect("stops a run of this thread through Workflows.cancel", () =>
+  Effect.gen(function* () {
+    const cancelled: Array<[string, string | undefined]> = [];
+    const { call, store: getStore } = yield* session({
+      cancel: (id, reason) => Effect.sync(() => void cancelled.push([id, reason])),
+    });
+    const store = yield* getStore;
+    yield* seedJob(store, "run-mine");
+    expect(yield* call({ action: "stop", runId: "run-mine" })).toEqual({
+      runId: "run-mine",
+      status: "cancelling",
+    });
+    expect(cancelled).toEqual([["run-mine", "stopped by calling thread"]]);
+    yield* store.stopping("run-mine", ["running"], "cancelled", null);
+    yield* store.ended("run-mine", "cancelled", null, {
+      commandId: "c",
+      messageId: "m",
+      threadId,
+      projectId: "p",
+      text: "t",
+    });
+    expect(yield* call({ action: "stop", runId: "run-mine" })).toEqual({
+      runId: "run-mine",
+      status: "cancelled",
+    });
+    expect(cancelled).toHaveLength(1);
+  }),
+);
+
+it.effect("lets status and stop through a thread that has since left full access", () =>
+  Effect.gen(function* () {
+    const { call, store: getStore } = yield* session({
+      runtimeMode: "approval-required",
+      get: () => Effect.succeed(runRecord()),
+      cancel: () => Effect.void,
+    });
+    yield* seedJob(yield* getStore, "run-low");
+    expect(yield* call({ action: "status", runId: "run-low" })).toMatchObject({ runId: "run-low" });
+    expect(yield* call({ action: "stop", runId: "run-low" })).toMatchObject({
+      status: "cancelling",
+    });
+    expect(yield* call({ action: "run", script: "return 1;" })).toMatchObject({
+      code: "capability_denied",
+    });
+  }),
+);
+
+it.effect("answers status and stop with the Labs text while Workflows are off", () =>
+  Effect.gen(function* () {
+    const { call } = yield* session({ workflows: false });
+    for (const action of ["status", "stop"]) {
+      expect(yield* call({ action, runId: "r" })).toMatchObject({
+        code: "invalid_request",
+        message: Workflows.OFF,
+      });
+    }
+  }),
+);
+
+it.effect("records the source run, the budget and the concurrency in the payload", () =>
+  Effect.gen(function* () {
+    const { call, store: getStore } = yield* session({});
+    const store = yield* getStore;
+    yield* seedJob(store, "run-src");
+    const reply = yield* call({
+      ...callInput,
+      resumeFromRunId: "run-src",
+      tokenBudget: 900,
+      concurrency: 3,
+    });
+    expect(reply).toMatchObject({ status: "running" });
+    const jobs = yield* store.openJobs();
+    expect(JSON.parse(jobs.find((job) => job.runId === "run-1")!.payloadJson)).toMatchObject({
+      resumeFromRunId: "run-src",
+      tokenBudget: 900,
+      concurrency: 3,
+      meta: { name: "script" },
+    });
+  }),
+);
+
+const callInput = { action: "run", script: "return 1;" };
+
+it.effect("refuses to resume from a run of another thread or an unknown run, writing no job", () =>
+  Effect.gen(function* () {
+    const { call, store: getStore } = yield* session({});
+    const store = yield* getStore;
+    yield* seedJob(store, "run-foreign", { callerThreadId: "thread:other" });
+    for (const resumeFromRunId of ["run-foreign", "run-nope"]) {
+      expect(yield* call({ ...callInput, resumeFromRunId })).toMatchObject({
+        code: "capability_denied",
+      });
+    }
+    expect((yield* store.openJobs()).filter((job) => job.runId !== "run-foreign")).toHaveLength(0);
+  }),
+);
+
+it.effect(
+  "reads meta from the script, lets the tool inputs win, and defaults the concurrency",
+  () =>
+    Effect.gen(function* () {
+      const { call, store: getStore } = yield* session({});
+      const store = yield* getStore;
+      const payloadOf = Effect.gen(function* () {
+        const [job] = yield* store.openJobs();
+        return JSON.parse(job!.payloadJson);
+      });
+      yield* call({
+        ...callInput,
+        script: `export const meta = { name: "Audit", description: "d", concurrency: 5, tokenBudget: 70 }\nreturn 1;`,
+      });
+      const first = yield* payloadOf;
+      expect(first).toMatchObject({ meta: { name: "Audit", concurrency: 5, tokenBudget: 70 } });
+      expect(first.script).toContain("export const meta");
+      expect(first.concurrency).toBe(5);
+      const stored = yield* store.openJobs();
+      yield* store.refused(stored[0]!.startKey);
+      yield* store.transition("run-1", ["running"], "ended");
+      yield* call({
+        ...callInput,
+        script: `export const meta = { name: "Audit", concurrency: 5 }\nreturn 1;`,
+        concurrency: 2,
+      });
+      const jobs = yield* store.openJobs();
+      const second = JSON.parse(jobs.find((job) => job.state !== "ended")!.payloadJson);
+      expect(second.concurrency).toBe(2);
+    }),
+);
+
+it.effect("defaults the concurrency to the CPU count and refuses bad meta or limits", () =>
+  Effect.gen(function* () {
+    const { call, store: getStore } = yield* session({});
+    const store = yield* getStore;
+    expect(yield* call({ ...callInput, concurrency: 65 })).toMatchObject({
+      code: "invalid_request",
+    });
+    const bad = yield* call({ ...callInput, script: `export const meta = { name: foo() }` });
+    expect(bad).toMatchObject({ code: "invalid_request" });
+    expect(bad.message).toContain("pure literal");
+    expect(yield* store.openJobs()).toHaveLength(0);
+    yield* call(callInput);
+    const [job] = yield* store.openJobs();
+    const { concurrency } = JSON.parse(job!.payloadJson);
+    expect(concurrency).toBeGreaterThanOrEqual(1);
+    expect(concurrency).toBeLessThanOrEqual(16);
+  }),
 );
