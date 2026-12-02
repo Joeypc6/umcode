@@ -1,0 +1,170 @@
+import type { WorkflowRun } from "@t3tools/contracts";
+import { describe, expect, it } from "vite-plus/test";
+
+import { buildScriptRun, groupScriptRuns, isActiveRun, NO_PHASE, VISIBLE_LOGS } from "./tree";
+import type { ScriptChild, ScriptRunEvents } from "./wire";
+
+const run = (over: Partial<WorkflowRun> & { runId: string }): WorkflowRun => ({
+  workflow: "umcode-agent",
+  version: 1,
+  title: over.runId,
+  status: "running",
+  detail: null,
+  result: null,
+  pauses: 0,
+  retired: false,
+  resumesAt: null,
+  parentRunId: null,
+  parentStep: null,
+  startedAt: "2026-01-01T00:00:00.000Z",
+  updatedAt: "2026-01-01T00:00:00.000Z",
+  endedAt: null,
+  ...over,
+});
+
+const script = run({ runId: "s1", workflow: "umcode-script", title: "review" });
+const agent = (id: string, over: Partial<WorkflowRun> = {}) =>
+  run({
+    runId: id,
+    parentRunId: "s1",
+    tags: ["script:s1", `call:${id}`, "phase:Plan"],
+    ...over,
+  });
+
+const call = (name: string, over: Partial<ScriptChild> = {}): ScriptChild => ({
+  callName: name,
+  label: name,
+  childRunId: null,
+  threadId: null,
+  status: "starting",
+  ...over,
+});
+
+const events = (over: Partial<ScriptRunEvents> = {}): ScriptRunEvents => ({
+  version: 1,
+  runId: "s1",
+  job: { name: "review", status: "running", state: "running", outcome: null },
+  logs: [],
+  budget: { total: 500, spent: 120, usageUnknown: false },
+  phases: [],
+  ...over,
+});
+
+describe("groupScriptRuns", () => {
+  it("returns only script runs, each with the agent runs it invoked", () => {
+    const groups = groupScriptRuns([
+      agent("a1"),
+      agent("a2"),
+      script,
+      run({ runId: "other", workflow: "triage" }),
+      run({ runId: "s2", workflow: "umcode-script", startedAt: "2026-01-02T00:00:00.000Z" }),
+    ]);
+    expect(groups.map((group) => group.script.runId)).toEqual(["s2", "s1"]);
+    expect(groups[1]!.agents.map((candidate) => candidate.runId).toSorted()).toEqual(["a1", "a2"]);
+    expect(groups[0]!.agents).toEqual([]);
+  });
+
+  it("is empty when a thread has no script run", () => {
+    expect(groupScriptRuns([run({ runId: "x", workflow: "triage" })])).toEqual([]);
+    expect(groupScriptRuns([])).toEqual([]);
+  });
+});
+
+describe("buildScriptRun", () => {
+  const group = (agents: ReadonlyArray<WorkflowRun>) => ({ script, agents });
+
+  it("builds phases from the agent runs' phase tags when the fork has not answered yet", () => {
+    const view = buildScriptRun(
+      group([
+        agent("a1", { startedAt: "2026-01-01T00:00:02.000Z" }),
+        agent("a2", { startedAt: "2026-01-01T00:00:01.000Z", tags: ["script:s1", "phase:Ship"] }),
+        agent("a3", { startedAt: "2026-01-01T00:00:03.000Z", tags: ["script:s1", "phase:"] }),
+      ]),
+      undefined,
+    );
+    expect(view.phases.map((phase) => phase.phase)).toEqual(["Ship", "Plan", NO_PHASE]);
+    expect(view.budget).toBeNull();
+    expect(view.logs).toEqual([]);
+    expect(view.active).toBe(true);
+  });
+
+  it("joins thread ids and outcomes from the fork's calls, in call order", () => {
+    const view = buildScriptRun(
+      group([
+        agent("a1", { status: "completed", endedAt: "now" }),
+        agent("a2", { status: "paused", detail: "needs you" }),
+      ]),
+      events({
+        phases: [
+          {
+            phase: "Plan",
+            children: [
+              call("a·1", {
+                label: "Alpha",
+                childRunId: "a1",
+                threadId: "thread-a1",
+                status: "settled",
+                outcome: "failed",
+                reason: "bad json",
+              }),
+              call("a·2", { childRunId: "a2", threadId: "thread-a2", status: "paused" }),
+            ],
+          },
+          {
+            phase: "Ship",
+            children: [call("a·3", { status: "refused", reason: "BudgetExceeded" })],
+          },
+        ],
+      }),
+    );
+    expect(view.phases.map((phase) => phase.phase)).toEqual(["Plan", "Ship"]);
+    expect(view.phases[0]!.children).toMatchObject([
+      { label: "Alpha", state: "failed", threadId: "thread-a1", detail: "bad json" },
+      { state: "paused", threadId: "thread-a2", detail: "needs you" },
+    ]);
+    expect(view.phases[1]!.children).toMatchObject([
+      { runId: null, state: "failed", detail: "BudgetExceeded", threadId: null },
+    ]);
+    expect(view.counts).toEqual({ running: 0, paused: 1, completed: 0, failed: 2 });
+  });
+
+  it("keeps agent runs the fork has not listed and counts each run once", () => {
+    const view = buildScriptRun(
+      group([agent("a1"), agent("a9", { status: "cancelled", endedAt: "now" })]),
+      events({
+        phases: [
+          { phase: "Plan", children: [call("a·1", { childRunId: "a1", status: "running" })] },
+        ],
+      }),
+    );
+    const all = view.phases.flatMap((phase) => phase.children);
+    expect(all.map((child) => child.runId)).toEqual(["a1", "a9"]);
+    expect(view.counts).toEqual({ running: 1, paused: 0, completed: 0, failed: 1 });
+  });
+
+  it("carries the budget, flags unknown usage and keeps the last log lines", () => {
+    const logs = Array.from({ length: VISIBLE_LOGS + 5 }, (_, n) => ({
+      phase: null,
+      text: `line ${n}`,
+      at: "t",
+    }));
+    const view = buildScriptRun(
+      group([]),
+      events({ logs, budget: { total: null, spent: 7, usageUnknown: true } }),
+    );
+    expect(view.budget).toEqual({ total: null, spent: 7, usageUnknown: true });
+    expect(view.logs).toHaveLength(VISIBLE_LOGS);
+    expect(view.logs.at(-1)!.text).toBe(`line ${VISIBLE_LOGS + 4}`);
+  });
+});
+
+describe("isActiveRun", () => {
+  it("is true until the run has ended", () => {
+    expect(isActiveRun({ status: "running" })).toBe(true);
+    expect(isActiveRun({ status: "waiting" })).toBe(true);
+    expect(isActiveRun({ status: "paused" })).toBe(true);
+    for (const status of ["completed", "stopped", "cancelled", "skipped"] as const) {
+      expect(isActiveRun({ status })).toBe(false);
+    }
+  });
+});

@@ -6,10 +6,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import type * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { SqlError } from "effect/sql/SqlError";
 
 import * as ServerConfig from "../../config.ts";
+import { publishRun, runChanges } from "./changes.ts";
 import { jsonText, newToken, parseJson } from "./names.ts";
 
 export class WorkflowsStoreError extends Schema.TaggedError<WorkflowsStoreError>()(
@@ -186,6 +188,8 @@ export class WorkflowsJobStore extends Context.Service<
       commandId: string,
       outcome: WakeOutcome,
     ) => Effect.Effect<WakeRow | null, Failure>;
+    /** The feed's current revision, then one per write to the run's job or events (coalesced). */
+    readonly changes: (runId: string) => Stream.Stream<number>;
   }
 >()("t3/fork/workflows/store/WorkflowsJobStore") {}
 
@@ -465,6 +469,7 @@ const make = Effect.gen(function* () {
       yield* sql`UPDATE fork_wf_jobs SET run_id = ${runId},
         state = CASE WHEN state = 'admitted' THEN 'running' ELSE state END, updated_at = ${at}
         WHERE start_key = ${startKey} AND (run_id IS NULL OR run_id = ${runId})`;
+      publishRun(runId);
     },
     Effect.mapError(storeError("Could not record a started workflow script.")),
   );
@@ -719,6 +724,14 @@ const make = Effect.gen(function* () {
       }),
     );
 
+  // Announced after the write returns, so a reader woken by it sees the committed rows.
+  const announcing =
+    <Args extends readonly [string, ...Array<unknown>], A>(
+      write: (...args: Args) => Effect.Effect<A, Failure>,
+    ) =>
+    (...args: Args): Effect.Effect<A, Failure> =>
+      write(...args).pipe(Effect.tap(() => Effect.sync(() => publishRun(args[0]))));
+
   return WorkflowsJobStore.of({
     admit,
     refused,
@@ -728,26 +741,27 @@ const make = Effect.gen(function* () {
     openJobs,
     events,
     call,
-    appendCall,
-    setChild,
-    patchCall,
-    appendSettle,
-    appendLog,
-    appendBudget,
-    settleCharged,
+    appendCall: announcing(appendCall),
+    setChild: announcing(setChild),
+    patchCall: announcing(patchCall),
+    appendSettle: announcing(appendSettle),
+    appendLog: announcing(appendLog),
+    appendBudget: announcing(appendBudget),
+    settleCharged: announcing(settleCharged),
     settleOf,
     calls,
     settleSummaries,
     budgets,
     recentLogs,
     notice,
-    transition,
-    stopping,
-    finish,
-    ended,
+    transition: announcing(transition),
+    stopping: announcing(stopping),
+    finish: announcing(finish),
+    ended: announcing(ended),
     wake,
     pendingWakes,
     markWake,
+    changes: runChanges,
   });
 });
 
