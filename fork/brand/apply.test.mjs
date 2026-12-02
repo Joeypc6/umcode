@@ -51,6 +51,7 @@ const REQUIRED_FILES = [
   "scripts/smoke-cli-archive.ts",
   "packages/shared/src/cliRelease.ts",
   "apps/server/src/cloud/pinnedRuntime.ts",
+  "apps/server/src/cli/update.ts",
 ];
 
 function writeFile(root, relPath, content) {
@@ -198,10 +199,48 @@ function makeSyntheticRepo(t) {
   writeFile(
     dir,
     "apps/server/src/cloud/pinnedRuntime.ts",
-    'entryPath: path.join(versionDir, platform === "win32" ? "t3.exe" : "t3"),',
+    [
+      'entryPath: path.join(versionDir, platform === "win32" ? "t3.exe" : "t3"),',
+      String.raw`return !path.isAbsolute(relative) && /^(?!\.\.)[^\\/]+[\\/]t3(?:\.exe)?$/i.test(relative);`,
+      'path.resolve(cwd, directory || ".", "t3"),',
+      'path.join(yield* HostProcess.HomeDirectory, ".local", "bin"),\n        "t3",',
+      'const launcherName = platform === "win32" ? "t3.cmd" : "t3";',
+    ].join("\n"),
+  );
+  writeFile(
+    dir,
+    "apps/server/src/cli/update.ts",
+    [
+      'const parts = ["t3", "update"];',
+      'shimPath: path.join(directory, "t3.cmd"),',
+      'if (path.isAbsolute(shimPath) && path.basename(shimPath).toLowerCase() === "t3.cmd") {}',
+    ].join("\n"),
   );
 
   return dir;
+}
+
+function assertLauncherNamesBranded(pinnedRuntime) {
+  const umcodeExecutable = String.raw`[\\/]umcode(?:\.exe)?$/i`;
+  NodeAssert.ok(pinnedRuntime.includes(umcodeExecutable), "isVersionExecutable matches umcode");
+  NodeAssert.ok(pinnedRuntime.includes('path.resolve(cwd, directory || ".", "umcode"),'));
+  NodeAssert.ok(
+    pinnedRuntime.includes('"bin"),\n        "umcode",'),
+    "findPosixLauncher default bin",
+  );
+  NodeAssert.ok(
+    pinnedRuntime.includes('const launcherName = platform === "win32" ? "umcode.cmd" : "umcode";'),
+  );
+  for (const stale of ['"t3"', '"t3.exe"', '"t3.cmd"', String.raw`[\\/]t3(?:\.exe)?$/i`]) {
+    NodeAssert.ok(!pinnedRuntime.includes(stale), `no ${stale} launcher check left`);
+  }
+}
+
+function assertUpdateLauncherNamesBranded(update) {
+  NodeAssert.ok(update.includes('["umcode", "update"]'));
+  NodeAssert.ok(update.includes('path.join(directory, "umcode.cmd")'));
+  NodeAssert.ok(update.includes('toLowerCase() === "umcode.cmd"'));
+  NodeAssert.ok(!update.includes('"t3"') && !update.includes('"t3.cmd"'));
 }
 
 NodeTest.test(
@@ -253,6 +292,10 @@ NodeTest.test(
       "utf8",
     );
     NodeAssert.match(pinnedRuntime, /"win32" \? "umcode\.exe" : "umcode"\)/);
+    assertLauncherNamesBranded(pinnedRuntime);
+    assertUpdateLauncherNamesBranded(
+      NodeFS.readFileSync(NodePath.join(dir, "apps/server/src/cli/update.ts"), "utf8"),
+    );
 
     const statePaths = NodeFS.readFileSync(
       NodePath.join(dir, "apps/desktop/src/app/DesktopStatePaths.ts"),
@@ -350,6 +393,10 @@ NodeTest.test(
     NodeAssert.match(
       pinnedRuntime,
       /entryPath: path\.join\(versionDir, platform === "win32" \? "umcode\.exe" : "umcode"\)/,
+    );
+    assertLauncherNamesBranded(pinnedRuntime);
+    assertUpdateLauncherNamesBranded(
+      NodeFS.readFileSync(NodePath.join(staging, "apps/server/src/cli/update.ts"), "utf8"),
     );
   },
 );

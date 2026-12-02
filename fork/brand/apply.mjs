@@ -551,6 +551,44 @@ export function applyRebrand({ repoRoot, version = "", skipIcons = false } = {})
       pattern: 'platform === "win32" ? "t3.exe" : "t3")',
       replace: 'platform === "win32" ? "umcode.exe" : "umcode")',
     },
+    {
+      label: "pinned runtime isVersionExecutable",
+      pattern: String.raw`[\\/]t3(?:\.exe)?$/i`,
+      replace: String.raw`[\\/]umcode(?:\.exe)?$/i`,
+    },
+    {
+      label: "pinned runtime PATH launcher candidate",
+      pattern: 'path.resolve(cwd, directory || ".", "t3"),',
+      replace: 'path.resolve(cwd, directory || ".", "umcode"),',
+    },
+    {
+      label: "pinned runtime default bin launcher",
+      pattern: 'path.join(yield* HostProcess.HomeDirectory, ".local", "bin"),\n        "t3",',
+      replace: 'path.join(yield* HostProcess.HomeDirectory, ".local", "bin"),\n        "umcode",',
+    },
+    {
+      label: "pinned runtime launcherName",
+      pattern: 'const launcherName = platform === "win32" ? "t3.cmd" : "t3";',
+      replace: 'const launcherName = platform === "win32" ? "umcode.cmd" : "umcode";',
+    },
+  ]);
+
+  patchFile(root, "apps/server/src/cli/update.ts", [
+    {
+      label: "update windows shim candidate",
+      pattern: 'shimPath: path.join(directory, "t3.cmd"),',
+      replace: 'shimPath: path.join(directory, "umcode.cmd"),',
+    },
+    {
+      label: "update recorded windows shim",
+      pattern: 'path.basename(shimPath).toLowerCase() === "t3.cmd"',
+      replace: 'path.basename(shimPath).toLowerCase() === "umcode.cmd"',
+    },
+    {
+      label: "update retry command name",
+      pattern: 'const parts = ["t3", "update"];',
+      replace: 'const parts = ["umcode", "update"];',
+    },
   ]);
 
   patchFile(root, "scripts/smoke-cli-archive.ts", [
