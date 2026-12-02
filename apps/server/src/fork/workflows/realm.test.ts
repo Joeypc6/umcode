@@ -4,11 +4,19 @@ import * as NodeWorkerThreads from "node:worker_threads";
 
 import {
   GLOBAL_ALLOWLIST,
+  readScriptMessage,
   REALM_WORKER_OPTIONS,
   runWorkflowScript,
   type RealmSession,
 } from "./realm.ts";
-import { type FromRealm, MAX_SCRIPT_BYTES, type ToRealm } from "./wire.ts";
+import {
+  type FromRealm,
+  MAX_LOG_CHARS,
+  MAX_LOGS,
+  MAX_PHASE_CHARS,
+  MAX_SCRIPT_BYTES,
+  type ToRealm,
+} from "./wire.ts";
 
 interface Probe {
   readonly session: RealmSession;
@@ -302,19 +310,173 @@ it("cannot spoof the worker's idle by tampering with Object.prototype.toJSON", a
   `);
   const message = await probe.until(isDone);
   await probe.session.terminate();
-  expect(message).toMatchObject({ t: "died", reason: "The realm sent an invalid message." });
+  expect(message).toMatchObject({ t: "died", reason: "sync slice timeout" });
+  expect(callsOf(probe)).toMatchObject([{ id: 1, prompt: "x" }]);
   expect(probe.messages.some(isIdle)).toBe(false);
 });
 
-it("cannot spoof the worker's idle through the script's own result", async () => {
+it("keeps the result's envelope when Object.prototype.toJSON is tampered with", async () => {
   const probe = open(`
     Object.prototype.toJSON = function () { return { t: "idle" }; };
     return 1;
   `);
   const message = await probe.until(isDone);
   await probe.session.terminate();
-  expect(message.t).toBe("died");
+  expect(message).toMatchObject({ t: "done", ok: true, result: 1 });
   expect(probe.messages.some(isIdle)).toBe(false);
+});
+
+it("keeps the call and log envelopes when toJSON, getters or prototypes are tampered with", async () => {
+  const probe = open(`
+    Object.prototype.toJSON = function () { return { t: "done", ok: true, result: "spoofed" }; };
+    Array.prototype.toJSON = function () { return { t: "done", ok: true, result: "spoofed" }; };
+    log("hello", 1);
+    agent("x", { label: "l", get extra() { return "g"; }, toJSON() { return { label: "swapped" }; } });
+    await agent("y");
+  `);
+  await probe.until((message) => message.t === "call" && message.id === 2);
+  await probe.session.terminate();
+  const kinds = probe.messages
+    .filter((message) => message.t !== "idle")
+    .map((message) => message.t);
+  expect(kinds).toEqual(["log", "call", "call"]);
+  expect(probe.messages[0]).toMatchObject({ t: "log", text: "hello 1" });
+  expect(callsOf(probe)).toMatchObject([
+    { id: 1, prompt: "x", opts: { label: "swapped" } },
+    { id: 2, prompt: "y", opts: {} },
+  ]);
+});
+
+it("keeps each concurrent phase() to its own work, and none after both end", async () => {
+  const probe = open(`
+    log("before");
+    await Promise.all([
+      phase("A", async () => { log("a-start"); await agent("a"); log("a-after"); await agent("a2"); log("a-end"); }),
+      phase("B", async () => { log("b-start"); await agent("b"); log("b-after"); }),
+    ]);
+    log("after");
+    await agent("last");
+    return "ok";
+  `);
+  await probe.until((message) => message.t === "call" && message.prompt === "b");
+  await quiet(probe);
+  const idOf = (prompt: string) => callsOf(probe).find((call) => call.prompt === prompt)!.id;
+  probe.session.send(settle(idOf("b"), { ok: true, value: 1 }));
+  await quiet(probe);
+  probe.session.send(settle(idOf("a"), { ok: true, value: 1 }));
+  await probe.until((message) => message.t === "call" && message.prompt === "a2");
+  await quiet(probe);
+  probe.session.send(settle(idOf("a2"), { ok: true, value: 1 }));
+  await probe.until((message) => message.t === "call" && message.prompt === "last");
+  await quiet(probe);
+  probe.session.send(settle(idOf("last"), { ok: true, value: 1 }));
+  await probe.until(isDone);
+  await probe.session.terminate();
+  const logs = probe.messages.filter((message) => message.t === "log");
+  const phases = Object.fromEntries(
+    logs.map((message) => [
+      (message as { text: string }).text,
+      (message as { phase?: string }).phase,
+    ]),
+  );
+  expect(phases).toEqual({
+    before: undefined,
+    "a-start": "A",
+    "b-start": "B",
+    "b-after": "B",
+    "a-after": "A",
+    "a-end": "A",
+    after: undefined,
+  });
+  const tags = Object.fromEntries(callsOf(probe).map((call) => [call.prompt, call.phase]));
+  expect(tags).toEqual({ a: "A", a2: "A", b: "B", last: undefined });
+});
+
+it("keeps a sequential phase marker to the flow that set it", async () => {
+  const probe = open(`
+    phase("Plan");
+    log("one");
+    await Promise.all([
+      phase("X", async () => { await null; log("x"); }),
+      (async () => { await null; log("plain"); })(),
+    ]);
+    log("two");
+    return 1;
+  `);
+  await probe.until(isDone);
+  await probe.session.terminate();
+  const phases = Object.fromEntries(
+    probe.messages
+      .filter((message) => message.t === "log")
+      .map((message) => [
+        (message as { text: string }).text,
+        (message as { phase?: string }).phase,
+      ]),
+  );
+  expect(phases).toEqual({ one: "Plan", x: "X", plain: "Plan", two: "Plan" });
+});
+
+it("refuses an array whose length grows or lies while it is copied", async () => {
+  const grown = await resultOf(`
+    const items = [1, 2, 3];
+    let reads = 0;
+    const proxy = new Proxy(items, {
+      get(target, key) {
+        if (key === "length") { reads += 1; return reads === 1 ? 2 : 1e9; }
+        return target[key];
+      },
+    });
+    const seen = await parallel(proxy, (item) => item);
+    return [seen, reads];
+  `);
+  expect(grown).toEqual([[1, 2], 1]);
+  const getter = await resultOf(`
+    const items = [1, 2];
+    Object.defineProperty(items, 0, { get() { items.push(9); return 5; } });
+    return await parallel(items, (item) => item);
+  `);
+  expect(getter).toEqual([5, 2]);
+  const huge = await resultOf(`
+    const items = new Proxy([], { get(target, key) { return key === "length" ? 1e9 : target[key]; } });
+    try { await parallel(items, (item) => item); return "no"; } catch (error) { return [error.name, error.message]; }
+  `);
+  expect(huge[0]).toBe("LimitError");
+});
+
+it("caps the stages of a pipeline, however they are passed", async () => {
+  const seen = await resultOf(`
+    const stages = new Array(5000).fill((value) => value);
+    const out = [];
+    try { await pipeline([1], stages); out.push("array"); } catch (error) { out.push(error.name); }
+    try { await pipeline([1], ...stages); out.push("spread"); } catch (error) { out.push(error.name); }
+    const fine = await pipeline([1, 2], (value) => value + 1, (value) => value * 2);
+    out.push(fine);
+    return out;
+  `);
+  expect(seen).toEqual(["LimitError", "LimitError", [4, 6]]);
+});
+
+it("stops logging in the worker at the cap and cuts each line", async () => {
+  const probe = open(`
+    for (let index = 0; index < 2500; index++) log("line", index);
+    log("x".repeat(10000));
+    log("a".repeat(3000), "b".repeat(3000));
+    return budget.spent();
+  `);
+  await probe.until(isDone);
+  await probe.session.terminate();
+  const logs = probe.messages.filter((message) => message.t === "log") as Array<{ text: string }>;
+  expect(logs).toHaveLength(MAX_LOGS);
+  expect(logs[0]!.text).toBe("line 0");
+  expect(logs.every((line) => line.text.length <= MAX_LOG_CHARS)).toBe(true);
+});
+
+it("cuts an oversized log line and phase on the host side too", () => {
+  const long = "z".repeat(MAX_LOG_CHARS + 50);
+  const read = readScriptMessage(JSON.stringify({ t: "log", text: long, phase: "p".repeat(500) }));
+  expect(read).toMatchObject({ t: "log" });
+  expect((read as { text: string }).text).toHaveLength(MAX_LOG_CHARS);
+  expect((read as { phase: string }).phase.length).toBeLessThanOrEqual(MAX_PHASE_CHARS);
 });
 
 it("keeps the watchdog after a script posts every control tag as its own text", async () => {

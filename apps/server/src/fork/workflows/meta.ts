@@ -317,6 +317,19 @@ export type MetaParse =
 
 const blank = (text: string) => text.replace(NOT_LINE_END, " ");
 
+const CONTINUES = new Set("[(`./?=+-*%<>&|^,:".split(""));
+const CONTINUING_WORD = /(?:in|instanceof)(?![\p{ID_Continue}$])/uy;
+
+// Without a semicolon, a token that continues the expression across a newline means the object is not the whole statement.
+const continuesExpression = (script: string, at: number): boolean => {
+  const next = script[at]!;
+  if ((next === "+" || next === "-") && script[at + 1] === next) return false;
+  if (CONTINUES.has(next)) return true;
+  if (next === "!") return script[at + 1] === "=";
+  CONTINUING_WORD.lastIndex = at;
+  return CONTINUING_WORD.test(script);
+};
+
 // A script may open with `export const meta = {…}`; it is read as data and blanked, so line numbers hold.
 export const parseWorkflowMeta = (script: string): MetaParse => {
   if (utf8Bytes(script) > MAX_SCRIPT_BYTES) {
@@ -341,7 +354,7 @@ export const parseWorkflowMeta = (script: string): MetaParse => {
     const next = script[scanner.pos];
     let stop = end;
     if (next === ";") stop = scanner.pos + 1;
-    else if (next !== undefined && (!sawNewline || next === "." || next === "(" || next === "?")) {
+    else if (next !== undefined && (!sawNewline || continuesExpression(script, scanner.pos))) {
       return fail(PURE);
     }
     return {

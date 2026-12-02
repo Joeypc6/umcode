@@ -7,11 +7,12 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import { engineTag, type WorkflowDefinition } from "../../workflows/workflow.ts";
 import type * as WorkflowRuntime from "../../workflows/WorkflowRuntime.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
+import { liveDefaultModel } from "./defaultModel.ts";
 import { makeDefinitions } from "./definitions.ts";
 import { makeDriver } from "./driver.ts";
 import { storeLayer, WorkflowsJobStore } from "./store.ts";
 import { makeWakeNotifier, type WakeNotifier } from "./wake.ts";
-import { HOST_TAGS, RESERVED } from "./wire.ts";
+import { type DefaultModel, HOST_TAGS, RESERVED } from "./wire.ts";
 
 type Make = typeof WorkflowRuntime.make;
 
@@ -36,6 +37,7 @@ const hostEngine = <E, R>(
   store: WorkflowsJobStore["Service"],
   wakes: WakeNotifier,
   threads: ThreadManagementService.ThreadManagementService["Service"],
+  defaultModel: DefaultModel,
 ) => {
   const dropped = definitions.filter((definition) => RESERVED.has(definition.name));
   const kept = definitions.filter((definition) => !RESERVED.has(definition.name));
@@ -58,15 +60,16 @@ const hostEngine = <E, R>(
             reservedNotes.names = [];
           }),
       );
-      yield* makeDriver({ store, workflows, wakes, threads, scope }).boot;
+      yield* makeDriver({ store, workflows, wakes, threads, defaultModel, scope }).boot;
     }),
   );
   return driver.pipe(Layer.provideMerge(filtered));
 };
 
-const hostedMake = Effect.fn("forkWorkflows.hosted")(function* <E, R, RS>(
+const hostedMake = Effect.fn("forkWorkflows.hosted")(function* <E, R, RS, RM>(
   make: Make,
   store: Layer.Layer<WorkflowsJobStore, never, RS>,
+  models: Effect.Effect<DefaultModel, never, RM>,
   engine: Effect.Effect<
     (definitions: ReadonlyArray<WorkflowDefinition>) => Layer.Layer<Workflows.Workflows, E, R>
   >,
@@ -77,11 +80,12 @@ const hostedMake = Effect.fn("forkWorkflows.hosted")(function* <E, R, RS>(
   const jobs = Context.get(built, WorkflowsJobStore);
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const wakes = makeWakeNotifier(jobs, threads);
+  const defaultModel = yield* models;
   return yield* make(
     Effect.map(
       engine,
       (factory) => (definitions: ReadonlyArray<WorkflowDefinition>) =>
-        hostEngine(factory, definitions, jobs, wakes, threads),
+        hostEngine(factory, definitions, jobs, wakes, threads, defaultModel),
     ),
     where,
     Effect.as(kept, true),
@@ -89,7 +93,11 @@ const hostedMake = Effect.fn("forkWorkflows.hosted")(function* <E, R, RS>(
 });
 
 export const hostedWith =
-  <RS>(make: Make, store: Layer.Layer<WorkflowsJobStore, never, RS>) =>
+  <RS, RM>(
+    make: Make,
+    store: Layer.Layer<WorkflowsJobStore, never, RS>,
+    models: Effect.Effect<DefaultModel, never, RM>,
+  ) =>
   <E, R>(
     engine: Effect.Effect<
       (definitions: ReadonlyArray<WorkflowDefinition>) => Layer.Layer<Workflows.Workflows, E, R>
@@ -97,6 +105,6 @@ export const hostedWith =
     where: string,
     kept: Effect.Effect<boolean>,
   ) =>
-    hostedMake(make, store, engine, where, kept);
+    hostedMake(make, store, models, engine, where, kept);
 
-export const hosted = (make: Make) => hostedWith(make, storeLayer);
+export const hosted = (make: Make) => hostedWith(make, storeLayer, liveDefaultModel);

@@ -521,12 +521,11 @@ it.effect("reads status grouped by phase, with the last 50 logs and the budget",
       refused: { name: "LimitError", message: "BudgetExceeded" },
     });
     yield* store.appendBudget("run-s", "a·1", {
-      spent: 120,
       delta: 120,
       usageUnknown: false,
       threadId: "thread-a",
     });
-    yield* store.appendBudget("run-s", "x", { spent: 130, delta: 10, usageUnknown: true });
+    yield* store.appendBudget("run-s", "x", { delta: 10, usageUnknown: true });
     yield* store.appendSettle("run-s", "a·1", { outcome: { ok: true, value: "done" } });
     yield* store.appendSettle("run-s", "d·1", {
       error: { name: "LimitError", message: "BudgetExceeded" },
@@ -674,6 +673,7 @@ it.effect("records the source run, the budget and the concurrency in the payload
     const { call, store: getStore } = yield* session({});
     const store = yield* getStore;
     yield* seedJob(store, "run-src");
+    yield* store.transition("run-src", ["running"], "ended");
     const reply = yield* call({
       ...callInput,
       resumeFromRunId: "run-src",
@@ -692,6 +692,22 @@ it.effect("records the source run, the budget and the concurrency in the payload
 );
 
 const callInput = { action: "run", script: "return 1;" };
+
+it.effect("refuses to resume from a run that has not ended, and accepts one that has", () =>
+  Effect.gen(function* () {
+    const { call, store: getStore } = yield* session({});
+    const store = yield* getStore;
+    yield* seedJob(store, "run-live");
+    const refused = yield* call({ ...callInput, resumeFromRunId: "run-live" });
+    expect(refused).toMatchObject({ code: "invalid_request" });
+    expect(refused.message).toContain("still running");
+    expect((yield* store.openJobs()).filter((job) => job.runId !== "run-live")).toHaveLength(0);
+    yield* store.transition("run-live", ["running"], "ended");
+    expect(yield* call({ ...callInput, resumeFromRunId: "run-live" })).toMatchObject({
+      status: "running",
+    });
+  }),
+);
 
 it.effect("refuses to resume from a run of another thread or an unknown run, writing no job", () =>
   Effect.gen(function* () {

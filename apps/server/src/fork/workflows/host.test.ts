@@ -1502,6 +1502,68 @@ it.effect("counts a child with no reported usage as zero and flags it unknown", 
   }).pipe(ok, Effect.scoped),
 );
 
+it.effect("marks usage unknown when a snapshot carries only one of its two counters", () =>
+  Effect.sync(() => {
+    expect(turnsUsage([{ tokenUsage: { inputTokens: 4 } }])).toEqual({ tokens: 4, unknown: true });
+    expect(turnsUsage([{ tokenUsage: { outputTokens: 6 } }])).toEqual({ tokens: 6, unknown: true });
+    expect(turnsUsage([usageTurn(4, 6)])).toEqual({ tokens: 10, unknown: false });
+  }),
+);
+
+it.effect("charges what a drained child used before the run finishes", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.usage.set("long", [usageTurn(7, 8)]);
+    kit.agents.hold("long");
+    const gate = kit.agents.hold("gate");
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(
+          `agent("long", { label: "l" }); await agent("gate"); return "done";`,
+          { tokenBudget: 1000 },
+        );
+        yield* until(() => kit.agents.countFor("long") === 1 && kit.agents.countFor("gate") === 1);
+        yield* gate.release({});
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: "done" });
+        yield* until(() => kit.threads.sent.length === 1);
+        const events = yield* eventsOf(kit, runId);
+        const budgets = events.filter((event) => event.kind === "budget");
+        expect(budgets.map((event) => event.callName?.split("·")[0])).toEqual(["gate", "l"]);
+        expect(budgets.at(-1)?.body).toMatchObject({ delta: 15, spent: 15, usageUnknown: false });
+        expect(events.filter((event) => event.kind === "settle")).toHaveLength(1);
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("keeps the total growing and one charge per call after a crash while settling", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.usage.set("p1", [usageTurn(60, 50)]);
+    kit.usage.set("p2", [usageTurn(3, 2)]);
+    kit.faults.dieAppendSettle = true;
+    const script = `
+      await agent("p1", { label: "one" });
+      const first = budget.spent();
+      await agent("p2", { label: "two" });
+      return [first, budget.spent()];
+    `;
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(script, { tokenBudget: 1000 });
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: [110, 115] });
+        const budgets = (yield* eventsOf(kit, runId)).filter((event) => event.kind === "budget");
+        expect(budgets.map((event) => event.body)).toMatchObject([
+          { spent: 110, delta: 110 },
+          { spent: 115, delta: 5 },
+        ]);
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
 it.effect("sums turn usage, preferring the per-turn counts, and skips dropped prompts", () =>
   Effect.sync(() => {
     expect(turnsUsage([])).toEqual({ tokens: 0, unknown: true });
@@ -1542,7 +1604,7 @@ it.effect("reuses completed children of the source run and re-runs failed or cha
       Effect.gen(function* () {
         const source = yield* kit.submit(RESUME_SCRIPT);
         expect(yield* finished(source.runId)).toMatchObject({ result: ["PONG", null] });
-        yield* until(() => kit.threads.sent.length === 1);
+        yield* untilJob(kit, source.startKey, (job) => job?.state === "ended");
         const twoBefore = kit.agents.countFor("two");
         kit.agents.answer("two", { ending: "completed", reply: "second" });
         const again = yield* kit.submit(RESUME_SCRIPT, { resumeFromRunId: source.runId });
@@ -1565,6 +1627,86 @@ it.effect("reuses completed children of the source run and re-runs failed or cha
   }).pipe(ok, Effect.scoped),
 );
 
+const ONE = `return await agent("one", { label: "one" });`;
+
+const useModel = (kit: Kit, model: { instanceId: string; model: string } | undefined) => {
+  kit.defaults.model = model;
+  kit.threads.state.childModel = model;
+};
+
+it.effect("does not reuse a result when the project default model changed since", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const reusedOf = (runId: string) =>
+          eventsOf(kit, runId).pipe(
+            Effect.map(
+              (events) =>
+                events.filter(
+                  (event) => event.kind === "call" && (event.body as { reused?: unknown }).reused,
+                ).length,
+            ),
+          );
+        const ended = (startKey: string) =>
+          untilJob(kit, startKey, (job) => job?.state === "ended");
+        const modelA = { instanceId: "codex", model: "gpt-5" };
+        const modelB = { instanceId: "codex", model: "gpt-6" };
+        useModel(kit, modelA);
+        const source = yield* kit.submit(ONE);
+        yield* finished(source.runId);
+        yield* ended(source.startKey);
+        const same = yield* kit.submit(ONE, { resumeFromRunId: source.runId });
+        yield* finished(same.runId);
+        yield* ended(same.startKey);
+        expect(kit.agents.countFor("one")).toBe(1);
+        expect(yield* reusedOf(same.runId)).toBe(1);
+        useModel(kit, modelB);
+        const changed = yield* kit.submit(ONE, { resumeFromRunId: source.runId });
+        yield* finished(changed.runId);
+        yield* ended(changed.startKey);
+        expect(kit.agents.countFor("one")).toBe(2);
+        expect(yield* reusedOf(changed.runId)).toBe(0);
+        const settled = (yield* eventsOf(kit, changed.runId)).find(
+          (event) => event.kind === "settle",
+        );
+        expect(settled?.body).toMatchObject({ model: modelB });
+        const onB = yield* kit.submit(ONE, { resumeFromRunId: changed.runId });
+        yield* finished(onB.runId);
+        yield* ended(onB.startKey);
+        expect(kit.agents.countFor("one")).toBe(2);
+        expect(yield* reusedOf(onB.runId)).toBe(1);
+        useModel(kit, undefined);
+        const unknown = yield* kit.submit(ONE, { resumeFromRunId: changed.runId });
+        yield* finished(unknown.runId);
+        expect(kit.agents.countFor("one")).toBe(3);
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("does not reuse results of a source run that is still going", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    const gate = kit.agents.hold("hold");
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const source = yield* kit.submit(
+          `await agent("one", { label: "one" }); return await agent("hold");`,
+        );
+        yield* until(() => kit.agents.countFor("hold") === 1);
+        const again = yield* kit.submit(ONE, { resumeFromRunId: source.runId });
+        expect(yield* finished(again.runId)).toMatchObject({ result: "PONG" });
+        expect(kit.agents.countFor("one")).toBe(2);
+        yield* gate.release({});
+        yield* finished(source.runId);
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
 it.effect("does not reuse results of another thread's run", () =>
   Effect.gen(function* () {
     const { kit } = yield* setup();
@@ -1575,6 +1717,7 @@ it.effect("does not reuse results of another thread's run", () =>
           callerThreadId: "thread-other",
         });
         yield* finished(source.runId);
+        yield* untilJob(kit, source.startKey, (job) => job?.state === "ended");
         const again = yield* kit.submit(`return await agent("one", { label: "one" });`, {
           resumeFromRunId: source.runId,
         });
@@ -1632,4 +1775,24 @@ it.effect("tells a person only about a held pause that is new", () =>
     expect(needsPerson(run({ resumesAt: "2030-01-01T00:00:00.000Z" }), 0)).toBe(false);
     expect(needsPerson(run({ status: "running" }), 0)).toBe(false);
   }),
+);
+
+it.effect("retries a pause notice whose outbox write failed, on the next tick", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.faults.failCallReads = 4;
+    kit.faults.failNotice = 2;
+    const pauseNotices = () =>
+      kit.threads.sent.filter((message) => message.text.includes("paused"));
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        yield* kit.submit(`return await agent("x", { label: "worker" });`);
+        yield* until(() => pauseNotices().length === 1);
+        expect(kit.faults.failNotice).toBe(0);
+        yield* real(300);
+        expect(pauseNotices()).toHaveLength(1);
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
 );

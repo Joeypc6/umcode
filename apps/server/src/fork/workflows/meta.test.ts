@@ -82,3 +82,25 @@ it("limits nesting and the script size", () => {
 it("does not take a prototype key as a value", () => {
   expect(problem(`export const meta = { __proto__: { name: "a" } }`)).toContain("meta.name");
 });
+
+it("refuses a meta object that a following token continues, and keeps a plain next statement", () => {
+  for (const next of [
+    "[0]",
+    "/foo/",
+    "(1)",
+    "`x`",
+    ".x",
+    "?.x",
+    "= 1",
+    "+ 1",
+    "- 1",
+    "* 2",
+    "in x",
+  ]) {
+    expect(problem(`export const meta = { name: "x" }\n${next}`)).toContain("pure literal");
+  }
+  for (const next of ["return 1;", "++count;", "--count;", "let a = 1;", "// c\nreturn 2;"]) {
+    expect(meta(`export const meta = { name: "x" }\n${next}`).meta).toEqual({ name: "x" });
+  }
+  expect(meta(`export const meta = { name: "x" };\n[0]`).meta).toEqual({ name: "x" });
+});

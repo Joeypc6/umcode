@@ -314,12 +314,78 @@ it.effect("records one budget event per call and keeps the first", () =>
   withStore((store) =>
     Effect.gen(function* () {
       yield* running(store, "a", "run-a");
-      const first = yield* store.appendBudget("run-a", "x", { spent: 5, delta: 5 });
-      const again = yield* store.appendBudget("run-a", "x", { spent: 99, delta: 99 });
+      const first = yield* store.appendBudget("run-a", "x", { delta: 5, usageUnknown: false });
+      const again = yield* store.appendBudget("run-a", "x", { delta: 99, usageUnknown: true });
       expect(again.seq).toBe(first.seq);
-      expect(again.body).toEqual({ spent: 5, delta: 5 });
-      yield* store.appendBudget("run-a", "y", { spent: 9, delta: 4 });
+      expect(again.body).toEqual({ spent: 5, delta: 5, usageUnknown: false });
+      yield* store.appendBudget("run-a", "y", { delta: 4, usageUnknown: false });
       expect((yield* store.budgets("run-a")).map((event) => event.callName)).toEqual(["x", "y"]);
+    }),
+  ),
+);
+
+it.effect("commits a charge and its settle together, or neither", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "fork-wf-store-" });
+    const filename = path.join(directory, "workflows.sqlite");
+    const both = Layer.mergeAll(Store.layerFile(filename), NodeSqliteClient.layer({ filename }));
+    yield* Effect.gen(function* () {
+      const store = yield* Store.WorkflowsJobStore;
+      const sql = yield* SqlClient.SqlClient;
+      yield* running(store, "a", "run-a");
+      yield* sql.unsafe(`CREATE TRIGGER fork_wf_no_settle BEFORE INSERT ON fork_wf_events
+          WHEN NEW.kind = 'settle' AND NEW.call_name = 'broken'
+          BEGIN SELECT RAISE(ABORT, 'injected settle failure'); END`);
+      const failed = yield* store
+        .settleCharged("run-a", "broken", { outcome: 1 }, { delta: 7, usageUnknown: false })
+        .pipe(Effect.result);
+      expect(failed._tag).toBe("Failure");
+      expect(yield* store.budgets("run-a")).toEqual([]);
+      expect(yield* store.settleOf("run-a", "broken")).toBeNull();
+      const kept = yield* store.settleCharged(
+        "run-a",
+        "fine",
+        { outcome: 2 },
+        { delta: 7, usageUnknown: false },
+      );
+      expect(kept.budget.body).toMatchObject({ spent: 7, delta: 7 });
+      expect(kept.settle.callName).toBe("fine");
+    }).pipe(Effect.provide(both));
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("keeps the cumulative total growing across concurrent and repeated settles", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* running(store, "a", "run-a");
+      yield* Effect.forEach(
+        [10, 20, 30, 40],
+        (delta) =>
+          store.settleCharged(
+            "run-a",
+            `c${delta}`,
+            { outcome: delta },
+            { delta, usageUnknown: false },
+          ),
+        { concurrency: "unbounded", discard: true },
+      );
+      const spent = (yield* store.budgets("run-a")).map(
+        (event) => (event.body as { spent: number }).spent,
+      );
+      expect(spent).toHaveLength(4);
+      expect(spent.toSorted((left, right) => left - right)).toEqual([10, 30, 60, 100]);
+      expect(spent).toEqual(spent.toSorted((left, right) => left - right));
+      const again = yield* store.settleCharged(
+        "run-a",
+        "c10",
+        { outcome: 0 },
+        { delta: 500, usageUnknown: true },
+      );
+      expect(again.budget.body).toMatchObject({ delta: 10 });
+      expect((yield* store.budgets("run-a")).at(-1)?.body).toMatchObject({ spent: 100 });
+      expect(yield* store.settleOf("run-a", "c10")).toMatchObject({ body: { outcome: 10 } });
     }),
   ),
 );

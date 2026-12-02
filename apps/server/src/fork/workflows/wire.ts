@@ -1,4 +1,5 @@
 import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
+import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 export const HOST_SCRIPT = "umcode-script";
@@ -15,6 +16,8 @@ export const MAX_SCRIPT_BYTES = 4 * 1024 * 1024;
 export const MAX_CALLS = 1000;
 export const MAX_ITEMS = 4096;
 export const MAX_LOGS = 2000;
+export const MAX_LOG_CHARS = 4000;
+export const MAX_PHASE_CHARS = 80;
 export const MAX_CONCURRENCY = 64;
 export const STATUS_LOG_LINES = 50;
 
@@ -25,6 +28,7 @@ export const MAX_SCHEMA_CHARS = 32_000;
 export const AGENT_CONCURRENCY = 16;
 export const CHILD_DRAIN_MS = 120_000;
 export const BACKSTOP_MS = 15_000;
+export const PAUSE_RETRY_MS = 5_000;
 export const WAKE_GIVE_UP_MS = 24 * 60 * 60 * 1000;
 
 const PositiveInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
@@ -88,6 +92,13 @@ export const AgentCall = Schema.Struct({
   interactionMode: ProviderInteractionMode,
 });
 export type AgentCall = typeof AgentCall.Type;
+
+export interface ModelRef {
+  readonly instanceId: string;
+  readonly model: string;
+}
+
+export type DefaultModel = (project: string) => Effect.Effect<ModelRef | undefined>;
 
 export const AgentOutcome = Schema.Union([
   Schema.Struct({ ok: Schema.Literal(true), value: Schema.Json }),

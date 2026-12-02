@@ -99,7 +99,7 @@ export const WorkflowScriptResult = Schema.Struct({
 
 export const WorkflowScriptTool = Tool.make("t3_workflow_script", {
   description:
-    "Run a JavaScript workflow script in the background (`action: \"run\"`, the default use), or inspect (`status`) or stop (`stop`) one of this thread's runs by `runId`. The script is the body of an async function, optionally led by `export const meta = { name, description?, concurrency?, tokenBudget? }`. It has `agent(prompt, { label?, phase?, schema?, model? })` (resolves the agent's reply, the JSON matching `schema`, or null when the agent failed), `parallel(items, fn, { concurrency? })` or `parallel([fn, ...])`, `pipeline(items, ...stages)` or `pipeline([step, ...])`, `phase(title, fn)`, `log(...)`, `budget` (`total`, `spent()`, `remaining()`, `exceeded()`) and `args`. Phases are sequential; pass `phase` in agent options to tag concurrent work. It has no clock, timers, randomness or I/O. `tokenBudget` caps the agents' input plus output tokens: past it, `agent()` rejects with a LimitError. `resumeFromRunId` reuses the completed agent results of an ended run of this thread. This thread is woken once with the outcome, and told when an agent pauses for a person; do not poll.",
+    "Run a JavaScript workflow script in the background (`action: \"run\"`, the default use), or inspect (`status`) or stop (`stop`) one of this thread's runs by `runId`. The script is the body of an async function, optionally led by `export const meta = { name, description?, concurrency?, tokenBudget? }`. It has `agent(prompt, { label?, phase?, schema?, model? })` (resolves the agent's reply, the JSON matching `schema`, or null when the agent failed), `parallel(items, fn, { concurrency? })` or `parallel([fn, ...])`, `pipeline(items, ...stages)` or `pipeline([step, ...])`, `phase(title, fn)`, `log(...)`, `budget` (`total`, `spent()`, `remaining()`, `exceeded()`) and `args`. Phases are sequential; pass `phase` in agent options to tag concurrent work. It has no clock, timers, randomness or I/O. `tokenBudget` is a cutoff for admitting new `agent()` calls, counted in the finished agents' input plus output tokens: once it is spent, `agent()` rejects with a LimitError, while calls already running may finish above it. `resumeFromRunId` reuses the completed agent results of an ended run of this thread (a run that is still going is refused). This thread is woken once with the outcome, and told when an agent pauses for a person; do not poll.",
   parameters: WorkflowScriptInput,
   success: WorkflowScriptResult,
   failure: OrchestratorMcpFailure,
@@ -209,6 +209,11 @@ const handleRun = Effect.fn("forkWorkflows.handleRun")(function* (
       .pipe(Effect.mapError((error) => invalid(error.message)));
     if (source === null || source.callerThreadId !== scope.thread.threadId) {
       return yield* denied(NOT_YOURS);
+    }
+    if (source.state !== "ended") {
+      return yield* invalid(
+        `resumeFromRunId ${input.resumeFromRunId} is still ${source.state}; resume from an ended run.`,
+      );
     }
   }
   const workflows = yield* Workflows.Workflows;

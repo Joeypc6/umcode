@@ -57,6 +57,17 @@ export interface EventRow {
   readonly at: string;
 }
 
+export interface BudgetCharge {
+  readonly delta: number;
+  readonly usageUnknown: boolean;
+  readonly threadId?: string | undefined;
+}
+
+export interface Charged {
+  readonly settle: EventRow;
+  readonly budget: EventRow;
+}
+
 export interface SettleSummary {
   readonly callName: string;
   readonly ok: boolean | null;
@@ -132,8 +143,14 @@ export class WorkflowsJobStore extends Context.Service<
     readonly appendBudget: (
       runId: string,
       name: string,
-      body: unknown,
+      charge: BudgetCharge,
     ) => Effect.Effect<EventRow, Failure>;
+    readonly settleCharged: (
+      runId: string,
+      name: string,
+      body: unknown,
+      charge: BudgetCharge,
+    ) => Effect.Effect<Charged, Failure>;
     readonly settleOf: (runId: string, name: string) => Effect.Effect<EventRow | null, Failure>;
     readonly calls: (runId: string) => Effect.Effect<ReadonlyArray<EventRow>, Failure>;
     readonly settleSummaries: (
@@ -550,15 +567,47 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  const appendBudget: WorkflowsJobStore["Service"]["appendBudget"] = (runId, name, body) =>
+  // The cumulative total is read and written in the caller's transaction, so it only ever grows.
+  const chargeIn = Effect.fn("forkWorkflows.chargeIn")(function* (
+    runId: string,
+    name: string,
+    charge: BudgetCharge,
+  ) {
+    const [existing] = yield* sql<EventDbRow>`SELECT * FROM fork_wf_events
+      WHERE run_id = ${runId} AND call_name = ${name} AND kind = 'budget'`;
+    if (existing !== undefined) return toEvent(existing);
+    const [last] = yield* sql<EventDbRow>`SELECT * FROM fork_wf_events
+      WHERE run_id = ${runId} AND kind = 'budget' ORDER BY seq DESC LIMIT 1`;
+    const before =
+      last === undefined ? 0 : (toEvent(last).body as { readonly spent: number }).spent;
+    return yield* insertEvent(runId, "budget", name, {
+      delta: charge.delta,
+      spent: before + charge.delta,
+      usageUnknown: charge.usageUnknown,
+      ...(charge.threadId === undefined ? {} : { threadId: charge.threadId }),
+    });
+  });
+
+  const appendBudget: WorkflowsJobStore["Service"]["appendBudget"] = (runId, name, charge) =>
+    tx("Could not record a workflow budget.", chargeIn(runId, name, charge));
+
+  const settleCharged: WorkflowsJobStore["Service"]["settleCharged"] = (
+    runId,
+    name,
+    body,
+    charge,
+  ) =>
     tx(
-      "Could not record a workflow budget.",
+      "Could not record a workflow settle.",
       Effect.gen(function* () {
+        const budget = yield* chargeIn(runId, name, charge);
         const [existing] = yield* sql<EventDbRow>`SELECT * FROM fork_wf_events
-          WHERE run_id = ${runId} AND call_name = ${name} AND kind = 'budget'`;
-        return existing === undefined
-          ? yield* insertEvent(runId, "budget", name, body)
-          : toEvent(existing);
+          WHERE run_id = ${runId} AND call_name = ${name} AND kind = 'settle'`;
+        const settle =
+          existing === undefined
+            ? yield* insertEvent(runId, "settle", name, body)
+            : toEvent(existing);
+        return { settle, budget };
       }),
     );
 
@@ -685,6 +734,7 @@ const make = Effect.gen(function* () {
     appendSettle,
     appendLog,
     appendBudget,
+    settleCharged,
     settleOf,
     calls,
     settleSummaries,

@@ -4,6 +4,9 @@ import { parseWorkflowMeta } from "./meta.ts";
 import {
   type FromRealm,
   MAX_ITEMS,
+  MAX_LOG_CHARS,
+  MAX_LOGS,
+  MAX_PHASE_CHARS,
   MAX_SCRIPT_BYTES,
   MAX_START_BYTES,
   SLICE_WATCHDOG_MS,
@@ -73,6 +76,10 @@ const SHIM_SOURCE = String.raw`(function () {
   "use strict";
   const post = globalThis.post;
   delete globalThis.post;
+  const phaseRun = globalThis.phaseRun;
+  delete globalThis.phaseRun;
+  const phaseGet = globalThis.phaseGet;
+  delete globalThis.phaseGet;
   const P = Promise;
   const parse = JSON.parse;
   const stringify = JSON.stringify;
@@ -91,12 +98,20 @@ const SHIM_SOURCE = String.raw`(function () {
   const min = Math.min;
   const max = Math.max;
   const MAX_ITEMS = ${MAX_ITEMS};
+  const MAX_LOGS = ${MAX_LOGS};
+  const MAX_LOG_CHARS = ${MAX_LOG_CHARS};
+  const MAX_PHASE_CHARS = ${MAX_PHASE_CHARS};
   let nextId = 0;
   let inFlight = 0;
   let concurrency = Infinity;
   let budgetTotal = null;
   let spentNow = 0;
-  let phaseNow;
+  let logged = 0;
+  let seqPhase;
+  const currentPhase = () => {
+    const box = phaseGet();
+    return box === undefined ? seqPhase : box.label;
+  };
   const RealDate = Date;
   function SafeDate() {
     if (!new.target) throw new TypeError("Date() is not available in a workflow script");
@@ -164,7 +179,7 @@ const SHIM_SOURCE = String.raw`(function () {
       const id = ++nextId;
       let text;
       try {
-        text = stringify({ t: "call", id: id, prompt: prompt, opts: opts === undefined ? {} : opts, phase: phaseNow });
+        text = stringify({ __proto__: null, t: "call", id: id, prompt: prompt, opts: opts === undefined ? {} : opts, phase: currentPhase() });
       } catch (ignored) {
         throw new TypeError("agent(prompt, opts): opts must be JSON");
       }
@@ -179,9 +194,13 @@ const SHIM_SOURCE = String.raw`(function () {
     });
   };
   const log = function log() {
-    const parts = [];
-    for (let index = 0; index < arguments.length; index++) parts.push(show(arguments[index]));
-    post(stringify({ t: "log", text: parts.join(" ").slice(0, 4000), phase: phaseNow }));
+    if (logged >= MAX_LOGS) return;
+    logged += 1;
+    let text = "";
+    for (let index = 0; index < arguments.length && text.length < MAX_LOG_CHARS; index++) {
+      text += (index === 0 ? "" : " ") + show(arguments[index]).slice(0, MAX_LOG_CHARS);
+    }
+    post(stringify({ __proto__: null, t: "log", text: text.slice(0, MAX_LOG_CHARS), phase: currentPhase() }));
   };
   const isLimit = (error) => error instanceof E && error.name === "LimitError";
   const lanes = async (count, workers, run) => {
@@ -217,9 +236,12 @@ const SHIM_SOURCE = String.raw`(function () {
   };
   const copyItems = (name, items) => {
     if (!isArray(items)) throw new TypeError(name + "() requires an array");
-    if (items.length > MAX_ITEMS) throw mkError("LimitError", name + "() accepts at most " + MAX_ITEMS + " items");
+    const len = items.length;
+    if (typeof len !== "number" || !(len >= 0) || len > MAX_ITEMS) {
+      throw mkError("LimitError", name + "() accepts at most " + MAX_ITEMS + " items");
+    }
     const copy = [];
-    for (let index = 0; index < items.length; index++) copy.push(items[index]);
+    for (let index = 0; index < len; index++) copy.push(items[index]);
     return copy;
   };
   const parallel = function parallel(items, fn, opts) {
@@ -239,6 +261,9 @@ const SHIM_SOURCE = String.raw`(function () {
   const pipeline = function pipeline(items) {
     return (async () => {
       const list = copyItems("pipeline", items);
+      if (arguments.length > MAX_ITEMS + 1) {
+        throw mkError("LimitError", "pipeline() accepts at most " + MAX_ITEMS + " stages");
+      }
       const rest = [];
       for (let index = 1; index < arguments.length; index++) rest.push(arguments[index]);
       if (rest.length === 0 && list.length > 0 && list.every((step) => typeof step === "function")) {
@@ -250,7 +275,7 @@ const SHIM_SOURCE = String.raw`(function () {
       if (rest.length > 0 && typeof rest[rest.length - 1] !== "function" && !isArray(rest[rest.length - 1])) {
         options = rest.pop();
       }
-      const stages = rest.length === 1 && isArray(rest[0]) ? rest[0] : rest;
+      const stages = rest.length === 1 && isArray(rest[0]) ? copyItems("pipeline stages", rest[0]) : rest;
       if (stages.length === 0) throw new TypeError("pipeline() requires at least one stage function");
       for (let index = 0; index < stages.length; index++) {
         if (typeof stages[index] !== "function") {
@@ -270,27 +295,15 @@ const SHIM_SOURCE = String.raw`(function () {
     if (typeof title !== "string" || title.trim().length === 0) {
       throw new TypeError("phase(title, fn): title must be a non-empty string");
     }
-    const label = title.trim().slice(0, 80);
+    const label = title.trim().slice(0, MAX_PHASE_CHARS);
     if (fn === undefined) {
-      phaseNow = label;
+      const open = phaseGet();
+      if (open === undefined) seqPhase = label;
+      else open.label = label;
       return undefined;
     }
     if (typeof fn !== "function") throw new TypeError("phase(title, fn): fn must be a function");
-    const saved = phaseNow;
-    phaseNow = label;
-    let out;
-    try {
-      out = fn();
-    } catch (error) {
-      phaseNow = saved;
-      throw error;
-    }
-    return new P((resolve, reject) => {
-      P.resolve(out).then(
-        (value) => { phaseNow = saved; resolve(value); },
-        (error) => { phaseNow = saved; reject(error); },
-      );
-    });
+    return P.resolve(phaseRun({ label: label }, fn));
   };
   const spent = function spent() { return spentNow; };
   const remaining = function remaining() {
@@ -309,10 +322,10 @@ const SHIM_SOURCE = String.raw`(function () {
     let text;
     try {
       text = ok
-        ? stringify({ t: "done", ok: true, result: value === undefined ? null : value })
-        : stringify({ t: "done", ok: false, error: describe(value) });
+        ? stringify({ __proto__: null, t: "done", ok: true, result: value === undefined ? null : value })
+        : stringify({ __proto__: null, t: "done", ok: false, error: describe(value) });
     } catch (ignored) {
-      text = stringify({ t: "done", ok: false, error: "The script's result is not JSON." });
+      text = stringify({ __proto__: null, t: "done", ok: false, error: "The script's result is not JSON." });
     }
     post(text);
   };
@@ -346,12 +359,14 @@ const SHIM_SOURCE = String.raw`(function () {
 })()`;
 
 const REALM_BODY = String.raw`const { parentPort } = require("node:worker_threads");
+const { AsyncLocalStorage } = require("node:async_hooks");
 const vm = require("node:vm");
 const CAP = ${MAX_SCRIPT_BYTES};
 const START_CAP = ${MAX_START_BYTES};
 const hostPost = parentPort.postMessage.bind(parentPort);
 const bytesOf = (text) => Buffer.byteLength(text, "utf8");
 const parseJson = JSON.parse;
+const phaseStore = new AsyncLocalStorage();
 let deliver;
 let dead = false;
 let begun = false;
@@ -395,6 +410,8 @@ const handle = (text) => {
   }
   const sandbox = Object.create(null);
   sandbox.post = post;
+  sandbox.phaseRun = (box, fn) => phaseStore.run(box, fn);
+  sandbox.phaseGet = () => phaseStore.getStore();
   const context = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: false } });
   try {
     deliver = new vm.Script(SHIM, { filename: "umcode-realm-shim.js" }).runInContext(context, { timeout: 5000 });
@@ -451,7 +468,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 type ScriptMessage = Extract<FromRealm, { readonly t: "call" | "log" | "done" }>;
 
-const readScriptMessage = (text: string): ScriptMessage | undefined => {
+export const readScriptMessage = (text: string): ScriptMessage | undefined => {
   if (utf8Bytes(text) > MAX_SCRIPT_BYTES) return undefined;
   let parsed: unknown;
   try {
@@ -471,14 +488,15 @@ const readScriptMessage = (text: string): ScriptMessage | undefined => {
       return undefined;
     }
     return typeof parsed.phase === "string"
-      ? { t: "call", id, prompt, opts, phase: parsed.phase }
+      ? { t: "call", id, prompt, opts, phase: parsed.phase.slice(0, MAX_PHASE_CHARS) }
       : { t: "call", id, prompt, opts };
   }
   if (parsed.t === "log") {
     if (typeof parsed.text !== "string") return undefined;
+    const text = parsed.text.slice(0, MAX_LOG_CHARS);
     return typeof parsed.phase === "string"
-      ? { t: "log", text: parsed.text, phase: parsed.phase }
-      : { t: "log", text: parsed.text };
+      ? { t: "log", text, phase: parsed.phase.slice(0, MAX_PHASE_CHARS) }
+      : { t: "log", text };
   }
   if (parsed.t === "done") {
     if (parsed.ok === true && "result" in parsed)

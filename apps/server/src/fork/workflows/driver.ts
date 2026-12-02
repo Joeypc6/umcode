@@ -17,13 +17,22 @@ import type { WorkflowRun } from "../../workflows/WorkflowStore.ts";
 import { callName, canonicalJson, doneWait, hashOf, jsonText, parseJson } from "./names.ts";
 import { runWorkflowScript } from "./realm.ts";
 import { type JsonObject, schemaHooks } from "./schema.ts";
-import type { DrainReason, EventRow, JobOutcome, JobRow, WorkflowsJobStore } from "./store.ts";
+import type {
+  BudgetCharge,
+  DrainReason,
+  EventRow,
+  JobOutcome,
+  JobRow,
+  WorkflowsJobStore,
+} from "./store.ts";
 import type { WakeNotifier } from "./wake.ts";
 import {
   AgentOutcome,
   BACKSTOP_MS,
+  PAUSE_RETRY_MS,
   CHILD_DRAIN_MS,
   type AgentCall,
+  type DefaultModel,
   effectiveBudget,
   effectiveConcurrency,
   type ErrorName,
@@ -34,6 +43,7 @@ import {
   MAX_CALLS,
   MAX_LOGS,
   MAX_SCRIPT_BYTES,
+  type ModelRef,
   type ScriptDone,
   type ScriptPayload,
   utf8Bytes,
@@ -65,11 +75,12 @@ export interface DriverEnv {
   readonly workflows: Workflows.Workflows["Service"];
   readonly wakes: WakeNotifier;
   readonly threads: ThreadManagementService.ThreadManagementService["Service"];
+  readonly defaultModel: DefaultModel;
   readonly scope: Scope.Scope;
 }
 
 type SettleBody =
-  | { readonly outcome: AgentOutcome }
+  | { readonly outcome: AgentOutcome; readonly model?: ModelRef | undefined }
   | { readonly error: { readonly name: ErrorName; readonly message: string } };
 
 interface SettleEntry {
@@ -82,6 +93,7 @@ interface Usage {
   readonly tokens: number;
   readonly unknown: boolean;
   readonly threadId?: string;
+  readonly model?: ModelRef | undefined;
 }
 
 export interface BudgetBody {
@@ -142,6 +154,7 @@ export const turnsUsage = (turns: ReadonlyArray<UsageTurn>) => {
       (snapshot.inputTokens !== undefined || snapshot.outputTokens !== undefined)
     ) {
       tokens += (snapshot.inputTokens ?? 0) + (snapshot.outputTokens ?? 0);
+      unknown ||= snapshot.inputTokens === undefined || snapshot.outputTokens === undefined;
     } else unknown = true;
   }
   return { tokens, unknown };
@@ -224,10 +237,20 @@ interface Reusable {
   readonly fromRunId: string;
   readonly callHash: string;
   readonly outcome: AgentOutcome;
+  readonly model: ModelRef | undefined;
 }
 
+const isModelRef = (value: unknown): value is ModelRef =>
+  isRecord(value) && typeof value.instanceId === "string" && typeof value.model === "string";
+
+const chargeOf = (usage: Usage): BudgetCharge => ({
+  delta: usage.tokens,
+  usageUnknown: usage.unknown,
+  threadId: usage.threadId,
+});
+
 export const makeDriver = (env: DriverEnv) => {
-  const { store, workflows, wakes, threads, scope } = env;
+  const { store, workflows, wakes, threads, defaultModel, scope } = env;
   const driving = new Set<string>();
 
   const usageOf = Effect.fn("forkWorkflows.usageOf")(function* (
@@ -240,8 +263,12 @@ export const makeDriver = (env: DriverEnv) => {
     const records = yield* threads
       .getThreadRecords(ThreadId.make(threadId), ["providerTurns"])
       .pipe(Effect.result);
-    if (Result.isFailure(records)) return { tokens: 0, unknown: true, threadId };
-    return { ...turnsUsage(records.success.providerTurns), threadId };
+    const shell = yield* threads.getThreadShell(ThreadId.make(threadId)).pipe(Effect.result);
+    const picked = Result.isSuccess(shell) ? shell.success?.modelSelection : undefined;
+    const model =
+      picked === undefined ? undefined : { instanceId: picked.instanceId, model: picked.model };
+    if (Result.isFailure(records)) return { tokens: 0, unknown: true, threadId, model };
+    return { ...turnsUsage(records.success.providerTurns), threadId, model };
   });
 
   const reusableOf = Effect.fn("forkWorkflows.reusableOf")(function* (
@@ -252,20 +279,31 @@ export const makeDriver = (env: DriverEnv) => {
     const from = payload.resumeFromRunId;
     if (from === undefined) return found;
     const sourceJob = yield* db(store.jobByRun(from));
-    if (sourceJob === null || sourceJob.callerThreadId !== job.callerThreadId) return found;
+    if (
+      sourceJob === null ||
+      sourceJob.callerThreadId !== job.callerThreadId ||
+      sourceJob.state !== "ended"
+    ) {
+      return found;
+    }
     const events = yield* db(store.events(from));
-    const outcomes = new Map<string, AgentOutcome>();
+    const outcomes = new Map<string, { outcome: AgentOutcome; model: ModelRef | undefined }>();
     for (const event of events) {
-      const outcome = (event.body as { readonly outcome?: unknown }).outcome;
-      if (event.kind === "settle" && event.callName !== null && isOutcome(outcome) && outcome.ok) {
-        outcomes.set(event.callName, outcome);
+      const body = event.body as { readonly outcome?: unknown; readonly model?: unknown };
+      if (event.kind === "settle" && event.callName !== null && isOutcome(body.outcome)) {
+        if (body.outcome.ok) {
+          outcomes.set(event.callName, {
+            outcome: body.outcome,
+            model: isModelRef(body.model) ? body.model : undefined,
+          });
+        }
       }
     }
     for (const event of events) {
-      const outcome = event.callName === null ? undefined : outcomes.get(event.callName);
+      const settled = event.callName === null ? undefined : outcomes.get(event.callName);
       const callHash = (event.body as CallBody).callHash;
-      if (event.kind === "call" && outcome !== undefined && typeof callHash === "string") {
-        found.set(event.callName!, { fromRunId: from, callHash, outcome });
+      if (event.kind === "call" && settled !== undefined && typeof callHash === "string") {
+        found.set(event.callName!, { fromRunId: from, callHash, ...settled });
       }
     }
     return found;
@@ -313,25 +351,24 @@ export const makeDriver = (env: DriverEnv) => {
     const inbox = yield* Queue.unbounded<Inbox>();
     const stopped = yield* Deferred.make<void>();
     const settleQ: Array<SettleEntry> = [];
-    const chargeBudget = Effect.fn("forkWorkflows.chargeBudget")(function* (
-      name: string,
-      child: string,
+    const settleWithCharge = Effect.fn("forkWorkflows.settleWithCharge")(function* (
+      entry: SettleEntry,
+      body: SettleBody,
     ) {
-      const known = budgetOf.get(name);
-      if (known !== undefined) {
-        state.spent = known.spent;
-        return;
+      const known = budgetOf.get(entry.name);
+      if (entry.child === undefined || known !== undefined) {
+        yield* db(store.appendSettle(runId, entry.name, body));
+        if (known !== undefined) state.spent = known.spent;
+        return body;
       }
-      const usage = yield* usageOf(child);
-      const body: BudgetBody = {
-        delta: usage.tokens,
-        spent: state.spent + usage.tokens,
-        usageUnknown: usage.unknown,
-        ...(usage.threadId === undefined ? {} : { threadId: usage.threadId }),
-      };
-      const saved = (yield* db(store.appendBudget(runId, name, body))).body as BudgetBody;
-      budgetOf.set(name, saved);
-      state.spent = saved.spent;
+      const usage = yield* usageOf(entry.child);
+      const recorded: SettleBody =
+        "outcome" in body && usage.model !== undefined ? { ...body, model: usage.model } : body;
+      const saved = yield* db(store.settleCharged(runId, entry.name, recorded, chargeOf(usage)));
+      const budget = saved.budget.body as BudgetBody;
+      budgetOf.set(entry.name, budget);
+      state.spent = budget.spent;
+      return recorded;
     });
     const idOf = new Map<string, number>();
     const labelOf = new Map<string, string>();
@@ -392,8 +429,19 @@ export const makeDriver = (env: DriverEnv) => {
           text,
         }),
       );
-      const row = yield* db(store.wake(commandId));
-      if (row !== null) yield* wakes.deliver(row);
+      yield* Effect.gen(function* () {
+        const row = yield* db(store.wake(commandId));
+        if (row !== null) yield* wakes.deliver(row);
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.failCause(cause as Cause.Cause<never>)
+            : Effect.logWarning("A workflow pause notice could not be delivered yet.", {
+                childRunId,
+                cause: Cause.pretty(cause),
+              }),
+        ),
+      );
     });
     const watchPauses = (name: string, childRunId: string) =>
       Effect.forkIn(
@@ -405,17 +453,19 @@ export const makeDriver = (env: DriverEnv) => {
               (candidate) => ended(candidate) || needsPerson(candidate, notified),
             );
             if (ended(run)) return;
-            notified = run.pauses;
-            yield* tellPause(name, childRunId, run).pipe(
+            const queued = yield* tellPause(name, childRunId, run).pipe(
+              Effect.as(true),
               Effect.catchCause((cause) =>
                 Cause.hasInterruptsOnly(cause)
                   ? Effect.failCause(cause as Cause.Cause<never>)
                   : Effect.logWarning("A workflow pause notice failed.", {
                       childRunId,
                       cause: Cause.pretty(cause),
-                    }),
+                    }).pipe(Effect.as(false)),
               ),
             );
+            if (queued) notified = run.pauses;
+            else yield* Effect.sleep(Duration.millis(PAUSE_RETRY_MS));
           }
         }),
         phase,
@@ -514,6 +564,20 @@ export const makeDriver = (env: DriverEnv) => {
       if (!settledNames.has(name)) yield* watchChild(name, started.success.runId);
     });
 
+    const sameModel = Effect.fn("forkWorkflows.sameModel")(function* (
+      call: AgentCall,
+      prior: Reusable,
+    ) {
+      if (call.model !== undefined) return true;
+      if (prior.model === undefined) return false;
+      const current = yield* defaultModel(call.projectId);
+      return (
+        current !== undefined &&
+        current.instanceId === prior.model.instanceId &&
+        current.model === prior.model.model
+      );
+    });
+
     const liveCall = (message: CallMessage) =>
       lock.withPermits(1)(
         Effect.gen(function* () {
@@ -554,7 +618,8 @@ export const makeDriver = (env: DriverEnv) => {
           const prior = reusable.get(name);
           if (
             prior !== undefined &&
-            prior.callHash === hashOf({ ...admitted, scriptRunId: prior.fromRunId })
+            prior.callHash === hashOf({ ...admitted, scriptRunId: prior.fromRunId }) &&
+            (yield* sameModel(admitted, prior))
           ) {
             yield* db(
               store.appendCall(runId, name, {
@@ -562,7 +627,7 @@ export const makeDriver = (env: DriverEnv) => {
                 reused: { fromRunId: prior.fromRunId },
               }),
             );
-            settleQ.push({ name, body: { outcome: prior.outcome } });
+            settleQ.push({ name, body: { outcome: prior.outcome, model: prior.model } });
             return yield* wakeInbox;
           }
           if (total !== undefined && state.spent >= total) {
@@ -664,6 +729,7 @@ export const makeDriver = (env: DriverEnv) => {
             name,
             body: {
               outcome: prior?.outcome ?? { ok: false, reason: "the resumed result is gone" },
+              model: prior?.model,
             },
           });
           continue;
@@ -696,9 +762,8 @@ export const makeDriver = (env: DriverEnv) => {
       const body: SettleBody = oversized(entry.body)
         ? { outcome: { ok: false, reason: "The result is larger than 4 MiB." } }
         : entry.body;
-      if (entry.child !== undefined) yield* chargeBudget(entry.name, entry.child);
-      yield* db(store.appendSettle(runId, entry.name, body));
-      yield* sendSettle(entry.name, body);
+      const written = yield* settleWithCharge(entry, body);
+      yield* sendSettle(entry.name, written);
     });
 
     const handle = (message: Inbox): Effect.Effect<void> => {
@@ -786,6 +851,16 @@ export const makeDriver = (env: DriverEnv) => {
         ),
       { concurrency: 8, discard: true },
     );
+    const charged = new Set(
+      (yield* db(store.budgets(runId))).flatMap((event) =>
+        event.callName === null ? [] : [event.callName],
+      ),
+    );
+    for (const event of openCalls(yield* db(store.events(runId)))) {
+      if (event.childRunId === null || charged.has(event.callName!)) continue;
+      const usage = yield* usageOf(event.childRunId);
+      yield* db(store.appendBudget(runId, event.callName!, chargeOf(usage)));
+    }
   });
 
   const finalize = Effect.fn("forkWorkflows.finalize")(function* (job: JobRow, run: WorkflowRun) {

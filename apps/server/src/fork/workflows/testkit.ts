@@ -37,7 +37,13 @@ import { kickDrivers, whileAdmitting } from "./driver.ts";
 import { hostedWith } from "./host.ts";
 import { jsonText } from "./names.ts";
 import * as Store from "./store.ts";
-import { HOST_AGENT, HOST_SCRIPT, HOST_SCRIPT_VERSION, type ScriptPayload } from "./wire.ts";
+import {
+  HOST_AGENT,
+  HOST_SCRIPT,
+  HOST_SCRIPT_VERSION,
+  type ModelRef,
+  type ScriptPayload,
+} from "./wire.ts";
 
 export type StartInput = Parameters<WorkflowAgents["Service"]["start"]>[0];
 
@@ -142,6 +148,7 @@ export const fakeThreads = (threadId: string) => {
     deleted: false,
     failReceiptRead: false,
     afterCommit: () => {},
+    childModel: undefined as { instanceId: string; model: string } | undefined,
     turnsFor: ((_id: string) => undefined) as (id: string) => ReadonlyArray<unknown> | undefined,
     onSend: Effect.void as Effect.Effect<void>,
   };
@@ -158,6 +165,9 @@ export const fakeThreads = (threadId: string) => {
           ? null
           : {
               ...liveThreadShell(id as ThreadId),
+              ...(state.childModel === undefined || id === threadId
+                ? {}
+                : { modelSelection: state.childModel }),
               archivedAt: state.archived ? "2026-01-01T00:00:00.000Z" : null,
             },
       ) as never,
@@ -218,6 +228,7 @@ export interface Faults {
   failAgentStart: number;
   dieAppendSettle: boolean;
   failCallReads: number;
+  failNotice: number;
 }
 
 export interface KitOptions {
@@ -274,7 +285,9 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
     failAgentStart: 0,
     dieAppendSettle: false,
     failCallReads: 0,
+    failNotice: 0,
   };
+  const defaults = { model: { instanceId: "codex", model: "gpt-5" } as ModelRef | undefined };
   const faulty = Layer.effect(
     Workflows.Workflows,
     Effect.map(Effect.service(Workflows.Workflows), (service) =>
@@ -328,6 +341,16 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
           faults.dieAppendSettle = false;
           return Effect.die("injected appendSettle crash");
         },
+        settleCharged: (...input) => {
+          if (!faults.dieAppendSettle) return store.settleCharged(...input);
+          faults.dieAppendSettle = false;
+          return Effect.die("injected settleCharged crash");
+        },
+        notice: (...input) => {
+          if (faults.failNotice <= 0) return store.notice(...input);
+          faults.failNotice -= 1;
+          return Effect.fail(new Store.WorkflowsStoreError({ message: "injected notice failure" }));
+        },
         events: (runId) => {
           if (!faults.dieEventsOnce) return store.events(runId);
           faults.dieEventsOnce = false;
@@ -338,11 +361,11 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
   ).pipe(Layer.provide(forkStore), Layer.orDie);
   const sql = <A, E, R>(body: Effect.Effect<A, E, R>) =>
     Effect.provide(body, NodeSqliteClient.layer({ filename: forkFile }));
-  const made = hostedWith(WorkflowRuntime.make, faultyStore)(
-    Effect.succeed(engineFactory),
-    directory,
-    Effect.succeed(true),
-  );
+  const made = hostedWith(
+    WorkflowRuntime.make,
+    faultyStore,
+    Effect.succeed((_project: string) => Effect.sync(() => defaults.model)),
+  )(Effect.succeed(engineFactory), directory, Effect.succeed(true));
   const runtime = Layer.effectContext(made).pipe(Layer.provide(threads.layer));
   const inspect = <A, E>(
     body: (store: Store.WorkflowsJobStore["Service"]) => Effect.Effect<A, E>,
@@ -413,6 +436,7 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
       }
     }).pipe(Effect.provide(WorkflowStore.layer.pipe(Layer.provide(database))));
   return {
+    defaults,
     usage,
     seedRuns,
     crashes,
