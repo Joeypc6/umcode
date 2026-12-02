@@ -21,9 +21,10 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
+          fetch-tags: false
           filter: blob:none
           sparse-checkout: |
-            /fork
+            fork
 
       - name: Fetch upstream mirror branch
         run: git fetch --no-tags --filter=blob:none origin upstream:refs/remotes/origin/upstream
