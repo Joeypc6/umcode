@@ -117,10 +117,12 @@ lock_file="${t3_home}/fork-update.lock"
 lock_held=0
 dest_stage=""
 cli_stage=""
+cli_staging=""
 cleanup() {
   rm -rf "$work"
   [ -z "$dest_stage" ] || rm -f "$dest_stage"
   [ -z "$cli_stage" ] || rm -f "$cli_stage"
+  [ -z "$cli_staging" ] || rm -rf "$cli_staging"
   if [ "$lock_held" = 1 ]; then rm -f "$lock_file"; fi
 }
 trap cleanup EXIT
@@ -215,20 +217,36 @@ if [ "$install_cli" = 1 ] && [ -n "$cli_src" ]; then
   valid_version "$cli_version" || fail "the CLI archive name holds no exact version: ${cli_name}"
 fi
 
+lock_busy() {
+  fail "another umcode update is running (lock ${lock_file}); wait for it, or delete ${lock_file} and ${lock_file}.reclaim if none is running"
+}
+
+try_lock() {
+  if (set -o noclobber; printf '%s\n' "$$" > "$lock_file") 2>/dev/null; then
+    lock_held=1
+    return 0
+  fi
+  return 1
+}
+
+lock_holder() {
+  cat "$lock_file" 2>/dev/null || true
+}
+
+# Only the holder of the .reclaim guard unlinks a stale lock, after re-reading it under the guard.
 acquire_lock() {
-  local attempt holder
+  local holder again guard="${lock_file}.reclaim"
   mkdir -p "$t3_home"
-  for attempt in 1 2; do
-    if (set -o noclobber; printf '%s\n' "$$" > "$lock_file") 2>/dev/null; then
-      lock_held=1
-      return 0
-    fi
-    holder="$(cat "$lock_file" 2>/dev/null || true)"
-    case "$holder" in ''|*[!0-9]*) break ;; esac
-    [ -e "/proc/${holder}" ] && break
-    rm -f "$lock_file"
-  done
-  fail "another umcode update is running (lock ${lock_file}); wait for it, or delete the lock if none is running"
+  try_lock && return 0
+  holder="$(lock_holder)"
+  case "$holder" in ''|*[!0-9]*) lock_busy ;; esac
+  [ ! -e "/proc/${holder}" ] || lock_busy
+  mkdir "$guard" 2>/dev/null || lock_busy
+  again="$(lock_holder)"
+  if [ "$again" = "$holder" ]; then rm -f "$lock_file"; fi
+  rmdir "$guard" 2>/dev/null || true
+  try_lock && return 0
+  lock_busy
 }
 acquire_lock
 
@@ -241,11 +259,21 @@ mkdir -p "$dest_dir"
 # Running, or no process list to tell (the safe answer is not "stopped").
 appimage_running=0
 procs_seen=0
-for environ in /proc/[0-9]*/environ; do
-  [ -d "${environ%/environ}" ] || continue
+own_uid="$(id -u)"
+# Tests point the process list at a fake tree.
+proc_root="${UMCODE_PROC_DIR:-/proc}"
+for environ in "$proc_root"/[0-9]*/environ; do
+  proc_dir="${environ%/environ}"
+  [ -d "$proc_dir" ] || continue
   procs_seen=1
-  [ -r "$environ" ] || continue
-  environ_text="$(tr '\0' '\n' < "$environ" 2>/dev/null | sed -n 's/^APPIMAGE=//p' || true)"
+  if ! environ_raw="$({ tr '\0' '\n' < "$environ"; } 2>/dev/null)"; then
+    if [ "$(stat -c %u "$proc_dir" 2>/dev/null || true)" = "$own_uid" ]; then
+      appimage_running=1
+      break
+    fi
+    continue
+  fi
+  environ_text="$(printf '%s\n' "$environ_raw" | sed -n 's/^APPIMAGE=//p')"
   [ -n "$environ_text" ] || continue
   while IFS= read -r value; do
     [ -n "$value" ] || continue
@@ -272,13 +300,25 @@ if [ -n "$from_dir" ]; then
 fi
 cli_unpacked=0
 if [ "$install_cli" = 1 ] && [ -n "$cli_src" ]; then
-  if [ -f "${target_dir}/.install-complete" ] && [ "$(cat "${target_dir}/.install-complete")" = "$cli_version" ]; then
+  mkdir -p "$versions_dir"
+  cli_stage="$(mktemp "${versions_dir}/.archive-XXXXXX")"
+  cp -- "$cli_src" "$cli_stage"
+  verify_staged "$cli_stage" "$cli_name"
+  cli_sha="$(checksum "$cli_stage")"
+  if [ -f "${target_dir}/.install-complete" ] && [ "$(cat "${target_dir}/.install-complete")" = "$cli_version" ] \
+    && [ "$(cat "${target_dir}/.umcode-archive-sha256" 2>/dev/null || true)" = "$cli_sha" ]; then
     cli_unpacked=1
+    rm -f "$cli_stage"
+    cli_stage=""
   else
-    mkdir -p "$versions_dir"
-    cli_stage="$(mktemp "${versions_dir}/.archive-XXXXXX")"
-    cp -- "$cli_src" "$cli_stage"
-    verify_staged "$cli_stage" "$cli_name"
+    # Unpacked and checked before the AppImage is touched, so a bad archive leaves the install as it was.
+    cli_staging="$(mktemp -d "${versions_dir}/.staging-XXXXXX")"
+    tar -xzf "$cli_stage" -C "$cli_staging" --strip-components=1 || fail "could not extract ${cli_name}"
+    rm -f "$cli_stage"
+    cli_stage=""
+    [ -x "${cli_staging}/umcode" ] || fail "${cli_name} holds no umcode executable"
+    printf '%s\n' "$cli_sha" > "${cli_staging}/.umcode-archive-sha256"
+    printf '%s\n' "$cli_version" > "${cli_staging}/.install-complete"
   fi
 fi
 mv -f -- "$dest_stage" "$dest_real"
@@ -320,14 +360,9 @@ if [ "$install_cli" = 1 ] && [ -n "$cli_src" ]; then
   if [ "$cli_unpacked" = 1 ]; then
     note "umcode ${cli_version} is already unpacked in ${target_dir}"
   else
-    staging="$(mktemp -d "${versions_dir}/.staging-XXXXXX")"
-    tar -xzf "$cli_stage" -C "$staging" --strip-components=1
-    rm -f "$cli_stage"
-    cli_stage=""
-    [ -x "${staging}/umcode" ] || { rm -rf "$staging"; fail "${cli_name} holds no umcode executable"; }
-    printf '%s\n' "$cli_version" > "${staging}/.install-complete"
     rm -rf "$target_dir"
-    mv "$staging" "$target_dir"
+    mv "$cli_staging" "$target_dir"
+    cli_staging=""
   fi
   launcher="${bin_dir}/umcode"
   mkdir -p "$bin_dir"

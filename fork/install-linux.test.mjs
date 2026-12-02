@@ -25,9 +25,13 @@ function makeSandbox(t) {
   t.after(() => NodeFS.rmSync(root, { recursive: true, force: true }));
   const home = NodePath.join(root, "home");
   NodeFS.mkdirSync(home);
+  const proc = NodePath.join(root, "proc");
+  NodeFS.mkdirSync(NodePath.join(proc, "1"), { recursive: true });
+  NodeFS.writeFileSync(NodePath.join(proc, "1", "environ"), "HOME=/nowhere\0");
   return {
     root,
     home,
+    proc,
     dest: NodePath.join(home, ".local/share/umcode/Umcode.AppImage"),
     t3Home: NodePath.join(home, ".t3"),
     binDir: NodePath.join(home, ".local/bin"),
@@ -38,6 +42,7 @@ function makeSandbox(t) {
       T3CODE_INSTALL_BIN_DIR: NodePath.join(home, ".local/bin"),
       XDG_DATA_HOME: NodePath.join(home, ".local/share"),
       TMPDIR: root,
+      UMCODE_PROC_DIR: proc,
     },
   };
 }
@@ -170,11 +175,11 @@ NodeTest.describe("fork/install-linux.sh", { skip: !SUPPORTED }, () => {
     NodeFS.writeFileSync(sandbox.dest, "old", { mode: 0o755 });
     const alias = NodePath.join(sandbox.root, "alias.AppImage");
     NodeFS.symlinkSync(sandbox.dest, alias);
-    const holder = NodeChildProcess.spawn("sleep", ["60"], {
-      env: { ...process.env, APPIMAGE: alias },
-      stdio: "ignore",
-    });
-    t.after(() => holder.kill());
+    NodeFS.mkdirSync(NodePath.join(sandbox.proc, "2"));
+    NodeFS.writeFileSync(
+      NodePath.join(sandbox.proc, "2", "environ"),
+      `PATH=/bin\0APPIMAGE=${alias}\0`,
+    );
     const dir = makeBuildDir(sandbox, { cli: false });
     const refused = install(sandbox, ["--from-dir", dir, "--no-cli"]);
     NodeAssert.notEqual(refused.status, 0);
@@ -292,4 +297,109 @@ NodeTest.describe("fork/install-linux.sh", { skip: !SUPPORTED }, () => {
     NodeAssert.equal(result.status, 0, result.stderr);
     NodeAssert.deepEqual(NodeFS.readdirSync(NodePath.dirname(sandbox.dest)), ["Umcode.AppImage"]);
   });
+
+  NodeTest.test(
+    "a CLI archive that cannot be extracted leaves the installed AppImage alone",
+    (t) => {
+      const sandbox = makeSandbox(t);
+      NodeFS.mkdirSync(NodePath.dirname(sandbox.dest), { recursive: true });
+      NodeFS.writeFileSync(sandbox.dest, "old", { mode: 0o755 });
+      NodeFS.writeFileSync(`${sandbox.dest}.pending`, "staged");
+      NodeFS.writeFileSync(`${sandbox.dest}.pending.json`, "{}");
+      const dir = makeBuildDir(sandbox);
+      NodeFS.writeFileSync(NodePath.join(dir, CLI_ARCHIVE), "not a tarball");
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "SHA256SUMS"),
+        `${sha256(NodePath.join(dir, APPIMAGE))}  ${APPIMAGE}\n${sha256(NodePath.join(dir, CLI_ARCHIVE))}  ${CLI_ARCHIVE}\n`,
+      );
+      const result = install(sandbox, ["--from-dir", dir]);
+      NodeAssert.notEqual(result.status, 0);
+      NodeAssert.match(result.stderr, /could not extract/);
+      NodeAssert.equal(NodeFS.readFileSync(sandbox.dest, "utf8"), "old");
+      NodeAssert.equal(NodeFS.readFileSync(`${sandbox.dest}.pending`, "utf8"), "staged");
+      NodeAssert.ok(NodeFS.existsSync(`${sandbox.dest}.pending.json`));
+      NodeAssert.equal(
+        NodeFS.existsSync(NodePath.join(sandbox.t3Home, "fork-install-receipt.json")),
+        false,
+      );
+      NodeAssert.deepEqual(
+        NodeFS.readdirSync(NodePath.join(sandbox.t3Home, "runtime/versions")),
+        [],
+      );
+    },
+  );
+
+  NodeTest.test("an unreadable environment of one of our own processes counts as running", (t) => {
+    if (process.getuid?.() === 0) return t.skip("root reads every environment");
+    const sandbox = makeSandbox(t);
+    NodeFS.mkdirSync(NodePath.dirname(sandbox.dest), { recursive: true });
+    NodeFS.writeFileSync(sandbox.dest, "old", { mode: 0o755 });
+    NodeFS.mkdirSync(NodePath.join(sandbox.proc, "3"));
+    NodeFS.writeFileSync(NodePath.join(sandbox.proc, "3", "environ"), "HOME=/x\0", { mode: 0o000 });
+    const dir = makeBuildDir(sandbox, { cli: false });
+    const refused = install(sandbox, ["--from-dir", dir, "--no-cli"]);
+    NodeAssert.notEqual(refused.status, 0);
+    NodeAssert.match(refused.stderr, /pass --yes/);
+    NodeAssert.equal(NodeFS.readFileSync(sandbox.dest, "utf8"), "old");
+    NodeAssert.equal(install(sandbox, ["--from-dir", dir, "--no-cli", "--yes"]).status, 0);
+  });
+
+  NodeTest.test("a stale lock is only cleared under the reclaim guard", (t) => {
+    const sandbox = makeSandbox(t);
+    const dir = makeBuildDir(sandbox, { cli: false });
+    NodeFS.mkdirSync(sandbox.t3Home, { recursive: true });
+    const lock = NodePath.join(sandbox.t3Home, "fork-update.lock");
+    NodeFS.writeFileSync(lock, "99999999\n");
+    NodeFS.mkdirSync(`${lock}.reclaim`);
+    const blocked = install(sandbox, ["--from-dir", dir, "--no-cli"]);
+    NodeAssert.notEqual(blocked.status, 0);
+    NodeAssert.match(blocked.stderr, /another umcode update is running/);
+    NodeAssert.equal(NodeFS.readFileSync(lock, "utf8"), "99999999\n");
+    NodeFS.rmdirSync(`${lock}.reclaim`);
+    NodeAssert.equal(install(sandbox, ["--from-dir", dir, "--no-cli"]).status, 0);
+    NodeAssert.equal(NodeFS.existsSync(`${lock}.reclaim`), false);
+  });
+
+  NodeTest.test(
+    "records the archive hash so a rebuilt archive of the same version unpacks again",
+    (t) => {
+      const sandbox = makeSandbox(t);
+      const dir = makeBuildDir(sandbox);
+      NodeAssert.equal(install(sandbox, ["--from-dir", dir]).status, 0);
+      const versionDir = NodePath.join(sandbox.t3Home, "runtime/versions", CLI_VERSION);
+      NodeAssert.equal(
+        NodeFS.readFileSync(NodePath.join(versionDir, ".umcode-archive-sha256"), "utf8").trim(),
+        sha256(NodePath.join(dir, CLI_ARCHIVE)),
+      );
+      const again = install(sandbox, ["--from-dir", dir]);
+      NodeAssert.match(again.stdout, /already unpacked/);
+
+      const stem = `umcode-${CLI_VERSION}-linux-x64`;
+      NodeFS.writeFileSync(
+        NodePath.join(sandbox.root, "cli-src", stem, "umcode"),
+        '#!/bin/sh\necho "cli-rebuilt"\n',
+        {
+          mode: 0o755,
+        },
+      );
+      NodeChildProcess.execFileSync("tar", [
+        "-czf",
+        NodePath.join(dir, CLI_ARCHIVE),
+        "-C",
+        NodePath.join(sandbox.root, "cli-src"),
+        stem,
+      ]);
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "SHA256SUMS"),
+        `${sha256(NodePath.join(dir, APPIMAGE))}  ${APPIMAGE}\n${sha256(NodePath.join(dir, CLI_ARCHIVE))}  ${CLI_ARCHIVE}\n`,
+      );
+      NodeAssert.equal(install(sandbox, ["--from-dir", dir]).status, 0);
+      NodeAssert.equal(
+        NodeChildProcess.execFileSync(NodePath.join(sandbox.binDir, "umcode"), {
+          encoding: "utf8",
+        }).trim(),
+        "cli-rebuilt",
+      );
+    },
+  );
 });

@@ -4,7 +4,6 @@ import * as NodeCrypto from "node:crypto";
 import {
   CLI_RELEASE_BASE_URL_ENV,
   CLI_RELEASE_CHECKSUMS_FILE,
-  CLI_RELEASES_PAGE_URL,
   cliArchiveFileName,
   cliArchivePlatformKey,
   cliReleaseAssetUrl,
@@ -25,6 +24,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import type { PlatformError } from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { Prompt } from "effect/cli";
@@ -48,16 +48,14 @@ export const FORK_UPDATE_LOCK_FILE = "fork-update.lock";
 
 const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?$/;
+const LOCAL_VERSION_PATTERN = /^local-[0-9a-f]{12,64}$/;
+const CLI_ARCHIVE_SHA_FILE = ".umcode-archive-sha256";
 const ASSET_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 const APPIMAGE_NAME_PATTERN = /^Umcode.*\.AppImage$/;
 const INDEX_TIMEOUT = Duration.seconds(30);
 const DOWNLOAD_STALL_TIMEOUT = Duration.minutes(1);
 const EXTRACT_TIMEOUT = Duration.minutes(5);
 const INDEX_MAX_PAGES = 5;
-const DEFAULT_REPOSITORY = CLI_RELEASES_PAGE_URL.replace(/^https:\/\/github\.com\//, "").replace(
-  /\/releases$/,
-  "",
-);
 
 export class ForkUpdateError extends Schema.TaggedError<ForkUpdateError>()("ForkUpdateError", {
   reason: Schema.String,
@@ -89,8 +87,12 @@ export type InstallReceipt = typeof InstallReceipt.Type;
 const decodeReceipt = Schema.decodeUnknownEffect(Schema.fromJsonString(InstallReceipt));
 const encodeReceipt = Schema.encodeEffect(Schema.fromJsonString(InstallReceipt));
 
-const PendingMeta = Schema.Struct({ version: Schema.String, sha256: Schema.String });
-type PendingMeta = typeof PendingMeta.Type;
+const PendingMeta = Schema.Struct({
+  version: Schema.String,
+  sha256: Schema.String,
+  channel: Schema.String,
+  sourceKey: Schema.String,
+});
 const decodePendingMeta = Schema.decodeUnknownEffect(Schema.fromJsonString(PendingMeta));
 const encodePendingMeta = Schema.encodeEffect(Schema.fromJsonString(PendingMeta));
 
@@ -204,30 +206,42 @@ const acquireUpdateLock = Effect.fn("fork.update.acquire_lock")(function* (baseD
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const lockPath = path.join(baseDir, FORK_UPDATE_LOCK_FILE);
+  const guardPath = `${lockPath}.reclaim`;
   yield* fs.makeDirectory(baseDir, { recursive: true });
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const created = yield* fs.writeFileString(lockPath, `${process.pid}\n`, { flag: "wx" }).pipe(
+  const createExclusive = (target: string, create: Effect.Effect<void, PlatformError>) =>
+    create.pipe(
       Effect.as(true),
       Effect.catchTags({
         PlatformError: (error) =>
           error.reason._tag === "AlreadyExists" ? Effect.succeed(false) : Effect.fail(error),
       }),
-      Effect.mapError(failWith(`Could not create ${lockPath}.`)),
+      Effect.mapError(failWith(`Could not create ${target}.`)),
     );
-    if (created) return lockPath;
-    const holder = Number.parseInt(
-      (yield* fs.readFileString(lockPath).pipe(Effect.orElseSucceed(() => ""))).trim(),
-      10,
-    );
-    if (attempt === 0 && Number.isInteger(holder) && holder > 0 && !isProcessAlive(holder)) {
-      yield* fs.remove(lockPath, { force: true });
-      continue;
-    }
-    return yield* new ForkUpdateError({
-      reason: `Another umcode update is running (lock ${lockPath}). Wait for it to finish, or delete the lock if no update is running.`,
-    });
-  }
-  return yield* new ForkUpdateError({ reason: `Could not take the update lock ${lockPath}.` });
+  const readHolder = fs.readFileString(lockPath).pipe(
+    Effect.map((text) => Number.parseInt(text.trim(), 10)),
+    Effect.orElseSucceed(() => Number.NaN),
+  );
+  const isDead = (holder: number) =>
+    Number.isInteger(holder) && holder > 0 && !isProcessAlive(holder);
+  const busy = new ForkUpdateError({
+    reason: `Another umcode update is running (lock ${lockPath}). Wait for it to finish, or delete ${lockPath} and ${guardPath} if no update is running.`,
+  });
+  const take = createExclusive(
+    lockPath,
+    fs.writeFileString(lockPath, `${process.pid}\n`, { flag: "wx" }),
+  );
+  if (yield* take) return lockPath;
+  const observed = yield* readHolder;
+  if (!isDead(observed)) return yield* busy;
+  // Only the holder of the guard may unlink a stale lock, and it re-reads the lock under the guard.
+  if (!(yield* createExclusive(guardPath, fs.makeDirectory(guardPath)))) return yield* busy;
+  yield* Effect.gen(function* () {
+    if ((yield* readHolder) === observed) yield* fs.remove(lockPath, { force: true });
+  }).pipe(
+    Effect.ensuring(fs.remove(guardPath, { recursive: true, force: true }).pipe(Effect.ignore)),
+  );
+  if (yield* take) return lockPath;
+  return yield* busy;
 });
 
 const withUpdateLock = <A, E, R>(baseDir: string, effect: Effect.Effect<A, E, R>) =>
@@ -303,13 +317,23 @@ const resolveTarget = Effect.fn("fork.update.resolve_target")(function* (appImag
   return target;
 });
 
-/** True when the app runs from this AppImage or when that cannot be ruled out. */
-export const isAppImageRunning = (procDir = "/proc") =>
+/** True when the app runs from this AppImage or that cannot be ruled out; only an unreadable process of ours counts as unknown. */
+export const isAppImageRunning = (
+  procDir = "/proc",
+  ownUid: number | undefined = process.getuid?.(),
+) =>
   Effect.fn("fork.update.is_running")(function* (appImagePath: string) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const canonical = (candidate: string) =>
       fs.realPath(candidate).pipe(Effect.orElseSucceed(() => path.resolve(candidate)));
+    const isOurs = (pid: string) =>
+      fs.stat(`${procDir}/${pid}`).pipe(
+        Effect.map(
+          (info) => ownUid === undefined || Option.isNone(info.uid) || info.uid.value === ownUid,
+        ),
+        Effect.orElseSucceed(() => false),
+      );
     const entries = yield* fs.readDirectory(procDir).pipe(Effect.option);
     if (Option.isNone(entries)) return true;
     const pids = entries.value.filter(
@@ -332,7 +356,10 @@ export const isAppImageRunning = (procDir = "/proc") =>
             ),
           ),
           Effect.map((matches) => matches.includes(true)),
-          Effect.orElseSucceed(() => false),
+          Effect.catchTags({
+            PlatformError: (error) =>
+              error.reason._tag === "NotFound" ? Effect.succeed(false) : isOurs(pid),
+          }),
         ),
       { concurrency: 16 },
     );
@@ -367,7 +394,16 @@ const mayReplaceNow = Effect.fn("fork.update.may_replace")(function* (
   return { running, outcome: confirmed ? ("replace" as const) : ("decline" as const) };
 });
 
-/** Moves the verified file into place and commits the receipt right after it. */
+/** A second name for the staged file beside the target, so renaming it leaves the staged file in place. */
+const linkBeside = Effect.fn("fork.update.link_beside")(function* (file: string, target: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const alias = path.join(path.dirname(target), `.umcode-apply-${NodeCrypto.randomUUID()}`);
+  yield* fs.link(file, alias).pipe(Effect.catch(() => fs.copyFile(file, alias)));
+  return alias;
+});
+
+/** Moves the verified file into place and commits the receipt; a `.pending` file goes through a link and is removed only after the receipt. */
 const replaceAppImage = Effect.fn("fork.update.replace")(function* (
   receipt: InstallReceipt,
   target: string,
@@ -382,13 +418,26 @@ const replaceAppImage = Effect.fn("fork.update.replace")(function* (
     installedVersion: version,
     updatedAt: DateTime.formatIso(now),
   };
+  const fromPending = verified === pendingPathOf(target);
   const staged = yield* stageInstallReceipt(input.baseDir, next);
-  yield* fs.rename(verified, target).pipe(Effect.onError(() => staged.discard));
-  yield* staged.commit;
+  const source = fromPending ? yield* linkBeside(verified, target) : verified;
+  yield* fs
+    .rename(source, target)
+    .pipe(
+      Effect.onError(() =>
+        Effect.all([staged.discard, fs.remove(source, { force: true }).pipe(Effect.ignore)]),
+      ),
+    );
+  yield* staged.commit.pipe(Effect.onError(() => staged.discard));
   yield* fs.remove(pendingPathOf(target), { force: true });
   yield* fs.remove(pendingMetaPathOf(target), { force: true });
   return next;
 });
+
+interface Provenance {
+  readonly channel: string;
+  readonly sourceKey: string;
+}
 
 type StageOutcome = "replaced" | "staged" | "declined";
 
@@ -397,6 +446,7 @@ const commitStaged = Effect.fn("fork.update.commit")(function* (
   target: string,
   staged: { readonly path: string; readonly sha256: string },
   version: string,
+  provenance: Provenance,
   input: ForkUpdateInput,
   deps: ForkUpdateDeps,
 ) {
@@ -408,7 +458,7 @@ const commitStaged = Effect.fn("fork.update.commit")(function* (
   }
   if (decision.outcome === "defer") {
     const pending = pendingPathOf(target);
-    const meta = yield* encodePendingMeta({ version, sha256: staged.sha256 }).pipe(
+    const meta = yield* encodePendingMeta({ version, sha256: staged.sha256, ...provenance }).pipe(
       Effect.mapError(failWith("Could not encode the staged update metadata.")),
     );
     yield* fs.writeFileString(`${pendingMetaPathOf(target)}.tmp`, `${meta}\n`);
@@ -433,11 +483,20 @@ interface PendingState {
   readonly stagedSha256: string | undefined;
 }
 
-/** Applies a verified `<AppImage>.pending` left by an earlier run, when the app can be replaced. */
+/** What a staged update must still be, now: the target the run resolved, from the same place. */
+interface PendingExpectation extends Provenance {
+  readonly version: string;
+  readonly local: boolean;
+  readonly sha256?: string;
+  readonly install: boolean;
+}
+
+/** Applies a verified `<AppImage>.pending` that still matches this run's target, channel and source; any other one is deleted. */
 const applyPendingUpdate = Effect.fn("fork.update.apply_pending")(function* (
   receipt: InstallReceipt,
   input: ForkUpdateInput,
   deps: ForkUpdateDeps,
+  expected: PendingExpectation,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const target = yield* resolveTarget(receipt.appImagePath);
@@ -448,21 +507,37 @@ const applyPendingUpdate = Effect.fn("fork.update.apply_pending")(function* (
     stagedSha256: undefined,
   };
   if (!(yield* fs.exists(pending))) return unchanged;
+  const discard = (why: string) =>
+    Console.error(`  ${pending} ${why}, so it was discarded.`).pipe(
+      Effect.andThen(fs.remove(pending, { force: true })),
+      Effect.andThen(fs.remove(pendingMetaPathOf(target), { force: true })),
+      Effect.as(unchanged),
+    );
   const meta = yield* fs
     .readFileString(pendingMetaPathOf(target))
     .pipe(Effect.flatMap(decodePendingMeta), Effect.option);
-  if (Option.isNone(meta) || !isSafeVersion(meta.value.version)) {
-    yield* Console.error(
-      `  ${pending} has no valid metadata, so it was not applied. The next update replaces it.`,
-    );
-    return unchanged;
+  if (
+    Option.isNone(meta) ||
+    !(expected.local
+      ? LOCAL_VERSION_PATTERN.test(meta.value.version)
+      : isSafeVersion(meta.value.version))
+  ) {
+    return yield* discard("has no valid metadata");
   }
   const actual = yield* sha256File(pending).pipe(Effect.orElseSucceed(() => ""));
   if (actual !== meta.value.sha256) {
-    yield* Console.error(
-      `  ${pending} does not match its recorded checksum, so it was not applied. The next update replaces it.`,
+    return yield* discard("does not match its recorded checksum");
+  }
+  if (
+    !expected.install ||
+    meta.value.version !== expected.version ||
+    meta.value.channel !== expected.channel ||
+    meta.value.sourceKey !== expected.sourceKey ||
+    (expected.sha256 !== undefined && meta.value.sha256 !== expected.sha256)
+  ) {
+    return yield* discard(
+      `holds ${meta.value.version} from ${meta.value.sourceKey}, which is not the update this run resolved`,
     );
-    return unchanged;
   }
   const staged: PendingState = {
     receipt,
@@ -516,7 +591,20 @@ const updateFromRelease = Effect.fn("fork.update.from_release")(function* (
 ) {
   const fs = yield* FileSystem.FileSystem;
   const httpClient = yield* HttpClient.HttpClient;
-  const pendingState = yield* applyPendingUpdate(receipt, input, deps);
+  const retargeted: InstallReceipt =
+    receipt.source.kind === "release" && (channel === "nightly" || channel === "stable")
+      ? { ...receipt, source: { ...receipt.source, channel } }
+      : receipt;
+  const provenance: Provenance = {
+    channel,
+    sourceKey: `release:${receipt.source.kind === "release" ? receipt.source.repository : ""}@${base}`,
+  };
+  const pendingState = yield* applyPendingUpdate(retargeted, input, deps, {
+    ...provenance,
+    version,
+    local: false,
+    install: shouldInstall(version, receipt.installedVersion, input.allowDowngrade === true),
+  });
   const current = pendingState.receipt;
   if (!shouldInstall(version, current.installedVersion, input.allowDowngrade === true)) {
     yield* Console.log(`  The desktop app is already on ${current.installedVersion} (${channel}).`);
@@ -573,11 +661,7 @@ const updateFromRelease = Effect.fn("fork.update.from_release")(function* (
         });
       }
       yield* fs.chmod(staged.path, 0o755);
-      const retargeted: InstallReceipt =
-        current.source.kind === "release" && (channel === "nightly" || channel === "stable")
-          ? { ...current, source: { ...current.source, channel } }
-          : current;
-      yield* commitStaged(retargeted, target, staged, version, input, deps);
+      yield* commitStaged(current, target, staged, version, provenance, input, deps);
     }),
   );
 });
@@ -649,7 +733,7 @@ const launcherBinDir = Effect.fn("fork.update.launcher_bin_dir")(function* () {
   );
 });
 
-/** Points the umcode launcher at the runtime, unless the file there is not one this install owns. */
+/** Points every umcode launcher of this install at the runtime, except files this install does not own. */
 const repointLocalLauncher = Effect.fn("fork.update.repoint_launcher")(function* (
   baseDir: string,
   entryPath: string,
@@ -657,34 +741,47 @@ const repointLocalLauncher = Effect.fn("fork.update.repoint_launcher")(function*
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const versionsDir = pinnedRuntimeVersionsDir(path, baseDir);
+  const name = path.basename(entryPath);
   const binDir = yield* launcherBinDir();
-  const launcher = path.join(binDir, path.basename(entryPath));
-  const present = yield* fs.exists(launcher);
-  const linkTarget = yield* fs.readLink(launcher).pipe(Effect.option);
-  const scriptTarget = yield* readPosixLauncherTarget(launcher);
-  const owned =
-    (Option.isSome(linkTarget) &&
-      launcherOwnsVersionsDir(
-        path,
-        versionsDir,
-        path.resolve(path.dirname(launcher), linkTarget.value),
-      )) ||
-    (scriptTarget !== undefined && launcherOwnsVersionsDir(path, versionsDir, scriptTarget));
-  if ((present || Option.isSome(linkTarget)) && !owned) {
-    yield* Console.log(
-      `  Left ${launcher} alone: it is not an Umcode launcher. Run ${entryPath} instead.`,
-    );
-    return;
+  const defaultLauncher = path.join(binDir, name);
+  const recorded = (yield* fs
+    .readFileString(path.join(baseDir, "runtime", "launchers"))
+    .pipe(Effect.orElseSucceed(() => "")))
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => path.isAbsolute(line) && path.basename(line) === name);
+  for (const launcher of new Set([defaultLauncher, ...recorded])) {
+    const present = yield* fs.exists(launcher);
+    const linkTarget = yield* fs.readLink(launcher).pipe(Effect.option);
+    const exists = present || Option.isSome(linkTarget);
+    // A recorded launcher that is gone was removed on purpose; only the default place is recreated.
+    if (!exists && launcher !== defaultLauncher) continue;
+    const scriptTarget = yield* readPosixLauncherTarget(launcher);
+    const owned =
+      (Option.isSome(linkTarget) &&
+        launcherOwnsVersionsDir(
+          path,
+          versionsDir,
+          path.resolve(path.dirname(launcher), linkTarget.value),
+        )) ||
+      (scriptTarget !== undefined && launcherOwnsVersionsDir(path, versionsDir, scriptTarget));
+    if (exists && !owned) {
+      yield* Console.log(
+        `  Left ${launcher} alone: it is not an Umcode launcher. Run ${entryPath} instead.`,
+      );
+      continue;
+    }
+    yield* fs.makeDirectory(path.dirname(launcher), { recursive: true });
+    yield* recordPinnedRuntimeLauncher({ baseDir, launcher });
+    yield* writePosixLauncher({ launcher, executable: entryPath, exclusive: false });
+    yield* Console.log(`  Pointed ${launcher} at the umcode CLI.`);
   }
-  yield* fs.makeDirectory(binDir, { recursive: true });
-  yield* recordPinnedRuntimeLauncher({ baseDir, launcher });
-  yield* writePosixLauncher({ launcher, executable: entryPath, exclusive: false });
-  yield* Console.log(`  Pointed ${launcher} at the umcode CLI.`);
 });
 
 interface StagedCli {
   readonly archive: { readonly name: string; readonly version: string };
   readonly stagedPath: string;
+  readonly sha256: string;
 }
 
 /** Copies the CLI archive beside the runtime versions and checks the staged bytes. */
@@ -704,11 +801,18 @@ const stageLocalCli = Effect.fn("fork.update.stage_local_cli")(function* (
     });
   }
   const paths = pinnedRuntimePaths(path, baseDir, archive.version, platform);
-  const unpacked = yield* fs.readFileString(paths.sentinelPath).pipe(
-    Effect.map((sentinel) => sentinel.trim() === archive.version),
-    Effect.orElseSucceed(() => false),
+  // The runtime's own sentinel names only the version, so the archive's hash is kept beside it.
+  const unpackedFrom = yield* Effect.all([
+    fs.readFileString(paths.sentinelPath),
+    fs.readFileString(path.join(paths.versionDir, CLI_ARCHIVE_SHA_FILE)),
+  ]).pipe(
+    Effect.map(([sentinel, sha]) => (sentinel.trim() === archive.version ? sha.trim() : undefined)),
+    Effect.orElseSucceed(() => undefined),
   );
-  if (unpacked) return Option.none<StagedCli>();
+  if (unpackedFrom !== undefined) {
+    const current = yield* sha256File(path.join(sourceDir, archive.name)).pipe(Effect.option);
+    if (Option.isSome(current) && current.value === unpackedFrom) return Option.none<StagedCli>();
+  }
   const staged = yield* stageBeside(
     path.join(path.dirname(paths.versionDir), archive.name),
     (temporary) =>
@@ -721,7 +825,7 @@ const stageLocalCli = Effect.fn("fork.update.stage_local_cli")(function* (
       reason: `${archive.name} does not match its ${CLI_RELEASE_CHECKSUMS_FILE} checksum; refusing to install it.`,
     });
   }
-  return Option.some<StagedCli>({ archive, stagedPath: staged.path });
+  return Option.some<StagedCli>({ archive, stagedPath: staged.path, sha256: staged.sha256 });
 });
 
 /** Unpacks the staged CLI archive into runtime/versions/<version> and repoints the launcher. */
@@ -761,6 +865,7 @@ const installLocalCli = Effect.fn("fork.update.install_local_cli")(function* (
         reason: `${archive.name} holds no ${path.basename(paths.entryPath)} executable.`,
       });
     }
+    yield* fs.writeFileString(path.join(staging, CLI_ARCHIVE_SHA_FILE), `${staged.value.sha256}\n`);
     yield* fs.writeFileString(path.join(staging, ".install-complete"), `${archive.version}\n`);
     yield* fs.remove(paths.versionDir, { recursive: true, force: true });
     yield* fs.rename(staging, paths.versionDir);
@@ -813,57 +918,72 @@ const updateFromLocal = Effect.fn("fork.update.from_local")(function* (
       reason: `${CLI_RELEASE_CHECKSUMS_FILE} in ${source.dir} does not list ${name}.`,
     });
   }
-  yield* withUpdateLock(
-    input.baseDir,
+  const sourceSha256 = yield* sha256File(path.join(source.dir, name)).pipe(
+    Effect.mapError(failWith(`Could not read ${name}.`)),
+  );
+  if (expected !== undefined && sourceSha256 !== expected) {
+    return yield* new ForkUpdateError({
+      reason: `${name} does not match its ${CLI_RELEASE_CHECKSUMS_FILE} checksum; refusing to install it.`,
+    });
+  }
+  const localVersion = `local-${sourceSha256.slice(0, 12)}`;
+  const provenance: Provenance = {
+    channel: localTargetChannel(name, cli?.version),
+    sourceKey: `local:${source.dir}`,
+  };
+  const pendingState = yield* applyPendingUpdate(receipt, input, deps, {
+    ...provenance,
+    version: localVersion,
+    local: true,
+    sha256: sourceSha256,
+    install: receipt.installedVersion !== localVersion,
+  });
+  const current = pendingState.receipt;
+  const target = yield* resolveTarget(current.appImagePath);
+  yield* Effect.scoped(
     Effect.gen(function* () {
-      const pendingState = yield* applyPendingUpdate(receipt, input, deps);
-      const current = pendingState.receipt;
-      const target = yield* resolveTarget(current.appImagePath);
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const staged = yield* stageBeside(target, (temporary) =>
-            fs
-              .copyFile(path.join(source.dir, name), temporary)
-              .pipe(Effect.mapError(failWith(`Could not copy ${name}.`))),
-          );
-          if (expected !== undefined && staged.sha256 !== expected) {
-            return yield* new ForkUpdateError({
-              reason: `${name} does not match its ${CLI_RELEASE_CHECKSUMS_FILE} checksum; refusing to install it.`,
-            });
-          }
-          const stagedCli =
-            cli === undefined
-              ? undefined
-              : yield* stageLocalCli(cli, source.dir, checksums, input.baseDir);
-          const installed = yield* sha256File(target).pipe(Effect.option);
-          let aligned = true;
-          if (Option.isSome(installed) && installed.value === staged.sha256) {
-            yield* Console.log(`  The desktop app already matches ${name} in ${source.dir}.`);
-          } else if (pendingState.stagedSha256 === staged.sha256) {
-            yield* Console.log(`  The desktop update from ${name} is already staged and verified.`);
-            aligned = false;
-          } else {
-            yield* fs.chmod(staged.path, 0o755);
-            const outcome = yield* commitStaged(
-              current,
-              target,
-              staged,
-              `local-${staged.sha256.slice(0, 12)}`,
-              input,
-              deps,
-            );
-            aligned = outcome === "replaced";
-          }
-          if (cli === undefined || stagedCli === undefined) return;
-          if (aligned) {
-            yield* installLocalCli(cli, stagedCli, input.baseDir);
-          } else {
-            yield* Console.log(
-              "  The CLI stays on its current build until the desktop update is applied, so both move together.",
-            );
-          }
-        }),
+      const staged = yield* stageBeside(target, (temporary) =>
+        fs
+          .copyFile(path.join(source.dir, name), temporary)
+          .pipe(Effect.mapError(failWith(`Could not copy ${name}.`))),
       );
+      if (expected !== undefined && staged.sha256 !== expected) {
+        return yield* new ForkUpdateError({
+          reason: `${name} does not match its ${CLI_RELEASE_CHECKSUMS_FILE} checksum; refusing to install it.`,
+        });
+      }
+      const stagedCli =
+        cli === undefined
+          ? undefined
+          : yield* stageLocalCli(cli, source.dir, checksums, input.baseDir);
+      const installed = yield* sha256File(target).pipe(Effect.option);
+      let aligned = true;
+      if (Option.isSome(installed) && installed.value === staged.sha256) {
+        yield* Console.log(`  The desktop app already matches ${name} in ${source.dir}.`);
+      } else if (pendingState.stagedSha256 === staged.sha256) {
+        yield* Console.log(`  The desktop update from ${name} is already staged and verified.`);
+        aligned = false;
+      } else {
+        yield* fs.chmod(staged.path, 0o755);
+        const outcome = yield* commitStaged(
+          current,
+          target,
+          staged,
+          `local-${staged.sha256.slice(0, 12)}`,
+          provenance,
+          input,
+          deps,
+        );
+        aligned = outcome === "replaced";
+      }
+      if (cli === undefined || stagedCli === undefined) return;
+      if (aligned) {
+        yield* installLocalCli(cli, stagedCli, input.baseDir);
+      } else {
+        yield* Console.log(
+          "  The CLI stays on its current build until the desktop update is applied, so both move together.",
+        );
+      }
     }),
   );
 });
@@ -911,10 +1031,28 @@ const resolveMirrorFeedVersion = Effect.fn("fork.update.resolve_mirror")(functio
   return version;
 });
 
-export const runForkUpdate = Effect.fn("fork.update.run")(function* <A, E, R>(
+/** The one release base the CLI update and the AppImage download both use. */
+const resolveEffectiveBase = Effect.fn("fork.update.effective_base")(function* (
+  mirror: { readonly feedUrl: string } | undefined,
+  source: ReleaseSource,
+) {
+  const environment = yield* HostProcess.Environment;
+  const base =
+    mirror?.feedUrl ||
+    source.baseUrl?.trim() ||
+    environment[CLI_RELEASE_BASE_URL_ENV]?.trim() ||
+    `https://github.com/${source.repository}/releases/download`;
+  yield* Effect.try({
+    try: () => new URL(base),
+    catch: () => new ForkUpdateError({ reason: `The release base URL '${base}' is not a URL.` }),
+  });
+  return base.replace(/\/+$/, "");
+});
+
+const runLockedUpdate = Effect.fn("fork.update.run_locked")(function* <A, E, R>(
   input: ForkUpdateInput,
   runUpstreamUpdate: (requestedVersion: string | undefined) => Effect.Effect<A, E, R>,
-  deps: ForkUpdateDeps = {},
+  deps: ForkUpdateDeps,
 ) {
   const receipt = yield* readInstallReceipt(input.baseDir).pipe(
     Effect.catchTags({
@@ -954,34 +1092,28 @@ export const runForkUpdate = Effect.fn("fork.update.run")(function* <A, E, R>(
         : resolveMirrorFeedVersion(mirror, channel)
       ).pipe(Effect.flatMap(requireSafeVersion));
   const versionChannel = cliReleaseChannelOf(version);
-  const base =
-    mirror?.feedUrl ??
-    (source.baseUrl?.trim() || `https://github.com/${source.repository}/releases/download`);
-  // The CLI update reads this one variable, and a mirror from the policy overrides it there.
-  const customBase =
-    mirror !== undefined || base === `https://github.com/${DEFAULT_REPOSITORY}/releases/download`
-      ? undefined
-      : base;
+  const base = yield* resolveEffectiveBase(mirror, source);
   const environment = yield* HostProcess.Environment;
-  const upstream = runUpstreamUpdate(version);
-  const result = yield* customBase === undefined
-    ? upstream
-    : Effect.provideService(upstream, HostProcess.Environment, {
-        ...environment,
-        [CLI_RELEASE_BASE_URL_ENV]: customBase,
-      });
+  const result = yield* Effect.provideService(runUpstreamUpdate(version), HostProcess.Environment, {
+    ...environment,
+    [CLI_RELEASE_BASE_URL_ENV]: base,
+  });
   if (versionChannel === "preview") {
     yield* Console.log(
       "  Preview builds have no desktop AppImage, so the desktop app was not touched.",
     );
     return result;
   }
-  yield* withUpdateLock(
-    input.baseDir,
-    updateFromRelease(receipt.value, versionChannel, base, version, input, deps),
-  );
+  yield* updateFromRelease(receipt.value, versionChannel, base, version, input, deps);
   return result;
 });
+
+/** The lock covers reading the receipt, the CLI update, the AppImage replacement and the receipt commit. */
+export const runForkUpdate = <A, E, R>(
+  input: ForkUpdateInput,
+  runUpstreamUpdate: (requestedVersion: string | undefined) => Effect.Effect<A, E, R>,
+  deps: ForkUpdateDeps = {},
+) => withUpdateLock(input.baseDir, runLockedUpdate(input, runUpstreamUpdate, deps));
 
 export const forkUpdate =
   <I extends ForkUpdateInput, A, E, R>(runUpdate: (input: I) => Effect.Effect<A, E, R>) =>

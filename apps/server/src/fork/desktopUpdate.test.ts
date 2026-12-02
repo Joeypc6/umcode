@@ -121,6 +121,14 @@ const provideClient = (client: HttpClient.HttpClient) =>
 
 const noNetwork = HttpClient.make(() => Effect.die("unexpected network request"));
 
+const noNetworkAfterIndex = HttpClient.make((request) =>
+  new URL(request.url).origin === "https://api.github.com"
+    ? Effect.succeed(
+        HttpClientResponse.fromWeb(request, new Response(JSON.stringify([{ tag_name: NEW_TAG }]))),
+      )
+    : Effect.die(`unexpected download ${request.url}`),
+);
+
 const services = (updates?: ManagedUpdatesPolicy) =>
   Layer.mergeAll(
     ManagedPolicy.layerTest(
@@ -946,7 +954,7 @@ it.layer(NodeServices.layer)(
           assert.deepStrictEqual(bases, [
             "https://github.com/Other/fork/releases/download",
             "https://mirror.example/umcode",
-            undefined,
+            `https://github.com/${defaultRepository}/releases/download`,
           ]);
         }),
       ),
@@ -1485,11 +1493,13 @@ it.layer(NodeServices.layer)("umcode update installs the CLI from a local build 
           assert.equal(yield* fs.readFileString(appImagePath), OLD_BODY);
           assert.equal(yield* fs.readFileString(`${appImagePath}.pending`), NEW_BODY);
           assert.isFalse(yield* fs.exists(path.join(baseDir, "runtime/versions", NEW_VERSION)));
+          const pendingInode = Option.getOrThrow((yield* fs.stat(`${appImagePath}.pending`)).ino);
 
           yield* runForkUpdate({ baseDir, assumeYes: false }, Effect.void, {
             isRunning: notRunning,
           }).pipe(hostLayer(baseDir), provideClient(noNetwork));
           assert.equal(yield* fs.readFileString(appImagePath), NEW_BODY);
+          assert.equal(Option.getOrThrow((yield* fs.stat(appImagePath)).ino), pendingInode);
           assert.isTrue(
             yield* fs.exists(path.join(baseDir, "runtime/versions", NEW_VERSION, entry)),
           );
@@ -1500,5 +1510,353 @@ it.layer(NodeServices.layer)("umcode update installs the CLI from a local build 
           );
         }).pipe(Effect.provide(Layer.fresh(TestConsole.layer))),
       ),
+  );
+
+  it.effect("discards a staged local build once the build folder holds a different one", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { fs, path, baseDir, appImagePath } = yield* setup;
+        const { dir } = yield* makeBuild();
+        yield* writeInstallReceipt(baseDir, localReceipt(appImagePath, dir));
+        yield* runForkUpdate({ baseDir, assumeYes: false }, Effect.void, {
+          isRunning: running,
+          isTty: () => false,
+        }).pipe(hostLayer(baseDir), provideClient(noNetwork));
+        assert.equal(yield* fs.readFileString(`${appImagePath}.pending`), NEW_BODY);
+        const rebuilt = "rebuilt appimage";
+        yield* fs.writeFileString(path.join(dir, APPIMAGE_NAME), rebuilt);
+        yield* fs.writeFileString(
+          path.join(dir, "SHA256SUMS"),
+          (yield* fs.readFileString(path.join(dir, "SHA256SUMS"))).replace(
+            sha256(NEW_BODY),
+            sha256(rebuilt),
+          ),
+        );
+        yield* runForkUpdate({ baseDir, assumeYes: false }, Effect.void, {
+          isRunning: notRunning,
+        }).pipe(hostLayer(baseDir), provideClient(noNetwork));
+        assert.equal(yield* fs.readFileString(appImagePath), rebuilt);
+        assert.deepStrictEqual(yield* leftovers(`${baseDir}/install`), ["Umcode.AppImage"]);
+        assert.include(
+          (yield* TestConsole.errorLines).join("\n"),
+          "is not the update this run resolved",
+        );
+      }).pipe(Effect.provide(Layer.fresh(TestConsole.layer))),
+    ),
+  );
+
+  it.effect("unpacks a rebuilt archive of the same version again", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { fs, path, baseDir, appImagePath } = yield* setup;
+        const { dir, archive, entry } = yield* makeBuild();
+        yield* writeInstallReceipt(baseDir, localReceipt(appImagePath, dir));
+        const run = () =>
+          runForkUpdate({ baseDir, assumeYes: true }, Effect.void, { isRunning: notRunning }).pipe(
+            hostLayer(baseDir),
+            provideClient(noNetwork),
+          );
+        yield* run();
+        const versionDir = path.join(baseDir, "runtime/versions", NEW_VERSION);
+        const firstSha = (yield* fs.readFileString(
+          path.join(versionDir, ".umcode-archive-sha256"),
+        )).trim();
+        assert.equal(
+          (yield* fs.readFileString(path.join(versionDir, ".install-complete"))).trim(),
+          NEW_VERSION,
+        );
+
+        const stem = `umcode-${NEW_VERSION}-linux-x64`;
+        const source = yield* fs.makeTempDirectoryScoped({ prefix: "umcode-fork-cli-rebuilt-" });
+        yield* fs.makeDirectory(path.join(source, stem));
+        yield* fs.writeFileString(
+          path.join(source, stem, entry),
+          '#!/bin/sh\necho "cli-rebuilt"\n',
+        );
+        yield* fs.chmod(path.join(source, stem, entry), 0o755);
+        NodeChildProcess.execFileSync("tar", ["-czf", path.join(dir, archive), "-C", source, stem]);
+        const rebuiltSha = NodeCrypto.createHash("sha256")
+          .update(NodeFS.readFileSync(path.join(dir, archive)))
+          .digest("hex");
+        yield* fs.writeFileString(
+          path.join(dir, "SHA256SUMS"),
+          `${sha256(NEW_BODY)}  ${APPIMAGE_NAME}\n${rebuiltSha}  ${archive}\n`,
+        );
+        yield* run();
+        assert.include(yield* fs.readFileString(path.join(versionDir, entry)), "cli-rebuilt");
+        assert.equal(
+          (yield* fs.readFileString(path.join(versionDir, ".umcode-archive-sha256"))).trim(),
+          rebuiltSha,
+        );
+        assert.notEqual(firstSha, rebuiltSha);
+        assert.equal(
+          (yield* fs.readFileString(path.join(versionDir, ".install-complete"))).trim(),
+          NEW_VERSION,
+        );
+      }),
+    ),
+  );
+
+  it.effect("repoints a launcher recorded in runtime/launchers outside the default bin dir", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { fs, path, baseDir, appImagePath } = yield* setup;
+        const { dir, entry } = yield* makeBuild();
+        const elsewhere = path.join(baseDir, "elsewhere");
+        const recorded = path.join(elsewhere, entry);
+        const versionsDir = path.join(baseDir, "runtime/versions");
+        yield* fs.makeDirectory(elsewhere, { recursive: true });
+        yield* fs.makeDirectory(versionsDir, { recursive: true });
+        yield* fs.writeFileString(
+          recorded,
+          `#!/bin/sh\nexec '${path.join(versionsDir, "0.0.1", entry)}' "$@"\n`,
+        );
+        yield* fs.writeFileString(path.join(baseDir, "runtime/launchers"), `\n${recorded}\n`);
+        yield* writeInstallReceipt(baseDir, localReceipt(appImagePath, dir));
+        yield* runForkUpdate({ baseDir, assumeYes: true }, Effect.void, {
+          isRunning: notRunning,
+        }).pipe(hostLayer(baseDir), provideClient(noNetwork));
+        const target = path.join(versionsDir, NEW_VERSION, entry);
+        assert.include(yield* fs.readFileString(recorded), target);
+        assert.include(yield* fs.readFileString(path.join(baseDir, "bin", entry)), target);
+      }),
+    ),
+  );
+});
+
+it.layer(NodeServices.layer)("umcode update locks the whole run", (it) => {
+  it.effect(
+    "holds the lock before the receipt is read, so a live holder stops even the CLI update",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { fs, path, baseDir } = yield* setup;
+          yield* fs.writeFileString(path.join(baseDir, FORK_UPDATE_LOCK_FILE), `${process.pid}\n`);
+          let runs = 0;
+          const error = yield* runForkUpdate(
+            { baseDir, assumeYes: true },
+            Effect.sync(() => void (runs += 1)),
+          ).pipe(provideClient(noNetwork), Effect.flip);
+          assert.include(error.message, "Another umcode update is running");
+          assert.equal(runs, 0);
+        }),
+      ),
+  );
+
+  it.effect("keeps the lock held while the CLI update runs and releases it after", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { fs, path, baseDir } = yield* setup;
+        const lock = path.join(baseDir, FORK_UPDATE_LOCK_FILE);
+        const during: Array<boolean> = [];
+        yield* runForkUpdate(
+          { baseDir, assumeYes: true },
+          fs.exists(lock).pipe(Effect.map((held) => void during.push(held))),
+        ).pipe(provideClient(noNetwork));
+        assert.deepStrictEqual(during, [true]);
+        assert.isFalse(yield* fs.exists(lock));
+      }),
+    ),
+  );
+
+  it.effect("never unlinks a stale lock without holding the reclaim guard", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { fs, path, baseDir } = yield* setup;
+        const lock = path.join(baseDir, FORK_UPDATE_LOCK_FILE);
+        yield* fs.writeFileString(lock, "99999999\n");
+        yield* fs.makeDirectory(`${lock}.reclaim`);
+        let runs = 0;
+        const error = yield* runForkUpdate(
+          { baseDir, assumeYes: true },
+          Effect.sync(() => void (runs += 1)),
+        ).pipe(provideClient(noNetwork), Effect.flip);
+        assert.include(error.message, "Another umcode update is running");
+        assert.equal(runs, 0);
+        assert.equal(yield* fs.readFileString(lock), "99999999\n");
+        yield* fs.remove(`${lock}.reclaim`, { recursive: true });
+        yield* runForkUpdate({ baseDir, assumeYes: true }, Effect.void).pipe(
+          provideClient(noNetwork),
+        );
+        assert.isFalse(yield* fs.exists(lock));
+        assert.isFalse(yield* fs.exists(`${lock}.reclaim`));
+      }),
+    ),
+  );
+});
+
+it.layer(NodeServices.layer)("umcode update stages against the resolved target", (it) => {
+  const OLD_VERSION = "0.1.13-nightly.20261202.1";
+  const stage = (baseDir: string, client = makeReleaseClient({ versions: [NEW_TAG] })) =>
+    runForkUpdate({ baseDir, assumeYes: false }, Effect.void, {
+      isRunning: running,
+      isTty: () => false,
+    }).pipe(provideClient(client));
+  const apply = (
+    baseDir: string,
+    client: HttpClient.HttpClient,
+    extra: Partial<ForkUpdateInput> = {},
+  ) =>
+    runForkUpdate({ baseDir, assumeYes: false, ...extra }, Effect.void, {
+      isRunning: notRunning,
+    }).pipe(provideClient(client));
+
+  it.effect("applies a verified pending file by renaming it, not by downloading it again", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { fs, baseDir, appImagePath } = yield* setup;
+        yield* writeInstallReceipt(baseDir, releaseReceipt(appImagePath, OLD_VERSION));
+        yield* stage(baseDir);
+        const pendingInode = Option.getOrThrow((yield* fs.stat(`${appImagePath}.pending`)).ino);
+        yield* apply(baseDir, noNetworkAfterIndex);
+        assert.equal(Option.getOrThrow((yield* fs.stat(appImagePath)).ino), pendingInode);
+        assert.deepStrictEqual(yield* leftovers(`${baseDir}/install`), ["Umcode.AppImage"]);
+      }).pipe(Effect.provide(Layer.fresh(TestConsole.layer))),
+    ),
+  );
+
+  it.effect(
+    "discards a pending file for another version, channel or source and downloads fresh",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { fs, baseDir, appImagePath } = yield* setup;
+          const receipt = releaseReceipt(appImagePath, OLD_VERSION);
+          yield* writeInstallReceipt(baseDir, receipt);
+          yield* stage(baseDir);
+          const newer = "0.1.15-nightly.20261204.1";
+          const body = "newer appimage";
+          yield* apply(
+            baseDir,
+            makeReleaseClient({
+              versions: [`v${newer}`],
+              appImageBody: body,
+              sums: `${sha256(body)}  ${APPIMAGE_NAME}\n`,
+            }),
+          );
+          assert.equal(yield* fs.readFileString(appImagePath), body);
+          assert.equal(
+            Option.getOrThrow(yield* readInstallReceipt(baseDir)).installedVersion,
+            newer,
+          );
+          assert.deepStrictEqual(yield* leftovers(`${baseDir}/install`), ["Umcode.AppImage"]);
+
+          yield* writeInstallReceipt(baseDir, { ...receipt, installedVersion: OLD_VERSION });
+          yield* stage(baseDir);
+          const discardedBefore = (yield* TestConsole.errorLines).length;
+          yield* writeInstallReceipt(baseDir, {
+            ...receipt,
+            installedVersion: OLD_VERSION,
+            source: {
+              ...receipt.source,
+              baseUrl: "https://mirror.example/umcode",
+            } as InstallReceipt["source"],
+          });
+          const requests: Array<string> = [];
+          yield* apply(
+            baseDir,
+            HttpClient.make((request) => {
+              requests.push(request.url);
+              const url = new URL(request.url);
+              const reply = (text: string) =>
+                Effect.succeed(HttpClientResponse.fromWeb(request, new Response(text)));
+              if (url.origin === "https://api.github.com") {
+                return reply(JSON.stringify([{ tag_name: NEW_TAG }]));
+              }
+              return reply(
+                url.pathname.endsWith("/SHA256SUMS")
+                  ? `${sha256(NEW_BODY)}  ${APPIMAGE_NAME}\n`
+                  : NEW_BODY,
+              );
+            }),
+          );
+          assert.equal(yield* fs.readFileString(appImagePath), NEW_BODY);
+          assert.isTrue(requests.some((url) => url.startsWith("https://mirror.example/umcode/")));
+          assert.isAbove((yield* TestConsole.errorLines).length, discardedBefore);
+        }).pipe(Effect.provide(Layer.fresh(TestConsole.layer))),
+      ),
+  );
+
+  it.effect("a pending file for a managed mirror is not applied once the mirror is gone", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { fs, baseDir, appImagePath } = yield* setup;
+        yield* writeInstallReceipt(baseDir, releaseReceipt(appImagePath, OLD_VERSION));
+        yield* stage(baseDir);
+        yield* fs.writeFileString(
+          `${appImagePath}.pending.json`,
+          JSON.stringify({
+            version: NEW_VERSION,
+            sha256: sha256(NEW_BODY),
+            channel: "nightly",
+            sourceKey: "release:UMCEKO/t3code@https://mirror.example/feed",
+          }),
+        );
+        yield* apply(baseDir, makeReleaseClient({ versions: [NEW_TAG] }));
+        assert.include(
+          (yield* TestConsole.errorLines).join("\n"),
+          "release:UMCEKO/t3code@https://mirror.example/feed",
+        );
+        assert.equal(yield* fs.readFileString(appImagePath), NEW_BODY);
+      }).pipe(Effect.provide(Layer.fresh(TestConsole.layer))),
+    ),
+  );
+
+  it.effect(
+    "keeps the staged file when the receipt cannot be staged, and applies it next run",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { fs, path, baseDir, appImagePath } = yield* setup;
+          yield* writeInstallReceipt(baseDir, releaseReceipt(appImagePath, OLD_VERSION));
+          yield* stage(baseDir);
+          yield* fs.makeDirectory(path.join(baseDir, `${FORK_INSTALL_RECEIPT_FILE}.tmp`));
+          const failed = yield* apply(baseDir, noNetworkAfterIndex).pipe(Effect.flip);
+          assert.isDefined(failed);
+          assert.equal(yield* fs.readFileString(`${appImagePath}.pending`), NEW_BODY);
+          assert.isTrue(yield* fs.exists(`${appImagePath}.pending.json`));
+          yield* fs.remove(path.join(baseDir, `${FORK_INSTALL_RECEIPT_FILE}.tmp`), {
+            recursive: true,
+          });
+          yield* apply(baseDir, noNetworkAfterIndex);
+          assert.equal(
+            Option.getOrThrow(yield* readInstallReceipt(baseDir)).installedVersion,
+            NEW_VERSION,
+          );
+          assert.deepStrictEqual(yield* leftovers(`${baseDir}/install`), ["Umcode.AppImage"]);
+        }),
+      ),
+  );
+});
+
+it.layer(NodeServices.layer)("umcode update running-app guard", (it) => {
+  const ownUid = process.getuid?.() ?? 0;
+  const unreadable = (uid: number | undefined) =>
+    Effect.gen(function* () {
+      const { fs, path, baseDir, appImagePath } = yield* setup;
+      const proc = path.join(baseDir, "proc");
+      yield* fs.makeDirectory(path.join(proc, "301"), { recursive: true });
+      yield* fs.writeFileString(path.join(proc, "301", "environ"), "HOME=/x\0");
+      yield* fs.chmod(path.join(proc, "301", "environ"), 0o000);
+      return yield* isAppImageRunning(proc, uid)(appImagePath);
+    });
+
+  it.effect("an unreadable environment of one of our own processes counts as unknown", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        if (ownUid === 0) return;
+        assert.isTrue(yield* unreadable(ownUid));
+        assert.isTrue(yield* unreadable(undefined));
+      }),
+    ),
+  );
+
+  it.effect("an unreadable environment of another user's process is ignored", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        if (ownUid === 0) return;
+        assert.isFalse(yield* unreadable(ownUid + 1));
+      }),
+    ),
   );
 });
