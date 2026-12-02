@@ -1,0 +1,32 @@
+name: Fork Seam Check
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  seams:
+    name: Verify fork seams
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream mirror branch
+        run: git fetch --no-tags origin upstream:refs/remotes/origin/upstream
+
+      - name: Run seam check tests
+        run: node --test fork/check-seams.test.mjs
+
+      - name: Run seam check against upstream
+        run: node fork/check-seams.mjs --base refs/remotes/origin/upstream --head HEAD
