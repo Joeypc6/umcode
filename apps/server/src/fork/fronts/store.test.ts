@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -280,16 +281,97 @@ it.layer(NodeServices.layer)("FrontsStore", (it) => {
     }).pipe(Effect.provide(Store.layerMemory)),
   );
 
-  it.effect("changes emit the current revision, then each committed write", () =>
+  it.effect("changes emit the current revision, then the newest committed write", () =>
     Effect.gen(function* () {
       const store = yield* Store.FrontsStore;
       yield* store.upsert(THREAD, front("a"));
-      const fiber = yield* store
-        .changes(THREAD)
-        .pipe(Stream.take(3), Stream.runCollect, Effect.forkChild({ startImmediately: true }));
+      const fiber = yield* store.changes(THREAD).pipe(
+        Stream.takeUntil((revision) => revision >= 3),
+        Stream.runCollect,
+        Effect.forkChild({ startImmediately: true }),
+      );
       yield* store.upsert(THREAD, front("b"));
       yield* store.upsert(THREAD, front("c"));
-      expect([...(yield* Fiber.join(fiber))]).toEqual([1, 2, 3]);
+      const seen = [...(yield* Fiber.join(fiber))];
+      expect(seen[0]).toBe(1);
+      expect(seen.at(-1)).toBe(3);
+      expect(seen).toEqual([...seen].sort((left, right) => left - right));
+    }).pipe(Effect.provide(Store.layerMemory)),
+  );
+
+  it.effect("a stalled reader keeps only the newest revision and never sees other threads", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.FrontsStore;
+      yield* store.upsert(THREAD, front("a"));
+      const seen: Array<number> = [];
+      const stalled = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const caughtUp = yield* Deferred.make<void>();
+      const fiber = yield* store.changes(THREAD).pipe(
+        Stream.runForEach((revision) =>
+          Effect.gen(function* () {
+            seen.push(revision);
+            if (revision === 1) {
+              yield* Deferred.succeed(stalled, undefined);
+              yield* Deferred.await(release);
+            }
+            if (revision === 21) yield* Deferred.succeed(caughtUp, undefined);
+          }),
+        ),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.await(stalled);
+      for (let index = 0; index < 20; index++) yield* store.upsert("other-thread", front("x"));
+      for (let index = 0; index < 20; index++) {
+        yield* store.upsert(THREAD, front("a", { why: `edit ${index}` }));
+      }
+      yield* Deferred.succeed(release, undefined);
+      yield* Deferred.await(caughtUp);
+      expect(seen).toEqual([1, 21]);
+      yield* Fiber.interrupt(fiber);
+    }).pipe(Effect.provide(Store.layerMemory)),
+  );
+
+  it.effect("drops the subscriber when the reader goes away", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.FrontsStore;
+      const first = yield* Deferred.make<void>();
+      const fiber = yield* store.changes(THREAD).pipe(
+        Stream.runForEach(() => Deferred.succeed(first, undefined)),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.await(first);
+      expect(yield* store.subscriberCount(THREAD)).toBe(1);
+      yield* Fiber.interrupt(fiber);
+      expect(yield* store.subscriberCount(THREAD)).toBe(0);
+    }).pipe(Effect.provide(Store.layerMemory)),
+  );
+
+  it.effect("announces a revision only once the committed row can be read", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.FrontsStore;
+      const readable: Array<boolean> = [];
+      const done = yield* Deferred.make<void>();
+      const reader = yield* store.changes(THREAD).pipe(
+        Stream.runForEach((revision) =>
+          store.list(THREAD).pipe(
+            Effect.flatMap((snapshot) =>
+              Effect.suspend(() => {
+                readable.push(snapshot.revision >= revision);
+                return revision >= 3 ? Deferred.succeed(done, undefined) : Effect.void;
+              }),
+            ),
+          ),
+        ),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* store.upsert(THREAD, front("a"));
+      yield* store.upsert(THREAD, front("b"));
+      yield* store.upsert(THREAD, front("c"));
+      yield* Deferred.await(done);
+      expect(readable.length).toBeGreaterThan(0);
+      expect(readable.every(Boolean)).toBe(true);
+      yield* Fiber.interrupt(reader);
     }).pipe(Effect.provide(Store.layerMemory)),
   );
 

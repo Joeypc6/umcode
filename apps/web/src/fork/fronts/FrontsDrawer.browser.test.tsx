@@ -215,6 +215,39 @@ describe("FrontsDrawer", () => {
     expect(stub.posts).toHaveLength(2);
   });
 
+  it("keeps the trigger and Retry after the sheet is closed on a failed unpark", async () => {
+    using stub = installStub();
+    stub.items = [item("a", "needs_owner", 3)];
+    stub.postResponse = {
+      status: 200,
+      body: mutation("a", 3, { state: "pending", error: "Could not send the note to the thread." }),
+    };
+    await using _screen = await mount();
+    await press("Fronts 1");
+    await press("Unpark & tell agent");
+    await expect.poll(() => stub.posts).toHaveLength(1);
+    stub.items = [];
+    stub.undelivered = [
+      {
+        id: "a",
+        title: "Title a",
+        fromRevision: 3,
+        attempts: 1,
+        error: "Could not send the note to the thread.",
+      },
+    ];
+    stub.revision = 2;
+    await act(async () => stub.push(2));
+    await expect.element(page.getByText("Not yet told the agent")).toBeVisible();
+    await press("Close");
+    await expect.poll(() => document.querySelector('[role="dialog"]')).toBeNull();
+    stub.postResponse = { status: 200, body: mutation("a", 3, { state: "sent" }) };
+    await press("Fronts 1");
+    await press("Retry");
+    await expect.poll(() => stub.posts).toHaveLength(2);
+    expect(stub.posts[1]!.body.revision).toBe(3);
+  });
+
   it("explains a stale click", async () => {
     using stub = installStub();
     stub.items = [item("a", "parked")];
@@ -243,5 +276,71 @@ describe("FrontsDrawer", () => {
     await act(async () => stub.push(1));
     await act(async () => stub.push(1));
     expect(commits).toBe(before);
+  });
+
+  describe("mod+shift+y", () => {
+    // Resolves true when the drawer consumed the chord.
+    const chord = (target: EventTarget, init: KeyboardEventInit = {}): boolean => {
+      const event = new KeyboardEvent("keydown", {
+        key: "y",
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+        ...init,
+      });
+      target.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    const dialogOpen = () => document.querySelector('[role="dialog"]') !== null;
+
+    it("toggles the sheet when the drawer has something to show", async () => {
+      using stub = installStub();
+      stub.items = [item("a", "parked")];
+      await using _screen = await mount();
+      await expect.element(page.getByRole("button", { name: "Fronts 1" })).toBeVisible();
+      await act(async () => void expect(chord(document.body)).toBe(true));
+      await expect.poll(dialogOpen).toBe(true);
+      await act(async () => void expect(chord(document.body)).toBe(true));
+      await expect.poll(dialogOpen).toBe(false);
+    });
+
+    it("leaves the chord alone while the drawer has no data", async () => {
+      using stub = installStub();
+      await using _screen = await mount();
+      await expect.poll(() => stub.listCalls).toBe(1);
+      await act(async () => void expect(chord(document.body)).toBe(false));
+      expect(dialogOpen()).toBe(false);
+    });
+
+    it("ignores the chord inside an input, a textarea, repeats, IME and handled events", async () => {
+      using stub = installStub();
+      stub.items = [item("a", "parked")];
+      await using _screen = await mount();
+      await expect.element(page.getByRole("button", { name: "Fronts 1" })).toBeVisible();
+      const field = document.createElement("input");
+      const area = document.createElement("textarea");
+      document.body.append(field, area);
+      try {
+        for (const editable of [field, area]) {
+          editable.focus();
+          await act(async () => void expect(chord(editable)).toBe(false));
+        }
+        field.blur();
+        await act(async () => void expect(chord(document.body, { repeat: true })).toBe(false));
+        await act(async () => void expect(chord(document.body, { isComposing: true })).toBe(false));
+        const handled = (event: Event) => event.preventDefault();
+        document.addEventListener("keydown", handled);
+        try {
+          await act(async () => void chord(document.body));
+        } finally {
+          document.removeEventListener("keydown", handled);
+        }
+        expect(dialogOpen()).toBe(false);
+      } finally {
+        field.remove();
+        area.remove();
+      }
+    });
   });
 });

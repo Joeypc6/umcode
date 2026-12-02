@@ -17,6 +17,7 @@ import { routeLayer } from "./http.ts";
 import * as Store from "./store.ts";
 
 const THREAD = "thread:http";
+const PUBLIC_SEND_FAILED = "Could not send the note to the thread.";
 const POST_KEYS = ["id", "replayed", "revision", "threadId", "threadRevision", "version"];
 
 const front = (id: string): Store.FrontUpsert => ({
@@ -65,7 +66,9 @@ const harness = (options: Options = {}) =>
           }
           if (failures.remaining > 0) {
             failures.remaining--;
-            return yield* Effect.fail(new Error("send failed") as never);
+            return yield* Effect.fail(
+              new Error("send failed in /srv/worktrees/secret-branch") as never,
+            );
           }
           return { delivery: "queued" } as never;
         }),
@@ -225,11 +228,12 @@ it.live("a failed send keeps the front retired and retries with identical ids", 
       const { call, sent, list } = yield* harness({ sendFailures: 1 });
       const first = yield* call("POST", "/unpark", { body: unpark(1) });
       expect(first.status).toBe(200);
-      expect(first.json?.notify).toMatchObject({ state: "pending", error: "send failed" });
+      expect(first.json?.notify).toMatchObject({ state: "pending", error: PUBLIC_SEND_FAILED });
+      expect(JSON.stringify(first.json)).not.toContain("secret-branch");
       const listed = yield* list;
       expect(listed.items).toEqual([]);
       expect(listed.undelivered).toEqual([
-        { id: "a", title: "Title a", fromRevision: 1, attempts: 1, error: "send failed" },
+        { id: "a", title: "Title a", fromRevision: 1, attempts: 1, error: PUBLIC_SEND_FAILED },
       ]);
       const retry = yield* call("POST", "/unpark", { body: unpark(1) });
       expect(retry.json).toMatchObject({ replayed: true, notify: { state: "sent" } });

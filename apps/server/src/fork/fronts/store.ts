@@ -5,8 +5,9 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { SqlError } from "effect/sql/SqlError";
@@ -81,11 +82,6 @@ export interface OwnerActionResult {
   readonly threadRevision: number;
 }
 
-export interface FrontsChange {
-  readonly threadId: string;
-  readonly revision: number;
-}
-
 export class FrontsStore extends Context.Service<
   FrontsStore,
   {
@@ -112,6 +108,13 @@ export class FrontsStore extends Context.Service<
     readonly getNotify: (commandId: string) => Effect.Effect<NotifyRow | null, FrontsStoreError>;
     readonly pendingNotifies: () => Effect.Effect<ReadonlyArray<NotifyRow>, FrontsStoreError>;
     readonly changes: (threadId: string) => Stream.Stream<number, FrontsStoreError>;
+    readonly subscriberCount: (threadId: string) => Effect.Effect<number>;
+    /** Serializes one front's revival against the delivery of its unpark note. */
+    readonly withFrontLock: <A, E, R>(
+      threadId: string,
+      frontId: string,
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
   }
 >()("umcode/fork/fronts/FrontsStore") {}
 
@@ -229,7 +232,8 @@ const storeError = (message: string) => (cause: unknown) =>
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
-  const changes = yield* PubSub.unbounded<FrontsChange>();
+  const subscribers = new Map<string, Set<Queue.Queue<number>>>();
+  const locks = new Map<string, { readonly semaphore: Semaphore.Semaphore; users: number }>();
   const now = Effect.map(DateTime.now, DateTime.formatIso);
 
   yield* sql
@@ -264,22 +268,48 @@ const make = Effect.gen(function* () {
       ON CONFLICT (thread_id) DO UPDATE SET revision = revision + 1
       RETURNING revision`.pipe(Effect.map((rows) => rows[0]!.revision));
 
+  const publish = (threadId: string, revision: number) =>
+    Effect.sync(() => {
+      for (const queue of subscribers.get(threadId) ?? []) Queue.offerUnsafe(queue, revision);
+    });
+
+  const withFrontLock: FrontsStore["Service"]["withFrontLock"] = (threadId, frontId, effect) => {
+    const key = `${threadId}\u0000${frontId}`;
+    return Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const entry = locks.get(key) ?? { semaphore: Semaphore.makeUnsafe(1), users: 0 };
+        locks.set(key, entry);
+        entry.users++;
+        return entry;
+      }),
+      (entry) => entry.semaphore.withPermits(1)(effect),
+      (entry) =>
+        Effect.sync(() => {
+          if (--entry.users === 0) locks.delete(key);
+        }),
+    );
+  };
+
   const transact = <A, E>(
     threadId: string,
     body: Effect.Effect<Written<A>, E, never>,
   ): Effect.Effect<A, Exclude<E, SqlError> | FrontsStoreError> =>
-    sql.withTransaction(body).pipe(
-      Effect.mapError((error: E | SqlError): Exclude<E, SqlError> | FrontsStoreError =>
-        error instanceof SqlError
-          ? storeError("The fronts store failed.")(error)
-          : (error as Exclude<E, SqlError>),
-      ),
-      Effect.flatMap(({ value, revision }) =>
-        revision === null
-          ? Effect.succeed(value)
-          : PubSub.publish(changes, { threadId, revision }).pipe(Effect.as(value)),
-      ),
-    );
+    sql
+      .withTransaction(
+        body.pipe(
+          Effect.tap(({ revision }) =>
+            revision === null ? Effect.void : sql.afterCommit(publish(threadId, revision)),
+          ),
+        ),
+      )
+      .pipe(
+        Effect.mapError((error: E | SqlError): Exclude<E, SqlError> | FrontsStoreError =>
+          error instanceof SqlError
+            ? storeError("The fronts store failed.")(error)
+            : (error as Exclude<E, SqlError>),
+        ),
+        Effect.map(({ value }) => value),
+      );
 
   const readRow = (threadId: string, frontId: string) =>
     sql<FrontRow>`SELECT * FROM fork_fronts WHERE thread_id = ${threadId} AND front_id = ${frontId}`.pipe(
@@ -322,40 +352,44 @@ const make = Effect.gen(function* () {
       .pipe(Effect.mapError(storeError("Could not read fronts.")));
 
   const upsert: FrontsStore["Service"]["upsert"] = (threadId, input) =>
-    transact(
+    withFrontLock(
       threadId,
-      Effect.gen(function* () {
-        const at = yield* now;
-        const existing = yield* readRow(threadId, input.id);
-        const ref = input.ref ?? null;
-        if (existing !== null && existing.retired_at === null) {
-          yield* sql`UPDATE fork_fronts SET title = ${input.title}, state = ${input.state},
+      input.id,
+      transact(
+        threadId,
+        Effect.gen(function* () {
+          const at = yield* now;
+          const existing = yield* readRow(threadId, input.id);
+          const ref = input.ref ?? null;
+          if (existing !== null && existing.retired_at === null) {
+            yield* sql`UPDATE fork_fronts SET title = ${input.title}, state = ${input.state},
             why = ${input.why}, unpark_condition = ${input.unparkCondition}, ref = ${ref},
             revision = revision + 1, updated_at = ${at}
             WHERE thread_id = ${threadId} AND front_id = ${input.id}`;
-        } else {
-          if ((yield* openCount(threadId)) >= FRONTS_OPEN_LIMIT) {
-            return yield* new FrontsLimitError({ limit: FRONTS_OPEN_LIMIT });
-          }
-          if (existing === null) {
-            yield* sql`INSERT INTO fork_fronts (thread_id, front_id, title, state, why,
+          } else {
+            if ((yield* openCount(threadId)) >= FRONTS_OPEN_LIMIT) {
+              return yield* new FrontsLimitError({ limit: FRONTS_OPEN_LIMIT });
+            }
+            if (existing === null) {
+              yield* sql`INSERT INTO fork_fronts (thread_id, front_id, title, state, why,
               unpark_condition, ref, revision, created_at, updated_at)
               VALUES (${threadId}, ${input.id}, ${input.title}, ${input.state}, ${input.why},
               ${input.unparkCondition}, ${ref}, 1, ${at}, ${at})`;
-          } else {
-            yield* sql`UPDATE fork_fronts SET title = ${input.title}, state = ${input.state},
+            } else {
+              yield* sql`UPDATE fork_fronts SET title = ${input.title}, state = ${input.state},
               why = ${input.why}, unpark_condition = ${input.unparkCondition}, ref = ${ref},
               revision = revision + 1, updated_at = ${at}, retired_at = NULL, retired_by = NULL,
               retire_reason = NULL
               WHERE thread_id = ${threadId} AND front_id = ${input.id}`;
-            yield* sql`UPDATE fork_fronts_notify SET state = 'abandoned',
+              yield* sql`UPDATE fork_fronts_notify SET state = 'abandoned',
               last_error = 'revived by the agent', updated_at = ${at}
               WHERE thread_id = ${threadId} AND front_id = ${input.id} AND state = 'pending'`;
+            }
           }
-        }
-        const row = (yield* readRow(threadId, input.id))!;
-        return { value: toItem(row), revision: yield* bump(threadId) };
-      }),
+          const row = (yield* readRow(threadId, input.id))!;
+          return { value: toItem(row), revision: yield* bump(threadId) };
+        }),
+      ),
     );
 
   const retireByAgent: FrontsStore["Service"]["retireByAgent"] = (threadId, frontId, reason) =>
@@ -483,19 +517,30 @@ const make = Effect.gen(function* () {
   const changesOf: FrontsStore["Service"]["changes"] = (threadId) =>
     Stream.unwrap(
       Effect.gen(function* () {
-        const subscription = yield* PubSub.subscribe(changes);
+        // Capacity 1 sliding keeps only the newest revision, so a slow client never queues a backlog.
+        const queue = yield* Queue.sliding<number>(1);
+        const forThread = subscribers.get(threadId) ?? new Set<Queue.Queue<number>>();
+        forThread.add(queue);
+        subscribers.set(threadId, forThread);
+        const unsubscribe = Effect.sync(() => {
+          forThread.delete(queue);
+          if (forThread.size === 0 && subscribers.get(threadId) === forThread) {
+            subscribers.delete(threadId);
+          }
+        });
         const current = yield* threadRevision(threadId).pipe(
           Effect.mapError(storeError("Could not read the fronts revision.")),
+          Effect.onError(() => unsubscribe),
         );
         return Stream.concat(
           Stream.make(current),
-          Stream.fromSubscription(subscription).pipe(
-            Stream.filter((change) => change.threadId === threadId && change.revision > current),
-            Stream.map((change) => change.revision),
-          ),
-        );
+          Stream.fromQueue(queue).pipe(Stream.filter((revision) => revision > current)),
+        ).pipe(Stream.ensuring(unsubscribe));
       }),
     );
+
+  const subscriberCount: FrontsStore["Service"]["subscriberCount"] = (threadId) =>
+    Effect.sync(() => subscribers.get(threadId)?.size ?? 0);
 
   return FrontsStore.of({
     list,
@@ -506,6 +551,8 @@ const make = Effect.gen(function* () {
     getNotify,
     pendingNotifies,
     changes: changesOf,
+    subscriberCount,
+    withFrontLock,
   });
 });
 

@@ -11,6 +11,7 @@ import { useEffect, useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { Sheet, SheetHeader, SheetPopup, SheetTitle } from "~/components/ui/sheet";
+import { isEditableFocused } from "~/lib/editableFocus";
 import { useOpenPrLink } from "~/lib/openPullRequestLink";
 import { usePrimaryEnvironmentId } from "~/state/environments";
 import type { ThreadRouteTarget } from "~/threadRoutes";
@@ -55,24 +56,42 @@ export function FrontsForThread({
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window keydown listener held while mounted
+  const data = Option.getOrUndefined(fetched);
+  const total =
+    data === undefined
+      ? 0
+      : countOpen(data.items, {
+          runningDelegates: live.runningDelegates.length,
+          watchedPullRequests: live.watchedPullRequests.length,
+        }).total;
+  const unsent = data?.undelivered.length ?? 0;
+  const available = data !== undefined && (total > 0 || unsent > 0 || open);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window keydown listener held while the drawer is available
   useEffect(() => {
+    if (!available) return;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) {
+        return;
+      }
       if (!(event.metaKey || event.ctrlKey) || !event.shiftKey || event.altKey) return;
       if (event.key.toLowerCase() !== "y") return;
+      if (isEditableFocused(event.target)) return;
+      if (
+        event.target instanceof HTMLElement &&
+        event.target.closest("[data-keybinding-capture]")
+      ) {
+        return;
+      }
       event.preventDefault();
       setOpen((current) => !current);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [available]);
 
-  if (Option.isNone(fetched)) return null;
-  const { items, undelivered, threadId } = fetched.value;
-  const total = countOpen(items, {
-    runningDelegates: live.runningDelegates.length,
-    watchedPullRequests: live.watchedPullRequests.length,
-  }).total;
+  if (data === undefined) return null;
+  const { items, undelivered, threadId } = data;
 
   const settle = async (request: Promise<Exit.Exit<FrontsMutation, never>>) => {
     setBusy(true);
@@ -130,10 +149,10 @@ export function FrontsForThread({
 
   return (
     <>
-      {total > 0 || open ? (
+      {available ? (
         <div className="fixed right-0 top-1/2 z-30 -translate-y-1/2">
           <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
-            Fronts {total}
+            Fronts {total + unsent}
           </Button>
         </div>
       ) : null}

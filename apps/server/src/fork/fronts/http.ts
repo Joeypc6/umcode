@@ -16,7 +16,7 @@ import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import { eventStreamResponse } from "../../eventStreamResponse.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../../serverActivation.ts";
-import { FrontsNotifier, notifierLayer } from "./notify.ts";
+import { FrontsNotifier, notifierLayer, publicNotifyError } from "./notify.ts";
 import { FrontsStore, storeLayer, type NotifyRow } from "./store.ts";
 import {
   FrontsChangeEvent,
@@ -123,7 +123,9 @@ const requireThread = Effect.fn("fronts.http.requireThread")(function* (threadId
 const toStatus = (row: NotifyRow): FrontsNotifyStatus => ({
   state: row.state,
   ...(row.delivery === null ? {} : { delivery: row.delivery }),
-  ...(row.state !== "sent" && row.lastError !== null ? { error: row.lastError } : {}),
+  ...(row.state !== "sent" && row.lastError !== null
+    ? { error: publicNotifyError(row.lastError)! }
+    : {}),
 });
 
 type Fronts = Context.Context<FrontsStore | FrontsNotifier>;
@@ -166,7 +168,7 @@ const listRoute = (fronts: Fronts) =>
             title: row.title,
             fromRevision: row.fromRevision,
             attempts: row.attempts,
-            error: row.lastError,
+            error: publicNotifyError(row.lastError),
           })),
         });
       }),
@@ -270,7 +272,18 @@ const startupSweep = Layer.effectDiscard(
     yield* forkParked(
       store.pendingNotifies().pipe(
         Effect.flatMap((rows) =>
-          Effect.forEach(rows, (row) => notifier.deliver(row), { discard: true }),
+          Effect.forEach(
+            rows,
+            (row) =>
+              notifier.deliver(row).pipe(
+                Effect.catchCause(() =>
+                  Effect.logWarning("Fronts startup sweep skipped a note.", {
+                    commandId: row.commandId,
+                  }),
+                ),
+              ),
+            { discard: true },
+          ),
         ),
         Effect.catch((error) =>
           Effect.logWarning("Fronts startup sweep failed.", { message: error.message }),
@@ -280,7 +293,7 @@ const startupSweep = Layer.effectDiscard(
   }),
 );
 
-export const routeLayer = Layer.unwrap(
+export const routesLayer = Layer.unwrap(
   Effect.gen(function* () {
     const fronts = yield* Effect.context<FrontsStore | FrontsNotifier>();
     return Layer.mergeAll(
@@ -291,4 +304,8 @@ export const routeLayer = Layer.unwrap(
       startupSweep,
     );
   }),
-).pipe(Layer.provide(Layer.provideMerge(notifierLayer, storeLayer)));
+);
+
+export const routeLayer = routesLayer.pipe(
+  Layer.provide(Layer.provideMerge(notifierLayer, storeLayer)),
+);
