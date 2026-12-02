@@ -222,7 +222,7 @@ const mutation = Effect.fn("fronts.http.mutation")(function* (
       : result.notify;
   const threadRevision = yield* store.list(threadId).pipe(
     Effect.map((snapshot) => snapshot.revision),
-    Effect.catch(() => Effect.succeed(result.threadRevision)),
+    Effect.orElseSucceed(() => result.threadRevision),
   );
   return ok({
     version: FRONTS_API_VERSION,

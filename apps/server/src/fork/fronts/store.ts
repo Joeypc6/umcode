@@ -116,7 +116,7 @@ export class FrontsStore extends Context.Service<
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E, R>;
   }
->()("umcode/fork/fronts/FrontsStore") {}
+>()("t3/fork/fronts/store/FrontsStore") {}
 
 const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [
@@ -227,6 +227,10 @@ interface Written<A> {
   readonly revision: number | null;
 }
 
+const isSqlError = Schema.is(SqlError);
+
+const written = <A>(value: A, revision: number | null): Written<A> => ({ value, revision });
+
 const storeError = (message: string) => (cause: unknown) =>
   new FrontsStoreError({ message, cause });
 
@@ -304,7 +308,7 @@ const make = Effect.gen(function* () {
       )
       .pipe(
         Effect.mapError((error: E | SqlError): Exclude<E, SqlError> | FrontsStoreError =>
-          error instanceof SqlError
+          isSqlError(error)
             ? storeError("The fronts store failed.")(error)
             : (error as Exclude<E, SqlError>),
         ),
@@ -436,15 +440,15 @@ const make = Effect.gen(function* () {
           }
           const item = toItem((yield* readRow(threadId, frontId))!);
           const revision = yield* bump(threadId);
-          return {
-            value: {
+          return written<OwnerActionResult>(
+            {
               item,
               replayed: false,
               notify: yield* notifyFor(threadId, frontId, expected),
               threadRevision: revision,
             },
             revision,
-          };
+          );
         }
         if (
           row.retired_at !== null &&
@@ -452,15 +456,15 @@ const make = Effect.gen(function* () {
           row.retire_reason === reason &&
           row.revision === expected + 1
         ) {
-          return {
-            value: {
+          return written<OwnerActionResult>(
+            {
               item: toItem(row),
               replayed: true,
               notify: yield* notifyFor(threadId, frontId, expected),
               threadRevision: yield* threadRevision(threadId),
             },
-            revision: null,
-          };
+            null,
+          );
         }
         return yield* new FrontStale({ currentRevision: row.revision });
       }),

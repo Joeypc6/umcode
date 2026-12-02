@@ -32,7 +32,12 @@ const front = (id: string): Store.FrontUpsert => ({
 interface Options {
   readonly sendFailures?: number;
   readonly sendNotFound?: boolean;
-  readonly seed?: (store: Store.FrontsStore["Service"]) => Effect.Effect<void, unknown>;
+  readonly seed?: (
+    store: Store.FrontsStore["Service"],
+  ) => Effect.Effect<
+    void,
+    Store.FrontsStoreError | Store.FrontsLimitError | Store.FrontNotFound | Store.FrontStale
+  >;
 }
 
 const harness = (options: Options = {}) =>
@@ -85,6 +90,7 @@ const harness = (options: Options = {}) =>
           ? Effect.fail(new EnvironmentAuth.ServerAuthMissingCredentialError())
           : Effect.succeed({ scopes: scopesOf(request.headers["x-test-session"]) } as never),
     });
+    const requestContext = yield* Layer.build(Layer.mergeAll(threads, auth));
     const { handler, dispose } = HttpRouter.toWebHandler(
       routeLayer.pipe(
         Layer.provide(Layer.mergeAll(threads, auth)),
@@ -109,6 +115,7 @@ const harness = (options: Options = {}) =>
             },
             ...(method === "POST" ? { body: init.raw ?? JSON.stringify(init.body ?? {}) } : {}),
           }),
+          requestContext,
         );
         const text = await response.text();
         return {

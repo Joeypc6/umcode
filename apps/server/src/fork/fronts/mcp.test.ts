@@ -3,6 +3,7 @@ import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts"
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
+import { AiError } from "effect/ai";
 
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
@@ -48,11 +49,18 @@ const threadsLayer = Layer.mock(ThreadManagement.ThreadManagementService)({
     } as never),
 });
 
+type Provided =
+  | Store.FrontsStore
+  | McpInvocationContext.McpInvocationContext
+  | ThreadManagement.ThreadManagementService;
+
+type Reply = Record<string, any>;
+
 const run = (
   client: McpInvocationContext.McpClientCaller | undefined,
   body: (
-    call: (params: Record<string, unknown>) => Effect.Effect<any>,
-  ) => Effect.Effect<void, any, any>,
+    call: (params: Record<string, unknown>) => Effect.Effect<Reply, AiError.AiError, Provided>,
+  ) => Effect.Effect<void, AiError.AiError, Provided>,
 ) =>
   Effect.gen(function* () {
     const toolkit = yield* FrontsToolkit;
@@ -60,7 +68,7 @@ const run = (
       toolkit.handle("t3_fronts", params as never).pipe(
         Stream.unwrap,
         Stream.runCollect,
-        Effect.map((parts) => parts.at(-1)?.result as any),
+        Effect.map((parts) => parts.at(-1)?.result as Reply),
       );
     yield* body(call);
   }).pipe(

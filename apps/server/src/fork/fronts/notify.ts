@@ -34,7 +34,7 @@ export class FrontsNotifier extends Context.Service<
     /** Sends the stored unpark note; concurrent callers for one row share one send. */
     readonly deliver: (row: NotifyRow) => Effect.Effect<NotifyRow | null>;
   }
->()("umcode/fork/fronts/FrontsNotifier") {}
+>()("t3/fork/fronts/notify/FrontsNotifier") {}
 
 const makeNotifier = Effect.gen(function* () {
   const store = yield* FrontsStore;

@@ -4,6 +4,7 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
 import { HttpRouter } from "effect/http";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
@@ -101,6 +102,7 @@ const setup = Effect.gen(function* () {
             ...(init.headers as Record<string, string> | undefined),
           },
         }),
+        context,
       ),
     );
   return { send, seeded };
@@ -110,7 +112,7 @@ const retire = (revision = 1) => JSON.stringify({ threadId: THREAD, id: "a", rev
 
 const json = { "content-type": "application/json" };
 
-const run = <A, E>(body: Effect.Effect<A, E, never>) =>
+const run = <A, E>(body: Effect.Effect<A, E, FileSystem.FileSystem | Scope.Scope>) =>
   Effect.scoped(body).pipe(
     Effect.provide(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer)),
   );

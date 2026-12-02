@@ -30,7 +30,7 @@ const scope: McpInvocationContext.McpInvocationScope = {
 const running = { taskId: "task", next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } as never;
 const finished = { taskId: "task" } as OrchestratorMcpDelegateTaskResult;
 
-const threads = (records: Effect.Effect<never, Error>) =>
+const threads = (records: Effect.Effect<never, Store.FrontsStoreError>) =>
   Layer.mock(ThreadManagement.ThreadManagementService)({
     getThreadRecords: () => records as never,
     getThreadShell: () => Effect.succeed(null),
@@ -77,6 +77,11 @@ it.effect("keeps the delegation successful when a read fails", () =>
     const result = yield* withOpenFronts(scope, running);
     expect(result.next).toContain("Open fronts: could not be read (boom).");
   }).pipe(
-    Effect.provide(Layer.mergeAll(threads(Effect.fail(new Error("boom"))), Store.layerMemory)),
+    Effect.provide(
+      Layer.mergeAll(
+        threads(Effect.fail(new Store.FrontsStoreError({ message: "boom" }))),
+        Store.layerMemory,
+      ),
+    ),
   ),
 );
