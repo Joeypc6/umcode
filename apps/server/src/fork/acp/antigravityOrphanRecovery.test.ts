@@ -353,4 +353,82 @@ describe("antigravity orphan recovery", () => {
       yield* Fiber.join(p1);
     }),
   );
+
+  it.effect("cancels a prompt queued on recovery instead of dispatching it after Stop", () =>
+    Effect.gen(function* () {
+      const { tracked, p1, failure } = yield* setup();
+      const { p2, error } = yield* rejectSecondPrompt(tracked);
+      yield* Fiber.await(p2);
+      failure(error);
+      yield* flush;
+      const queued = yield* tracked.wrapped
+        .prompt(PAYLOAD)
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* flush;
+      assert.equal(tracked.calls.length, 2, "the queued prompt waits for recovery");
+
+      const stop = yield* tracked.wrapped.cancel.pipe(
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* flush;
+      assert.deepEqual(yield* Fiber.join(queued), { stopReason: "cancelled" });
+
+      yield* Deferred.succeed(tracked.calls[0]!.result, { stopReason: "cancelled" });
+      yield* Fiber.join(p1);
+      yield* Fiber.join(stop);
+      yield* flush;
+      assert.equal(tracked.calls.length, 2, "the cancelled prompt never reaches the agent");
+    }),
+  );
+
+  it.effect("keeps one cancel when Stop is interrupted while cancel is already in flight", () =>
+    Effect.gen(function* () {
+      const { tracked, cancelGate, p1 } = yield* setup({ gated: true });
+      const stop = yield* tracked.wrapped.cancel.pipe(
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* flush;
+      assert.equal(tracked.cancels(), 1);
+      yield* Fiber.interrupt(stop);
+
+      const { p2 } = yield* rejectSecondPrompt(tracked);
+      yield* Fiber.await(p2);
+      yield* flush;
+      assert.equal(tracked.cancels(), 1, "recovery reuses the cancel already on the wire");
+
+      yield* Deferred.succeed(cancelGate!, undefined);
+      yield* Deferred.succeed(tracked.calls[0]!.result, { stopReason: "cancelled" });
+      yield* Fiber.join(p1);
+      yield* flush;
+      assert.equal(tracked.cancels(), 1);
+      assert.isUndefined(tracked.record().recovery);
+    }),
+  );
+
+  it.effect("cancels a late request that arrives while cancel is still waiting on a prompt", () =>
+    Effect.gen(function* () {
+      const { tracked, cancelGate, p1 } = yield* setup({ gated: true });
+      yield* tracked.wrapped.handleRequestPermission(() => Effect.never);
+      yield* tracked.wrapped.handleElicitation(() => Effect.never);
+      const { p2 } = yield* rejectSecondPrompt(tracked);
+      yield* Fiber.await(p2);
+      yield* flush;
+      assert.equal(tracked.cancels(), 1);
+
+      const latePermission = yield* tracked
+        .askPermission()
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      const lateElicitation = yield* tracked
+        .askElicitation(FORM_ELICITATION)
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      assert.deepEqual(yield* Fiber.join(latePermission), { outcome: { outcome: "cancelled" } });
+      assert.deepEqual(yield* Fiber.join(lateElicitation), { action: "cancel" });
+
+      yield* Deferred.succeed(cancelGate!, undefined);
+      yield* Deferred.succeed(tracked.calls[0]!.result, { stopReason: "cancelled" });
+      yield* Fiber.join(p1);
+      yield* flush;
+      assert.isUndefined(tracked.record().recovery);
+    }),
+  );
 });

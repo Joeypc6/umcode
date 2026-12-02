@@ -18,6 +18,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -495,7 +496,8 @@ describe("antigravity hardening", () => {
         assert.isFalse(h.wire().includes("prompt#1:response"), "the orphan is still open");
 
         yield* h.releaseOrphan;
-        yield* Fiber.join(stop);
+        const stopExit = yield* Fiber.join(stop);
+        assert.isTrue(Exit.isSuccess(stopExit), "Stop succeeds once the orphan recovers");
         yield* Fiber.join(steer);
         yield* h.waitForWire("prompt#1:response");
         assert.equal(countOf(h.wire(), "cancel"), 1);
@@ -504,6 +506,42 @@ describe("antigravity hardening", () => {
         yield* h.startTurn(2);
         yield* h.waitForTerminals(2);
         assert.equal(h.terminals()[1]?.status, "completed");
+      }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect("does not send a queued next turn if the user stops it during orphan recovery", () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          unguarded: true,
+          env: { ...ASKING, WEDGE_HOLD_ORPHAN: "1" },
+        });
+        yield* h.startTurn(1);
+        yield* h.waitForQuestion;
+        yield* h.steer(2).pipe(Effect.exit);
+        yield* h.waitForTerminals(1);
+        yield* h.waitForWire("answer:cancelled");
+
+        const queued = yield* h.startTurn(2).pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* h.settle;
+        assert.isFalse(h.wire().includes("prompt#3"));
+
+        const stop = yield* h
+          .stop()
+          .pipe(Effect.exit, Effect.forkScoped({ startImmediately: true }));
+        yield* h.settle;
+        yield* h.releaseOrphan;
+        assert.isTrue(Exit.isSuccess(yield* Fiber.join(stop)));
+        yield* Fiber.join(queued);
+        yield* h.waitForTerminals(2);
+        assert.equal(h.terminals()[1]?.status, "interrupted");
+        assert.isFalse(
+          h.wire().includes("prompt#3"),
+          "stopped turn never dispatches after recovery",
+        );
+
+        yield* h.startTurn(3);
+        yield* h.waitForTerminals(3);
+        assert.equal(h.terminals()[2]?.status, "completed");
       }).pipe(Effect.provide(layerSession)),
     );
   });

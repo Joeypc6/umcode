@@ -1,6 +1,7 @@
-import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Scope from "effect/Scope";
 import type * as EffectAcpErrors from "effect-acp/errors";
 
@@ -15,6 +16,7 @@ export interface AntigravityPromptEntry {
   readonly settled: Deferred.Deferred<void>;
   readonly released: Deferred.Deferred<void> | undefined;
   readonly entered: Deferred.Deferred<void>;
+  readonly cancelled: Deferred.Deferred<void>;
 }
 
 export interface AntigravityRecovery {
@@ -23,12 +25,17 @@ export interface AntigravityRecovery {
   reported: boolean;
 }
 
+export interface AntigravityCancelInFlight {
+  readonly done: Deferred.Deferred<void, EffectAcpErrors.AcpError>;
+  fiber: Fiber.Fiber<void, EffectAcpErrors.AcpError> | undefined;
+}
+
 export interface AntigravityRuntimeRecord {
   openRequests: number;
   promptSequence: number;
   prompts: Array<AntigravityPromptEntry>;
   abandon: Deferred.Deferred<void>;
-  cancelInFlight: Deferred.Deferred<void, EffectAcpErrors.AcpError> | undefined;
+  cancelInFlight: AntigravityCancelInFlight | undefined;
   recovery: AntigravityRecovery | undefined;
   retirement: EffectAcpErrors.AcpTransportError | undefined;
   readonly boundSessionIds: Set<string>;
@@ -64,7 +71,10 @@ const guardRequest = <A, E, R>(
   cancelled: A,
 ): Effect.Effect<A, E, R> =>
   Effect.suspend(() => {
-    if (Deferred.isDoneUnsafe(record.abandon)) return Effect.succeed(cancelled);
+    // Late requests arriving after cancel starts or abandon completes must not block recovery.
+    if (Deferred.isDoneUnsafe(record.abandon) || record.cancelInFlight !== undefined) {
+      return Effect.succeed(cancelled);
+    }
     record.openRequests += 1;
     return Effect.raceFirst(
       handled,
@@ -78,29 +88,33 @@ const guardRequest = <A, E, R>(
     );
   });
 
-// Stop and orphan recovery share one inner cancel, so the agent never gets two.
+// Stop and orphan recovery share one detached cancel fiber, so interrupting Stop never sends two.
 const runSharedAntigravityCancel = (
   record: AntigravityRuntimeRecord,
   cancel: Effect.Effect<void, EffectAcpErrors.AcpError>,
 ): Effect.Effect<void, EffectAcpErrors.AcpError> =>
   Effect.suspend(() => {
-    const inFlight = record.cancelInFlight;
-    if (inFlight !== undefined) {
-      return Deferred.await(inFlight).pipe(
-        Effect.catchCauseIf(Cause.hasInterruptsOnly, () =>
-          runSharedAntigravityCancel(record, cancel),
-        ),
-      );
-    }
-    const done = Deferred.makeUnsafe<void, EffectAcpErrors.AcpError>();
-    record.cancelInFlight = done;
+    const existing = record.cancelInFlight;
+    if (existing !== undefined) return Deferred.await(existing.done);
+    const inFlight: AntigravityCancelInFlight = {
+      done: Deferred.makeUnsafe<void, EffectAcpErrors.AcpError>(),
+      fiber: undefined,
+    };
+    record.cancelInFlight = inFlight;
+    const finish = (exit: Exit.Exit<void, EffectAcpErrors.AcpError>) => {
+      if (record.cancelInFlight === inFlight) record.cancelInFlight = undefined;
+      Deferred.doneUnsafe(inFlight.done, exit);
+    };
     return cancel.pipe(
-      Effect.onExit((exit) =>
-        Effect.suspend(() => {
-          if (record.cancelInFlight === done) record.cancelInFlight = undefined;
-          return Deferred.done(done, exit);
+      Effect.onExit((exit) => Effect.sync(() => finish(exit))),
+      Effect.forkDetach({ startImmediately: true }),
+      Effect.tap((fiber) =>
+        Effect.sync(() => {
+          inFlight.fiber = fiber;
+          fiber.addObserver(finish);
         }),
       ),
+      Effect.andThen(Deferred.await(inFlight.done)),
     );
   });
 
@@ -120,10 +134,14 @@ export const makeTrackAntigravityRuntime =
         });
       yield* Scope.addFinalizer(
         scope,
-        Effect.sync(() => {
+        Effect.suspend(() => {
           for (const sessionId of record.boundSessionIds) {
             if (registry.sessions.get(sessionId) === record) registry.sessions.delete(sessionId);
           }
+          const inFlight = record.cancelInFlight;
+          return inFlight?.fiber === undefined
+            ? Effect.void
+            : Fiber.interrupt(inFlight.fiber).pipe(Effect.forkDetach, Effect.asVoid);
         }),
       );
       // A pending recovery either hands the first rejection on or holds the prompt until it ends.
@@ -145,6 +163,14 @@ export const makeTrackAntigravityRuntime =
             ),
           ),
         );
+      const awaitRecovery = (recovery: AntigravityRecovery) =>
+        Deferred.await(recovery.done).pipe(
+          Effect.andThen(
+            Effect.suspend(() =>
+              record.retirement === undefined ? Effect.void : Effect.fail(record.retirement),
+            ),
+          ),
+        );
       const prompt: RuntimeService["prompt"] = Effect.fn("AntigravityRuntimeRecord.prompt")(
         function* (payload, promptOptions) {
           const ahead = record.prompts.slice();
@@ -153,14 +179,24 @@ export const makeTrackAntigravityRuntime =
             settled: yield* Deferred.make<void>(),
             released: promptOptions?.released,
             entered: yield* Deferred.make<void>(),
+            cancelled: yield* Deferred.make<void>(),
           };
           record.prompts.push(entry);
           return yield* Effect.gen(function* () {
-            yield* admit;
-            if (ahead.length > 0) {
-              // A prompt ahead may still be rejected, so each must hand over or end before this one goes.
-              yield* Effect.forEach(ahead, handedOver, { discard: true });
-              yield* admit;
+            const cancelledBeforeDispatch = yield* Effect.raceFirst(
+              Effect.gen(function* () {
+                yield* admit;
+                if (ahead.length > 0) {
+                  // A prompt ahead may still be rejected, so each must hand over or end before this one goes.
+                  yield* Effect.forEach(ahead, handedOver, { discard: true });
+                  yield* admit;
+                }
+                return false as const;
+              }),
+              Deferred.await(entry.cancelled).pipe(Effect.as(true as const)),
+            );
+            if (cancelledBeforeDispatch || Deferred.isDoneUnsafe(entry.cancelled)) {
+              return { stopReason: "cancelled" } as const;
             }
             yield* Deferred.succeed(entry.entered, undefined);
             return yield* runtime.prompt(payload, promptOptions).pipe(
@@ -178,11 +214,16 @@ export const makeTrackAntigravityRuntime =
                   );
                   if (orphans.length === 0) return Effect.void;
                   registry.orphanErrors.set(error, record);
+                  // Capture any cancel already started by Stop before this prompt exits and unblocks it.
+                  const existingCancel = record.cancelInFlight;
                   return startAntigravityOrphanRecovery({
                     record,
                     error,
                     orphans,
-                    cancel: runSharedAntigravityCancel(record, runtime.cancel),
+                    cancel:
+                      existingCancel !== undefined
+                        ? Deferred.await(existingCancel.done)
+                        : runSharedAntigravityCancel(record, runtime.cancel),
                     scope,
                     onTermination,
                   });
@@ -199,13 +240,25 @@ export const makeTrackAntigravityRuntime =
         },
       );
       const cancel: RuntimeService["cancel"] = Effect.suspend(() => {
+        for (const entry of record.prompts) {
+          if (!Deferred.isDoneUnsafe(entry.entered)) {
+            Deferred.doneUnsafe(entry.cancelled, Effect.void);
+          }
+        }
         const recovery = record.recovery;
-        if (recovery === undefined) return runSharedAntigravityCancel(record, runtime.cancel);
-        return Deferred.await(recovery.done).pipe(
-          Effect.andThen(
-            Effect.suspend(() =>
-              record.retirement === undefined ? Effect.void : Effect.fail(record.retirement),
-            ),
+        if (recovery !== undefined) return awaitRecovery(recovery);
+        return runSharedAntigravityCancel(record, runtime.cancel).pipe(
+          Effect.catchIf(
+            (error) =>
+              error._tag === "AcpRequestError" && registry.orphanErrors.get(error) === record,
+            () =>
+              Effect.suspend(() =>
+                record.recovery === undefined
+                  ? record.retirement === undefined
+                    ? Effect.void
+                    : Effect.fail(record.retirement)
+                  : awaitRecovery(record.recovery),
+              ),
           ),
         );
       });
