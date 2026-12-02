@@ -63,6 +63,12 @@ import {
   type AcpAdapterV2Flavor,
   type AcpAdapterV2RuntimeInput,
 } from "@t3tools/provider-acp/server/adapter";
+import {
+  antigravityPromptFailure,
+  antigravitySettleHeldTurn,
+  guardAntigravitySteers,
+  trackAntigravityRuntime,
+} from "../../fork/acp/antigravityHardening.ts";
 
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
 
@@ -170,7 +176,10 @@ export function makeAntigravityAcpAdapterFlavor(
             sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
           }),
         )
-        .pipe(Effect.provideService(Scope.Scope, scope));
+        .pipe(
+          Effect.provideService(Scope.Scope, scope),
+          Effect.flatMap(trackAntigravityRuntime(scope, input.onTermination)),
+        );
       // Repair keeps state across updates, so each runtime must have one session-update handler.
       const reads = makeAntigravityReadRepair();
       const plans = makeAntigravityUpdateStepsPlans();
@@ -267,6 +276,7 @@ export function makeAntigravityAcpAdapterFlavor(
       timeout: "30 minutes",
       isCommand: antigravityCommandOutlivesPrompt,
     },
+    settleHeldTurn: antigravitySettleHeldTurn(profileDirectory),
     // session/cancel ends the agent's running commands, so only Stop sends it once the prompt
     // has ended. A message sent while a command runs leaves the command alone.
     preserveRuntimeOnSettledInterrupt: true,
@@ -317,6 +327,7 @@ export function makeAntigravityAcpAdapterFlavor(
     checksVersionAtHandshake: true,
     // Antigravity can leave a prompt open without updates; long tools and approvals pause this.
     promptInactivityTimeout: "15 minutes",
+    promptFailure: antigravityPromptFailure,
     reportsPerTurnPromptUsage: true,
     geminiPromptUsage: true,
     ...(profileDirectory === undefined
@@ -369,7 +380,7 @@ export const makeAntigravityAdapterV2 = Effect.fn("makeAntigravityAdapterV2")(fu
     path: yield* Path.Path,
     host: yield* ProviderHost.ProviderHost,
   };
-  return yield* makeAcpAdapterV2({
+  const adapter = yield* makeAcpAdapterV2({
     instanceId: options.instanceId,
     flavor: makeAntigravityAcpAdapterFlavor({ ...options, ...services }),
     selfInvocation: options.selfInvocation,
@@ -378,4 +389,5 @@ export const makeAntigravityAdapterV2 = Effect.fn("makeAntigravityAdapterV2")(fu
       ? {}
       : { continuationRequests: options.continuationRequests }),
   });
+  return guardAntigravitySteers(adapter);
 });

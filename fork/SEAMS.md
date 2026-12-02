@@ -4,11 +4,13 @@ Every modification to an upstream-owned file must be listed in the table below.
 Keep each seam as small as possible (typically 1 line calling into fork-owned code).
 Verified by `node fork/check-seams.mjs`.
 
-| File                                                    | Max +/- lines | Owner  | Purpose                                                                                                                |
-| ------------------------------------------------------- | ------------- | ------ | ---------------------------------------------------------------------------------------------------------------------- |
-| `AGENTS.md`                                             | 1             | core   | Point agents at `FORK.md` conflict-area rules                                                                          |
-| `apps/server/src/cli/update.ts`                         | 3             | update | Import `forkUpdate` and wrap `runUpdate` so `umcode update` also updates the desktop AppImage from the install receipt |
-| `apps/server/src/mcp/McpHttpServer.ts`                  | 2             | fronts | Add fork MCP toolkit (`t3_fronts`) and fronts store outside `layerTools` via `withForkTools`                           |
-| `apps/server/src/mcp/toolkits/orchestrator/handlers.ts` | 3             | fronts | Append open-fronts note to `delegate_task` result `next`                                                               |
-| `apps/server/src/server.ts`                             | 2             | fronts | Mount fork HTTP routes `/api/fork/fronts*`                                                                             |
-| `apps/web/src/routes/_chat.tsx`                         | 2             | fronts | Mount per-thread Fronts drawer                                                                                         |
+| File                                                                | Max +/- lines | Owner  | Purpose                                                                                                                |
+| ------------------------------------------------------------------- | ------------- | ------ | ---------------------------------------------------------------------------------------------------------------------- |
+| `AGENTS.md`                                                         | 1             | core   | Point agents at `FORK.md` conflict-area rules                                                                          |
+| `apps/server/src/cli/update.ts`                                     | 3             | update | Import `forkUpdate` and wrap `runUpdate` so `umcode update` also updates the desktop AppImage from the install receipt |
+| `apps/server/src/mcp/McpHttpServer.ts`                              | 2             | fronts | Add fork MCP toolkit (`t3_fronts`) and fronts store outside `layerTools` via `withForkTools`                           |
+| `apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts` | 16            | G-acp  | Antigravity runtime tracking, steer guard, real prompt errors, held-turn settlement hook                               |
+| `packages/provider-acp/src/server/adapter.ts`                       | 55            | G-acp  | Flavor hook that hands held-turn settlement operations to fork code                                                    |
+| `apps/server/src/mcp/toolkits/orchestrator/handlers.ts`             | 3             | fronts | Append open-fronts note to `delegate_task` result `next`                                                               |
+| `apps/server/src/server.ts`                                         | 2             | fronts | Mount fork HTTP routes `/api/fork/fronts*`                                                                             |
+| `apps/web/src/routes/_chat.tsx`                                     | 2             | fronts | Mount per-thread Fronts drawer                                                                                         |

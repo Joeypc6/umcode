@@ -451,6 +451,17 @@ type AcpPromptOutcomeCheck = (
   options?: { readonly retired?: boolean },
 ) => Effect.Effect<AcpPromptOutcomeFailure | "completed" | undefined>;
 
+export interface AcpHeldTurn {
+  readonly reason: "command_hold_expired" | "open_reply_quiet";
+  readonly sessionId: string;
+  readonly delegatedChild: boolean;
+  readonly failRunningCommands: () => Effect.Effect<ReadonlyArray<string>>;
+  readonly finalize: (
+    status: "completed" | "failed",
+    failure?: OrchestrationV2ProviderFailure,
+  ) => Effect.Effect<void>;
+}
+
 export interface AcpAdapterV2Flavor {
   readonly buildAttachmentPrompt?: (input: {
     readonly text: string;
@@ -459,6 +470,7 @@ export interface AcpAdapterV2Flavor {
     readonly promptCapabilities: EffectAcpSchema.AgentCapabilities["promptCapabilities"];
   }) => Effect.Effect<ReadonlyArray<EffectAcpSchema.ContentBlock>, EffectAcpErrors.AcpError>;
   readonly promptFailure?: (cause: unknown) => OrchestrationV2ProviderFailure;
+  readonly settleHeldTurn?: (turn: AcpHeldTurn) => Effect.Effect<Effect.Effect<void> | undefined>;
   /** The flavor's runtime refuses a version the policy rates broken when it starts. */
   readonly checksVersionAtHandshake?: boolean;
   /**
@@ -10368,6 +10380,25 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Deferred.succeed(context.completed, undefined).pipe(Effect.ignore);
         });
 
+        const heldTurnSettlement = (context: ActiveAcpTurn, reason: AcpHeldTurn["reason"]) =>
+          flavor.settleHeldTurn?.({
+            reason,
+            sessionId: context.nativeThreadId,
+            delegatedChild: context.input.appThread.lineage.relationshipToParent === "subagent",
+            failRunningCommands: Effect.fnUntraced(function* () {
+              const running = [...context.tools.values()].filter(
+                (tool) =>
+                  toolStatus(tool.status) === "running" &&
+                  flavor.postSettleCommandHold?.isCommand(tool) === true,
+              );
+              for (const tool of running) yield* emitTool(context, tool, "failed");
+              return running.map((tool) => tool.toolCallId);
+            }),
+            finalize: (status, failure) => finalizeTurn(context, status, failure),
+          }) ?? Effect.undefined;
+        const runHeldTurnSettlement = (settle: Effect.Effect<void>, held: () => boolean) =>
+          runtimeCallbackPermit.withPermit(Effect.suspend(() => (held() ? settle : Effect.void)));
+
         scheduleDeferredFinalize = Effect.fn("scheduleDeferredFinalize")(function* (context) {
           if (!defersFinalizeForBackgroundWork) return;
           if (!context.promptSettled || context.finalized || context.interrupted) return;
@@ -10388,6 +10419,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               !replyOpen && flavor.hasPendingReply !== undefined
                 ? yield* flavor.hasPendingReply(context.nativeThreadId)
                 : false;
+            const settle = replyOpen
+              ? yield* heldTurnSettlement(context, "open_reply_quiet")
+              : undefined;
             if (!stillCurrent()) return;
             if (pendingReply) {
               context.replyOpen = true;
@@ -10395,7 +10429,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               return;
             }
             const status = context.promptSettledStatus ?? "completed";
-            yield* finalizeTurn(context, status);
+            yield* settle === undefined
+              ? finalizeTurn(context, status)
+              : runHeldTurnSettlement(settle, stillCurrent);
           }).pipe(Effect.forkIn(sessionScope), Effect.asVoid);
           yield* options.testHooks?.onDeferredFinalizeScheduled?.(debounce) ?? Effect.void;
         });
@@ -10423,8 +10459,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   context.tools.values().some(isRunningCommand) &&
                   !hasDeferredBackgroundWork(context, isRunningCommand)
                 ) {
-                  yield* finalizeTurn(context, context.promptSettledStatus ?? "completed");
-                  return;
+                  const settle = yield* heldTurnSettlement(context, "command_hold_expired");
+                  if (settle === undefined) {
+                    yield* finalizeTurn(context, context.promptSettledStatus ?? "completed");
+                    return;
+                  }
+                  yield* runHeldTurnSettlement(
+                    settle,
+                    () =>
+                      context.promptSettled &&
+                      !context.finalized &&
+                      !context.interrupted &&
+                      context.tools.values().some(isRunningCommand) &&
+                      !hasDeferredBackgroundWork(context, isRunningCommand),
+                  );
+                  if (context.finalized) return;
                 }
                 // Something else still holds the turn; count silence again once it clears.
                 quietSince = now;
