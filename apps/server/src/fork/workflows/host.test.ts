@@ -1,0 +1,1114 @@
+// @effect-diagnostics effectFnOpportunity:off globalTimers:off globalDate:off globalRandomInEffect:off unnecessaryEffectGen:off
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it, vi } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import type * as Scope from "effect/Scope";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
+
+import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
+import { WorkflowDefinitions } from "../../workflows/WorkflowRuntime.ts";
+import * as Workflows from "../../workflows/Workflows.ts";
+import { kickDrivers, realmHooks } from "./driver.ts";
+import { reservedNotes } from "./host.ts";
+import { hashOf, jsonText } from "./names.ts";
+import * as Schemas from "./schema.ts";
+import * as Store from "./store.ts";
+import { fakeThreads, type FakeThreads, makeKit, type Kit, type SendMode } from "./testkit.ts";
+import { makeWakeNotifier } from "./wake.ts";
+import { HOST_AGENT, HOST_SCRIPT, type AgentCall } from "./wire.ts";
+
+const serve = <A, E>(
+  kit: Kit,
+  body: Effect.Effect<A, E, Workflows.Workflows | WorkflowDefinitions>,
+) =>
+  Effect.provide(body, kit.runtime).pipe(
+    Effect.scoped,
+    Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+  );
+
+const real = (millis: number) => TestClock.withLive(Effect.sleep(millis));
+
+const until = (condition: () => boolean | Promise<boolean>) =>
+  Effect.gen(function* () {
+    for (let attempt = 0; attempt < 1500; attempt++) {
+      if (yield* Effect.promise(async () => condition())) return;
+      yield* real(20);
+    }
+    return yield* Effect.die("condition never held");
+  });
+
+const ended = (run: { readonly endedAt: string | null }) => run.endedAt !== null;
+
+const untilJob = (kit: Kit, key: string, condition: (job: Store.JobRow | null) => boolean) =>
+  Effect.gen(function* () {
+    for (let attempt = 0; attempt < 1500; attempt++) {
+      if (condition(yield* jobOf(kit, key))) return;
+      yield* real(20);
+    }
+    return yield* Effect.die("job condition never held");
+  });
+
+const untilWake = (kit: Kit, runId: string, condition: (wake: Store.WakeRow | null) => boolean) =>
+  Effect.gen(function* () {
+    for (let attempt = 0; attempt < 1500; attempt++) {
+      if (condition(yield* wakeRow(kit, runId))) return;
+      yield* real(20);
+    }
+    return yield* Effect.die("wake condition never held");
+  });
+
+const finished = (runId: string) =>
+  Effect.flatMap(Effect.service(Workflows.Workflows), (workflows) =>
+    workflows.waitFor(runId, ended),
+  );
+
+const probeRealms = Effect.acquireRelease(
+  Effect.sync(() => {
+    const original = realmHooks.open;
+    const live = new Set<unknown>();
+    const seen = { opened: 0 };
+    realmHooks.open = (input) => {
+      seen.opened += 1;
+      const session = original(input);
+      live.add(session);
+      return {
+        send: session.send,
+        terminate: async () => {
+          live.delete(session);
+          await session.terminate();
+        },
+      };
+    };
+    return { live, seen, original };
+  }),
+  (probe) =>
+    Effect.sync(() => {
+      realmHooks.open = probe.original;
+    }),
+);
+
+const setup = (options?: Parameters<typeof makeKit>[0]) =>
+  Effect.gen(function* () {
+    const kit = yield* makeKit(options);
+    const probe = yield* probeRealms;
+    return { kit, probe };
+  });
+
+const wakeRow = (kit: Kit, runId: string) =>
+  kit.inspect((store) => store.wake(`fork-wf:${runId}:end`)).pipe(Effect.orDie);
+
+const jobOf = (kit: Kit, startKey: string) =>
+  kit.inspect((store) => store.job(startKey)).pipe(Effect.orDie);
+
+const definition = (name: string, version = 1) =>
+  `T3.workflow(${JSON.stringify(name)}, { version: ${version}, payload: Schema.Struct({}), returns: Schema.String }, () => Effect.succeed(${JSON.stringify(name)}));\n`;
+
+const waiting = (name: string) =>
+  `T3.workflow(${JSON.stringify(name)}, { version: 1, payload: Schema.Struct({}), returns: Schema.String }, () => Effect.map(T3.wait("go", { returns: Schema.String }), (said) => Option.getOrElse(said, () => "none")));\n`;
+
+const ok = Effect.provide(NodeServices.layer);
+
+it.effect("runs one agent() as a child run and wakes the caller once, after the run ended", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId } = yield* kit.submit(`return await agent("say PONG", { label: "ping" });`);
+        const done = yield* finished(runId);
+        expect(done).toMatchObject({ status: "completed", result: "PONG" });
+        yield* until(() => kit.threads.sent.length > 0);
+        expect(kit.threads.sent).toHaveLength(1);
+        expect(kit.threads.sent[0]?.text).toContain("(run " + runId + ") completed.");
+        expect(kit.threads.sent[0]?.text).toContain('Result: "PONG"');
+        expect(kit.threads.sent[0]?.mode).toBe("queue");
+        const children = yield* workflows.list({ tag: `script:${runId}` });
+        expect(children).toHaveLength(1);
+        expect(children[0]).toMatchObject({
+          workflow: HOST_AGENT,
+          version: 1,
+          parentRunId: runId,
+        });
+        const started = kit.agents.starts[0];
+        expect(started?.key.startsWith(children[0]!.runId)).toBe(true);
+        expect(started?.prompt).toBe("say PONG");
+        const wake = yield* wakeRow(kit, runId);
+        expect(wake).toMatchObject({ state: "sent", delivery: "started" });
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("keeps one agent turn and one wake across a server restart mid-agent", () =>
+  Effect.gen(function* () {
+    const { kit, probe } = yield* setup();
+    const gate = kit.agents.hold("work");
+    const first = yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const submitted = yield* kit.submit(`return await agent("work", { label: "w" });`);
+        yield* until(() => kit.agents.countFor("work") === 1);
+        return submitted;
+      }),
+    );
+    expect(probe.live.size).toBe(0);
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        yield* gate.release({ reply: "finished work" });
+        const done = yield* finished(first.runId);
+        expect(done).toMatchObject({ status: "completed", result: "finished work" });
+        yield* until(() => kit.threads.sent.length > 0);
+      }),
+    );
+    expect(kit.agents.countFor("work")).toBe(1);
+    expect(kit.threads.sent).toHaveLength(1);
+    expect(probe.seen.opened).toBe(2);
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("takes a user save while a script runs, leaving no worker behind", () =>
+  Effect.gen(function* () {
+    const { kit, probe } = yield* setup();
+    const gate = kit.agents.hold("work");
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const definitions = yield* WorkflowDefinitions;
+        const { runId } = yield* kit.submit(`return await agent("work");`);
+        yield* until(() => kit.agents.countFor("work") === 1);
+        expect(probe.live.size).toBe(1);
+        const saved = yield* definitions.save("report.ts", definition("report"));
+        expect(saved).toMatchObject({ changed: true, problems: [] });
+        yield* until(() => probe.seen.opened === 2);
+        yield* until(() => probe.live.size === 1);
+        yield* gate.release({ reply: "after reload" });
+        expect(yield* finished(runId)).toMatchObject({
+          status: "completed",
+          result: "after reload",
+        });
+        yield* until(() => kit.threads.sent.length === 1);
+        yield* until(() => probe.live.size === 0);
+      }),
+    );
+    expect(kit.agents.countFor("work")).toBe(1);
+    expect(kit.threads.sent).toHaveLength(1);
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("starts a job that was admitted and never reached upstream", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    yield* kit
+      .inspect((store) =>
+        store.admit({
+          startKey: "script:orphan",
+          hostVersion: 1,
+          callerThreadId: "thread-caller",
+          projectId: "project:mcp-test",
+          payloadJson: jsonText({
+            startKey: "script:orphan",
+            callerThreadId: "thread-caller",
+            projectId: "project:mcp-test",
+            script: "return 41 + 1;",
+            args: null,
+            meta: { name: "script" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          }),
+        }),
+      )
+      .pipe(Effect.orDie);
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        yield* untilJob(kit, "script:orphan", (job) => job?.state === "ended");
+        yield* until(() => kit.threads.sent.length === 1);
+      }),
+    );
+    const job = yield* jobOf(kit, "script:orphan");
+    expect(job).toMatchObject({ state: "ended", outcome: "completed" });
+    expect(kit.threads.sent[0]?.text).toContain("Result: 42");
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("re-executes an upstream row whose start was cut off after the row was written", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup({ crashOnce: ["umcode-script"] });
+    const key = "script:cut-off";
+    const payload = {
+      startKey: key,
+      callerThreadId: "thread-caller",
+      projectId: "project:mcp-test",
+      script: "return 'back';",
+      args: null,
+      meta: { name: "script" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+    };
+    yield* kit
+      .inspect((store) =>
+        store.admit({
+          startKey: key,
+          hostVersion: 1,
+          callerThreadId: "thread-caller",
+          projectId: "project:mcp-test",
+          payloadJson: jsonText(payload),
+        }),
+      )
+      .pipe(Effect.orDie);
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        yield* untilJob(kit, key, (job) => job?.state === "ended");
+        yield* until(() => kit.threads.sent.length === 1);
+      }),
+    );
+    expect(kit.crashes.size).toBe(0);
+    expect(yield* jobOf(kit, key)).toMatchObject({ outcome: "completed" });
+    expect(kit.threads.sent).toHaveLength(1);
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("re-starts a child whose id was never recorded, from the replayed call", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup({ crashOnce: ["umcode-agent"] });
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(`return await agent("x");`);
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: "PONG" });
+        yield* until(() => kit.threads.sent.length === 1);
+      }),
+    );
+    expect(kit.agents.countFor("x")).toBe(1);
+    expect(kit.threads.sent).toHaveLength(1);
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("finds an open job after more than 500 newer agent runs", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    const gate = kit.agents.hold("work");
+    const first = yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const submitted = yield* kit.submit(`return await agent("work");`);
+        yield* until(() => kit.agents.countFor("work") === 1);
+        return submitted;
+      }),
+    );
+    yield* kit.seedRuns(600);
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        expect((yield* workflows.list()).some((run) => run.runId === first.runId)).toBe(false);
+        yield* gate.release({ reply: "late" });
+        expect(yield* finished(first.runId)).toMatchObject({
+          status: "completed",
+          result: "late",
+        });
+        yield* until(() => kit.threads.sent.length === 1);
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+const RACE = `
+  const a = agent("A", { label: "a" }).then(() => "A");
+  const b = agent("B", { label: "b" }).then(() => "B");
+  const winner = await Promise.race([a, b]);
+  return await agent("follow " + winner, { label: "follow" });
+`;
+
+it.effect("replays a race in the recorded order, not the order the fake would give now", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    const holdA = kit.agents.hold("A");
+    const holdB = kit.agents.hold("B");
+    const holdFollow = kit.agents.hold("follow B");
+    const first = yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const submitted = yield* kit.submit(RACE);
+        yield* until(() => kit.agents.countFor("A") === 1 && kit.agents.countFor("B") === 1);
+        yield* holdB.release({ reply: "b" });
+        yield* until(() => kit.agents.countFor("follow B") === 1);
+        return submitted;
+      }),
+    );
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        yield* holdA.release({ reply: "a" });
+        yield* holdFollow.release({ reply: "followed" });
+        expect(yield* finished(first.runId)).toMatchObject({
+          status: "completed",
+          result: "followed",
+        });
+      }),
+    );
+    expect(kit.agents.countFor("follow B")).toBe(1);
+    expect(kit.agents.countFor("follow A")).toBe(0);
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("stops a script that changes its calls on replay, and drains its children", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.agents.hold("work");
+    const first = yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const submitted = yield* kit.submit(`return await agent("work");`);
+        yield* until(() => kit.agents.countFor("work") === 1);
+        return submitted;
+      }),
+    );
+    yield* kit.sql(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql.unsafe(
+          "UPDATE fork_wf_events SET call_name = 'other·0000000000' WHERE kind = 'call'",
+        );
+      }),
+    );
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const done = yield* finished(first.runId);
+        expect(done.status).toBe("stopped");
+        expect(done.detail).toContain("script is not deterministic");
+        yield* until(() => kit.threads.sent.length === 1);
+        expect(kit.threads.sent[0]?.text).toContain("stopped");
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+const refusedSchema = `{ if: { type: "string" }, then: { minLength: 1 } }`;
+
+it.effect("replays a recorded refusal that won a race, without checking the schema again", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    const holdA = kit.agents.hold("A");
+    const holdFollow = kit.agents.hold("after bad");
+    const script = `
+      const bad = agent("B", { label: "bad", schema: ${refusedSchema} }).then(() => "good", (error) => "bad");
+      const good = agent("A", { label: "good" }).then(() => "good");
+      const winner = await Promise.race([bad, good]);
+      return await agent("after " + winner, { label: "after" });
+    `;
+    const first = yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const submitted = yield* kit.submit(script);
+        yield* until(() => kit.agents.countFor("after bad") === 1);
+        return submitted;
+      }),
+    );
+    const spy = vi.spyOn(Schemas.schemaHooks, "check").mockReturnValue({
+      ok: true,
+      schema: {},
+      codec: undefined as never,
+    });
+    try {
+      yield* serve(
+        kit,
+        Effect.gen(function* () {
+          yield* holdA.release();
+          yield* holdFollow.release({ reply: "fine" });
+          expect(yield* finished(first.runId)).toMatchObject({ result: "fine" });
+        }),
+      );
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(kit.agents.countFor("B")).toBe(0);
+    expect(kit.agents.countFor("after good")).toBe(0);
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("keeps a result that was agreed before the realm ran, and never reruns the realm", () =>
+  Effect.gen(function* () {
+    const { kit, probe } = yield* setup();
+    kit.agents.hold("work");
+    const first = yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const submitted = yield* kit.submit(`return await agent("work");`);
+        yield* until(() => kit.agents.countFor("work") === 1);
+        return submitted;
+      }),
+    );
+    yield* kit
+      .inspect((store) =>
+        Effect.gen(function* () {
+          yield* store.stopping(first.runId, ["running"], "completed", '{"ok":true,"result":7}');
+          yield* store.finish(first.runId);
+        }),
+      )
+      .pipe(Effect.orDie);
+    const before = probe.seen.opened;
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        expect(yield* finished(first.runId)).toMatchObject({ status: "completed", result: 7 });
+        yield* until(() => kit.threads.sent.length === 1);
+      }),
+    );
+    expect(probe.seen.opened).toBe(before);
+    expect(kit.threads.sent[0]?.text).toContain("Result: 7");
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect.each([
+  ["completed", '{"ok":true,"result":"R"}', "completed", 'Result: "R"'],
+  ["failed", '{"ok":false,"error":"the script broke"}', "stopped: the script broke", ""],
+  ["cancelled", null, "cancelled", ""],
+] as const)(
+  "resumes a drain stopped as %s without running the realm",
+  ([reason, resultJson, expected, extra]) =>
+    Effect.gen(function* () {
+      const { kit, probe } = yield* setup();
+      kit.agents.hold("work");
+      const first = yield* serve(
+        kit,
+        Effect.gen(function* () {
+          const submitted = yield* kit.submit(`return await agent("work");`);
+          yield* until(() => kit.agents.countFor("work") === 1);
+          return submitted;
+        }),
+      );
+      yield* kit
+        .inspect((store) => store.stopping(first.runId, ["running"], reason, resultJson))
+        .pipe(Effect.orDie);
+      const before = probe.seen.opened;
+      yield* serve(
+        kit,
+        Effect.gen(function* () {
+          yield* finished(first.runId);
+          yield* until(() => kit.threads.sent.length === 1);
+        }),
+      );
+      expect(probe.seen.opened).toBe(before);
+      expect(kit.threads.sent).toHaveLength(1);
+      expect(kit.threads.sent[0]?.text).toContain(expected);
+      if (extra !== "") expect(kit.threads.sent[0]?.text).toContain(extra);
+    }).pipe(ok, Effect.scoped),
+);
+
+it.effect("finds a child whose id was never saved and stops it before any agent turn", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup({ crashOnce: ["umcode-agent"] });
+    const first = yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const submitted = yield* kit.submit(`agent("x"); return 1;`);
+        yield* real(500);
+        return submitted;
+      }),
+    );
+    yield* kit
+      .inspect((store) =>
+        store.stopping(first.runId, ["running"], "completed", '{"ok":true,"result":1}'),
+      )
+      .pipe(Effect.orDie);
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        expect(yield* finished(first.runId)).toMatchObject({ status: "completed", result: 1 });
+        const children = yield* workflows.list({ tag: `script:${first.runId}` });
+        expect(children.length).toBeLessThanOrEqual(1);
+        for (const child of children) expect(ended(child)).toBe(true);
+      }),
+    );
+    expect(kit.agents.countFor("x")).toBe(0);
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect(
+  "says cancelled with no result when the run is cancelled, and completed when it is not",
+  () =>
+    Effect.gen(function* () {
+      const { kit } = yield* setup();
+      kit.agents.hold("never");
+      yield* serve(
+        kit,
+        Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const cancelled = yield* kit.submit(`return await agent("never");`);
+          yield* until(() => kit.agents.countFor("never") === 1);
+          yield* workflows.cancel(cancelled.runId);
+          yield* until(() => kit.threads.sent.length === 1);
+          expect(kit.threads.sent[0]?.text).toContain("cancelled");
+          expect(kit.threads.sent[0]?.text).not.toContain("Result");
+          const done = yield* kit.submit(`return "fast";`);
+          expect(yield* finished(done.runId)).toMatchObject({ status: "completed" });
+          yield* workflows.cancel(done.runId);
+          yield* until(() => kit.threads.sent.length === 2);
+          expect(kit.threads.sent[1]?.text).toContain("completed");
+          expect(kit.threads.sent[1]?.text).toContain('Result: "fast"');
+        }),
+      );
+    }).pipe(ok, Effect.scoped),
+);
+
+it.effect("retries a send that committed and then failed without sending twice", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.threads.state.mode = "commit-then-throw";
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(`return "one";`);
+        yield* untilWake(kit, runId, (wake) => wake?.state === "sent");
+        expect(kit.threads.sent).toHaveLength(1);
+        expect(kit.threads.attempts.length).toBeGreaterThanOrEqual(2);
+        expect(yield* wakeRow(kit, runId)).toMatchObject({ state: "sent" });
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect.each([["archived"], ["deleted"]] as const)(
+  "records a delivered wake as sent by receipt when the thread went %s after the commit",
+  ([how]) =>
+    Effect.gen(function* () {
+      const { kit } = yield* setup();
+      kit.threads.state.mode = "commit-then-throw";
+      kit.threads.state.afterCommit = () => {
+        if (how === "archived") kit.threads.state.archived = true;
+        else kit.threads.state.deleted = true;
+      };
+      yield* serve(
+        kit,
+        Effect.gen(function* () {
+          const { runId } = yield* kit.submit(`return "one";`);
+          yield* untilWake(kit, runId, (wake) => wake?.state === "sent");
+          expect(yield* wakeRow(kit, runId)).toMatchObject({ state: "sent", delivery: "receipt" });
+          expect(kit.threads.sent).toHaveLength(1);
+        }),
+      );
+    }).pipe(ok, Effect.scoped),
+);
+
+const withWake = <A, E>(
+  mode: SendMode,
+  body: (ctx: {
+    readonly notifier: ReturnType<typeof makeWakeNotifier>;
+    readonly row: Effect.Effect<Store.WakeRow | null>;
+    readonly fake: FakeThreads;
+  }) => Effect.Effect<A, E>,
+) => {
+  const fake = fakeThreads("thread-caller");
+  fake.state.mode = mode;
+  return Effect.gen(function* () {
+    const store = yield* Store.WorkflowsJobStore;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    yield* store.admit({
+      startKey: "k",
+      hostVersion: 1,
+      callerThreadId: "thread-caller",
+      projectId: "project:mcp-test",
+      payloadJson: "{}",
+    });
+    yield* store.started("k", "run-1");
+    yield* store.ended("run-1", "completed", null, {
+      commandId: "fork-wf:run-1:end",
+      messageId: "fork-wf-msg:run-1:end",
+      threadId: "thread-caller",
+      projectId: "project:mcp-test",
+      text: "done",
+    });
+    const row = store.wake("fork-wf:run-1:end").pipe(Effect.orDie);
+    return yield* body({ notifier: makeWakeNotifier(store, threads), row, fake });
+  }).pipe(Effect.provide(Layer.merge(Store.layerMemory, fake.layer)));
+};
+
+it.effect("a held queue is a delivered wake", () =>
+  withWake("held", ({ notifier, row }) =>
+    Effect.gen(function* () {
+      yield* notifier.deliver((yield* row)!);
+      expect(yield* row).toMatchObject({ state: "sent", delivery: "queued" });
+    }),
+  ),
+);
+
+it.effect("abandons a wake for an archived thread, unless it was delivered already", () =>
+  Effect.gen(function* () {
+    yield* withWake("accept", ({ notifier, row, fake }) =>
+      Effect.gen(function* () {
+        fake.state.archived = true;
+        yield* notifier.deliver((yield* row)!);
+        expect(yield* row).toMatchObject({ state: "abandoned", lastError: "thread archived" });
+      }),
+    );
+    yield* withWake("accept", ({ notifier, row, fake }) =>
+      Effect.gen(function* () {
+        fake.state.archived = true;
+        fake.receipts.add("fork-wf:run-1:end");
+        yield* notifier.deliver((yield* row)!);
+        expect(yield* row).toMatchObject({ state: "sent", delivery: "receipt" });
+      }),
+    );
+  }),
+);
+
+it.effect("abandons a wake for a gone thread, unless it was delivered already", () =>
+  Effect.gen(function* () {
+    yield* withWake("shell-null", ({ notifier, row }) =>
+      Effect.gen(function* () {
+        yield* notifier.deliver((yield* row)!);
+        expect(yield* row).toMatchObject({ state: "abandoned", lastError: "thread is gone" });
+      }),
+    );
+    yield* withWake("gone", ({ notifier, row }) =>
+      Effect.gen(function* () {
+        yield* notifier.deliver((yield* row)!);
+        expect(yield* row).toMatchObject({ state: "abandoned", lastError: "thread is gone" });
+      }),
+    );
+    yield* withWake("shell-null", ({ notifier, row, fake }) =>
+      Effect.gen(function* () {
+        fake.receipts.add("fork-wf:run-1:end");
+        yield* notifier.deliver((yield* row)!);
+        expect(yield* row).toMatchObject({ state: "sent", delivery: "receipt" });
+      }),
+    );
+  }),
+);
+
+it.effect("backs a failing wake off, then gives up after a day", () =>
+  withWake("fail", ({ notifier, row }) =>
+    Effect.gen(function* () {
+      yield* notifier.deliver((yield* row)!);
+      const first = yield* row;
+      expect(first).toMatchObject({ state: "pending", attempts: 1 });
+      expect(Date.parse(first!.nextAt)).toBeGreaterThanOrEqual(5000);
+      yield* TestClock.adjust("25 hours");
+      yield* notifier.deliver((yield* row)!);
+      expect(yield* row).toMatchObject({ state: "abandoned", lastError: "undeliverable" });
+    }),
+  ),
+);
+
+const payloadOf = (startKey: string, script: string, over: Record<string, unknown> = {}) => ({
+  startKey,
+  callerThreadId: "thread-caller",
+  projectId: "project:mcp-test",
+  script,
+  args: null,
+  meta: { name: "script" },
+  runtimeMode: "full-access",
+  interactionMode: "default",
+  ...over,
+});
+
+const admitOnly = (kit: Kit, startKey: string, script: string, hostVersion = 1) =>
+  kit
+    .inspect((store) =>
+      store.admit({
+        startKey,
+        hostVersion,
+        callerThreadId: "thread-caller",
+        projectId: "project:mcp-test",
+        payloadJson: jsonText(payloadOf(startKey, script)),
+      }),
+    )
+    .pipe(Effect.orDie);
+
+it.effect("cancels a child that was starting while its script run was cancelled", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.agents.hold("x");
+    const latch = Deferred.makeUnsafe<void>();
+    kit.faults.holdAgentStart = latch;
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId } = yield* kit.submit(`return await agent("x");`);
+        yield* real(700);
+        yield* workflows.cancel(runId);
+        yield* Deferred.succeed(latch, undefined);
+        yield* until(() => kit.threads.sent.length === 1);
+        expect(kit.threads.sent[0]?.text).toContain("cancelled");
+        const children = yield* workflows.list({ tag: `script:${runId}` });
+        for (const child of children) expect(ended(child)).toBe(true);
+        expect(kit.agents.interrupted.length).toBe(kit.agents.countFor("x"));
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("cancels an agent nobody awaited before the script's result is signalled", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.agents.hold("long");
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId } = yield* kit.submit(`agent("long", { label: "l" }); return "done";`);
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: "done" });
+        yield* until(() => kit.threads.sent.length === 1);
+        const events = yield* kit.inspect((store) => store.events(runId)).pipe(Effect.orDie);
+        const child = events.find((event) => event.kind === "call")?.childRunId;
+        expect(child).toBeTruthy();
+        expect((yield* workflows.get(child!)).run.status).toBe("cancelled");
+        expect(kit.threads.sent[0]?.text).toContain('Result: "done"');
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("drops only a reserved name and keeps every other workflow online", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    yield* fileSystem.writeFileString(
+      path.join(kit.directory, "a.ts"),
+      definition("umcode-script") + definition("report"),
+    );
+    yield* fileSystem.writeFileString(
+      path.join(kit.directory, "b.ts"),
+      definition("umcode-report"),
+    );
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const definitions = yield* WorkflowDefinitions;
+        expect(reservedNotes.names.join("\n")).toContain("umcode-script@1");
+        expect((yield* definitions.read).problem).toBeNull();
+        const report = yield* workflows.start("report", {}, { idempotencyKey: "r1" });
+        const other = yield* workflows.start("umcode-report", {}, { idempotencyKey: "r2" });
+        expect(yield* finished(report.runId)).toMatchObject({ result: "report" });
+        expect(yield* finished(other.runId)).toMatchObject({ result: "umcode-report" });
+        const { runId } = yield* kit.submit(`return 5;`);
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: 5 });
+      }),
+    );
+    expect(reservedNotes.names).toEqual([]);
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("takes a later save of a reserved name without refusing any other change", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const definitions = yield* WorkflowDefinitions;
+        const clash = yield* definitions.save(
+          "a.ts",
+          definition("umcode-agent") + definition("report"),
+        );
+        expect(clash).toMatchObject({ changed: true, problems: [] });
+        const other = yield* definitions.save("c.ts", definition("other"));
+        expect(other).toMatchObject({ changed: true, problems: [] });
+        const started = yield* workflows.start("other", {}, { idempotencyKey: "o1" });
+        expect(yield* finished(started.runId)).toMatchObject({ result: "other" });
+        expect(reservedNotes.names.join("\n")).toContain("umcode-agent@1");
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("holds back removing a user workflow that has runs, and hides only the host runs", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.agents.hold("work");
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    yield* fileSystem.writeFileString(path.join(kit.directory, "b.ts"), waiting("umcode-report"));
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const definitions = yield* WorkflowDefinitions;
+        yield* kit.submit(`return await agent("work");`);
+        yield* until(() => kit.agents.countFor("work") === 1);
+        const mine = yield* workflows.start("umcode-report", {}, { idempotencyKey: "u1" });
+        yield* workflows.waitFor(mine.runId, (run) => run.status === "waiting");
+        expect((yield* workflows.unfinished).map((row) => row.workflow)).toEqual(["umcode-report"]);
+        const removed = yield* definitions.remove("b.ts");
+        expect(removed.changed).toBe(false);
+        expect(removed.problems.map((problem) => problem.message).join("\n")).toContain(
+          "umcode-report@1",
+        );
+        const saved = yield* definitions.save("x.ts", definition("unrelated"));
+        expect(saved).toMatchObject({ changed: true, problems: [] });
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("starts one drive and one worker however often the run is found", () =>
+  Effect.gen(function* () {
+    const { kit, probe } = yield* setup();
+    kit.agents.hold("work");
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { startKey } = yield* kit.submit(`return await agent("work");`);
+        yield* Effect.forEach([1, 2, 3, 4, 5], () => kickDrivers(startKey), { discard: true });
+        yield* until(() => kit.agents.countFor("work") === 1);
+        yield* real(300);
+        expect(probe.seen.opened).toBe(1);
+        expect(probe.live.size).toBe(1);
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("drives a run in the next engine when a drive fiber was cut off before it started", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    yield* admitOnly(kit, "script:cut", "return 'again';");
+    yield* serve(kit, kickDrivers("script:cut"));
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        yield* untilJob(kit, "script:cut", (job) => job?.state === "ended");
+      }),
+    );
+    expect(yield* jobOf(kit, "script:cut")).toMatchObject({ outcome: "completed" });
+  }).pipe(ok, Effect.scoped),
+);
+
+const caught = (schema: string) => `
+  try { await agent("B", { label: "b", schema: ${schema} }); return "no error"; }
+  catch (error) { return error.name; }
+`;
+
+it.effect("refuses a schema the engine cannot use, without starting a child", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const bad = yield* kit.submit(caught(refusedSchema));
+        expect(yield* finished(bad.runId)).toMatchObject({ result: "AgentSchemaError" });
+        const large = yield* kit.submit(
+          caught(
+            `{ type: "object", properties: { big: { type: "string", description: "x".repeat(40000) } } }`,
+          ),
+        );
+        expect(yield* finished(large.runId)).toMatchObject({ result: "AgentSchemaError" });
+        expect(kit.agents.starts).toHaveLength(0);
+        expect(yield* workflows.list({ tag: `script:${bad.runId}` })).toHaveLength(0);
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("hands a supported schema to the agent and the agent's data back to the script", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(`
+          return await agent("S", { schema: { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] } });
+        `);
+        expect(yield* finished(runId)).toMatchObject({
+          status: "completed",
+          result: { answer: "PONG" },
+        });
+        expect(JSON.stringify(kit.agents.starts[0]?.outputSchema)).toContain("answer");
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("ends stopped with one wake when the script throws", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId } = yield* kit.submit(`throw new Error("boom");`);
+        const done = yield* finished(runId);
+        expect(done.status).toBe("stopped");
+        expect(done.detail).toContain("boom");
+        yield* until(() => kit.threads.sent.length === 1);
+        expect(kit.threads.sent[0]?.text).toContain("stopped");
+        expect(yield* workflows.list({ tag: `script:${runId}` })).toHaveLength(0);
+      }),
+    );
+    expect(kit.threads.sent).toHaveLength(1);
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("gives the script null for an agent that failed, and the script goes on", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.agents.answer("x", { ending: "failed", detail: "nope" });
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(
+          `return (await agent("x")) === null ? "null" : "value";`,
+        );
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: "null" });
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("drops a job whose host version is not registered, so nothing starts later", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    yield* admitOnly(kit, "script:old", "return 1;", 7);
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        yield* untilJob(kit, "script:old", (job) => job === null);
+      }),
+    );
+    expect(yield* jobOf(kit, "script:old")).toBeNull();
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("stops a direct start of either host definition at its admission step", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.agents.hold("work");
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const direct = yield* workflows.start(
+          HOST_SCRIPT,
+          payloadOf("script:direct", "return 1;"),
+          { idempotencyKey: "script:direct", version: 1 },
+        );
+        const stopped = yield* finished(direct.runId);
+        expect(stopped.status).toBe("stopped");
+        expect(stopped.detail).toContain("Direct start of fork host definition is not allowed");
+
+        const call = (over: Partial<AgentCall> = {}): AgentCall => ({
+          scriptRunId: "nope",
+          name: "zzz",
+          callerThreadId: "thread-caller",
+          projectId: "project:mcp-test",
+          brief: "forged brief",
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          ...over,
+        });
+        const orphan = yield* workflows.start(HOST_AGENT, call(), {
+          idempotencyKey: "nope/zzz",
+          version: 1,
+        });
+        expect(yield* finished(orphan.runId)).toMatchObject({ status: "stopped" });
+
+        const live = yield* kit.submit(`return await agent("work");`);
+        yield* until(() => kit.agents.countFor("work") === 1);
+        const recorded = (yield* kit
+          .inspect((store) => store.events(live.runId))
+          .pipe(Effect.orDie))[0]?.body as { readonly call: AgentCall };
+        const honest = { ...recorded.call, name: "forged", brief: "forged brief" };
+        yield* kit
+          .inspect((store) =>
+            store.appendCall(live.runId, "forged", { callHash: hashOf(honest), call: honest }),
+          )
+          .pipe(Effect.orDie);
+        const raised = yield* workflows.start(
+          HOST_AGENT,
+          { ...honest, runtimeMode: "approval-required" },
+          {
+            idempotencyKey: `${live.runId}/forged`,
+            version: 1,
+            parent: { runId: live.runId, wait: "agents" },
+          },
+        );
+        const refused = yield* finished(raised.runId);
+        expect(refused.status).toBe("stopped");
+        expect(refused.detail).toContain("Direct start of fork host definition");
+        expect(kit.agents.countFor("forged brief")).toBe(0);
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+const still = <A, E>(
+  kit: Kit,
+  body: Effect.Effect<A, E, Workflows.Workflows | WorkflowDefinitions | Scope.Scope>,
+) => Effect.provide(body, kit.runtime).pipe(Effect.scoped);
+
+const spin = Effect.forkScoped(Effect.forever(TestClock.adjust("1 second")));
+
+it.effect("stops a forged payload that borrows a live job's start key", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    yield* admitOnly(kit, "script:borrowed", "return 'honest';");
+    yield* still(
+      kit,
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const forged = yield* workflows.start(
+          HOST_SCRIPT,
+          payloadOf("script:borrowed", "return 'forged';"),
+          { idempotencyKey: "script:borrowed", version: 1 },
+        );
+        yield* spin;
+        const done = yield* finished(forged.runId);
+        expect(done.status).toBe("stopped");
+        expect(done.detail).toContain("the payload is not the one admitted");
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("boots on an empty folder and an empty database, with the hosts ready", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const definitions = yield* WorkflowDefinitions;
+        expect(yield* workflows.list()).toEqual([]);
+        expect((yield* definitions.read).files).toEqual([]);
+        const { runId } = yield* kit.submit(`return "ready";`);
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: "ready" });
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("drives a run again after a drive died on a defect, from the backstop scan", () =>
+  Effect.gen(function* () {
+    const { kit, probe } = yield* setup();
+    kit.faults.dieEventsOnce = true;
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(`return "second try";`);
+        expect(yield* finished(runId)).toMatchObject({
+          status: "completed",
+          result: "second try",
+        });
+        yield* until(() => kit.threads.sent.length === 1);
+      }),
+    );
+    expect(kit.faults.dieEventsOnce).toBe(false);
+    expect(probe.seen.opened).toBe(1);
+  }).pipe(ok, Effect.scoped),
+);

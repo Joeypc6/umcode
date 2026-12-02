@@ -1,0 +1,561 @@
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import { SqlError } from "effect/sql/SqlError";
+
+import * as ServerConfig from "../../config.ts";
+import { jsonText, parseJson } from "./names.ts";
+
+export class WorkflowsStoreError extends Schema.TaggedError<WorkflowsStoreError>()(
+  "WorkflowsStoreError",
+  { message: Schema.String, cause: Schema.optional(Schema.Defect()) },
+) {}
+
+export type JobState = "admitted" | "running" | "stopping" | "finishing" | "ended";
+export type DrainReason = "completed" | "failed" | "cancelled";
+export type JobOutcome = "completed" | "stopped" | "cancelled" | "skipped";
+export type EventKind = "call" | "settle" | "log" | "phase" | "budget";
+export type WakeState = "pending" | "sent" | "abandoned";
+export type WakeDelivery = "started" | "queued" | "steered" | "restarted" | "receipt";
+
+export interface JobRow {
+  readonly startKey: string;
+  readonly runId: string | null;
+  readonly hostVersion: number;
+  readonly callerThreadId: string;
+  readonly projectId: string;
+  readonly payloadJson: string;
+  readonly state: JobState;
+  readonly drainReason: DrainReason | null;
+  readonly resultJson: string | null;
+  readonly outcome: JobOutcome | null;
+  readonly outcomeDetail: string | null;
+}
+
+export interface JobInput {
+  readonly startKey: string;
+  readonly hostVersion: number;
+  readonly callerThreadId: string;
+  readonly projectId: string;
+  readonly payloadJson: string;
+}
+
+export interface EventRow {
+  readonly runId: string;
+  readonly seq: number;
+  readonly kind: EventKind;
+  readonly callName: string | null;
+  readonly childRunId: string | null;
+  readonly body: unknown;
+}
+
+export interface WakeInput {
+  readonly commandId: string;
+  readonly messageId: string;
+  readonly threadId: string;
+  readonly projectId: string;
+  readonly text: string;
+}
+
+export interface WakeRow extends WakeInput {
+  readonly runId: string;
+  readonly state: WakeState;
+  readonly delivery: WakeDelivery | null;
+  readonly lastError: string | null;
+  readonly attempts: number;
+  readonly nextAt: string;
+  readonly createdAt: string;
+}
+
+export type WakeOutcome =
+  | { readonly _tag: "Sent"; readonly delivery: WakeDelivery }
+  | { readonly _tag: "Failed"; readonly error: string; readonly nextAt: string }
+  | { readonly _tag: "Abandoned"; readonly reason: string };
+
+export interface Stopped {
+  readonly reason: DrainReason;
+  readonly resultJson: string | null;
+}
+
+type Failure = WorkflowsStoreError;
+
+export class WorkflowsJobStore extends Context.Service<
+  WorkflowsJobStore,
+  {
+    readonly admit: (job: JobInput) => Effect.Effect<void, Failure>;
+    readonly refused: (startKey: string) => Effect.Effect<boolean, Failure>;
+    readonly started: (startKey: string, runId: string) => Effect.Effect<void, Failure>;
+    readonly job: (startKey: string) => Effect.Effect<JobRow | null, Failure>;
+    readonly jobByRun: (runId: string) => Effect.Effect<JobRow | null, Failure>;
+    readonly openJobs: () => Effect.Effect<ReadonlyArray<JobRow>, Failure>;
+    readonly events: (runId: string) => Effect.Effect<ReadonlyArray<EventRow>, Failure>;
+    readonly call: (runId: string, name: string) => Effect.Effect<EventRow | null, Failure>;
+    readonly appendCall: (
+      runId: string,
+      name: string,
+      body: unknown,
+    ) => Effect.Effect<EventRow, Failure>;
+    readonly setChild: (
+      runId: string,
+      name: string,
+      childRunId: string,
+    ) => Effect.Effect<void, Failure>;
+    readonly appendSettle: (
+      runId: string,
+      name: string,
+      body: unknown,
+    ) => Effect.Effect<EventRow, Failure>;
+    readonly appendLog: (runId: string, body: unknown) => Effect.Effect<void, Failure>;
+    readonly transition: (
+      runId: string,
+      from: ReadonlyArray<JobState>,
+      to: JobState,
+    ) => Effect.Effect<boolean, Failure>;
+    readonly stopping: (
+      runId: string,
+      from: ReadonlyArray<JobState>,
+      reason: DrainReason,
+      resultJson: string | null,
+    ) => Effect.Effect<Stopped | null, Failure>;
+    readonly finish: (runId: string) => Effect.Effect<boolean, Failure>;
+    readonly ended: (
+      runId: string,
+      outcome: JobOutcome,
+      detail: string | null,
+      wake: WakeInput,
+    ) => Effect.Effect<boolean, Failure>;
+    readonly wake: (commandId: string) => Effect.Effect<WakeRow | null, Failure>;
+    readonly pendingWakes: (now: string) => Effect.Effect<ReadonlyArray<WakeRow>, Failure>;
+    readonly markWake: (
+      commandId: string,
+      outcome: WakeOutcome,
+    ) => Effect.Effect<WakeRow | null, Failure>;
+  }
+>()("t3/fork/workflows/store/WorkflowsJobStore") {}
+
+const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
+  [
+    1,
+    [
+      `CREATE TABLE fork_wf_jobs (
+        start_key        TEXT PRIMARY KEY,
+        run_id           TEXT UNIQUE,
+        host_version     INTEGER NOT NULL,
+        caller_thread_id TEXT NOT NULL,
+        project_id       TEXT NOT NULL,
+        payload_json     TEXT NOT NULL,
+        state            TEXT NOT NULL CHECK (state IN ('admitted','running','stopping','finishing','ended')),
+        drain_reason     TEXT CHECK (drain_reason IN ('completed','failed','cancelled')),
+        result_json      TEXT,
+        outcome          TEXT CHECK (outcome IN ('completed','stopped','cancelled','skipped')),
+        outcome_detail   TEXT,
+        created_at       TEXT NOT NULL,
+        updated_at       TEXT NOT NULL
+      )`,
+      `CREATE INDEX fork_wf_jobs_open ON fork_wf_jobs (state) WHERE state <> 'ended'`,
+      `CREATE TABLE fork_wf_events (
+        run_id        TEXT NOT NULL,
+        seq           INTEGER NOT NULL,
+        kind          TEXT NOT NULL CHECK (kind IN ('call','settle','log','phase','budget')),
+        call_name     TEXT,
+        child_run_id  TEXT,
+        body_json     TEXT NOT NULL,
+        at            TEXT NOT NULL,
+        PRIMARY KEY (run_id, seq)
+      )`,
+      `CREATE UNIQUE INDEX fork_wf_events_call ON fork_wf_events (run_id, call_name) WHERE kind = 'call'`,
+      `CREATE UNIQUE INDEX fork_wf_events_settle ON fork_wf_events (run_id, call_name) WHERE kind = 'settle'`,
+      `CREATE TABLE fork_wf_wakes (
+        command_id  TEXT PRIMARY KEY,
+        message_id  TEXT NOT NULL,
+        run_id      TEXT NOT NULL UNIQUE,
+        thread_id   TEXT NOT NULL,
+        project_id  TEXT NOT NULL,
+        text        TEXT NOT NULL,
+        state       TEXT NOT NULL CHECK (state IN ('pending','sent','abandoned')),
+        delivery    TEXT CHECK (delivery IN ('started','queued','steered','restarted','receipt')),
+        last_error  TEXT,
+        attempts    INTEGER NOT NULL DEFAULT 0,
+        next_at     TEXT NOT NULL,
+        created_at  TEXT NOT NULL,
+        updated_at  TEXT NOT NULL
+      )`,
+      `CREATE INDEX fork_wf_wakes_pending ON fork_wf_wakes (next_at) WHERE state = 'pending'`,
+    ],
+  ],
+];
+
+const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
+
+interface JobDbRow {
+  readonly start_key: string;
+  readonly run_id: string | null;
+  readonly host_version: number;
+  readonly caller_thread_id: string;
+  readonly project_id: string;
+  readonly payload_json: string;
+  readonly state: JobState;
+  readonly drain_reason: DrainReason | null;
+  readonly result_json: string | null;
+  readonly outcome: JobOutcome | null;
+  readonly outcome_detail: string | null;
+}
+
+interface EventDbRow {
+  readonly run_id: string;
+  readonly seq: number;
+  readonly kind: EventKind;
+  readonly call_name: string | null;
+  readonly child_run_id: string | null;
+  readonly body_json: string;
+}
+
+interface WakeDbRow {
+  readonly command_id: string;
+  readonly message_id: string;
+  readonly run_id: string;
+  readonly thread_id: string;
+  readonly project_id: string;
+  readonly text: string;
+  readonly state: WakeState;
+  readonly delivery: WakeDelivery | null;
+  readonly last_error: string | null;
+  readonly attempts: number;
+  readonly next_at: string;
+  readonly created_at: string;
+}
+
+const toJob = (row: JobDbRow): JobRow => ({
+  startKey: row.start_key,
+  runId: row.run_id,
+  hostVersion: row.host_version,
+  callerThreadId: row.caller_thread_id,
+  projectId: row.project_id,
+  payloadJson: row.payload_json,
+  state: row.state,
+  drainReason: row.drain_reason,
+  resultJson: row.result_json,
+  outcome: row.outcome,
+  outcomeDetail: row.outcome_detail,
+});
+
+const toEvent = (row: EventDbRow): EventRow => ({
+  runId: row.run_id,
+  seq: row.seq,
+  kind: row.kind,
+  callName: row.call_name,
+  childRunId: row.child_run_id,
+  body: parseJson(row.body_json),
+});
+
+const toWake = (row: WakeDbRow): WakeRow => ({
+  commandId: row.command_id,
+  messageId: row.message_id,
+  runId: row.run_id,
+  threadId: row.thread_id,
+  projectId: row.project_id,
+  text: row.text,
+  state: row.state,
+  delivery: row.delivery,
+  lastError: row.last_error,
+  attempts: row.attempts,
+  nextAt: row.next_at,
+  createdAt: row.created_at,
+});
+
+const isSqlError = Schema.is(SqlError);
+
+const storeError = (message: string) => (cause: unknown) =>
+  new WorkflowsStoreError({ message, cause });
+
+const make = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const now = Effect.map(DateTime.now, DateTime.formatIso);
+
+  yield* sql
+    .withTransaction(
+      Effect.gen(function* () {
+        const [row] = yield* sql.unsafe<{ readonly user_version: number }>("PRAGMA user_version");
+        const current = row?.user_version ?? 0;
+        if (current > KNOWN_VERSION) {
+          return yield* new WorkflowsStoreError({
+            message: `workflows.sqlite is from a newer build (user_version ${current}, this build knows ${KNOWN_VERSION}).`,
+          });
+        }
+        for (const [version, statements] of MIGRATIONS) {
+          if (version <= current) continue;
+          for (const statement of statements) yield* sql.unsafe(statement);
+          yield* sql.unsafe(`PRAGMA user_version = ${version}`);
+        }
+      }),
+    )
+    .pipe(
+      Effect.mapError((error) =>
+        error._tag === "WorkflowsStoreError"
+          ? error
+          : storeError("Could not migrate workflows.sqlite.")(error),
+      ),
+    );
+
+  const tx = <A, E>(
+    message: string,
+    body: Effect.Effect<A, E | SqlError, never>,
+  ): Effect.Effect<A, Exclude<E, SqlError> | WorkflowsStoreError> =>
+    sql
+      .withTransaction(body)
+      .pipe(
+        Effect.mapError((error: E | SqlError): Exclude<E, SqlError> | WorkflowsStoreError =>
+          isSqlError(error) ? storeError(message)(error) : (error as Exclude<E, SqlError>),
+        ),
+      );
+
+  const jobByKey = (startKey: string) =>
+    sql<JobDbRow>`SELECT * FROM fork_wf_jobs WHERE start_key = ${startKey}`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toJob(rows[0]))),
+    );
+
+  const jobByRunId = (runId: string) =>
+    sql<JobDbRow>`SELECT * FROM fork_wf_jobs WHERE run_id = ${runId}`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toJob(rows[0]))),
+    );
+
+  const nextSeq = (runId: string) =>
+    sql<{
+      readonly n: number;
+    }>`SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM fork_wf_events WHERE run_id = ${runId}`.pipe(
+      Effect.map((rows) => rows[0]!.n),
+    );
+
+  const callRow = (runId: string, name: string) =>
+    sql<EventDbRow>`SELECT * FROM fork_wf_events
+      WHERE run_id = ${runId} AND call_name = ${name} AND kind = 'call'`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toEvent(rows[0]))),
+    );
+
+  const insertEvent = Effect.fn("forkWorkflows.insertEvent")(function* (
+    runId: string,
+    kind: EventKind,
+    name: string | null,
+    body: unknown,
+  ) {
+    const at = yield* now;
+    const seq = yield* nextSeq(runId);
+    yield* sql`INSERT INTO fork_wf_events (run_id, seq, kind, call_name, child_run_id, body_json, at)
+      VALUES (${runId}, ${seq}, ${kind}, ${name}, NULL, ${jsonText(body)}, ${at})`;
+    const row: EventRow = { runId, seq, kind, callName: name, childRunId: null, body };
+    return row;
+  });
+
+  const admit: WorkflowsJobStore["Service"]["admit"] = Effect.fn("forkWorkflows.admit")(
+    function* (job) {
+      const at = yield* now;
+      yield* sql`INSERT INTO fork_wf_jobs (start_key, run_id, host_version, caller_thread_id,
+        project_id, payload_json, state, created_at, updated_at)
+        VALUES (${job.startKey}, NULL, ${job.hostVersion}, ${job.callerThreadId}, ${job.projectId},
+        ${job.payloadJson}, 'admitted', ${at}, ${at})`;
+    },
+    Effect.mapError(storeError("Could not record the workflow script.")),
+  );
+
+  const refused: WorkflowsJobStore["Service"]["refused"] = (startKey) =>
+    sql<{
+      readonly start_key: string;
+    }>`DELETE FROM fork_wf_jobs WHERE start_key = ${startKey} AND state = 'admitted'
+      AND run_id IS NULL RETURNING start_key`.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.mapError(storeError("Could not remove a refused workflow script.")),
+    );
+
+  const started: WorkflowsJobStore["Service"]["started"] = Effect.fn("forkWorkflows.started")(
+    function* (startKey, runId) {
+      const at = yield* now;
+      yield* sql`UPDATE fork_wf_jobs SET run_id = ${runId},
+        state = CASE WHEN state = 'admitted' THEN 'running' ELSE state END, updated_at = ${at}
+        WHERE start_key = ${startKey} AND (run_id IS NULL OR run_id = ${runId})`;
+    },
+    Effect.mapError(storeError("Could not record a started workflow script.")),
+  );
+
+  const read =
+    <A, Args extends ReadonlyArray<unknown>>(
+      message: string,
+      body: (...args: Args) => Effect.Effect<A, SqlError>,
+    ) =>
+    (...args: Args): Effect.Effect<A, Failure> =>
+      body(...args).pipe(Effect.mapError(storeError(message)));
+
+  const job = read("Could not read a workflow script.", jobByKey);
+  const jobByRun = read("Could not read a workflow script.", jobByRunId);
+  const openJobs = read("Could not read open workflow scripts.", () =>
+    sql<JobDbRow>`SELECT * FROM fork_wf_jobs WHERE state <> 'ended' ORDER BY created_at, start_key`.pipe(
+      Effect.map((rows) => rows.map(toJob)),
+    ),
+  );
+  const events = read("Could not read workflow events.", (runId: string) =>
+    sql<EventDbRow>`SELECT * FROM fork_wf_events WHERE run_id = ${runId} ORDER BY seq`.pipe(
+      Effect.map((rows) => rows.map(toEvent)),
+    ),
+  );
+  const call = read("Could not read a workflow call.", callRow);
+
+  const appendCall: WorkflowsJobStore["Service"]["appendCall"] = (runId, name, body) =>
+    tx(
+      "Could not record a workflow call.",
+      Effect.gen(function* () {
+        const existing = yield* callRow(runId, name);
+        return existing ?? (yield* insertEvent(runId, "call", name, body));
+      }),
+    );
+
+  const setChild: WorkflowsJobStore["Service"]["setChild"] = (runId, name, childRunId) =>
+    sql`UPDATE fork_wf_events SET child_run_id = ${childRunId}
+      WHERE run_id = ${runId} AND call_name = ${name} AND kind = 'call'`.pipe(
+      Effect.asVoid,
+      Effect.mapError(storeError("Could not record a workflow child.")),
+    );
+
+  const appendSettle: WorkflowsJobStore["Service"]["appendSettle"] = (runId, name, body) =>
+    tx(
+      "Could not record a workflow settle.",
+      Effect.gen(function* () {
+        const [existing] = yield* sql<EventDbRow>`SELECT * FROM fork_wf_events
+          WHERE run_id = ${runId} AND call_name = ${name} AND kind = 'settle'`;
+        return existing === undefined
+          ? yield* insertEvent(runId, "settle", name, body)
+          : toEvent(existing);
+      }),
+    );
+
+  const appendLog: WorkflowsJobStore["Service"]["appendLog"] = (runId, body) =>
+    tx("Could not record a workflow log.", insertEvent(runId, "log", null, body)).pipe(
+      Effect.asVoid,
+    );
+
+  const transition: WorkflowsJobStore["Service"]["transition"] = (runId, from, to) =>
+    tx(
+      "Could not move a workflow script.",
+      Effect.gen(function* () {
+        const row = yield* jobByRunId(runId);
+        if (row === null || !from.includes(row.state)) return false;
+        const at = yield* now;
+        yield* sql`UPDATE fork_wf_jobs SET state = ${to}, updated_at = ${at} WHERE run_id = ${runId}`;
+        return true;
+      }),
+    );
+
+  const stopping: WorkflowsJobStore["Service"]["stopping"] = (runId, from, reason, resultJson) =>
+    tx(
+      "Could not stop a workflow script.",
+      Effect.gen(function* () {
+        const row = yield* jobByRunId(runId);
+        if (row === null) return null;
+        if (row.state === "stopping" && row.drainReason !== null) {
+          return { reason: row.drainReason, resultJson: row.resultJson };
+        }
+        if (!from.includes(row.state)) return null;
+        const at = yield* now;
+        yield* sql`UPDATE fork_wf_jobs SET state = 'stopping', drain_reason = ${reason},
+          result_json = ${resultJson}, updated_at = ${at} WHERE run_id = ${runId}`;
+        return { reason, resultJson };
+      }),
+    );
+
+  const finish: WorkflowsJobStore["Service"]["finish"] = (runId) =>
+    transition(runId, ["stopping"], "finishing");
+
+  const ended: WorkflowsJobStore["Service"]["ended"] = (runId, outcome, detail, wake) =>
+    tx(
+      "Could not end a workflow script.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        yield* sql`UPDATE fork_wf_jobs SET state = 'ended', outcome = ${outcome},
+          outcome_detail = ${detail}, updated_at = ${at}
+          WHERE run_id = ${runId} AND state <> 'ended'`;
+        const inserted = yield* sql<{
+          readonly command_id: string;
+        }>`INSERT OR IGNORE INTO fork_wf_wakes (command_id, message_id, run_id, thread_id,
+          project_id, text, state, attempts, next_at, created_at, updated_at)
+          VALUES (${wake.commandId}, ${wake.messageId}, ${runId}, ${wake.threadId},
+          ${wake.projectId}, ${wake.text}, 'pending', 0, ${at}, ${at}, ${at})
+          RETURNING command_id`;
+        return inserted.length > 0;
+      }),
+    );
+
+  const wakeBy = (commandId: string) =>
+    sql<WakeDbRow>`SELECT * FROM fork_wf_wakes WHERE command_id = ${commandId}`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toWake(rows[0]))),
+    );
+
+  const wake = read("Could not read a workflow wake.", wakeBy);
+  const pendingWakes = read("Could not read pending workflow wakes.", (at: string) =>
+    sql<WakeDbRow>`SELECT * FROM fork_wf_wakes WHERE state = 'pending' AND next_at <= ${at}
+      ORDER BY created_at, command_id`.pipe(Effect.map((rows) => rows.map(toWake))),
+  );
+
+  const markWake: WorkflowsJobStore["Service"]["markWake"] = (commandId, outcome) =>
+    tx(
+      "Could not update a workflow wake.",
+      Effect.gen(function* () {
+        const row = yield* wakeBy(commandId);
+        if (row === null || row.state !== "pending") return row;
+        const at = yield* now;
+        if (outcome._tag === "Sent") {
+          yield* sql`UPDATE fork_wf_wakes SET state = 'sent', delivery = ${outcome.delivery},
+            last_error = NULL, attempts = attempts + 1, updated_at = ${at}
+            WHERE command_id = ${commandId}`;
+        } else if (outcome._tag === "Failed") {
+          yield* sql`UPDATE fork_wf_wakes SET attempts = attempts + 1, last_error = ${outcome.error},
+            next_at = ${outcome.nextAt}, updated_at = ${at} WHERE command_id = ${commandId}`;
+        } else {
+          yield* sql`UPDATE fork_wf_wakes SET state = 'abandoned', last_error = ${outcome.reason},
+            updated_at = ${at} WHERE command_id = ${commandId}`;
+        }
+        return yield* wakeBy(commandId);
+      }),
+    );
+
+  return WorkflowsJobStore.of({
+    admit,
+    refused,
+    started,
+    job,
+    jobByRun,
+    openJobs,
+    events,
+    call,
+    appendCall,
+    setChild,
+    appendSettle,
+    appendLog,
+    transition,
+    stopping,
+    finish,
+    ended,
+    wake,
+    pendingWakes,
+    markWake,
+  });
+});
+
+export const layerFile = (filename: string) =>
+  Layer.effect(WorkflowsJobStore, make).pipe(Layer.provide(NodeSqliteClient.layer({ filename })));
+
+export const layerMemory = layerFile(":memory:");
+
+export const storeLayer = Layer.unwrap(
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = path.join(config.stateDir, "fork");
+    yield* fileSystem.makeDirectory(directory, { recursive: true });
+    return layerFile(path.join(directory, "workflows.sqlite"));
+  }),
+).pipe(Layer.orDie);

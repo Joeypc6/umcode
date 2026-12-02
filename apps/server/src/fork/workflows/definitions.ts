@@ -1,0 +1,147 @@
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+
+import {
+  RunContext,
+  step,
+  stop,
+  subject,
+  tags,
+  title,
+  wait,
+  workflow,
+} from "../../workflows/workflow.ts";
+import { agent } from "../../workflows/workflowAgent.ts";
+import type { AgentLaunch } from "../../workflows/WorkflowAgents.ts";
+import { hashOf, parseJson } from "./names.ts";
+import { compileOrNull, type JsonObject } from "./schema.ts";
+import type { WorkflowsJobStore } from "./store.ts";
+import {
+  Admission,
+  AGENT_CONCURRENCY,
+  AgentCall,
+  AgentOutcome,
+  HOST_AGENT,
+  HOST_AGENT_VERSION,
+  HOST_SCRIPT,
+  HOST_SCRIPT_VERSION,
+  ScriptDone,
+  ScriptPayload,
+} from "./wire.ts";
+
+const DIRECT = "Direct start of fork host definition is not allowed";
+
+const decodePayload = Schema.decodeUnknownResult(ScriptPayload);
+const decodeCall = Schema.decodeUnknownResult(AgentCall);
+
+const refuse = (reason: string): Admission => ({ ok: false, reason });
+const OK: Admission = { ok: true };
+
+export const makeDefinitions = (store: WorkflowsJobStore["Service"]) => {
+  const script = workflow(
+    HOST_SCRIPT,
+    { version: HOST_SCRIPT_VERSION, payload: Schema.Json, returns: Schema.Json },
+    (input) =>
+      Effect.gen(function* () {
+        const decoded = decodePayload(input);
+        if (Result.isFailure(decoded)) return yield* stop("bad payload");
+        const payload = decoded.success;
+        const run = yield* RunContext;
+        const admitted = yield* step(
+          "admitted",
+          { returns: Admission, retry: { times: 3 } },
+          Effect.gen(function* () {
+            const job = yield* store.job(payload.startKey);
+            if (job === null) return refuse("no job was admitted for this run");
+            const own = yield* run.store.run(run.runId);
+            if (own?.idempotency_key !== job.startKey)
+              return refuse("the run key is not the job's");
+            if (job.runId !== null && job.runId !== run.runId)
+              return refuse("the job belongs to another run");
+            if (hashOf(payload) !== hashOf(parseJson(job.payloadJson))) {
+              return refuse("the payload is not the one admitted");
+            }
+            if (job.hostVersion !== HOST_SCRIPT_VERSION) return refuse("the host version differs");
+            return OK;
+          }),
+        );
+        if (!admitted.ok) return yield* stop(`${DIRECT}: ${admitted.reason}`);
+        yield* subject({ threadId: payload.callerThreadId });
+        yield* title(payload.meta.name);
+        yield* tags([HOST_SCRIPT]);
+        const done = yield* wait("done", { returns: ScriptDone });
+        if (Option.isNone(done)) return yield* stop("the script's result never arrived");
+        return done.value.ok ? done.value.result : yield* stop(done.value.error);
+      }),
+  );
+
+  const agentRun = workflow(
+    HOST_AGENT,
+    {
+      version: HOST_AGENT_VERSION,
+      payload: Schema.Json,
+      returns: AgentOutcome,
+      concurrency: AGENT_CONCURRENCY,
+    },
+    (input) =>
+      Effect.gen(function* () {
+        const decoded = decodeCall(input);
+        if (Result.isFailure(decoded)) return { ok: false, reason: "bad call" } as AgentOutcome;
+        const call = decoded.success;
+        const run = yield* RunContext;
+        const admitted = yield* step(
+          "admitted",
+          { returns: Admission, retry: { times: 3 } },
+          Effect.gen(function* () {
+            const job = yield* store.jobByRun(call.scriptRunId);
+            const event = yield* store.call(call.scriptRunId, call.name);
+            if (job === null || event === null) return refuse("no recorded call");
+            const body = event.body as { readonly refused?: unknown; readonly callHash?: string };
+            if (body.refused !== undefined) return refuse("the call was refused");
+            const own = yield* run.store.run(run.runId);
+            if (own?.idempotency_key !== `${call.scriptRunId}/${call.name}`) {
+              return refuse("the run key is not the call's");
+            }
+            if (own.parent_run_id !== call.scriptRunId)
+              return refuse("the parent is not the script");
+            if (hashOf(input) !== body.callHash) return refuse("the call is not the one recorded");
+            if (job.state !== "running" && event.childRunId !== run.runId) {
+              return refuse("the script is no longer running");
+            }
+            return OK;
+          }),
+        );
+        if (!admitted.ok) return yield* stop(`${DIRECT}: ${admitted.reason}`);
+        yield* subject({ threadId: call.callerThreadId });
+        yield* title(call.label ?? call.brief.slice(0, 60));
+        yield* tags([
+          `script:${call.scriptRunId}`,
+          `call:${call.name}`,
+          `phase:${call.phase ?? ""}`,
+        ]);
+        const codec =
+          call.schema === undefined ? undefined : compileOrNull(call.schema as JsonObject);
+        if (call.schema !== undefined && codec === null) {
+          return { ok: false, reason: "schema not supported" } as AgentOutcome;
+        }
+        const tried = yield* agent.try("agent", {
+          brief: call.brief,
+          project: call.projectId,
+          ...(call.model === undefined ? {} : { model: call.model }),
+          ...(call.workspace === undefined
+            ? {}
+            : { workspace: call.workspace as AgentLaunch["workspace"] }),
+          runtimeMode: call.runtimeMode,
+          interactionMode: call.interactionMode,
+          ...(codec === undefined || codec === null ? {} : { returns: codec }),
+        });
+        return tried.outcome === "done"
+          ? ({ ok: true, value: tried.value as Schema.Json } as AgentOutcome)
+          : ({ ok: false, reason: tried.reason } as AgentOutcome);
+      }),
+  );
+
+  return [script, agentRun] as const;
+};
