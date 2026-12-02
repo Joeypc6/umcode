@@ -267,9 +267,16 @@ for environ in "$proc_root"/[0-9]*/environ; do
   [ -d "$proc_dir" ] || continue
   procs_seen=1
   if ! environ_raw="$({ tr '\0' '\n' < "$environ"; } 2>/dev/null)"; then
-    if [ "$(stat -c %u "$proc_dir" 2>/dev/null || true)" = "$own_uid" ]; then
-      appimage_running=1
-      break
+    if [ "$(stat -c %u "$environ" 2>/dev/null || true)" = "$own_uid" ]; then
+      if comm_raw="$(cat "$proc_dir/comm" 2>/dev/null)"; then
+        if printf '%s' "$comm_raw" | grep -qiE 'umcode|t3code|apprun|appimage|electron'; then
+          appimage_running=1
+          break
+        fi
+      else
+        appimage_running=1
+        break
+      fi
     fi
     continue
   fi

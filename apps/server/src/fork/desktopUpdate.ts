@@ -327,11 +327,17 @@ export const isAppImageRunning = (
     const path = yield* Path.Path;
     const canonical = (candidate: string) =>
       fs.realPath(candidate).pipe(Effect.orElseSucceed(() => path.resolve(candidate)));
-    const isOurs = (pid: string) =>
-      fs.stat(`${procDir}/${pid}`).pipe(
-        Effect.map(
-          (info) => ownUid === undefined || Option.isNone(info.uid) || info.uid.value === ownUid,
-        ),
+    const isPossiblyApp = (pid: string) =>
+      fs.stat(`${procDir}/${pid}/environ`).pipe(
+        Effect.flatMap((info) => {
+          if (ownUid !== undefined && Option.isSome(info.uid) && info.uid.value !== ownUid) {
+            return Effect.succeed(false);
+          }
+          return fs.readFileString(`${procDir}/${pid}/comm`).pipe(
+            Effect.map((comm) => /umcode|t3code|apprun|appimage|electron/i.test(comm)),
+            Effect.orElseSucceed(() => true),
+          );
+        }),
         Effect.orElseSucceed(() => false),
       );
     const entries = yield* fs.readDirectory(procDir).pipe(Effect.option);
@@ -358,7 +364,7 @@ export const isAppImageRunning = (
           Effect.map((matches) => matches.includes(true)),
           Effect.catchTags({
             PlatformError: (error) =>
-              error.reason._tag === "NotFound" ? Effect.succeed(false) : isOurs(pid),
+              error.reason._tag === "NotFound" ? Effect.succeed(false) : isPossiblyApp(pid),
           }),
         ),
       { concurrency: 16 },
