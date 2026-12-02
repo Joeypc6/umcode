@@ -446,14 +446,38 @@ it("refuses an array whose length grows or lies while it is copied", async () =>
 it("caps the stages of a pipeline, however they are passed", async () => {
   const seen = await resultOf(`
     const stages = new Array(5000).fill((value) => value);
+    const exact = new Array(4096).fill((value) => value);
     const out = [];
     try { await pipeline([1], stages); out.push("array"); } catch (error) { out.push(error.name); }
     try { await pipeline([1], ...stages); out.push("spread"); } catch (error) { out.push(error.name); }
+    out.push(await pipeline([7], ...exact, { concurrency: 1 }));
     const fine = await pipeline([1, 2], (value) => value + 1, (value) => value * 2);
     out.push(fine);
     return out;
   `);
-  expect(seen).toEqual(["LimitError", "LimitError", [4, 6]]);
+  expect(seen).toEqual(["LimitError", "LimitError", [7], [4, 6]]);
+});
+
+it("keeps phase labels inside a returned thenable and ignores String.prototype.slice overrides", async () => {
+  const probe = open(`
+    String.prototype.slice = function () { return this; };
+    await phase("p-then", () => ({
+      then(resolve) {
+        log("inside-then", "x".repeat(6000));
+        resolve(42);
+      },
+    }));
+    return "ok";
+  `);
+  await probe.until(isDone);
+  await probe.session.terminate();
+  const logs = probe.messages.filter((message) => message.t === "log") as Array<{
+    text: string;
+    phase?: string;
+  }>;
+  expect(logs).toHaveLength(1);
+  expect(logs[0]?.phase).toBe("p-then");
+  expect(logs[0]?.text.length).toBeLessThanOrEqual(MAX_LOG_CHARS);
 });
 
 it("stops logging in the worker at the cap and cuts each line", async () => {

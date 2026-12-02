@@ -96,6 +96,7 @@ export type AgentCall = typeof AgentCall.Type;
 export interface ModelRef {
   readonly instanceId: string;
   readonly model: string;
+  readonly options?: ReadonlyArray<{ readonly id: string; readonly value: unknown }> | undefined;
 }
 
 export type DefaultModel = (project: string) => Effect.Effect<ModelRef | undefined>;

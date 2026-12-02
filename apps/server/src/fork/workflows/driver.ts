@@ -115,6 +115,7 @@ export interface CallBody {
 }
 
 export interface UsageTurn {
+  readonly status?: string | undefined;
   readonly promptDropped?: boolean | undefined;
   readonly turnTokenUsage?:
     | {
@@ -137,6 +138,10 @@ export const turnsUsage = (turns: ReadonlyArray<UsageTurn>) => {
   let unknown = turns.length === 0;
   for (const turn of turns) {
     if (turn.promptDropped === true) continue;
+    if (turn.status === "pending" || turn.status === "running") {
+      unknown = true;
+      continue;
+    }
     const exact = turn.turnTokenUsage;
     if (
       exact !== undefined &&
@@ -240,6 +245,32 @@ interface Reusable {
   readonly model: ModelRef | undefined;
 }
 
+const normalizeModelRef = (ref: ModelRef) => ({
+  instanceId: ref.instanceId,
+  model: ref.model,
+  options: (ref.options ?? []).map((entry) => ({ id: entry.id, value: entry.value })),
+});
+
+const modelRefOf = (
+  selection:
+    | {
+        readonly instanceId: string;
+        readonly model: string;
+        readonly options?:
+          | ReadonlyArray<{ readonly id: string; readonly value: unknown }>
+          | undefined;
+      }
+    | null
+    | undefined,
+): ModelRef | undefined =>
+  selection === null || selection === undefined
+    ? undefined
+    : {
+        instanceId: selection.instanceId,
+        model: selection.model,
+        ...(selection.options === undefined ? {} : { options: selection.options }),
+      };
+
 const isModelRef = (value: unknown): value is ModelRef =>
   isRecord(value) && typeof value.instanceId === "string" && typeof value.model === "string";
 
@@ -261,12 +292,16 @@ export const makeDriver = (env: DriverEnv) => {
     const threadId = detail.success.steps.find((step) => step.threadId !== null)?.threadId;
     if (threadId === null || threadId === undefined) return { tokens: 0, unknown: false };
     const records = yield* threads
-      .getThreadRecords(ThreadId.make(threadId), ["providerTurns"])
+      .getThreadRecords(ThreadId.make(threadId), ["providerTurns", "runs"])
       .pipe(Effect.result);
     const shell = yield* threads.getThreadShell(ThreadId.make(threadId)).pipe(Effect.result);
-    const picked = Result.isSuccess(shell) ? shell.success?.modelSelection : undefined;
-    const model =
-      picked === undefined ? undefined : { instanceId: picked.instanceId, model: picked.model };
+    const completedRun = Result.isSuccess(records)
+      ? records.success.runs?.findLast((run) => run.status === "completed")
+      : undefined;
+    const picked =
+      completedRun?.modelSelection ??
+      (Result.isSuccess(shell) ? shell.success?.modelSelection : undefined);
+    const model = modelRefOf(picked);
     if (Result.isFailure(records)) return { tokens: 0, unknown: true, threadId, model };
     return { ...turnsUsage(records.success.providerTurns), threadId, model };
   });
@@ -358,7 +393,7 @@ export const makeDriver = (env: DriverEnv) => {
       const known = budgetOf.get(entry.name);
       if (entry.child === undefined || known !== undefined) {
         yield* db(store.appendSettle(runId, entry.name, body));
-        if (known !== undefined) state.spent = known.spent;
+        if (known !== undefined) state.spent = Math.max(state.spent, known.spent);
         return body;
       }
       const usage = yield* usageOf(entry.child);
@@ -367,7 +402,7 @@ export const makeDriver = (env: DriverEnv) => {
       const saved = yield* db(store.settleCharged(runId, entry.name, recorded, chargeOf(usage)));
       const budget = saved.budget.body as BudgetBody;
       budgetOf.set(entry.name, budget);
-      state.spent = budget.spent;
+      state.spent = Math.max(state.spent, budget.spent);
       return recorded;
     });
     const idOf = new Map<string, number>();
@@ -573,8 +608,7 @@ export const makeDriver = (env: DriverEnv) => {
       const current = yield* defaultModel(call.projectId);
       return (
         current !== undefined &&
-        current.instanceId === prior.model.instanceId &&
-        current.model === prior.model.model
+        canonicalJson(normalizeModelRef(current)) === canonicalJson(normalizeModelRef(prior.model))
       );
     });
 
@@ -589,12 +623,13 @@ export const makeDriver = (env: DriverEnv) => {
           const body = bodyOf(call, message);
           labelOf.set(name, call.label ?? call.brief.slice(0, 60));
           if (state.calls > MAX_CALLS) {
-            return yield* refuse(
-              name,
-              body,
-              "LimitError",
-              `A script may call agent() at most ${MAX_CALLS} times.`,
-            );
+            realm.send({
+              t: "reject",
+              id: message.id,
+              name: "LimitError",
+              message: `A script may call agent() at most ${MAX_CALLS} times.`,
+            });
+            return;
           }
           let admitted = call;
           if (opts.schema !== undefined) {

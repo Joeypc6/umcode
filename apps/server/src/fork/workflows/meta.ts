@@ -20,14 +20,7 @@ const fail = (message: string): never => {
 };
 
 const isLineEnd = (ch: string) => ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
-const isSpace = (ch: string) =>
-  ch === " " ||
-  ch === "\t" ||
-  ch === "\v" ||
-  ch === "\f" ||
-  ch === " " ||
-  ch === "﻿" ||
-  isLineEnd(ch);
+const isSpace = (ch: string) => ch === "\uFEFF" || /\s/.test(ch);
 
 class Scanner {
   pos = 0;

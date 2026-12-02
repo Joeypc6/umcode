@@ -34,7 +34,11 @@ export const liveDefaultModel = Effect.gen(function* () {
       }).selection;
       return picked === null || picked === undefined
         ? undefined
-        : { instanceId: picked.instanceId, model: picked.model };
+        : {
+            instanceId: picked.instanceId,
+            model: picked.model,
+            ...(picked.options === undefined ? {} : { options: picked.options }),
+          };
     },
     Effect.catchCause(() => Effect.undefined),
   );

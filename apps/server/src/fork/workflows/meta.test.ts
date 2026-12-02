@@ -98,6 +98,7 @@ it("refuses a meta object that a following token continues, and keeps a plain ne
     "in x",
   ]) {
     expect(problem(`export const meta = { name: "x" }\n${next}`)).toContain("pure literal");
+    expect(problem(`export const meta = { name: "x" }\n\u2003${next}`)).toContain("pure literal");
   }
   for (const next of ["return 1;", "++count;", "--count;", "let a = 1;", "// c\nreturn 2;"]) {
     expect(meta(`export const meta = { name: "x" }\n${next}`).meta).toEqual({ name: "x" });

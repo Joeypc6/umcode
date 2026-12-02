@@ -3,6 +3,7 @@ import * as NodeWorkerThreads from "node:worker_threads";
 import { parseWorkflowMeta } from "./meta.ts";
 import {
   type FromRealm,
+  MAX_CALLS,
   MAX_ITEMS,
   MAX_LOG_CHARS,
   MAX_LOGS,
@@ -97,6 +98,9 @@ const SHIM_SOURCE = String.raw`(function () {
   const isArray = Array.isArray;
   const min = Math.min;
   const max = Math.max;
+  const strSlice = String.prototype.slice;
+  const strTrim = String.prototype.trim;
+  const MAX_CALLS = ${MAX_CALLS};
   const MAX_ITEMS = ${MAX_ITEMS};
   const MAX_LOGS = ${MAX_LOGS};
   const MAX_LOG_CHARS = ${MAX_LOG_CHARS};
@@ -149,7 +153,7 @@ const SHIM_SOURCE = String.raw`(function () {
   };
   const describe = (error) => {
     try {
-      return (error instanceof E ? error.name + ": " + error.message : S(error)).slice(0, 4000);
+      return strSlice.call(error instanceof E ? error.name + ": " + error.message : S(error), 0, 4000);
     } catch (ignored) {
       return "The script failed with a value that has no text.";
     }
@@ -176,6 +180,9 @@ const SHIM_SOURCE = String.raw`(function () {
   const agent = function agent(prompt, opts) {
     return new P((resolve, reject) => {
       if (typeof prompt !== "string") throw new TypeError("agent(prompt, opts): prompt must be a string");
+      if (nextId >= MAX_CALLS) {
+        return reject(mkError("LimitError", "A script may call agent() at most " + MAX_CALLS + " times."));
+      }
       const id = ++nextId;
       let text;
       try {
@@ -198,9 +205,9 @@ const SHIM_SOURCE = String.raw`(function () {
     logged += 1;
     let text = "";
     for (let index = 0; index < arguments.length && text.length < MAX_LOG_CHARS; index++) {
-      text += (index === 0 ? "" : " ") + show(arguments[index]).slice(0, MAX_LOG_CHARS);
+      text += (index === 0 ? "" : " ") + strSlice.call(show(arguments[index]), 0, MAX_LOG_CHARS);
     }
-    post(stringify({ __proto__: null, t: "log", text: text.slice(0, MAX_LOG_CHARS), phase: currentPhase() }));
+    post(stringify({ __proto__: null, t: "log", text: strSlice.call(text, 0, MAX_LOG_CHARS), phase: currentPhase() }));
   };
   const isLimit = (error) => error instanceof E && error.name === "LimitError";
   const lanes = async (count, workers, run) => {
@@ -261,7 +268,7 @@ const SHIM_SOURCE = String.raw`(function () {
   const pipeline = function pipeline(items) {
     return (async () => {
       const list = copyItems("pipeline", items);
-      if (arguments.length > MAX_ITEMS + 1) {
+      if (arguments.length > MAX_ITEMS + 2) {
         throw mkError("LimitError", "pipeline() accepts at most " + MAX_ITEMS + " stages");
       }
       const rest = [];
@@ -276,6 +283,9 @@ const SHIM_SOURCE = String.raw`(function () {
         options = rest.pop();
       }
       const stages = rest.length === 1 && isArray(rest[0]) ? copyItems("pipeline stages", rest[0]) : rest;
+      if (stages.length > MAX_ITEMS) {
+        throw mkError("LimitError", "pipeline() accepts at most " + MAX_ITEMS + " stages");
+      }
       if (stages.length === 0) throw new TypeError("pipeline() requires at least one stage function");
       for (let index = 0; index < stages.length; index++) {
         if (typeof stages[index] !== "function") {
@@ -292,10 +302,10 @@ const SHIM_SOURCE = String.raw`(function () {
     })();
   };
   const phase = function phase(title, fn) {
-    if (typeof title !== "string" || title.trim().length === 0) {
+    if (typeof title !== "string" || strTrim.call(title).length === 0) {
       throw new TypeError("phase(title, fn): title must be a non-empty string");
     }
-    const label = title.trim().slice(0, MAX_PHASE_CHARS);
+    const label = strSlice.call(strTrim.call(title), 0, MAX_PHASE_CHARS);
     if (fn === undefined) {
       const open = phaseGet();
       if (open === undefined) seqPhase = label;
@@ -303,7 +313,7 @@ const SHIM_SOURCE = String.raw`(function () {
       return undefined;
     }
     if (typeof fn !== "function") throw new TypeError("phase(title, fn): fn must be a function");
-    return P.resolve(phaseRun({ label: label }, fn));
+    return phaseRun({ label: label }, () => P.resolve(fn()));
   };
   const spent = function spent() { return spentNow; };
   const remaining = function remaining() {
