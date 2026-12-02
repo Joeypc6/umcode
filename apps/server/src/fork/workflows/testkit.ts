@@ -33,7 +33,7 @@ import type { WorkflowDefinition } from "../../workflows/workflow.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
 import { WorkflowInputError } from "../../workflows/Workflows.ts";
 import * as WorkflowStore from "../../workflows/WorkflowStore.ts";
-import { kickDrivers } from "./driver.ts";
+import { kickDrivers, whileAdmitting } from "./driver.ts";
 import { hostedWith } from "./host.ts";
 import { jsonText } from "./names.ts";
 import * as Store from "./store.ts";
@@ -126,6 +126,7 @@ export type SendMode =
 
 export interface SentMessage {
   readonly commandId: string;
+  readonly messageId: string;
   readonly text: string;
   readonly mode: string;
 }
@@ -140,6 +141,7 @@ export const fakeThreads = (threadId: string) => {
   };
   const sent: Array<SentMessage> = [];
   const receipts = new Set<string>();
+  const rejected = new Set<string>();
   const attempts: Array<string> = [];
   const failure = (tag: string) => ({ _tag: tag, message: tag, threadId });
   const layer = Layer.mock(ThreadManagement.ThreadManagementService)({
@@ -152,7 +154,13 @@ export const fakeThreads = (threadId: string) => {
               archivedAt: state.archived ? "2026-01-01T00:00:00.000Z" : null,
             },
       ) as never,
-    hasReceipt: (commandId) => Effect.succeed(receipts.has(commandId)),
+    hasReceipt: (commandId) => Effect.succeed(receipts.has(commandId) || rejected.has(commandId)),
+    getThreadRecords: (_threadId, _fields, filter) =>
+      Effect.succeed({
+        messages: sent
+          .filter((message) => filter?.messageIds?.includes(message.messageId as never) ?? true)
+          .map((message) => ({ id: message.messageId })),
+      }) as never,
     sendToThread: (input) =>
       Effect.gen(function* () {
         attempts.push(input.commandId);
@@ -167,7 +175,12 @@ export const fakeThreads = (threadId: string) => {
           return yield* Effect.fail(failure("ThreadManagementWorktreeRestoreError") as never);
         if (!receipts.has(input.commandId)) {
           receipts.add(input.commandId);
-          sent.push({ commandId: input.commandId, text: input.text, mode: input.mode });
+          sent.push({
+            commandId: input.commandId,
+            messageId: input.messageId,
+            text: input.text,
+            mode: input.mode,
+          });
         }
         if (state.mode === "commit-then-throw") {
           state.mode = "accept";
@@ -177,7 +190,11 @@ export const fakeThreads = (threadId: string) => {
         return { delivery: state.mode === "held" ? "queued" : "started" } as never;
       }),
   });
-  return { layer, state, sent, receipts, attempts };
+  const accept = (commandId: string, messageId: string) => {
+    receipts.add(commandId);
+    sent.push({ commandId, messageId, text: "", mode: "queue" });
+  };
+  return { layer, state, sent, receipts, rejected, attempts, accept };
 };
 
 export type FakeThreads = ReturnType<typeof fakeThreads>;
@@ -187,6 +204,8 @@ export interface Faults {
   holdAgentStart: Deferred.Deferred<void> | undefined;
   dieSetChild: boolean;
   dieEventsOnce: boolean;
+  failAgentStart: number;
+  dieAppendSettle: boolean;
 }
 
 export interface KitOptions {
@@ -235,6 +254,8 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
     holdAgentStart: undefined,
     dieSetChild: false,
     dieEventsOnce: false,
+    failAgentStart: 0,
+    dieAppendSettle: false,
   };
   const faulty = Layer.effect(
     Workflows.Workflows,
@@ -249,6 +270,10 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
           return service.signal(...input);
         },
         start: (name, input, startOptions) => {
+          if (name === HOST_AGENT && faults.failAgentStart > 0) {
+            faults.failAgentStart -= 1;
+            return Effect.fail(new WorkflowInputError({ problem: "injected agent start refusal" }));
+          }
           const latch = faults.holdAgentStart;
           return name === HOST_AGENT && latch !== undefined
             ? Deferred.await(latch).pipe(Effect.andThen(service.start(name, input, startOptions)))
@@ -276,6 +301,11 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
         ...store,
         setChild: (...input) =>
           faults.dieSetChild ? Effect.die("injected setChild crash") : store.setChild(...input),
+        appendSettle: (...input) => {
+          if (!faults.dieAppendSettle) return store.appendSettle(...input);
+          faults.dieAppendSettle = false;
+          return Effect.die("injected appendSettle crash");
+        },
         events: (runId) => {
           if (!faults.dieEventsOnce) return store.events(runId);
           faults.dieEventsOnce = false;
@@ -321,19 +351,26 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
         interactionMode: "default",
         ...over,
       };
-      yield* inspect((store) =>
-        store.admit({
-          startKey,
-          hostVersion: HOST_SCRIPT_VERSION,
-          callerThreadId: threadId,
-          projectId: payload.projectId,
-          payloadJson: jsonText(payload),
-        }),
-      ).pipe(Effect.orDie);
-      const { runId } = yield* workflows
-        .start(HOST_SCRIPT, payload, { idempotencyKey: startKey, version: HOST_SCRIPT_VERSION })
-        .pipe(Effect.orDie);
-      yield* inspect((store) => store.started(startKey, runId)).pipe(Effect.orDie);
+      const runId = yield* whileAdmitting(
+        startKey,
+        Effect.gen(function* () {
+          yield* inspect((store) =>
+            store.admit({
+              startKey,
+              hostVersion: HOST_SCRIPT_VERSION,
+              callerThreadId: threadId,
+              projectId: payload.projectId,
+              payloadJson: jsonText(payload),
+            }),
+          );
+          const started = yield* workflows.start(HOST_SCRIPT, payload, {
+            idempotencyKey: startKey,
+            version: HOST_SCRIPT_VERSION,
+          });
+          yield* inspect((store) => store.started(startKey, started.runId));
+          return started.runId;
+        }).pipe(Effect.orDie),
+      );
       yield* kickDrivers(startKey);
       return { runId, startKey };
     });

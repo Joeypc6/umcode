@@ -1,6 +1,14 @@
 import * as NodeWorkerThreads from "node:worker_threads";
 
-import { type FromRealm, MAX_SCRIPT_BYTES, SLICE_WATCHDOG_MS, type ToRealm } from "./wire.ts";
+import {
+  type FromRealm,
+  MAX_SCRIPT_BYTES,
+  MAX_START_BYTES,
+  SLICE_WATCHDOG_MS,
+  startProblem,
+  type ToRealm,
+  utf8Bytes,
+} from "./wire.ts";
 
 export const GLOBAL_ALLOWLIST: ReadonlyArray<string> = [
   "Object",
@@ -178,13 +186,18 @@ const SHIM_SOURCE = String.raw`(function () {
 const REALM_BODY = String.raw`const { parentPort } = require("node:worker_threads");
 const vm = require("node:vm");
 const CAP = ${MAX_SCRIPT_BYTES};
+const START_CAP = ${MAX_START_BYTES};
+const hostPost = parentPort.postMessage.bind(parentPort);
+const bytesOf = (text) => Buffer.byteLength(text, "utf8");
+const parseJson = JSON.parse;
 let deliver;
 let dead = false;
 let begun = false;
+let handled = 0;
 const fatal = (reason) => {
   if (dead) return;
   dead = true;
-  parentPort.postMessage(JSON.stringify({ t: "died", reason: reason }));
+  hostPost({ k: "host", t: "died", reason: String(reason) });
 };
 const post = (text) => {
   if (dead) return undefined;
@@ -192,11 +205,11 @@ const post = (text) => {
     fatal("The script sent something that is not text.");
     return undefined;
   }
-  if (text.length > CAP) {
+  if (bytesOf(text) > CAP) {
     fatal("The script sent a message larger than the 4 MiB limit.");
     return undefined;
   }
-  parentPort.postMessage(text);
+  hostPost({ k: "script", text: text });
   return undefined;
 };
 const compileProblem = (error) => {
@@ -213,7 +226,7 @@ const handle = (text) => {
     return;
   }
   begun = true;
-  const message = JSON.parse(text);
+  const message = parseJson(text);
   if (message.t !== "start" || typeof message.script !== "string" || typeof message.args !== "string") {
     fatal("The realm was started wrongly.");
     return;
@@ -232,14 +245,19 @@ const handle = (text) => {
 };
 process.on("unhandledRejection", () => fatal("A rejected agent() call was not handled by the script."));
 parentPort.on("message", (text) => {
-  if (dead || typeof text !== "string" || text.length > 2 * CAP + 65536) return;
+  if (dead) return;
+  if (typeof text !== "string" || bytesOf(text) > START_CAP) {
+    fatal("The realm was sent a message larger than its limit.");
+    return;
+  }
+  const n = ++handled;
   try {
     handle(text);
   } catch (ignored) {
     fatal("The realm failed.");
   }
   setImmediate(() => {
-    if (!dead) parentPort.postMessage('{"t":"idle"}');
+    if (!dead) hostPost({ k: "host", t: "idle", n: n });
   });
 });
 `;
@@ -266,7 +284,40 @@ export interface RealmSession {
   readonly terminate: () => Promise<void>;
 }
 
-const KINDS: ReadonlySet<string> = new Set(["call", "log", "idle", "done", "died"]);
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+type ScriptMessage = Extract<FromRealm, { readonly t: "call" | "log" | "done" }>;
+
+const readScriptMessage = (text: string): ScriptMessage | undefined => {
+  if (utf8Bytes(text) > MAX_SCRIPT_BYTES) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(parsed)) return undefined;
+  if (parsed.t === "call") {
+    const { id, prompt, opts } = parsed;
+    return typeof id === "number" &&
+      Number.isSafeInteger(id) &&
+      id > 0 &&
+      typeof prompt === "string"
+      ? { t: "call", id, prompt, opts }
+      : undefined;
+  }
+  if (parsed.t === "log")
+    return typeof parsed.text === "string" ? { t: "log", text: parsed.text } : undefined;
+  if (parsed.t === "done") {
+    if (parsed.ok === true && "result" in parsed)
+      return { t: "done", ok: true, result: parsed.result };
+    if (parsed.ok === false && typeof parsed.error === "string") {
+      return { t: "done", ok: false, error: parsed.error };
+    }
+  }
+  return undefined;
+};
 
 export const runWorkflowScript = (input: {
   readonly script: string;
@@ -275,18 +326,19 @@ export const runWorkflowScript = (input: {
   readonly signal?: AbortSignal | undefined;
 }): RealmSession => {
   let closed = false;
+  let sent = 0;
   let worker: NodeWorkerThreads.Worker | undefined;
   let watchdog: ReturnType<typeof setTimeout> | undefined;
+  let stopped: Promise<void> | undefined;
   const clear = () => {
     if (watchdog !== undefined) clearTimeout(watchdog);
     watchdog = undefined;
   };
-  const stop = async () => {
+  const stop = (): Promise<void> => {
     closed = true;
     clear();
-    const current = worker;
-    worker = undefined;
-    if (current !== undefined) await current.terminate();
+    stopped ??= worker === undefined ? Promise.resolve() : worker.terminate().then(() => undefined);
+    return stopped;
   };
   const died = (reason: string) => {
     if (closed) return;
@@ -300,46 +352,49 @@ export const runWorkflowScript = (input: {
       return;
     }
     clear();
+    sent += 1;
     // @effect-diagnostics-next-line globalTimers:off -- the watchdog counts real time, never a test clock.
     watchdog = setTimeout(() => died("sync slice timeout"), SLICE_WATCHDOG_MS);
     // oxlint-disable-next-line unicorn/require-post-message-target-origin -- a worker thread has no origin.
     worker.postMessage(JSON.stringify(message));
   };
-  const argsText = JSON.stringify(input.args ?? null) ?? "null";
-  if (input.script.length > MAX_SCRIPT_BYTES || argsText.length > MAX_SCRIPT_BYTES) {
-    queueMicrotask(() =>
-      input.host.onMessage({ t: "died", reason: "The script or its args are larger than 4 MiB." }),
-    );
+  const refuseStart = (reason: string): RealmSession => {
+    queueMicrotask(() => input.host.onMessage({ t: "died", reason }));
     closed = true;
     return { send: () => undefined, terminate: () => Promise.resolve() };
+  };
+  let argsText: string;
+  try {
+    argsText = JSON.stringify(input.args ?? null) ?? "null";
+  } catch {
+    return refuseStart("The script's args are not JSON.");
   }
+  const problem = startProblem(input.script, argsText);
+  if (problem !== undefined) return refuseStart(problem);
   const created = new NodeWorkerThreads.Worker(REALM_SOURCE, REALM_WORKER_OPTIONS);
   worker = created;
   created.stdout.on("data", () => undefined);
   created.stderr.on("data", () => undefined);
-  created.on("message", (text: unknown) => {
+  created.on("message", (raw: unknown) => {
     if (closed) return;
-    if (typeof text !== "string" || text.length > MAX_SCRIPT_BYTES + 65536) {
-      died("The realm sent an invalid message.");
-      return;
+    const invalid = () => died("The realm sent an invalid message.");
+    if (!isRecord(raw)) return invalid();
+    if (raw.k === "host") {
+      if (raw.t === "died" && typeof raw.reason === "string") return died(raw.reason);
+      if (raw.t === "idle" && typeof raw.n === "number" && Number.isSafeInteger(raw.n)) {
+        if (raw.n < 1 || raw.n > sent) return invalid();
+        if (raw.n === sent) {
+          clear();
+          input.host.onMessage({ t: "idle" });
+        }
+        return;
+      }
+      return invalid();
     }
-    let parsed: FromRealm;
-    try {
-      parsed = JSON.parse(text) as FromRealm;
-    } catch {
-      died("The realm sent an invalid message.");
-      return;
-    }
-    if (typeof parsed !== "object" || parsed === null || !KINDS.has(parsed.t)) {
-      died("The realm sent an invalid message.");
-      return;
-    }
-    if (parsed.t === "idle") clear();
-    if (parsed.t === "died") {
-      died(parsed.reason);
-      return;
-    }
-    input.host.onMessage(parsed);
+    if (raw.k !== "script" || typeof raw.text !== "string") return invalid();
+    const message = readScriptMessage(raw.text);
+    if (message === undefined) return invalid();
+    input.host.onMessage(message);
   });
   created.on("error", (error) => died(`The realm failed: ${error.message}`));
   created.on("exit", () => died("The realm exited."));

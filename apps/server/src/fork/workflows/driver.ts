@@ -12,7 +12,7 @@ import * as Semaphore from "effect/Semaphore";
 import { subjectReference } from "../../workflows/WorkflowForge.ts";
 import type * as Workflows from "../../workflows/Workflows.ts";
 import type { WorkflowRun } from "../../workflows/WorkflowStore.ts";
-import { callName, canonicalJson, hashOf, jsonText, parseJson } from "./names.ts";
+import { callName, canonicalJson, doneWait, hashOf, jsonText, parseJson } from "./names.ts";
 import { runWorkflowScript } from "./realm.ts";
 import { type JsonObject, schemaHooks } from "./schema.ts";
 import type { DrainReason, EventRow, JobOutcome, JobRow, WorkflowsJobStore } from "./store.ts";
@@ -31,6 +31,7 @@ import {
   MAX_SCRIPT_BYTES,
   type ScriptDone,
   type ScriptPayload,
+  utf8Bytes,
 } from "./wire.ts";
 
 export const realmHooks = { open: runWorkflowScript };
@@ -39,6 +40,20 @@ const kickers = new Set<(startKey: string) => Effect.Effect<void>>();
 
 export const kickDrivers = (startKey: string): Effect.Effect<void> =>
   Effect.forEach([...kickers], (kick) => kick(startKey), { discard: true });
+
+const admitting = new Set<string>();
+
+const isAdmitting = (startKey: string): boolean => admitting.has(startKey);
+
+export const whileAdmitting = <A, E, R>(
+  startKey: string,
+  body: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => void admitting.add(startKey)),
+    () => body,
+    () => Effect.sync(() => void admitting.delete(startKey)),
+  );
 
 export interface DriverEnv {
   readonly store: WorkflowsJobStore["Service"];
@@ -63,6 +78,7 @@ interface CallBody {
   readonly callHash: string;
   readonly call: AgentCall;
   readonly refused?: { readonly name: ErrorName; readonly message: string };
+  readonly startRefused?: { readonly reason: string };
 }
 
 type CallMessage = Extract<FromRealm, { readonly t: "call" }>;
@@ -105,7 +121,7 @@ const wakeText = (name: string, runId: string, run: WorkflowRun, job: JobRow): s
 };
 
 const oversized = (body: SettleBody) =>
-  "outcome" in body && jsonText(body.outcome).length > MAX_SCRIPT_BYTES;
+  "outcome" in body && utf8Bytes(jsonText(body.outcome)) > MAX_SCRIPT_BYTES;
 
 const openCalls = (events: ReadonlyArray<EventRow>) => {
   const settled = new Set(
@@ -115,6 +131,7 @@ const openCalls = (events: ReadonlyArray<EventRow>) => {
     (event) =>
       event.kind === "call" &&
       (event.body as CallBody).refused === undefined &&
+      (event.body as CallBody).startRefused === undefined &&
       !settled.has(event.callName),
   );
 };
@@ -268,6 +285,9 @@ export const makeDriver = (env: DriverEnv) => {
           call: name,
           message: started.failure.message,
         });
+        yield* db(
+          store.patchCall(runId, name, { startRefused: { reason: started.failure.message } }),
+        );
         settleQ.push({ name, body: { outcome: { ok: false, reason: started.failure.message } } });
         yield* wakeInbox;
         return;
@@ -294,6 +314,7 @@ export const makeDriver = (env: DriverEnv) => {
               `A script may call agent() at most ${MAX_CALLS} times.`,
             );
           }
+          let admitted = call;
           if (opts.schema !== undefined) {
             const checked = isRecord(opts.schema)
               ? schemaHooks.check(opts.schema as JsonObject)
@@ -306,13 +327,14 @@ export const makeDriver = (env: DriverEnv) => {
                 checked === undefined ? "schema: it must be a JSON Schema object" : checked.message,
               );
             }
+            admitted = { ...call, schema: checked.schema };
           }
           const parent = yield* workflows.get(runId).pipe(Effect.result);
           if (Result.isFailure(parent) || ended(parent.success.run)) {
             return yield* stopLocked("cancelled", null);
           }
-          yield* db(store.appendCall(runId, name, body));
-          yield* startChild(name, call);
+          yield* db(store.appendCall(runId, name, bodyOf(admitted, message)));
+          yield* startChild(name, admitted);
         }),
       );
 
@@ -321,6 +343,9 @@ export const makeDriver = (env: DriverEnv) => {
       if (event.childRunId !== null) childOf.set(name, event.childRunId);
       const started = yield* startAgent(body.call);
       if (Result.isFailure(started)) {
+        yield* db(
+          store.patchCall(runId, name, { startRefused: { reason: started.failure.message } }),
+        );
         settleQ.push({ name, body: { outcome: { ok: false, reason: started.failure.message } } });
         return;
       }
@@ -348,7 +373,13 @@ export const makeDriver = (env: DriverEnv) => {
           state.cursor += 1;
           idOf.set(name, message.id);
           const body = event.body as CallBody;
-          if (body.refused === undefined && !settledNames.has(name)) yield* repair(event, body);
+          if (
+            body.refused === undefined &&
+            body.startRefused === undefined &&
+            !settledNames.has(name)
+          ) {
+            yield* repair(event, body);
+          }
         }),
       );
 
@@ -377,6 +408,13 @@ export const makeDriver = (env: DriverEnv) => {
         const body = event.body as CallBody;
         if (body.refused !== undefined) {
           settleQ.push({ name, body: { error: body.refused } });
+          continue;
+        }
+        if (body.startRefused !== undefined) {
+          settleQ.push({
+            name,
+            body: { outcome: { ok: false, reason: body.startRefused.reason } },
+          });
           continue;
         }
         const child = childOf.get(name) ?? event.childRunId;
@@ -454,6 +492,11 @@ export const makeDriver = (env: DriverEnv) => {
             call: event.callName,
             message: started.failure.message,
           });
+          yield* db(
+            store.patchCall(runId, event.callName!, {
+              startRefused: { reason: started.failure.message },
+            }),
+          );
           return;
         }
         const child = started.success.runId;
@@ -511,8 +554,9 @@ export const makeDriver = (env: DriverEnv) => {
       yield* workflows.cancel(runId, "script ended").pipe(Effect.ignore);
     } else {
       if (job.state === "stopping") yield* db(store.finish(runId));
+      const signal = { token: job.doneToken, done: parseJson(job.resultJson ?? "null") };
       const sent = yield* workflows
-        .signal({ runId, wait: "done" }, parseJson(job.resultJson ?? "null") as Schema.Json, {
+        .signal({ runId, wait: doneWait(job.doneToken) }, signal as Schema.Json, {
           id: `${runId}/done`,
         })
         .pipe(Effect.result);
@@ -531,6 +575,7 @@ export const makeDriver = (env: DriverEnv) => {
   const drive = Effect.fn("forkWorkflows.drive")(function* (startKey: string) {
     let job = yield* db(store.job(startKey));
     if (job === null || job.state === "ended") return;
+    if (job.state === "admitted" && isAdmitting(startKey)) return;
     if (job.state === "admitted" || job.state === "running") {
       const started = yield* startScript(job);
       if (Result.isFailure(started)) {

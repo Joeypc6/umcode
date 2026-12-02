@@ -58,9 +58,80 @@ it.effect("migrates a fresh file and a second open of it", () =>
         Layer.mergeAll(Store.layerFile(filename), NodeSqliteClient.layer({ filename })),
       ),
     );
-    expect(after.version).toBe(1);
+    expect(after.version).toBe(2);
     expect(after.job?.state).toBe("admitted");
+    expect(after.job?.doneToken).toMatch(/^[0-9a-f]{64}$/);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("gives a row written before the done token a token of its own on migration", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "fork-wf-store-" });
+    const filename = path.join(directory, "workflows.sqlite");
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql.unsafe(`CREATE TABLE fork_wf_jobs (
+        start_key TEXT PRIMARY KEY, run_id TEXT UNIQUE, host_version INTEGER NOT NULL,
+        caller_thread_id TEXT NOT NULL, project_id TEXT NOT NULL, payload_json TEXT NOT NULL,
+        state TEXT NOT NULL, drain_reason TEXT, result_json TEXT, outcome TEXT,
+        outcome_detail TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+      yield* sql.unsafe(`CREATE TABLE fork_wf_events (
+        run_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, call_name TEXT,
+        child_run_id TEXT, body_json TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (run_id, seq))`);
+      yield* sql.unsafe(`CREATE TABLE fork_wf_wakes (
+        command_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, run_id TEXT NOT NULL UNIQUE,
+        thread_id TEXT NOT NULL, project_id TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL,
+        delivery TEXT, last_error TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+      yield* sql.unsafe(`INSERT INTO fork_wf_jobs VALUES ('old', NULL, 1, 't', 'p', '{}',
+        'admitted', NULL, NULL, NULL, NULL, 'x', 'x')`);
+      yield* sql.unsafe("PRAGMA user_version = 1");
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
+    const migrated = yield* Effect.gen(function* () {
+      const store = yield* Store.WorkflowsJobStore;
+      return yield* store.job("old");
+    }).pipe(Effect.provide(Store.layerFile(filename)));
+    expect(migrated?.doneToken).toMatch(/^[0-9a-f]{64}$/);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("gives every job its own done token", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* store.admit(job("a"));
+      yield* store.admit(job("b"));
+      const [a, b] = [yield* store.job("a"), yield* store.job("b")];
+      expect(a?.doneToken).not.toBe(b?.doneToken);
+      expect(a?.doneToken).toHaveLength(64);
+    }),
+  ),
+);
+
+it.effect("keeps a started job when a late refusal arrives", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* store.admit(job("a"));
+      yield* store.started("a", "run-a");
+      expect(yield* store.refused("a")).toBe(false);
+      expect(yield* store.job("a")).toMatchObject({ state: "running", runId: "run-a" });
+    }),
+  ),
+);
+
+it.effect("merges fields into a recorded call without touching the rest", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* store.appendCall("run-a", "c", { callHash: "h", call: { brief: "x" } });
+      yield* store.patchCall("run-a", "c", { startRefused: { reason: "no" } });
+      expect((yield* store.call("run-a", "c"))?.body).toEqual({
+        callHash: "h",
+        call: { brief: "x" },
+        startRefused: { reason: "no" },
+      });
+    }),
+  ),
 );
 
 it.effect("refuses a file written by a newer build", () =>

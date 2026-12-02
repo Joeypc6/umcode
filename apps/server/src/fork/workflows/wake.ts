@@ -50,6 +50,36 @@ export const makeWakeNotifier = (
       ),
     );
 
+  const delivered = (row: WakeRow) =>
+    threads.hasReceipt(CommandId.make(row.commandId)).pipe(
+      Effect.flatMap((receipt) =>
+        receipt
+          ? threads
+              .getThreadRecords(ThreadId.make(row.threadId), ["messages"], {
+                messageIds: [MessageId.make(row.messageId)],
+              })
+              .pipe(Effect.map((records) => records.messages.some((m) => m.id === row.messageId)))
+          : Effect.succeed(false),
+      ),
+    );
+
+  const abandonUnlessDelivered = (row: WakeRow, reason: string) =>
+    delivered(row).pipe(
+      Effect.flatMap((accepted) =>
+        accepted
+          ? record(row, { _tag: "Sent", delivery: "receipt" })
+          : record(row, { _tag: "Abandoned", reason }),
+      ),
+      Effect.catch(() => record(row, { _tag: "Abandoned", reason })),
+    );
+
+  const retry = Effect.fn("forkWorkflows.wake.retry")(function* (row: WakeRow, error: unknown) {
+    const now = yield* DateTime.now;
+    const delay = Math.min(FIRST_BACKOFF_MS * 2 ** row.attempts, MAX_BACKOFF_MS);
+    const nextAt = DateTime.formatIso(DateTime.add(now, { milliseconds: delay }));
+    return yield* record(row, { _tag: "Failed", error: messageOf(error), nextAt });
+  });
+
   const failed = Effect.fn("forkWorkflows.wake.failed")(function* (row: WakeRow, error: unknown) {
     yield* Effect.logWarning("Workflow wake was not delivered.", {
       commandId: row.commandId,
@@ -57,27 +87,15 @@ export const makeWakeNotifier = (
     });
     const now = yield* DateTime.now;
     const age = DateTime.toEpochMillis(now) - Date.parse(row.createdAt);
-    if (age >= WAKE_GIVE_UP_MS)
-      return yield* record(row, { _tag: "Abandoned", reason: UNDELIVERABLE });
-    const delay = Math.min(FIRST_BACKOFF_MS * 2 ** row.attempts, MAX_BACKOFF_MS);
-    const nextAt = DateTime.formatIso(DateTime.add(now, { milliseconds: delay }));
-    return yield* record(row, { _tag: "Failed", error: messageOf(error), nextAt });
+    if (age >= WAKE_GIVE_UP_MS) return yield* abandonUnlessDelivered(row, UNDELIVERABLE);
+    return yield* retry(row, error);
   });
 
-  const abandonUnlessDelivered = (row: WakeRow, reason: string) =>
-    threads
-      .hasReceipt(CommandId.make(row.commandId))
-      .pipe(
-        Effect.flatMap((delivered) =>
-          delivered
-            ? record(row, { _tag: "Sent", delivery: "receipt" })
-            : record(row, { _tag: "Abandoned", reason }),
-        ),
-      );
-
-  const send = Effect.fn("forkWorkflows.wake.send")(function* (row: WakeRow) {
-    const first = yield* read(row);
-    if (first === null || first.state !== "pending") return first;
+  const send = Effect.fn("forkWorkflows.wake.send")(function* (queued: WakeRow) {
+    const row = yield* read(queued);
+    if (row === null || row.state !== "pending") return row;
+    const now = yield* DateTime.now;
+    if (Date.parse(row.nextAt) > DateTime.toEpochMillis(now)) return row;
     const threadId = ThreadId.make(row.threadId);
     const shell = yield* threads
       .getThreadShell(threadId)

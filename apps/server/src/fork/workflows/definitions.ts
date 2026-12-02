@@ -15,7 +15,7 @@ import {
 } from "../../workflows/workflow.ts";
 import { agent } from "../../workflows/workflowAgent.ts";
 import type { AgentLaunch } from "../../workflows/WorkflowAgents.ts";
-import { hashOf, parseJson } from "./names.ts";
+import { doneWait, hashOf, parseJson } from "./names.ts";
 import { compileOrNull, type JsonObject } from "./schema.ts";
 import type { WorkflowsJobStore } from "./store.ts";
 import {
@@ -23,10 +23,12 @@ import {
   AGENT_CONCURRENCY,
   AgentCall,
   AgentOutcome,
+  DoneSignal,
   HOST_AGENT,
   HOST_AGENT_VERSION,
   HOST_SCRIPT,
   HOST_SCRIPT_VERSION,
+  ScriptAdmission,
   ScriptDone,
   ScriptPayload,
 } from "./wire.ts";
@@ -36,7 +38,7 @@ const DIRECT = "Direct start of fork host definition is not allowed";
 const decodePayload = Schema.decodeUnknownResult(ScriptPayload);
 const decodeCall = Schema.decodeUnknownResult(AgentCall);
 
-const refuse = (reason: string): Admission => ({ ok: false, reason });
+const refuse = (reason: string) => ({ ok: false, reason }) as const;
 const OK: Admission = { ok: true };
 
 export const makeDefinitions = (store: WorkflowsJobStore["Service"]) => {
@@ -51,7 +53,7 @@ export const makeDefinitions = (store: WorkflowsJobStore["Service"]) => {
         const run = yield* RunContext;
         const admitted = yield* step(
           "admitted",
-          { returns: Admission, retry: { times: 3 } },
+          { returns: ScriptAdmission, retry: { times: 3 } },
           Effect.gen(function* () {
             const job = yield* store.job(payload.startKey);
             if (job === null) return refuse("no job was admitted for this run");
@@ -64,16 +66,30 @@ export const makeDefinitions = (store: WorkflowsJobStore["Service"]) => {
               return refuse("the payload is not the one admitted");
             }
             if (job.hostVersion !== HOST_SCRIPT_VERSION) return refuse("the host version differs");
-            return OK;
+            return { ok: true, wait: doneWait(job.doneToken) } as const;
           }),
         );
         if (!admitted.ok) return yield* stop(`${DIRECT}: ${admitted.reason}`);
         yield* subject({ threadId: payload.callerThreadId });
         yield* title(payload.meta.name);
         yield* tags([HOST_SCRIPT]);
-        const done = yield* wait("done", { returns: ScriptDone });
-        if (Option.isNone(done)) return yield* stop("the script's result never arrived");
-        return done.value.ok ? done.value.result : yield* stop(done.value.error);
+        const signal = yield* wait(admitted.wait, { returns: DoneSignal });
+        if (Option.isNone(signal)) return yield* stop("the script's result never arrived");
+        const verified = yield* step(
+          "verified",
+          { returns: Schema.NullOr(ScriptDone), retry: { times: 3 } },
+          Effect.gen(function* () {
+            const job = yield* store.job(payload.startKey);
+            if (job === null || job.runId !== run.runId) return null;
+            if (job.state !== "stopping" && job.state !== "finishing") return null;
+            if (job.drainReason === "cancelled" || job.resultJson === null) return null;
+            if (job.doneToken !== signal.value.token) return null;
+            const recorded = parseJson(job.resultJson) as ScriptDone;
+            return hashOf(recorded) === hashOf(signal.value.done) ? recorded : null;
+          }),
+        );
+        if (verified === null) return yield* stop("the script's result was not the one recorded");
+        return verified.ok ? verified.result : yield* stop(verified.error);
       }),
   );
 
@@ -98,8 +114,14 @@ export const makeDefinitions = (store: WorkflowsJobStore["Service"]) => {
             const job = yield* store.jobByRun(call.scriptRunId);
             const event = yield* store.call(call.scriptRunId, call.name);
             if (job === null || event === null) return refuse("no recorded call");
-            const body = event.body as { readonly refused?: unknown; readonly callHash?: string };
-            if (body.refused !== undefined) return refuse("the call was refused");
+            const body = event.body as {
+              readonly refused?: unknown;
+              readonly startRefused?: unknown;
+              readonly callHash?: string;
+            };
+            if (body.refused !== undefined || body.startRefused !== undefined) {
+              return refuse("the call was refused");
+            }
             const own = yield* run.store.run(run.runId);
             if (own?.idempotency_key !== `${call.scriptRunId}/${call.name}`) {
               return refuse("the run key is not the call's");

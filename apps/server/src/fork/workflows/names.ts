@@ -17,6 +17,10 @@ export const sha256 = (text: string): string =>
 
 export const hashOf = (value: unknown): string => sha256(canonicalJson(value));
 
+export const newToken = (): string => NodeCrypto.randomBytes(32).toString("hex");
+
+export const doneWait = (token: string): string => `done:${sha256(token)}`;
+
 const slugOf = (text: string): string => {
   const base = text
     .toLowerCase()

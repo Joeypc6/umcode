@@ -15,21 +15,22 @@ import { McpSchema, Tool, Toolkit } from "effect/ai";
 import type * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
+import { callerLinkOrigin } from "../../mcp/linkOrigin.ts";
 import { assertFullAccess, type Caller, loadCaller } from "../../mcp/threadAccess.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { providerRuntimeMode } from "../../orchestration-v2/RuntimePolicy.ts";
 import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
-import { kickDrivers } from "./driver.ts";
+import { kickDrivers, whileAdmitting } from "./driver.ts";
 import { jsonText } from "./names.ts";
 import { reservedNotes } from "./host.ts";
 import { storeLayer, WorkflowsJobStore } from "./store.ts";
 import {
   HOST_SCRIPT,
   HOST_SCRIPT_VERSION,
-  MAX_SCRIPT_BYTES,
   type ScriptPayload,
   ScriptTarget,
+  startProblem,
 } from "./wire.ts";
 import { subjectReference } from "../../workflows/WorkflowForge.ts";
 
@@ -81,16 +82,52 @@ const denied = (message: string) =>
 const invalid = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
 
+const BYPASS_DOWNGRADE_PREFIX = "bypass-policy-downgrade:";
+
+const assertActiveTurn = Effect.fn("forkWorkflows.assertActiveTurn")(function* (
+  caller: Caller,
+  thread: NonNullable<Caller["caller"]>,
+) {
+  const unverified = () => denied(SCRIPT_ACCESS_REFUSAL);
+  const runId = thread.activeRunId;
+  if (runId === null) return yield* unverified();
+  const records = yield* caller.threads
+    .getThreadRecords(thread.id, ["runs", "attempts"], { runIds: [runId] })
+    .pipe(Effect.mapError(unverified));
+  const run = records.runs.find((candidate) => candidate.id === runId);
+  const attempt = records.attempts.find((candidate) => candidate.id === run?.activeAttemptId);
+  const started = attempt?.startedModes;
+  if (started?.runtimeMode !== "full-access" || started.interactionMode !== "default") {
+    return yield* unverified();
+  }
+  const notices = yield* caller.threads
+    .getThreadRecords(thread.id, ["turnItems"], { turnItemTypes: ["system_notice"] })
+    .pipe(Effect.mapError(unverified));
+  if (
+    notices.turnItems.some((item) =>
+      item.nativeItemRef?.nativeId?.startsWith(BYPASS_DOWNGRADE_PREFIX),
+    )
+  ) {
+    return yield* unverified();
+  }
+});
+
 const assertScriptAccess = Effect.fn("forkWorkflows.assertScriptAccess")(function* (
   caller: Caller,
 ) {
+  const origin = callerLinkOrigin(caller);
+  if (origin !== undefined) {
+    return yield* denied(
+      `Workflow scripts cannot run for a linked environment (work started from ${origin.label}).`,
+    );
+  }
   yield* assertFullAccess(caller, SCRIPT_ACCESS_REFUSAL);
   const ceiling = caller.scope.runtimeModeCeiling;
   if (isRuntimeModeAbove("full-access", ceiling ?? "full-access")) {
     return yield* denied(SCRIPT_ACCESS_REFUSAL);
   }
   const thread = caller.scope.thread;
-  if (thread === undefined) return;
+  if (thread === undefined || caller.caller === undefined) return;
   const providers = yield* (yield* ProviderRegistry).getProviders;
   const provider = providers.find(
     (candidate) => candidate.instanceId === thread.providerInstanceId,
@@ -101,6 +138,7 @@ const assertScriptAccess = Effect.fn("forkWorkflows.assertScriptAccess")(functio
   ) {
     return yield* denied(SCRIPT_ACCESS_REFUSAL);
   }
+  yield* assertActiveTurn(caller, caller.caller);
 });
 
 const handle = Effect.fn("forkWorkflows.handle")(function* (
@@ -114,9 +152,8 @@ const handle = Effect.fn("forkWorkflows.handle")(function* (
   if (caller.caller === undefined || scope.thread === undefined) {
     return yield* invalid("t3_workflow_script runs for a calling thread.");
   }
-  if (input.script.length > MAX_SCRIPT_BYTES) {
-    return yield* invalid("The script is larger than 4 MiB.");
-  }
+  const tooLarge = startProblem(input.script, jsonText(input.args ?? null));
+  if (tooLarge !== undefined) return yield* invalid(tooLarge);
   const store = yield* WorkflowsJobStore;
   const workflows = yield* Workflows.Workflows;
   const random = yield* SecureRandom.SecureRandom;
@@ -132,39 +169,49 @@ const handle = Effect.fn("forkWorkflows.handle")(function* (
     runtimeMode: modes.runtimeMode,
     interactionMode: modes.interactionMode,
   };
-  yield* store
-    .admit({
-      startKey,
-      hostVersion: HOST_SCRIPT_VERSION,
-      callerThreadId: payload.callerThreadId,
-      projectId: payload.projectId,
-      payloadJson: jsonText(payload),
-    })
-    .pipe(Effect.mapError((error) => invalid(error.message)));
-  const exit = yield* Effect.exit(
-    workflows.start(HOST_SCRIPT, payload, {
-      idempotencyKey: startKey,
-      version: HOST_SCRIPT_VERSION,
-      subject: subjectReference("subject", { threadId: payload.callerThreadId }),
+  const started = yield* whileAdmitting(
+    startKey,
+    Effect.gen(function* () {
+      yield* store
+        .admit({
+          startKey,
+          hostVersion: HOST_SCRIPT_VERSION,
+          callerThreadId: payload.callerThreadId,
+          projectId: payload.projectId,
+          payloadJson: jsonText(payload),
+        })
+        .pipe(Effect.mapError((error) => invalid(error.message)));
+      const exit = yield* Effect.exit(
+        workflows.start(HOST_SCRIPT, payload, {
+          idempotencyKey: startKey,
+          version: HOST_SCRIPT_VERSION,
+          subject: subjectReference("subject", { threadId: payload.callerThreadId }),
+        }),
+      );
+      if (exit._tag === "Failure") {
+        const typed = Cause.findError(exit.cause);
+        if (Result.isFailure(typed)) {
+          return yield* invalid(
+            `The workflow script may still start (start key ${startKey}); it was not confirmed: ${Cause.pretty(exit.cause)}`,
+          );
+        }
+        const removed = yield* store.refused(startKey).pipe(Effect.orElseSucceed(() => false));
+        return yield* invalid(
+          removed
+            ? typed.success.message
+            : `The workflow script may still start (start key ${startKey}); ${typed.success.message}`,
+        );
+      }
+      yield* store
+        .started(startKey, exit.value.runId)
+        .pipe(Effect.mapError((error) => invalid(error.message)));
+      return exit.value;
     }),
   );
-  if (exit._tag === "Failure") {
-    const typed = Cause.findError(exit.cause);
-    if (Result.isFailure(typed)) {
-      return yield* invalid(
-        `The workflow script may still start (start key ${startKey}); it was not confirmed: ${Cause.pretty(exit.cause)}`,
-      );
-    }
-    yield* store.refused(startKey).pipe(Effect.ignore);
-    return yield* invalid(typed.success.message);
-  }
-  yield* store
-    .started(startKey, exit.value.runId)
-    .pipe(Effect.mapError((error) => invalid(error.message)));
   yield* kickDrivers(startKey);
   const notes = reservedNotes.names;
   return {
-    runId: exit.value.runId,
+    runId: started.runId,
     status: "running" as const,
     next: [
       "The script runs in the background and this thread is woken once with its outcome. Do not poll.",

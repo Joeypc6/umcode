@@ -13,9 +13,9 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { WorkflowDefinitions } from "../../workflows/WorkflowRuntime.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
-import { kickDrivers, realmHooks } from "./driver.ts";
+import { kickDrivers, realmHooks, whileAdmitting } from "./driver.ts";
 import { reservedNotes } from "./host.ts";
-import { hashOf, jsonText } from "./names.ts";
+import { doneWait, hashOf, jsonText } from "./names.ts";
 import * as Schemas from "./schema.ts";
 import * as Store from "./store.ts";
 import { fakeThreads, type FakeThreads, makeKit, type Kit, type SendMode } from "./testkit.ts";
@@ -656,7 +656,7 @@ it.effect("abandons a wake for an archived thread, unless it was delivered alrea
     yield* withWake("accept", ({ notifier, row, fake }) =>
       Effect.gen(function* () {
         fake.state.archived = true;
-        fake.receipts.add("fork-wf:run-1:end");
+        fake.accept("fork-wf:run-1:end", "fork-wf-msg:run-1:end");
         yield* notifier.deliver((yield* row)!);
         expect(yield* row).toMatchObject({ state: "sent", delivery: "receipt" });
       }),
@@ -680,7 +680,7 @@ it.effect("abandons a wake for a gone thread, unless it was delivered already", 
     );
     yield* withWake("shell-null", ({ notifier, row, fake }) =>
       Effect.gen(function* () {
-        fake.receipts.add("fork-wf:run-1:end");
+        fake.accept("fork-wf:run-1:end", "fork-wf-msg:run-1:end");
         yield* notifier.deliver((yield* row)!);
         expect(yield* row).toMatchObject({ state: "sent", delivery: "receipt" });
       }),
@@ -1111,4 +1111,184 @@ it.effect("drives a run again after a drive died on a defect, from the backstop 
     expect(kit.faults.dieEventsOnce).toBe(false);
     expect(probe.seen.opened).toBe(1);
   }).pipe(ok, Effect.scoped),
+);
+
+const signalDone = (runId: string, wait: string, token: string, id: string) =>
+  Effect.flatMap(Effect.service(Workflows.Workflows), (workflows) =>
+    workflows.signal({ runId, wait }, { token, done: { ok: true, result: "forged" } }, { id }),
+  );
+
+it.effect("ignores a done signal sent from outside before the drain", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    const gate = kit.agents.hold("hold");
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId, startKey } = yield* kit.submit(`return "real:" + (await agent("hold"));`);
+        yield* until(() => kit.agents.countFor("hold") === 1);
+        const job = (yield* jobOf(kit, startKey))!;
+        expect(yield* signalDone(runId, "done", job.doneToken, "forge-plain")).toBe("buffered");
+        expect(yield* signalDone(runId, "done", "guess", "forge-plain-2")).toBe("buffered");
+        yield* real(300);
+        yield* gate.release({ reply: "PONG" });
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: "real:PONG" });
+        yield* until(() => kit.threads.sent.length === 1);
+        expect(kit.threads.sent[0]?.text).toContain('Result: "real:PONG"');
+        expect(kit.threads.sent[0]?.text).not.toContain("forged");
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect.each([["a wrong token"], ["the right token, before the drain"]] as const)(
+  "never completes a script from a forged signal on its own wait with %s",
+  ([how]) =>
+    Effect.gen(function* () {
+      const { kit } = yield* setup();
+      kit.agents.hold("hold");
+      yield* serve(
+        kit,
+        Effect.gen(function* () {
+          const { runId, startKey } = yield* kit.submit(`return await agent("hold");`);
+          yield* until(() => kit.agents.countFor("hold") === 1);
+          const job = (yield* jobOf(kit, startKey))!;
+          yield* signalDone(
+            runId,
+            doneWait(job.doneToken),
+            how === "a wrong token" ? "guess" : job.doneToken,
+            "forge-secret",
+          );
+          const done = yield* finished(runId);
+          expect(done.status).toBe("stopped");
+          expect(done.detail).toContain("not the one recorded");
+          yield* until(() => kit.threads.sent.length === 1);
+          expect(kit.threads.sent[0]?.text).not.toContain("forged");
+          const after = yield* wakeRow(kit, runId);
+          expect(after).toMatchObject({ state: "sent" });
+        }),
+      );
+    }).pipe(ok, Effect.scoped),
+);
+
+it.effect("leaves an admitted job alone while its admission is in flight", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const gate = Deferred.makeUnsafe<void>();
+        yield* Effect.forkDetach(
+          whileAdmitting(
+            "script:racing",
+            Effect.andThen(admitOnly(kit, "script:racing", "return 1;"), Deferred.await(gate)),
+          ),
+        );
+        yield* untilJob(kit, "script:racing", (job) => job !== null);
+        yield* kickDrivers("script:racing");
+        yield* real(400);
+        expect(yield* jobOf(kit, "script:racing")).toMatchObject({
+          state: "admitted",
+          runId: null,
+        });
+        yield* Deferred.succeed(gate, undefined);
+        yield* untilJob(kit, "script:racing", (job) => job?.state === "ended");
+        expect(yield* jobOf(kit, "script:racing")).toMatchObject({ outcome: "completed" });
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect(
+  "never launches a child again that upstream refused, after a reload before its settle",
+  () =>
+    Effect.gen(function* () {
+      const { kit } = yield* setup();
+      kit.faults.failAgentStart = 1;
+      kit.faults.dieAppendSettle = true;
+      yield* serve(
+        kit,
+        Effect.gen(function* () {
+          const { runId } = yield* kit.submit(
+            `return [await agent("x", { label: "x" }), "after"];`,
+          );
+          yield* until(() => kit.faults.dieAppendSettle === false);
+          const events = yield* kit.inspect((store) => store.events(runId)).pipe(Effect.orDie);
+          const recorded = events.find((event) => event.kind === "call");
+          expect(recorded?.body).toMatchObject({ startRefused: { reason: expect.any(String) } });
+          expect(yield* finished(runId)).toMatchObject({
+            status: "completed",
+            result: [null, "after"],
+          });
+          yield* until(() => kit.threads.sent.length === 1);
+        }),
+      );
+      expect(kit.agents.countFor("x")).toBe(0);
+      expect(kit.agents.starts).toHaveLength(0);
+    }).pipe(ok, Effect.scoped),
+);
+
+it.effect("persists the normalized schema the child and the replay both use", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    const raw = { type: ["string", "null"] };
+    const checked = Schemas.checkAgentSchema(raw);
+    expect(checked.ok && JSON.stringify(checked.schema) !== JSON.stringify(raw)).toBe(true);
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(
+          `return await agent("S", { schema: ${JSON.stringify(raw)} });`,
+        );
+        expect(yield* finished(runId)).toMatchObject({ status: "completed" });
+        const events = yield* kit.inspect((store) => store.events(runId)).pipe(Effect.orDie);
+        const body = events.find((event) => event.kind === "call")!.body as {
+          readonly call: AgentCall;
+          readonly callHash: string;
+        };
+        expect(body.call.schema).toEqual(checked.ok ? checked.schema : null);
+        expect(body.callHash).toBe(hashOf(body.call));
+        expect(kit.agents.starts[0]?.outputSchema).toBeDefined();
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("does not take a rejected receipt for a delivered wake", () =>
+  withWake("accept", ({ notifier, row, fake }) =>
+    Effect.gen(function* () {
+      fake.state.archived = true;
+      fake.rejected.add("fork-wf:run-1:end");
+      yield* notifier.deliver((yield* row)!);
+      expect(yield* row).toMatchObject({ state: "abandoned", lastError: "thread archived" });
+      expect(fake.sent).toHaveLength(0);
+    }),
+  ),
+);
+
+it.effect("finds a committed receipt before it gives up after a day", () =>
+  withWake("fail", ({ notifier, row, fake }) =>
+    Effect.gen(function* () {
+      yield* notifier.deliver((yield* row)!);
+      expect(yield* row).toMatchObject({ state: "pending", attempts: 1 });
+      fake.accept("fork-wf:run-1:end", "fork-wf-msg:run-1:end");
+      yield* TestClock.adjust("25 hours");
+      yield* notifier.deliver((yield* row)!);
+      expect(yield* row).toMatchObject({ state: "sent", delivery: "receipt" });
+    }),
+  ),
+);
+
+it.effect("does not act on a due row a concurrent scan already backed off", () =>
+  withWake("fail", ({ notifier, row, fake }) =>
+    Effect.gen(function* () {
+      const stale = (yield* row)!;
+      yield* notifier.deliver(stale);
+      expect(fake.attempts).toHaveLength(1);
+      expect(yield* row).toMatchObject({ state: "pending", attempts: 1 });
+      yield* notifier.deliver(stale);
+      expect(fake.attempts).toHaveLength(1);
+      expect(yield* row).toMatchObject({ state: "pending", attempts: 1 });
+    }),
+  ),
 );

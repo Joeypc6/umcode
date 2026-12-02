@@ -47,6 +47,8 @@ export const ScriptDone = Schema.Union([
 ]);
 export type ScriptDone = typeof ScriptDone.Type;
 
+export const DoneSignal = Schema.Struct({ token: Schema.String, done: ScriptDone });
+export type DoneSignal = typeof DoneSignal.Type;
 export const AgentCall = Schema.Struct({
   scriptRunId: Schema.String,
   name: Schema.String,
@@ -74,6 +76,25 @@ export const Admission = Schema.Union([
   Schema.Struct({ ok: Schema.Literal(false), reason: Schema.String }),
 ]);
 export type Admission = typeof Admission.Type;
+
+export const ScriptAdmission = Schema.Union([
+  Schema.Struct({ ok: Schema.Literal(true), wait: Schema.String }),
+  Schema.Struct({ ok: Schema.Literal(false), reason: Schema.String }),
+]);
+export type ScriptAdmission = typeof ScriptAdmission.Type;
+
+export const MAX_START_BYTES = 2 * MAX_SCRIPT_BYTES + 65_536;
+
+export const utf8Bytes = (text: string): number => Buffer.byteLength(text, "utf8");
+
+export const startProblem = (script: string, argsText: string): string | undefined => {
+  if (utf8Bytes(script) > MAX_SCRIPT_BYTES) return "The script is larger than 4 MiB.";
+  if (utf8Bytes(argsText) > MAX_SCRIPT_BYTES) return "The script's args are larger than 4 MiB.";
+  const start = JSON.stringify({ t: "start", script, args: argsText });
+  return utf8Bytes(start) > MAX_START_BYTES
+    ? "The script and its args together are larger than the worker's message limit."
+    : undefined;
+};
 
 export type ErrorName = "AgentSchemaError" | "ScriptStopping" | "LimitError";
 

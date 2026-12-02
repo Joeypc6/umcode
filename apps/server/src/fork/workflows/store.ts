@@ -10,7 +10,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { SqlError } from "effect/sql/SqlError";
 
 import * as ServerConfig from "../../config.ts";
-import { jsonText, parseJson } from "./names.ts";
+import { jsonText, newToken, parseJson } from "./names.ts";
 
 export class WorkflowsStoreError extends Schema.TaggedError<WorkflowsStoreError>()(
   "WorkflowsStoreError",
@@ -36,6 +36,7 @@ export interface JobRow {
   readonly resultJson: string | null;
   readonly outcome: JobOutcome | null;
   readonly outcomeDetail: string | null;
+  readonly doneToken: string;
 }
 
 export interface JobInput {
@@ -105,6 +106,11 @@ export class WorkflowsJobStore extends Context.Service<
       runId: string,
       name: string,
       childRunId: string,
+    ) => Effect.Effect<void, Failure>;
+    readonly patchCall: (
+      runId: string,
+      name: string,
+      fields: Record<string, unknown>,
     ) => Effect.Effect<void, Failure>;
     readonly appendSettle: (
       runId: string,
@@ -189,6 +195,13 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
       `CREATE INDEX fork_wf_wakes_pending ON fork_wf_wakes (next_at) WHERE state = 'pending'`,
     ],
   ],
+  [
+    2,
+    [
+      `ALTER TABLE fork_wf_jobs ADD COLUMN done_token TEXT`,
+      `UPDATE fork_wf_jobs SET done_token = lower(hex(randomblob(32))) WHERE done_token IS NULL`,
+    ],
+  ],
 ];
 
 const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
@@ -205,6 +218,7 @@ interface JobDbRow {
   readonly result_json: string | null;
   readonly outcome: JobOutcome | null;
   readonly outcome_detail: string | null;
+  readonly done_token: string | null;
 }
 
 interface EventDbRow {
@@ -243,6 +257,7 @@ const toJob = (row: JobDbRow): JobRow => ({
   resultJson: row.result_json,
   outcome: row.outcome,
   outcomeDetail: row.outcome_detail,
+  doneToken: row.done_token ?? "",
 });
 
 const toEvent = (row: EventDbRow): EventRow => ({
@@ -356,9 +371,9 @@ const make = Effect.gen(function* () {
     function* (job) {
       const at = yield* now;
       yield* sql`INSERT INTO fork_wf_jobs (start_key, run_id, host_version, caller_thread_id,
-        project_id, payload_json, state, created_at, updated_at)
+        project_id, payload_json, state, done_token, created_at, updated_at)
         VALUES (${job.startKey}, NULL, ${job.hostVersion}, ${job.callerThreadId}, ${job.projectId},
-        ${job.payloadJson}, 'admitted', ${at}, ${at})`;
+        ${job.payloadJson}, 'admitted', ${newToken()}, ${at}, ${at})`;
     },
     Effect.mapError(storeError("Could not record the workflow script.")),
   );
@@ -418,6 +433,13 @@ const make = Effect.gen(function* () {
       WHERE run_id = ${runId} AND call_name = ${name} AND kind = 'call'`.pipe(
       Effect.asVoid,
       Effect.mapError(storeError("Could not record a workflow child.")),
+    );
+
+  const patchCall: WorkflowsJobStore["Service"]["patchCall"] = (runId, name, fields) =>
+    sql`UPDATE fork_wf_events SET body_json = json_patch(body_json, ${jsonText(fields)})
+      WHERE run_id = ${runId} AND call_name = ${name} AND kind = 'call'`.pipe(
+      Effect.asVoid,
+      Effect.mapError(storeError("Could not update a workflow call.")),
     );
 
   const appendSettle: WorkflowsJobStore["Service"]["appendSettle"] = (runId, name, body) =>
@@ -532,6 +554,7 @@ const make = Effect.gen(function* () {
     call,
     appendCall,
     setChild,
+    patchCall,
     appendSettle,
     appendLog,
     transition,

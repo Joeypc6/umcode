@@ -262,3 +262,106 @@ it("stops delivering after abort", async () => {
   probe.session.send(settle(1, { ok: true, value: 1 }));
   expect(probe.messages.length).toBe(count);
 });
+
+const reasonOf = (message: FromRealm) => (message as { reason: string }).reason;
+
+it("cannot spoof the worker's idle by tampering with Object.prototype.toJSON", async () => {
+  const probe = open(`
+    Object.prototype.toJSON = function () { return { t: "idle" }; };
+    agent("x");
+    while (true) {}
+  `);
+  const message = await probe.until(isDone);
+  await probe.session.terminate();
+  expect(message).toMatchObject({ t: "died", reason: "The realm sent an invalid message." });
+  expect(probe.messages.some(isIdle)).toBe(false);
+});
+
+it("cannot spoof the worker's idle through the script's own result", async () => {
+  const probe = open(`
+    Object.prototype.toJSON = function () { return { t: "idle" }; };
+    return 1;
+  `);
+  const message = await probe.until(isDone);
+  await probe.session.terminate();
+  expect(message.t).toBe("died");
+  expect(probe.messages.some(isIdle)).toBe(false);
+});
+
+it("keeps the watchdog after a script posts every control tag as its own text", async () => {
+  for (const tag of ["idle", "died", "host", "settle"]) {
+    const probe = open(`
+      Object.prototype.toJSON = function () { return { t: ${JSON.stringify(tag)}, k: "host", n: 1 }; };
+      agent("x");
+      while (true) {}
+    `);
+    const message = await probe.until(isDone);
+    await probe.session.terminate();
+    expect(message.t).toBe("died");
+    expect(probe.messages.some(isIdle)).toBe(false);
+  }
+});
+
+it("hands spoofed-looking data through as plain data", async () => {
+  const probe = open(
+    `
+    const answer = await agent("x", { t: "idle", k: "host", n: 1 });
+    return [{ t: "idle" }, { t: "died", reason: "no" }, answer];
+  `,
+    { t: "done", ok: false },
+  );
+  const call = await probe.until((message) => message.t === "call");
+  expect(call).toMatchObject({ t: "call", opts: { t: "idle", k: "host", n: 1 } });
+  await probe.until(isIdle);
+  probe.session.send(settle(1, { ok: true, value: { t: "idle" } }));
+  const done = await probe.until(isDone);
+  await probe.session.terminate();
+  expect(done).toMatchObject({
+    t: "done",
+    ok: true,
+    result: [{ t: "idle" }, { t: "died", reason: "no" }, { t: "idle" }],
+  });
+});
+
+it("runs one termination for every caller of stop", async () => {
+  const probe = open("while (true) {}");
+  const first = probe.session.terminate();
+  const second = probe.session.terminate();
+  expect(second).toBe(first);
+  await Promise.all([first, second]);
+  expect(probe.session.terminate()).toBe(first);
+});
+
+it("lets a terminate during the watchdog's own stop wait for the same termination", async () => {
+  const probe = open("while (true) {}");
+  const died = await probe.until(isDone);
+  expect(died).toMatchObject({ t: "died", reason: "sync slice timeout" });
+  const again = probe.session.terminate();
+  expect(probe.session.terminate()).toBe(again);
+  await again;
+});
+
+it("counts the script in UTF-8 bytes", async () => {
+  const probe = open(`// ${"é".repeat(MAX_SCRIPT_BYTES / 2)}`);
+  const message = await probe.until(isDone);
+  expect(message).toMatchObject({ t: "died" });
+  expect(reasonOf(message)).toContain("4 MiB");
+});
+
+it("counts a message from the script in UTF-8 bytes", async () => {
+  const message = await finished(`agent("é".repeat(${MAX_SCRIPT_BYTES / 2 + 1}))`);
+  expect(message).toMatchObject({ t: "died" });
+  expect(reasonOf(message)).toContain("4 MiB");
+});
+
+it("refuses loudly a start whose script and args fit alone but not together", async () => {
+  const probe = open("\n".repeat(MAX_SCRIPT_BYTES), '"'.repeat(MAX_SCRIPT_BYTES / 2 - 2));
+  const message = await probe.until(isDone);
+  expect(message).toMatchObject({ t: "died" });
+  expect(reasonOf(message)).toContain("together");
+});
+
+it("takes a script and args that fill the cap exactly", async () => {
+  const result = await resultOf(`return args.length;`, "é".repeat(MAX_SCRIPT_BYTES / 2 - 1));
+  expect(result).toBe(MAX_SCRIPT_BYTES / 2 - 1);
+});
