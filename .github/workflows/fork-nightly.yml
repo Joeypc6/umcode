@@ -110,7 +110,7 @@ jobs:
         id: seams
         run: |
           set -euo pipefail
-          node --test fork/check-seams.test.mjs fork/nightly-notify.test.mjs
+          node --test fork/*.test.mjs fork/brand/*.test.mjs
           if ! output="$(node fork/check-seams.mjs --base upstream --head HEAD 2>&1)"; then
             echo "$output"
             detail="$(printf '%s' "$output" | tail -n 10 | tr '\n' ' ')"
@@ -315,7 +315,7 @@ jobs:
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y patchelf libsecret-1-dev pkg-config libgtk-3-0t64 libnss3 libasound2t64 libgbm1 imagemagick
+          sudo apt-get install -y patchelf libsecret-1-dev pkg-config libgtk-3-0t64 libnss3 libasound2t64 libgbm1 imagemagick librsvg2-bin
 
       - name: Align package versions
         run: node scripts/update-release-package-versions.ts "${{ needs.sync_and_verify.outputs.version }}"

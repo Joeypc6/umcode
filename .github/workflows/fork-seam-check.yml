@@ -30,7 +30,7 @@ jobs:
         run: git fetch --no-tags --filter=blob:none origin upstream:refs/remotes/origin/upstream
 
       - name: Run fork unit tests
-        run: node --test fork/*.test.mjs
+        run: node --test fork/*.test.mjs fork/brand/*.test.mjs
 
       - name: Run seam check against upstream
         run: node fork/check-seams.mjs --base refs/remotes/origin/upstream --head HEAD
