@@ -1,5 +1,8 @@
-import assert from "node:assert/strict";
-import test from "node:test";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeTest from "node:test";
+
+const assert = NodeAssert.default ?? NodeAssert;
+const test = NodeTest.test;
 
 import {
   TRACKING_ISSUE_TITLE,
@@ -58,8 +61,10 @@ test("updates existing tracking issue instead of opening a duplicate and skips u
     if (url.includes("/issues?state=open")) {
       return mockResponse(200, [{ number: 7, title: TRACKING_ISSUE_TITLE }]);
     }
-    if (url.endsWith("/issues/7") && init.method === "PATCH") return mockResponse(200, { number: 7 });
-    if (url.endsWith("/issues/7/comments") && init.method === "POST") return mockResponse(201, { id: 1 });
+    if (url.endsWith("/issues/7") && init.method === "PATCH")
+      return mockResponse(200, { number: 7 });
+    if (url.endsWith("/issues/7/comments") && init.method === "POST")
+      return mockResponse(201, { id: 1 });
     throw new Error(`Unexpected call: ${init.method ?? "GET"} ${url}`);
   };
 
@@ -104,9 +109,42 @@ test("closes open tracking issue on resolve and no-ops when already clear", asyn
   assert.deepEqual(resolved, { closed: true, issueNumber: 9 });
   assert.equal(JSON.parse(closedCalls[2].body).state, "closed");
 
-  const noop = await resolveNightlyFailure(
-    { repo: "UMCEKO/t3code", token: "ghs_test" },
-    async () => mockResponse(200, []),
+  const noop = await resolveNightlyFailure({ repo: "UMCEKO/t3code", token: "ghs_test" }, async () =>
+    mockResponse(200, []),
   );
   assert.deepEqual(noop, { closed: false, issueNumber: null });
+});
+
+test("skips tracking issue cleanly when repository issues are disabled (410) and still sends ntfy", async () => {
+  const ntfyCalls = [];
+  const fetchDisabled = async (url, init = {}) => {
+    if (url.includes("/issues")) {
+      return mockResponse(410, { message: "Issues has been disabled in this repository." });
+    }
+    if (url === "https://ntfy.example/umcode") {
+      ntfyCalls.push({ url, method: init.method, body: init.body });
+      return mockResponse(200, { ok: true });
+    }
+    throw new Error(`Unexpected call: ${url}`);
+  };
+
+  const failed = await reportNightlyFailure(
+    {
+      repo: "UMCEKO/t3code",
+      token: "ghs_test",
+      stage: "fork-tests",
+      detail: "Playwright missing",
+      runUrl: "https://github.com/UMCEKO/t3code/actions/runs/999",
+      ntfyUrl: "https://ntfy.example/umcode",
+    },
+    fetchDisabled,
+  );
+  assert.deepEqual(failed, { action: "issues-disabled", issueNumber: null, ntfySent: true });
+  assert.equal(ntfyCalls.length, 1);
+
+  const resolved = await resolveNightlyFailure(
+    { repo: "UMCEKO/t3code", token: "ghs_test" },
+    fetchDisabled,
+  );
+  assert.deepEqual(resolved, { closed: false, issueNumber: null });
 });

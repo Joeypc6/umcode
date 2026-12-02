@@ -141,6 +141,31 @@ jobs:
             exit 1
           fi
 
+      - name: Get Playwright version
+        id: playwright_version
+        if: ${{ github.event_name == 'schedule' || !inputs.skip_checks }}
+        run: echo "version=$(node -p "require('./apps/web/node_modules/playwright/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        id: playwright_cache
+        if: ${{ github.event_name == 'schedule' || !inputs.skip_checks }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
+
+      - name: Install Playwright Chromium shell
+        if: ${{ (github.event_name == 'schedule' || !inputs.skip_checks) && steps.playwright_cache.outputs.cache-hit != 'true' }}
+        run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
+
+      - name: Ensure Playwright Chromium system deps
+        if: ${{ github.event_name == 'schedule' || !inputs.skip_checks }}
+        run: |
+          browser=$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f -print -quit)
+          if [ -z "$browser" ] || ldd "$browser" 2>/dev/null | grep -q 'not found'; then
+            node apps/web/node_modules/playwright/cli.js install-deps chromium
+          fi
+
       - name: Run fork package and app tests
         id: fork_tests
         if: ${{ github.event_name == 'schedule' || !inputs.skip_checks }}

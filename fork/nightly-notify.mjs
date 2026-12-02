@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 
 export const TRACKING_ISSUE_TITLE = "[fork-nightly] Nightly failed";
 
@@ -37,12 +37,16 @@ async function githubRequest(fetchImpl, apiBase, token, urlPath, init = {}) {
     ...init,
     headers: {
       ...githubHeaders(token),
-      ...(init.headers ?? {}),
+      ...init.headers,
     },
   });
   const text = await response.text();
   if (!response.ok) {
-    throw new Error(`GitHub API ${init.method ?? "GET"} ${urlPath} failed (${response.status}): ${text}`);
+    const error = new Error(
+      `GitHub API ${init.method ?? "GET"} ${urlPath} failed (${response.status}): ${text}`,
+    );
+    error.status = response.status;
+    throw error;
   }
   return text ? JSON.parse(text) : null;
 }
@@ -54,7 +58,9 @@ export async function findOpenTrackingIssue(fetchImpl, apiBase, repo, token) {
     token,
     `/repos/${repo}/issues?state=open&per_page=100`,
   );
-  return issues.find((issue) => !issue.pull_request && issue.title === TRACKING_ISSUE_TITLE) ?? null;
+  return (
+    issues.find((issue) => !issue.pull_request && issue.title === TRACKING_ISSUE_TITLE) ?? null
+  );
 }
 
 export function formatFailureBody({ stage, detail, runUrl, upstreamSha, timestamp }) {
@@ -76,7 +82,10 @@ export function formatFailureBody({ stage, detail, runUrl, upstreamSha, timestam
   return lines.join("\n");
 }
 
-export async function sendNtfyNotification(fetchImpl, { ntfyUrl, ntfyToken, title, message, clickUrl }) {
+export async function sendNtfyNotification(
+  fetchImpl,
+  { ntfyUrl, ntfyToken, title, message, clickUrl },
+) {
   if (!ntfyUrl) return { sent: false };
   const headers = {
     Title: title,
@@ -113,42 +122,53 @@ export async function reportNightlyFailure(options, fetchImpl = fetch) {
   let action = "skipped";
 
   if (options.repo && options.token) {
-    const existing = await findOpenTrackingIssue(fetchImpl, apiBase, options.repo, options.token);
-    if (existing) {
-      await githubRequest(
-        fetchImpl,
-        apiBase,
-        options.token,
-        `/repos/${options.repo}/issues/${existing.number}`,
-        { method: "PATCH", body: JSON.stringify({ body }) },
-      );
-      await githubRequest(
-        fetchImpl,
-        apiBase,
-        options.token,
-        `/repos/${options.repo}/issues/${existing.number}/comments`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            body: `Still failing at **${options.stage || "unknown"}** (${timestamp}): ${options.runUrl || ""}`.trim(),
-          }),
-        },
-      );
-      issueNumber = existing.number;
-      action = "updated";
-    } else {
-      const created = await githubRequest(
-        fetchImpl,
-        apiBase,
-        options.token,
-        `/repos/${options.repo}/issues`,
-        {
-          method: "POST",
-          body: JSON.stringify({ title: TRACKING_ISSUE_TITLE, body }),
-        },
-      );
-      issueNumber = created.number;
-      action = "created";
+    try {
+      const existing = await findOpenTrackingIssue(fetchImpl, apiBase, options.repo, options.token);
+      if (existing) {
+        await githubRequest(
+          fetchImpl,
+          apiBase,
+          options.token,
+          `/repos/${options.repo}/issues/${existing.number}`,
+          { method: "PATCH", body: JSON.stringify({ body }) },
+        );
+        await githubRequest(
+          fetchImpl,
+          apiBase,
+          options.token,
+          `/repos/${options.repo}/issues/${existing.number}/comments`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              body: `Still failing at **${options.stage || "unknown"}** (${timestamp}): ${options.runUrl || ""}`.trim(),
+            }),
+          },
+        );
+        issueNumber = existing.number;
+        action = "updated";
+      } else {
+        const created = await githubRequest(
+          fetchImpl,
+          apiBase,
+          options.token,
+          `/repos/${options.repo}/issues`,
+          {
+            method: "POST",
+            body: JSON.stringify({ title: TRACKING_ISSUE_TITLE, body }),
+          },
+        );
+        issueNumber = created.number;
+        action = "created";
+      }
+    } catch (error) {
+      if (error && error.status === 410) {
+        action = "issues-disabled";
+        console.warn(
+          "nightly-notify WARN: repository issues are disabled; skipping tracking issue.",
+        );
+      } else {
+        throw error;
+      }
     }
   }
 
@@ -174,7 +194,13 @@ export async function reportNightlyFailure(options, fetchImpl = fetch) {
 export async function resolveNightlyFailure(options, fetchImpl = fetch) {
   if (!options.repo || !options.token) return { closed: false, issueNumber: null };
   const apiBase = (options.apiBase || "https://api.github.com").replace(/\/$/, "");
-  const existing = await findOpenTrackingIssue(fetchImpl, apiBase, options.repo, options.token);
+  let existing = null;
+  try {
+    existing = await findOpenTrackingIssue(fetchImpl, apiBase, options.repo, options.token);
+  } catch (error) {
+    if (error && error.status === 410) return { closed: false, issueNumber: null };
+    throw error;
+  }
   if (!existing) return { closed: false, issueNumber: null };
 
   const note = [
@@ -242,9 +268,14 @@ async function main() {
   throw new Error("Specify --fail or --resolve.");
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (
+  process.argv[1] &&
+  NodePath.resolve(process.argv[1]) === NodeURL.fileURLToPath(import.meta.url)
+) {
   main().catch((error) => {
-    console.error(`nightly-notify ERROR: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(
+      `nightly-notify ERROR: ${error instanceof Error ? error.message : String(error)}`,
+    );
     process.exit(1);
   });
 }
