@@ -10,6 +10,7 @@ import {
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
@@ -18,6 +19,11 @@ import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
+import {
+  registerClaudePermissionReader,
+  type ClaudePermissionQueryState,
+  type ClaudePermissionTurnState,
+} from "./claudePermissions.ts";
 import {
   handlersLayer,
   SCRIPT_ACCESS_REFUSAL,
@@ -42,7 +48,8 @@ interface Caller {
     readonly interactionMode: ProviderInteractionMode;
   } | null;
   readonly noActiveRun?: boolean;
-  readonly downgraded?: boolean;
+  readonly driver?: "codex" | "claudeAgent";
+  readonly providerMissing?: boolean;
   readonly linked?: boolean;
   readonly readFails?: boolean;
 }
@@ -90,23 +97,22 @@ const provide = (caller: Caller) => {
       return Effect.succeed({
         runs: [{ id: "run:mcp-test", activeAttemptId: "attempt:1" }],
         attempts: [{ id: "attempt:1", ...(modes === null ? {} : { startedModes: modes }) }],
-        turnItems:
-          caller.downgraded === true
-            ? [{ nativeItemRef: { nativeId: "bypass-policy-downgrade:turn-1" } }]
-            : [
-                { nativeItemRef: { nativeId: "auto-mode-unavailable:turn-0" } },
-                { nativeItemRef: null },
-              ],
+        turnItems: [{ nativeItemRef: { nativeId: "bypass-policy-downgrade:old-turn" } }],
       }) as never;
     },
   });
   const providers = Layer.mock(ProviderRegistry)({
-    getProviders: Effect.succeed([
-      {
-        instanceId: ProviderInstanceId.make("codex"),
-        supportedRuntimeModes: "supported" in caller ? caller.supported : undefined,
-      },
-    ] as never),
+    getProviders: Effect.succeed(
+      caller.providerMissing === true
+        ? []
+        : ([
+            {
+              instanceId: ProviderInstanceId.make("codex"),
+              driver: caller.driver ?? "codex",
+              supportedRuntimeModes: "supported" in caller ? caller.supported : undefined,
+            },
+          ] as never),
+    ),
   });
   const workflows = Layer.mock(Workflows.Workflows)({
     start:
@@ -190,7 +196,8 @@ it.effect.each([
     { startedModes: { runtimeMode: "full-access", interactionMode: "plan" } },
   ],
   ["an active turn that recorded no modes", { startedModes: null }],
-  ["a turn whose Claude bypass was downgraded", { downgraded: true }],
+  ["an unknown provider instance", { providerMissing: true }],
+  ["a Claude turn with no live permission reader", { driver: "claudeAgent" }],
   ["a turn that cannot be read", { readFails: true }],
 ] as const)("refuses %s with the access text, and records nothing", ([, caller]) =>
   Effect.gen(function* () {
@@ -360,4 +367,62 @@ it.effect("keeps a job whose run another runner recorded while the start was ref
     expect(jobs).toHaveLength(1);
     expect(jobs[0]).toMatchObject({ runId: "run-elsewhere", state: "running" });
   }),
+);
+
+it.effect("verifies Claude's live permission state and ignores historical downgrade notices", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const queryContext = yield* Ref.make<ClaudePermissionQueryState | null>({
+        receivedInit: true,
+        permissionMode: "bypassPermissions",
+        stopping: false,
+      });
+      const activeTurn = yield* Ref.make<ClaudePermissionTurnState | null>({
+        queryPolicy: { permissionMode: "bypassPermissions", installPermissionCallback: false },
+      });
+      yield* registerClaudePermissionReader("provider:script", queryContext, activeTurn);
+
+      const allowed = yield* run({ driver: "claudeAgent" }, call);
+      expect(allowed.reply).toMatchObject({ status: "running" });
+
+      yield* Ref.set(queryContext, {
+        receivedInit: true,
+        permissionMode: "auto",
+        stopping: false,
+      });
+      const runtimeDowngraded = yield* run({ driver: "claudeAgent" }, call);
+      expect(runtimeDowngraded.reply).toMatchObject({
+        code: "capability_denied",
+        message: SCRIPT_ACCESS_REFUSAL,
+      });
+
+      yield* Ref.set(queryContext, {
+        receivedInit: true,
+        permissionMode: "bypassPermissions",
+        stopping: false,
+      });
+      yield* Ref.set(activeTurn, {
+        queryPolicy: { permissionMode: "default", installPermissionCallback: true },
+      });
+      const callbackTurn = yield* run({ driver: "claudeAgent" }, call);
+      expect(callbackTurn.reply).toMatchObject({
+        code: "capability_denied",
+        message: SCRIPT_ACCESS_REFUSAL,
+      });
+
+      yield* Ref.set(activeTurn, {
+        queryPolicy: { permissionMode: "bypassPermissions", installPermissionCallback: false },
+      });
+      yield* Ref.set(queryContext, {
+        receivedInit: false,
+        permissionMode: "bypassPermissions",
+        stopping: false,
+      });
+      const beforeInit = yield* run({ driver: "claudeAgent" }, call);
+      expect(beforeInit.reply).toMatchObject({
+        code: "capability_denied",
+        message: SCRIPT_ACCESS_REFUSAL,
+      });
+    }),
+  ),
 );

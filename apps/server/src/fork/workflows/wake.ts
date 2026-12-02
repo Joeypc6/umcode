@@ -70,7 +70,7 @@ export const makeWakeNotifier = (
           ? record(row, { _tag: "Sent", delivery: "receipt" })
           : record(row, { _tag: "Abandoned", reason }),
       ),
-      Effect.catch(() => record(row, { _tag: "Abandoned", reason })),
+      Effect.catch((error) => retry(row, error)),
     );
 
   const retry = Effect.fn("forkWorkflows.wake.retry")(function* (row: WakeRow, error: unknown) {
@@ -95,7 +95,11 @@ export const makeWakeNotifier = (
     const row = yield* read(queued);
     if (row === null || row.state !== "pending") return row;
     const now = yield* DateTime.now;
-    if (Date.parse(row.nextAt) > DateTime.toEpochMillis(now)) return row;
+    const nowMs = DateTime.toEpochMillis(now);
+    if (Date.parse(row.nextAt) > nowMs) return row;
+    if (nowMs - Date.parse(row.createdAt) >= WAKE_GIVE_UP_MS) {
+      return yield* abandonUnlessDelivered(row, UNDELIVERABLE);
+    }
     const threadId = ThreadId.make(row.threadId);
     const shell = yield* threads
       .getThreadShell(threadId)

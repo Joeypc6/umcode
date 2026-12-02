@@ -70,26 +70,40 @@ export const makeDefinitions = (store: WorkflowsJobStore["Service"]) => {
           }),
         );
         if (!admitted.ok) return yield* stop(`${DIRECT}: ${admitted.reason}`);
+        // Existing v1 admissions stored { ok: true } without wait; resolve the wait name once.
+        const waitBase =
+          admitted.wait ??
+          (yield* step(
+            "wait-name",
+            { returns: Schema.String, retry: { times: 3 } },
+            store
+              .job(payload.startKey)
+              .pipe(Effect.map((job) => (job === null ? "done" : doneWait(job.doneToken)))),
+          ));
         yield* subject({ threadId: payload.callerThreadId });
         yield* title(payload.meta.name);
         yield* tags([HOST_SCRIPT]);
-        const signal = yield* wait(admitted.wait, { returns: DoneSignal });
-        if (Option.isNone(signal)) return yield* stop("the script's result never arrived");
-        const verified = yield* step(
-          "verified",
-          { returns: Schema.NullOr(ScriptDone), retry: { times: 3 } },
-          Effect.gen(function* () {
-            const job = yield* store.job(payload.startKey);
-            if (job === null || job.runId !== run.runId) return null;
-            if (job.state !== "stopping" && job.state !== "finishing") return null;
-            if (job.drainReason === "cancelled" || job.resultJson === null) return null;
-            if (job.doneToken !== signal.value.token) return null;
-            const recorded = parseJson(job.resultJson) as ScriptDone;
-            return hashOf(recorded) === hashOf(signal.value.done) ? recorded : null;
-          }),
-        );
-        if (verified === null) return yield* stop("the script's result was not the one recorded");
-        return verified.ok ? verified.result : yield* stop(verified.error);
+        for (let attempt = 0; ; attempt++) {
+          const waitName = attempt === 0 ? waitBase : `${waitBase}:${attempt}`;
+          const signal = yield* wait(waitName, { returns: DoneSignal });
+          if (Option.isNone(signal)) return yield* stop("the script's result never arrived");
+          const verified = yield* step(
+            attempt === 0 ? "verified" : `verified:${attempt}`,
+            { returns: Schema.NullOr(ScriptDone), retry: { times: 3 } },
+            Effect.gen(function* () {
+              const job = yield* store.job(payload.startKey);
+              if (job === null || job.runId !== run.runId) return null;
+              if (job.state !== "stopping" && job.state !== "finishing") return null;
+              if (job.drainReason === "cancelled" || job.resultJson === null) return null;
+              if (job.doneToken !== signal.value.token) return null;
+              const recorded = parseJson(job.resultJson) as ScriptDone;
+              return hashOf(recorded) === hashOf(signal.value.done) ? recorded : null;
+            }),
+          );
+          if (verified !== null) {
+            return verified.ok ? verified.result : yield* stop(verified.error);
+          }
+        }
       }),
   );
 

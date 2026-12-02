@@ -78,7 +78,7 @@ export const Admission = Schema.Union([
 export type Admission = typeof Admission.Type;
 
 export const ScriptAdmission = Schema.Union([
-  Schema.Struct({ ok: Schema.Literal(true), wait: Schema.String }),
+  Schema.Struct({ ok: Schema.Literal(true), wait: Schema.optionalKey(Schema.String) }),
   Schema.Struct({ ok: Schema.Literal(false), reason: Schema.String }),
 ]);
 export type ScriptAdmission = typeof ScriptAdmission.Type;

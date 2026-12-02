@@ -136,6 +136,7 @@ export const fakeThreads = (threadId: string) => {
     mode: "accept" as SendMode,
     archived: false,
     deleted: false,
+    failReceiptRead: false,
     afterCommit: () => {},
     onSend: Effect.void as Effect.Effect<void>,
   };
@@ -154,7 +155,10 @@ export const fakeThreads = (threadId: string) => {
               archivedAt: state.archived ? "2026-01-01T00:00:00.000Z" : null,
             },
       ) as never,
-    hasReceipt: (commandId) => Effect.succeed(receipts.has(commandId) || rejected.has(commandId)),
+    hasReceipt: (commandId) =>
+      state.failReceiptRead
+        ? Effect.fail(failure("OrchestratorProjectionError") as never)
+        : Effect.succeed(receipts.has(commandId) || rejected.has(commandId)),
     getThreadRecords: (_threadId, _fields, filter) =>
       Effect.succeed({
         messages: sent

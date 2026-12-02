@@ -548,6 +548,24 @@ export const makeDriver = (env: DriverEnv) => {
     if (wake !== null) yield* wakes.deliver(wake);
   });
 
+  const activeDoneWait = Effect.fn("forkWorkflows.activeDoneWait")(function* (
+    runId: string,
+    waitBase: string,
+  ) {
+    const detail = yield* workflows.get(runId).pipe(Effect.orElseSucceed(() => null));
+    if (detail === null) return waitBase;
+    const prefix = `${waitBase}:`;
+    let highest = -1;
+    for (const step of detail.steps) {
+      if (step.kind !== "wait") continue;
+      if (step.name !== waitBase && !step.name.startsWith(prefix)) continue;
+      if (step.status === "running") return step.name;
+      const attempt = step.name === waitBase ? 0 : Number(step.name.slice(prefix.length));
+      if (Number.isInteger(attempt) && attempt > highest) highest = attempt;
+    }
+    return highest < 0 ? waitBase : `${waitBase}:${highest + 1}`;
+  });
+
   const finishRun = Effect.fn("forkWorkflows.finishRun")(function* (job: JobRow) {
     const runId = job.runId!;
     if (job.drainReason === "cancelled") {
@@ -555,9 +573,11 @@ export const makeDriver = (env: DriverEnv) => {
     } else {
       if (job.state === "stopping") yield* db(store.finish(runId));
       const signal = { token: job.doneToken, done: parseJson(job.resultJson ?? "null") };
+      const waitBase = doneWait(job.doneToken);
+      const targetWait = yield* activeDoneWait(runId, waitBase);
       const sent = yield* workflows
-        .signal({ runId, wait: doneWait(job.doneToken) }, signal as Schema.Json, {
-          id: `${runId}/done`,
+        .signal({ runId, wait: targetWait }, signal as Schema.Json, {
+          id: `${runId}/done/${targetWait}`,
         })
         .pipe(Effect.result);
       if (Result.isFailure(sent)) {

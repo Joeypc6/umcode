@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
@@ -20,7 +21,7 @@ import * as Schemas from "./schema.ts";
 import * as Store from "./store.ts";
 import { fakeThreads, type FakeThreads, makeKit, type Kit, type SendMode } from "./testkit.ts";
 import { makeWakeNotifier } from "./wake.ts";
-import { HOST_AGENT, HOST_SCRIPT, type AgentCall } from "./wire.ts";
+import { HOST_AGENT, HOST_SCRIPT, ScriptAdmission, type AgentCall } from "./wire.ts";
 
 const serve = <A, E>(
   kit: Kit,
@@ -513,7 +514,11 @@ it.effect("finds a child whose id was never saved and stops it before any agent 
       kit,
       Effect.gen(function* () {
         const submitted = yield* kit.submit(`agent("x"); return 1;`);
-        yield* real(500);
+        for (let i = 0; i < 200; i++) {
+          const events = yield* kit.inspect((s) => s.events(submitted.runId)).pipe(Effect.orDie);
+          if (events.some((event) => event.kind === "call")) break;
+          yield* real(10);
+        }
         return submitted;
       }),
     );
@@ -1142,15 +1147,15 @@ it.effect("ignores a done signal sent from outside before the drain", () =>
 );
 
 it.effect.each([["a wrong token"], ["the right token, before the drain"]] as const)(
-  "never completes a script from a forged signal on its own wait with %s",
+  "ignores a forged signal on its own wait with %s and still completes cleanly",
   ([how]) =>
     Effect.gen(function* () {
       const { kit } = yield* setup();
-      kit.agents.hold("hold");
+      const gate = kit.agents.hold("hold");
       yield* serve(
         kit,
         Effect.gen(function* () {
-          const { runId, startKey } = yield* kit.submit(`return await agent("hold");`);
+          const { runId, startKey } = yield* kit.submit(`return "real:" + (await agent("hold"));`);
           yield* until(() => kit.agents.countFor("hold") === 1);
           const job = (yield* jobOf(kit, startKey))!;
           yield* signalDone(
@@ -1159,10 +1164,12 @@ it.effect.each([["a wrong token"], ["the right token, before the drain"]] as con
             how === "a wrong token" ? "guess" : job.doneToken,
             "forge-secret",
           );
+          yield* real(300);
+          yield* gate.release({ reply: "PONG" });
           const done = yield* finished(runId);
-          expect(done.status).toBe("stopped");
-          expect(done.detail).toContain("not the one recorded");
+          expect(done).toMatchObject({ status: "completed", result: "real:PONG" });
           yield* until(() => kit.threads.sent.length === 1);
+          expect(kit.threads.sent[0]?.text).toContain('Result: "real:PONG"');
           expect(kit.threads.sent[0]?.text).not.toContain("forged");
           const after = yield* wakeRow(kit, runId);
           expect(after).toMatchObject({ state: "sent" });
@@ -1291,4 +1298,42 @@ it.effect("does not act on a due row a concurrent scan already backed off", () =
       expect(yield* row).toMatchObject({ state: "pending", attempts: 1 });
     }),
   ),
+);
+
+it.effect("abandons a wake past the 24-hour cutoff before sending to an available thread", () =>
+  withWake("accept", ({ notifier, row, fake }) =>
+    Effect.gen(function* () {
+      yield* TestClock.adjust("25 hours");
+      yield* notifier.deliver((yield* row)!);
+      expect(fake.attempts).toHaveLength(0);
+      expect(fake.sent).toHaveLength(0);
+      expect(yield* row).toMatchObject({ state: "abandoned", lastError: "undeliverable" });
+    }),
+  ),
+);
+
+it.effect("retries instead of abandoning when receipt verification fails transiently", () =>
+  withWake("accept", ({ notifier, row, fake }) =>
+    Effect.gen(function* () {
+      fake.state.archived = true;
+      fake.state.failReceiptRead = true;
+      fake.accept("fork-wf:run-1:end", "fork-wf-msg:run-1:end");
+      yield* notifier.deliver((yield* row)!);
+      expect(yield* row).toMatchObject({ state: "pending", attempts: 1 });
+      fake.state.failReceiptRead = false;
+      yield* TestClock.adjust("10 seconds");
+      yield* notifier.deliver((yield* row)!);
+      expect(yield* row).toMatchObject({ state: "sent", delivery: "receipt" });
+    }),
+  ),
+);
+
+const decodeScriptAdmission = Schema.decodeUnknownEffect(ScriptAdmission);
+
+it.effect("decodes a legacy v1 admission without a wait field", () =>
+  Effect.gen(function* () {
+    const legacy: unknown = { ok: true };
+    const decoded = yield* decodeScriptAdmission(legacy);
+    expect(decoded).toEqual({ ok: true });
+  }),
 );

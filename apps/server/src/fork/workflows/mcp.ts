@@ -22,6 +22,7 @@ import { providerRuntimeMode } from "../../orchestration-v2/RuntimePolicy.ts";
 import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
 import { kickDrivers, whileAdmitting } from "./driver.ts";
+import { isClaudeSessionBypassingPermissions } from "./claudePermissions.ts";
 import { jsonText } from "./names.ts";
 import { reservedNotes } from "./host.ts";
 import { storeLayer, WorkflowsJobStore } from "./store.ts";
@@ -82,11 +83,11 @@ const denied = (message: string) =>
 const invalid = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
 
-const BYPASS_DOWNGRADE_PREFIX = "bypass-policy-downgrade:";
-
 const assertActiveTurn = Effect.fn("forkWorkflows.assertActiveTurn")(function* (
   caller: Caller,
   thread: NonNullable<Caller["caller"]>,
+  providerDriver: string,
+  providerSessionId: string,
 ) {
   const unverified = () => denied(SCRIPT_ACCESS_REFUSAL);
   const runId = thread.activeRunId;
@@ -100,14 +101,7 @@ const assertActiveTurn = Effect.fn("forkWorkflows.assertActiveTurn")(function* (
   if (started?.runtimeMode !== "full-access" || started.interactionMode !== "default") {
     return yield* unverified();
   }
-  const notices = yield* caller.threads
-    .getThreadRecords(thread.id, ["turnItems"], { turnItemTypes: ["system_notice"] })
-    .pipe(Effect.mapError(unverified));
-  if (
-    notices.turnItems.some((item) =>
-      item.nativeItemRef?.nativeId?.startsWith(BYPASS_DOWNGRADE_PREFIX),
-    )
-  ) {
+  if (providerDriver === "claudeAgent" && !isClaudeSessionBypassingPermissions(providerSessionId)) {
     return yield* unverified();
   }
 });
@@ -133,12 +127,12 @@ const assertScriptAccess = Effect.fn("forkWorkflows.assertScriptAccess")(functio
     (candidate) => candidate.instanceId === thread.providerInstanceId,
   );
   if (
-    providerRuntimeMode(caller.limits.runtimeMode, provider?.supportedRuntimeModes) !==
-    "full-access"
+    provider === undefined ||
+    providerRuntimeMode(caller.limits.runtimeMode, provider.supportedRuntimeModes) !== "full-access"
   ) {
     return yield* denied(SCRIPT_ACCESS_REFUSAL);
   }
-  yield* assertActiveTurn(caller, caller.caller);
+  yield* assertActiveTurn(caller, caller.caller, provider.driver, thread.providerSessionId);
 });
 
 const handle = Effect.fn("forkWorkflows.handle")(function* (
