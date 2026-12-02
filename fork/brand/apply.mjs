@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 const BRAND_DIR = path.dirname(fileURLToPath(import.meta.url));
 const FORK_REPO_URL = "https://github.com/UMCEKO/t3code";
 const UNOFFICIAL_NOTICE = "Unofficial fork based on the T3 Code source code";
+const UNOFFICIAL_NOTICE_LOWER = "unofficial fork based on the T3 Code source code";
 
 function commandExists(cmd) {
   try {
@@ -217,7 +218,7 @@ function writeLinuxMetainfo(repoRoot) {
   </developer>
   <description>
     <p>
-      Umcode is an ${UNOFFICIAL_NOTICE.toLowerCase()}. It is not affiliated with,
+      Umcode is an ${UNOFFICIAL_NOTICE_LOWER}. It is not affiliated with,
       endorsed by, or maintained by T3 Tools, Inc.
     </p>
   </description>
@@ -308,7 +309,7 @@ export function applyRebrand({ repoRoot, version = "", skipIcons = false } = {})
     { label: "AppImage nightly artifactName", pattern: '"T3-Code-Nightly-${arch}.${ext}"', replace: '"Umcode-Nightly-${arch}.${ext}"' },
     { label: "AppImage stable artifactName", pattern: '"T3-Code-${arch}.${ext}"', replace: '"Umcode-${arch}.${ext}"' },
     { label: "linux executableName", pattern: 'executableName: "t3code"', replace: 'executableName: "umcode"' },
-    { label: "linux synopsis", pattern: 'synopsis: "Desktop GUI for coding agents"', replace: `synopsis: "Umcode — ${UNOFFICIAL_NOTICE.toLowerCase()}"` },
+    { label: "linux synopsis", pattern: 'synopsis: "Desktop GUI for coding agents"', replace: `synopsis: "Umcode — ${UNOFFICIAL_NOTICE_LOWER}"` },
     { label: "linux maintainer", pattern: 'maintainer: "T3 Tools <hello@t3.codes>"', replace: `maintainer: "umceko <${FORK_REPO_URL}>"` },
     { label: "linux protocol name", pattern: 'name: "T3 Code",\n          schemes: ["t3code", "t3code-dev"]', replace: 'name: "Umcode",\n          schemes: ["umcode", "umcode-dev"]' },
     { label: "StartupWMClass", pattern: 'StartupWMClass: "com.t3tools.T3Code"', replace: 'StartupWMClass: "net.umceko.Umcode"' },
@@ -318,7 +319,7 @@ export function applyRebrand({ repoRoot, version = "", skipIcons = false } = {})
     {
       label: "staged package description",
       pattern: '"T3 Code is an open-source desktop app for coding agents. Work with your existing agent subscriptions, review code changes, and run commands in your projects. Connect from desktop, web, or mobile to continue working remotely."',
-      replace: `"Umcode is an ${UNOFFICIAL_NOTICE.toLowerCase()}. Not affiliated with or endorsed by T3 Tools, Inc."`,
+      replace: `"Umcode is an ${UNOFFICIAL_NOTICE_LOWER}. Not affiliated with or endorsed by T3 Tools, Inc."`,
     },
   ]);
 

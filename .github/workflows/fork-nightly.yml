@@ -378,7 +378,7 @@ jobs:
           set -euo pipefail
           mkdir -p fork-release-assets
           shopt -s nullglob
-          cp release/*.AppImage release/*.AppImage.blockmap release/*.yml fork-release-assets/ || true
+          cp release/*.AppImage release/*.AppImage.blockmap release/*.deb release/nightly-*.yml release/latest-*.yml fork-release-assets/ || true
           cp release-cli/*.tar.gz fork-release-assets/
           cd fork-release-assets
           targets=(*.AppImage *.tar.gz)
