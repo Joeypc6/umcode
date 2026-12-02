@@ -227,6 +227,11 @@ interface Written<A> {
   readonly revision: number | null;
 }
 
+interface RevisionSubscriber {
+  readonly queue: Queue.Queue<number>;
+  highest: number;
+}
+
 const isSqlError = Schema.is(SqlError);
 
 const written = <A>(value: A, revision: number | null): Written<A> => ({ value, revision });
@@ -236,7 +241,7 @@ const storeError = (message: string) => (cause: unknown) =>
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
-  const subscribers = new Map<string, Set<Queue.Queue<number>>>();
+  const subscribers = new Map<string, Set<RevisionSubscriber>>();
   const locks = new Map<string, { readonly semaphore: Semaphore.Semaphore; users: number }>();
   const now = Effect.map(DateTime.now, DateTime.formatIso);
 
@@ -274,7 +279,11 @@ const make = Effect.gen(function* () {
 
   const publish = (threadId: string, revision: number) =>
     Effect.sync(() => {
-      for (const queue of subscribers.get(threadId) ?? []) Queue.offerUnsafe(queue, revision);
+      for (const sub of subscribers.get(threadId) ?? []) {
+        if (revision <= sub.highest) continue;
+        sub.highest = revision;
+        Queue.offerUnsafe(sub.queue, revision);
+      }
     });
 
   const withFrontLock: FrontsStore["Service"]["withFrontLock"] = (threadId, frontId, effect) => {
@@ -521,25 +530,32 @@ const make = Effect.gen(function* () {
   const changesOf: FrontsStore["Service"]["changes"] = (threadId) =>
     Stream.unwrap(
       Effect.gen(function* () {
+        const unsubscribe = (entry: RevisionSubscriber) =>
+          Effect.sync(() => {
+            const forThread = subscribers.get(threadId);
+            if (forThread === undefined) return;
+            forThread.delete(entry);
+            if (forThread.size === 0) subscribers.delete(threadId);
+          });
         // Capacity 1 sliding keeps only the newest revision, so a slow client never queues a backlog.
-        const queue = yield* Queue.sliding<number>(1);
-        const forThread = subscribers.get(threadId) ?? new Set<Queue.Queue<number>>();
-        forThread.add(queue);
-        subscribers.set(threadId, forThread);
-        const unsubscribe = Effect.sync(() => {
-          forThread.delete(queue);
-          if (forThread.size === 0 && subscribers.get(threadId) === forThread) {
-            subscribers.delete(threadId);
-          }
-        });
+        const sub = yield* Effect.acquireRelease(
+          Effect.map(Queue.sliding<number>(1), (queue) => {
+            const entry: RevisionSubscriber = { queue, highest: -1 };
+            const forThread = subscribers.get(threadId) ?? new Set<RevisionSubscriber>();
+            forThread.add(entry);
+            subscribers.set(threadId, forThread);
+            return entry;
+          }),
+          unsubscribe,
+        );
         const current = yield* threadRevision(threadId).pipe(
           Effect.mapError(storeError("Could not read the fronts revision.")),
-          Effect.onError(() => unsubscribe),
+          Effect.onError(() => unsubscribe(sub)),
         );
         return Stream.concat(
           Stream.make(current),
-          Stream.fromQueue(queue).pipe(Stream.filter((revision) => revision > current)),
-        ).pipe(Stream.ensuring(unsubscribe));
+          Stream.fromQueue(sub.queue).pipe(Stream.filter((revision) => revision > current)),
+        ).pipe(Stream.ensuring(unsubscribe(sub)));
       }),
     );
 

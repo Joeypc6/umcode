@@ -347,6 +347,55 @@ it.layer(NodeServices.layer)("FrontsStore", (it) => {
     }).pipe(Effect.provide(Store.layerMemory)),
   );
 
+  it.effect("drops the subscriber when interrupted immediately during setup", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.FrontsStore;
+      for (let index = 0; index < 10; index++) {
+        const fiber = yield* store
+          .changes(THREAD)
+          .pipe(Stream.runDrain, Effect.forkChild({ startImmediately: true }));
+        yield* Fiber.interrupt(fiber);
+      }
+      expect(yield* store.subscriberCount(THREAD)).toBe(0);
+    }).pipe(Effect.provide(Store.layerMemory)),
+  );
+
+  it.effect("keeps the highest revision monotonic under concurrent commits", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.FrontsStore;
+      yield* store.upsert(THREAD, front("a"));
+      const seen: Array<number> = [];
+      const stalled = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const done = yield* Deferred.make<void>();
+      const fiber = yield* store.changes(THREAD).pipe(
+        Stream.runForEach((revision) =>
+          Effect.gen(function* () {
+            seen.push(revision);
+            if (revision === 1) {
+              yield* Deferred.succeed(stalled, undefined);
+              yield* Deferred.await(release);
+            }
+            if (revision === 11) yield* Deferred.succeed(done, undefined);
+          }),
+        ),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.await(stalled);
+      yield* Effect.all(
+        Array.from({ length: 10 }, (_, index) =>
+          store.upsert(THREAD, front(`c${index}`, { why: `concurrent ${index}` })),
+        ),
+        { concurrency: "unbounded" },
+      );
+      yield* Deferred.succeed(release, undefined);
+      yield* Deferred.await(done);
+      expect(seen).toEqual([1, 11]);
+      yield* Fiber.interrupt(fiber);
+      expect(yield* store.subscriberCount(THREAD)).toBe(0);
+    }).pipe(Effect.provide(Store.layerMemory)),
+  );
+
   it.effect("announces a revision only once the committed row can be read", () =>
     Effect.gen(function* () {
       const store = yield* Store.FrontsStore;
