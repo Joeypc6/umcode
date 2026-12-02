@@ -1,0 +1,500 @@
+name: Fork Nightly
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      sync_upstream:
+        description: "Fast-forward upstream mirror and merge into main"
+        type: boolean
+        default: true
+      push_sync:
+        description: "Push updated upstream and main branches after verification passes"
+        type: boolean
+        default: true
+      publish:
+        description: "Publish GitHub nightly release (blocked until fork/brand/apply.mjs exists)"
+        type: boolean
+        default: true
+      skip_checks:
+        description: "Skip typecheck (diagnostic dry-run only)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: fork-nightly
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync_and_verify:
+    name: Sync upstream & verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      build_ref: ${{ steps.meta.outputs.build_ref }}
+      upstream_sha: ${{ steps.merge.outputs.upstream_sha }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      has_rebrand: ${{ steps.meta.outputs.has_rebrand }}
+      failure_stage: ${{ steps.state.outputs.failure_stage }}
+      failure_detail: ${{ steps.state.outputs.failure_detail }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: false
+          filter: blob:none
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+          token: ${{ secrets.FORK_PUSH_TOKEN || github.token }}
+
+      - name: Sync upstream and merge into main
+        id: merge
+        env:
+          DO_SYNC: ${{ github.event_name == 'schedule' || inputs.sync_upstream }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --filter=blob:none origin upstream:refs/heads/upstream
+          git remote add pingdotgg https://github.com/pingdotgg/t3code.git
+          git fetch --no-tags --filter=blob:none pingdotgg main:refs/remotes/pingdotgg/main
+
+          upstream_sha="$(git rev-parse refs/remotes/pingdotgg/main)"
+          old_upstream_sha="$(git rev-parse refs/heads/upstream)"
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+          echo "pushed_main_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+          if [[ "$DO_SYNC" != "true" ]]; then
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping upstream merge (sync_upstream=false)."
+            exit 0
+          fi
+
+          if ! git merge-base --is-ancestor "$old_upstream_sha" "$upstream_sha"; then
+            echo "failure_stage=upstream-non-ff" >> "$GITHUB_OUTPUT"
+            echo "failure_detail=upstream branch ($old_upstream_sha) is not an ancestor of pingdotgg/main ($upstream_sha)." >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          git branch -f upstream "$upstream_sha"
+          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            echo "main already contains upstream $upstream_sha."
+            exit 0
+          fi
+
+          git config user.name "umcode-nightly[bot]"
+          git config user.email "umcode-nightly[bot]@users.noreply.github.com"
+
+          if ! git merge --no-edit -m "chore(fork): merge upstream ${upstream_sha:0:10}" upstream; then
+            conflicts="$(git diff --name-only --diff-filter=U | tr '\n' ', ' | sed 's/, $//')"
+            git merge --abort || true
+            echo "failure_stage=merge-conflict" >> "$GITHUB_OUTPUT"
+            echo "failure_detail=Merge conflicts in: ${conflicts:-unknown}" >> "$GITHUB_OUTPUT"
+            echo "::error::Upstream merge conflict in: ${conflicts:-unknown}"
+            exit 1
+          fi
+
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+
+      - name: Run fork guard tests and seam check
+        id: seams
+        run: |
+          set -euo pipefail
+          node --test fork/check-seams.test.mjs fork/nightly-notify.test.mjs
+          if ! output="$(node fork/check-seams.mjs --base upstream --head HEAD 2>&1)"; then
+            echo "$output"
+            detail="$(printf '%s' "$output" | tail -n 10 | tr '\n' ' ')"
+            echo "failure_stage=seam-check" >> "$GITHUB_OUTPUT"
+            echo "failure_detail=$detail" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          echo "$output"
+
+      - name: Setup dependencies
+        if: ${{ github.event_name == 'schedule' || !inputs.skip_checks }}
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Ensure Electron runtime
+        if: ${{ github.event_name == 'schedule' || !inputs.skip_checks }}
+        run: vp run --filter @t3tools/desktop ensure:electron
+
+      - name: Typecheck
+        id: typecheck
+        if: ${{ github.event_name == 'schedule' || !inputs.skip_checks }}
+        env:
+          NODE_OPTIONS: "--max-old-space-size=10240"
+        run: |
+          set -euo pipefail
+          if ! vp run -r --cache --concurrency-limit 2 typecheck; then
+            echo "failure_stage=typecheck" >> "$GITHUB_OUTPUT"
+            echo "failure_detail=vp run typecheck failed on merged tree." >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Run fork package and app tests
+        id: fork_tests
+        if: ${{ github.event_name == 'schedule' || !inputs.skip_checks }}
+        run: |
+          set -euo pipefail
+          mapfile -t extra_tests < <(find apps packages -type f \( -path 'apps/*/src/fork/*.test.*' -o -path 'apps/*/src/fork/**/*.test.*' -o -path 'packages/fork-*/*.test.*' -o -path 'packages/fork-*/**/*.test.*' \) 2>/dev/null || true)
+          if [[ ${#extra_tests[@]} -gt 0 ]]; then
+            if ! vp test run "${extra_tests[@]}"; then
+              echo "failure_stage=fork-tests" >> "$GITHUB_OUTPUT"
+              echo "failure_detail=Fork test suite failed." >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+          else
+            echo "No extra fork app/package tests yet (fork/*.test.mjs already passed)."
+          fi
+
+      - name: Push upstream mirror and merged main
+        id: push
+        env:
+          DO_PUSH: ${{ github.event_name == 'schedule' || inputs.push_sync }}
+          MERGED: ${{ steps.merge.outputs.merged }}
+        run: |
+          set -euo pipefail
+          if [[ "$DO_PUSH" != "true" ]]; then
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping git push (push_sync=false)."
+            exit 0
+          fi
+
+          upstream_remote="$(git rev-parse origin/upstream)"
+          upstream_local="$(git rev-parse upstream)"
+          if [[ "$upstream_local" != "$upstream_remote" ]]; then
+            if ! push_out="$(git push origin upstream:upstream 2>&1)"; then
+              echo "$push_out"
+              echo "failure_stage=push-upstream" >> "$GITHUB_OUTPUT"
+              echo "failure_detail=$(printf '%s' "$push_out" | tail -n 5 | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+          fi
+
+          if [[ "$MERGED" == "true" ]]; then
+            if ! push_out="$(git push origin HEAD:main 2>&1)"; then
+              echo "$push_out"
+              if [[ "$push_out" == *"without \`workflows\` permission"* || "$push_out" == *"without 'workflows' permission"* ]]; then
+                echo "failure_stage=push-workflows-permission" >> "$GITHUB_OUTPUT"
+                echo "failure_detail=Upstream changed .github/workflows/*; set repo secret FORK_PUSH_TOKEN (PAT with contents:write + workflows:write)." >> "$GITHUB_OUTPUT"
+              else
+                echo "failure_stage=push-main" >> "$GITHUB_OUTPUT"
+                echo "failure_detail=$(printf '%s' "$push_out" | tail -n 5 | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+              fi
+              exit 1
+            fi
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve build metadata
+        id: meta
+        env:
+          NIGHTLY_DATE: ${{ github.run_started_at }}
+          NIGHTLY_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.push.outputs.pushed }}" == "true" ]]; then
+            build_ref="$(git rev-parse HEAD)"
+          else
+            build_ref="${{ steps.merge.outputs.pushed_main_sha }}"
+          fi
+          base_version="$(node -p 'require("./apps/desktop/package.json").version.replace(/[-+].*$/, "")')"
+          nightly_date="$(date -u -d "$NIGHTLY_DATE" +%Y%m%d)"
+          version="${base_version}-nightly.${nightly_date}.${NIGHTLY_RUN_NUMBER}"
+          short_sha="${build_ref:0:12}"
+          has_rebrand="false"
+          if [[ -f fork/brand/apply.mjs ]]; then
+            has_rebrand="true"
+          fi
+
+          echo "build_ref=$build_ref" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
+          echo "has_rebrand=$has_rebrand" >> "$GITHUB_OUTPUT"
+
+      - name: Record failure state
+        id: state
+        if: failure()
+        env:
+          STAGE: ${{ steps.merge.outputs.failure_stage || steps.seams.outputs.failure_stage || steps.typecheck.outputs.failure_stage || steps.fork_tests.outputs.failure_stage || steps.push.outputs.failure_stage || 'sync_and_verify' }}
+          DETAIL: ${{ steps.merge.outputs.failure_detail || steps.seams.outputs.failure_detail || steps.typecheck.outputs.failure_detail || steps.fork_tests.outputs.failure_detail || steps.push.outputs.failure_detail || 'See workflow logs.' }}
+        run: |
+          {
+            echo "failure_stage=$STAGE"
+            echo "failure_detail=$DETAIL"
+          } >> "$GITHUB_OUTPUT"
+
+  build_linux_x64:
+    name: Build Linux x64 (AppImage & CLI)
+    needs: [sync_and_verify]
+    if: ${{ !cancelled() && needs.sync_and_verify.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Free runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Checkout build commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.sync_and_verify.outputs.build_ref }}
+          fetch-depth: 1
+          fetch-tags: false
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=@t3tools/desktop... --filter=t3... --filter=@t3tools/scripts...
+
+      - name: Resolve staged install cache
+        id: stage_pnpm
+        run: |
+          echo "dir=$RUNNER_TEMP/desktop-stage-pnpm" >> "$GITHUB_OUTPUT"
+          echo "prefix=fork-stage-pnpm-v1-linux-x64-$(date -u +%G-%V)-" >> "$GITHUB_OUTPUT"
+
+      - name: Restore staged install cache
+        id: stage_pnpm_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.stage_pnpm.outputs.dir }}
+          key: ${{ steps.stage_pnpm.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.stage_pnpm.outputs.prefix }}
+
+      - name: Cache Rust resource monitor
+        id: resource_monitor_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native/resource-monitor/target/x86_64-unknown-linux-gnu/release/t3-resource-monitor
+          key: fork-resource-monitor-x86_64-${{ hashFiles('.cargo/config.toml', 'native/resource-monitor/Cargo.lock', 'native/resource-monitor/Cargo.toml', 'native/resource-monitor/build.rs', 'native/resource-monitor/src/**') }}
+
+      - name: Cache Linux capture helpers
+        id: capture_helper_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            native/kde-snap-shot/target/x86_64-unknown-linux-gnu/release/t3-kde-snap-shot
+            native/hyprland-snap-shot/target/x86_64-unknown-linux-gnu/release/t3-hyprland-snap-shot
+          key: fork-linux-capture-helpers-x86_64-${{ hashFiles('native/kde-snap-shot/Cargo.lock', 'native/kde-snap-shot/Cargo.toml', 'native/kde-snap-shot/src/**', 'native/hyprland-snap-shot/Cargo.lock', 'native/hyprland-snap-shot/Cargo.toml', 'native/hyprland-snap-shot/src/**', 'native/hyprland-snap-shot/protocols/**') }}
+
+      - name: Cache electron-builder Linux tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/electron-builder/appimage@*/appimage-tools-runtime-*.tar.gz
+            ~/.cache/electron-builder/fpm@*/fpm-*.7z
+            ~/.cache/electron-builder/7zip@*/7zip-linux-*.tar.gz
+          key: fork-electron-builder-linux-x64-${{ hashFiles('node_modules/.pnpm/app-builder-lib@*/node_modules/app-builder-lib/out/toolsets/linux.js', 'node_modules/.pnpm/app-builder-lib@*/node_modules/app-builder-lib/out/toolsets/7zip.js') }}
+
+      - name: Setup Rust
+        if: steps.resource_monitor_cache.outputs.cache-hit != 'true' || steps.capture_helper_cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf libsecret-1-dev pkg-config libgtk-3-0t64 libnss3 libasound2t64 libgbm1 imagemagick
+
+      - name: Align package versions
+        run: node scripts/update-release-package-versions.ts "${{ needs.sync_and_verify.outputs.version }}"
+
+      - name: Apply build-time rebrand (Part C)
+        if: needs.sync_and_verify.outputs.has_rebrand == 'true'
+        run: node fork/brand/apply.mjs --version "${{ needs.sync_and_verify.outputs.version }}"
+
+      - name: Build JS bundle
+        env:
+          T3CODE_TELEMETRY_CHANNEL: dev
+          NODE_OPTIONS: "--max-old-space-size=10240"
+        run: vp run build:desktop:bundle
+
+      - name: Apply web client brand assets
+        if: needs.sync_and_verify.outputs.has_rebrand != 'true'
+        run: node scripts/apply-web-brand-assets.ts nightly apps/server/dist/client
+
+      - name: Build Rust resource monitor
+        if: steps.resource_monitor_cache.outputs.cache-hit != 'true'
+        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-unknown-linux-gnu
+
+      - name: Build CLI single-executable and archive
+        env:
+          T3CODE_TELEMETRY_CHANNEL: dev
+          NODE_OPTIONS: "--max-old-space-size=10240"
+        run: |
+          set -euo pipefail
+          node apps/server/scripts/cli.ts build-exe --verbose
+          mkdir -p "$RUNNER_TEMP/cli-resource-monitor/linux-x64"
+          cp native/resource-monitor/target/x86_64-unknown-linux-gnu/release/t3-resource-monitor "$RUNNER_TEMP/cli-resource-monitor/linux-x64/t3-resource-monitor"
+          node scripts/build-cli-archive.ts \
+            --platform linux \
+            --arch x64 \
+            --version "${{ needs.sync_and_verify.outputs.version }}" \
+            --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" \
+            --output-dir release-cli
+          node scripts/smoke-cli-archive.ts --archive release-cli/* --expect-version "${{ needs.sync_and_verify.outputs.version }}"
+
+      - name: Build Linux x64 AppImage
+        env:
+          pnpm_config_cache_dir: ${{ steps.stage_pnpm.outputs.dir }}/cache
+          pnpm_config_store_dir: ${{ steps.stage_pnpm.outputs.dir }}/store
+          pnpm_config_prefer_offline: "true"
+          T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
+          T3CODE_DESKTOP_REUSE_LINUX_CAPTURE_HELPERS: ${{ steps.capture_helper_cache.outputs.cache-hit == 'true' }}
+          NODE_OPTIONS: "--max-old-space-size=10240"
+        run: |
+          mkdir -p "${{ steps.stage_pnpm.outputs.dir }}"
+          vp run dist:desktop:artifact \
+            --platform linux \
+            --target AppImage \
+            --arch x64 \
+            --build-version "${{ needs.sync_and_verify.outputs.version }}" \
+            --skip-build \
+            --verbose
+
+      - name: Collect release assets and checksums
+        run: |
+          set -euo pipefail
+          mkdir -p fork-release-assets
+          shopt -s nullglob
+          cp release/*.AppImage release/*.AppImage.blockmap release/*.yml fork-release-assets/ || true
+          cp release-cli/*.tar.gz fork-release-assets/
+          cd fork-release-assets
+          targets=(*.AppImage *.tar.gz)
+          if [[ ${#targets[@]} -lt 2 ]]; then
+            echo "Expected both an AppImage and a CLI .tar.gz archive; found: ${targets[*]:-none}" >&2
+            exit 1
+          fi
+          sha256sum "${targets[@]}" > SHA256SUMS
+          cat SHA256SUMS
+          {
+            echo "### Linux x64 build summary"
+            echo ""
+            echo "- **Version:** \`${{ needs.sync_and_verify.outputs.version }}\`"
+            echo "- **Commit:** \`${{ needs.sync_and_verify.outputs.build_ref }}\`"
+            echo "- **Rebrand applied:** \`${{ needs.sync_and_verify.outputs.has_rebrand }}\`"
+            echo ""
+            echo '```'
+            ls -lh
+            echo "--- disk ---"
+            df -h /
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save staged install cache
+        if: steps.stage_pnpm_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.stage_pnpm.outputs.dir }}
+          key: ${{ steps.stage_pnpm.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload Linux x64 assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: umcode-linux-x64
+          path: fork-release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    name: Publish nightly release
+    needs: [sync_and_verify, build_linux_x64]
+    if: >-
+      !cancelled() &&
+      needs.sync_and_verify.result == 'success' &&
+      needs.build_linux_x64.result == 'success' &&
+      needs.sync_and_verify.outputs.has_rebrand == 'true' &&
+      (github.event_name == 'schedule' || inputs.publish)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout fork scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.sync_and_verify.outputs.build_ref }}
+          fetch-depth: 1
+          fetch-tags: false
+          sparse-checkout: |
+            fork
+
+      - name: Download Linux x64 assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: umcode-linux-x64
+          path: fork-release-assets
+
+      - name: Create GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.sync_and_verify.outputs.tag }}
+          VERSION: ${{ needs.sync_and_verify.outputs.version }}
+          SHORT_SHA: ${{ needs.sync_and_verify.outputs.short_sha }}
+          BUILD_REF: ${{ needs.sync_and_verify.outputs.build_ref }}
+        run: |
+          set -euo pipefail
+          notes="$(printf 'Unofficial fork based on the T3 Code source code, built as Umcode.\n\n- Commit: `%s`\n- Scope: Linux x64 AppImage and CLI archive\n- Checksums: `SHA256SUMS`\n' "$BUILD_REF")"
+          gh release create "$TAG" fork-release-assets/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "$BUILD_REF" \
+            --title "Umcode Nightly ${VERSION} (${SHORT_SHA})" \
+            --notes "$notes" \
+            --prerelease
+
+      - name: Close open failure tracking issue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NIGHTLY_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node fork/nightly-notify.mjs --resolve --tag "${{ needs.sync_and_verify.outputs.tag }}"
+
+  report_failure:
+    name: Report nightly failure
+    needs: [sync_and_verify, build_linux_x64, publish]
+    if: >-
+      always() &&
+      (needs.sync_and_verify.result == 'failure' ||
+       needs.build_linux_x64.result == 'failure' ||
+       needs.publish.result == 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout fork scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 1
+          fetch-tags: false
+          sparse-checkout: |
+            fork
+
+      - name: Open or update tracking issue and notify
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NTFY_URL: ${{ secrets.NTFY_URL }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          NIGHTLY_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          NIGHTLY_UPSTREAM_SHA: ${{ needs.sync_and_verify.outputs.upstream_sha }}
+          NIGHTLY_FAILURE_STAGE: ${{ needs.sync_and_verify.result == 'failure' && (needs.sync_and_verify.outputs.failure_stage || 'sync_and_verify') || (needs.build_linux_x64.result == 'failure' && 'build_linux_x64' || 'publish') }}
+          NIGHTLY_FAILURE_DETAIL: ${{ needs.sync_and_verify.result == 'failure' && needs.sync_and_verify.outputs.failure_detail || 'Check the failed job logs in GitHub Actions.' }}
+        run: node fork/nightly-notify.mjs --fail
