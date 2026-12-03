@@ -3,51 +3,52 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 
-import { publishRun, runChanges, runSubscriberCount } from "./changes.ts";
+import { publishThreadRun, subscribeThread, threadSubscriberCount } from "./changes.ts";
 
-const RUN = "run-changes";
+const THREAD = "thread-changes";
 
-it.live("announces the current revision, then each newer one for its own run only", () =>
+it.live("announces each run written for its own thread once, coalesced between pulls", () =>
   Effect.gen(function* () {
-    const seen: Array<number> = [];
-    const fiber = yield* runChanges(RUN).pipe(
-      Stream.runForEach((revision) => Effect.sync(() => seen.push(revision))),
-      Effect.forkChild({ startImmediately: true }),
-    );
+    const seen: Array<string> = [];
+    const fiber = yield* Effect.scoped(
+      Effect.flatMap(subscribeThread(THREAD), (changes) =>
+        Stream.runForEach(changes, (runId) => Effect.sync(() => seen.push(runId))),
+      ),
+    ).pipe(Effect.forkChild({ startImmediately: true }));
     yield* Effect.yieldNow;
-    expect(runSubscriberCount(RUN)).toBe(1);
-    publishRun("run-elsewhere");
-    publishRun(RUN);
+    expect(threadSubscriberCount(THREAD)).toBe(1);
+    publishThreadRun("thread-elsewhere", "run-elsewhere");
+    publishThreadRun(THREAD, "run-a");
+    publishThreadRun(THREAD, "run-a");
+    publishThreadRun(THREAD, "run-b");
     yield* Effect.yieldNow;
     yield* Effect.yieldNow;
-    expect(seen).toHaveLength(2);
-    expect(seen[1]).toBeGreaterThan(seen[0]!);
+    expect(seen.toSorted()).toEqual(["run-a", "run-b"]);
     yield* Fiber.interrupt(fiber);
-    expect(runSubscriberCount(RUN)).toBe(0);
+    expect(threadSubscriberCount(THREAD)).toBe(0);
   }),
 );
 
-it.live("a subscriber whose reader's scope closes after one pull leaves nothing behind", () =>
+it.live("a subscriber is registered as soon as its scope opens and leaves when it closes", () =>
   Effect.gen(function* () {
     yield* Effect.scoped(
       Effect.gen(function* () {
-        const pull = yield* Stream.toPull(runChanges(RUN));
-        yield* pull;
-        expect(runSubscriberCount(RUN)).toBe(1);
+        yield* Effect.asVoid(subscribeThread(THREAD));
+        expect(threadSubscriberCount(THREAD)).toBe(1);
+        yield* Effect.asVoid(subscribeThread(THREAD));
+        expect(threadSubscriberCount(THREAD)).toBe(2);
       }),
     );
-    expect(runSubscriberCount(RUN)).toBe(0);
+    expect(threadSubscriberCount(THREAD)).toBe(0);
   }),
 );
 
-it.live("a stream interrupted while it sets up leaves nothing behind", () =>
+it.live("a subscription interrupted while it sets up leaves nothing behind", () =>
   Effect.gen(function* () {
-    const fiber = yield* runChanges(RUN).pipe(
-      Stream.take(1),
-      Stream.runDrain,
-      Effect.forkChild({ startImmediately: true }),
-    );
+    const fiber = yield* Effect.scoped(
+      Effect.flatMap(subscribeThread(THREAD), (changes) => Stream.runDrain(changes)),
+    ).pipe(Effect.forkChild({ startImmediately: true }));
     yield* Fiber.interrupt(fiber);
-    expect(runSubscriberCount(RUN)).toBe(0);
+    expect(threadSubscriberCount(THREAD)).toBe(0);
   }),
 );

@@ -1,9 +1,11 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ThreadId, WorkflowRun, WorkflowRunsAbout } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
+import { getClientSettings } from "~/hooks/useSettings";
+import { rightPanelHostRef, useRightPanelStore } from "~/rightPanelStore";
 import type { ThreadRouteTarget } from "~/threadRoutes";
 import { ScriptRunsPanel } from "./ScriptRunsPanel";
 
@@ -22,14 +24,17 @@ vi.mock("~/components/workflows/useWorkflowEnvironmentIds", () => ({
 
 vi.mock("~/state/environments", () => ({ usePrimaryEnvironmentId: () => state.primary }));
 
-vi.mock("~/state/server", async () => {
+vi.mock("~/state/server", async (importOriginal) => {
+  const original = await importOriginal<typeof import("~/state/server")>();
   const { Atom, AsyncResult } = await import("effect/reactivity");
   const memo = (key: string, make: () => unknown) => {
     if (!state.atoms.has(key)) state.atoms.set(key, make());
     return state.atoms.get(key);
   };
   return {
+    ...original,
     serverEnvironment: {
+      ...original.serverEnvironment,
       workflowRunsAbout: (target: { environmentId: string; input: { subject: string } }) =>
         memo(`about:${target.input.subject}`, () =>
           Atom.make((get) => {
@@ -79,12 +84,18 @@ const agentRun = (id: string, script: string, over: Partial<WorkflowRun> = {}) =
   });
 
 interface Stub {
-  events: unknown;
-  opened: number;
-  cancelled: number;
-  reads: number;
-  posts: Array<{ path: string; body: Record<string, unknown> }>;
-  push: (revision: number) => void;
+  events: (runId: string) => unknown;
+  threadRuns: unknown;
+  readStatus: number;
+  streamStatus: number;
+  streamsOpened: number;
+  streamsCancelled: number;
+  reads: Array<string>;
+  peakReads: number;
+  gate: Promise<void>;
+  live: number;
+  inflight: () => number;
+  push: (signal: unknown) => void;
 }
 
 const json = (status: number, body: unknown) =>
@@ -120,6 +131,18 @@ const eventsFor = (runId: string, over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
+const threadRunOf = (id: string, over: Record<string, unknown> = {}) => ({
+  runId: id,
+  name: "review the diff",
+  status: "running",
+  state: "running",
+  outcome: null,
+  startedAt: "2026-01-01T00:00:00.000Z",
+  endedAt: null,
+  updatedAt: "2026-01-01T00:00:00.000Z",
+  ...over,
+});
+
 // The primary HTTP runtime keeps the fetch it first saw, so one delegating stub serves every test.
 let current: Stub | undefined;
 const originalFetch = globalThis.fetch;
@@ -130,13 +153,18 @@ let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
 
 function installStub(): Stub & Disposable {
   const stub: Stub = {
-    events: eventsFor("s1"),
-    opened: 0,
-    cancelled: 0,
-    reads: 0,
-    posts: [],
-    push: (revision) =>
-      controller?.enqueue(encoder.encode(`data: ${JSON.stringify({ runId: "s1", revision })}\n\n`)),
+    events: (runId) => eventsFor(runId),
+    threadRuns: null,
+    readStatus: 200,
+    streamStatus: 200,
+    streamsOpened: 0,
+    streamsCancelled: 0,
+    reads: [],
+    peakReads: 0,
+    gate: Promise.resolve(),
+    live: 0,
+    inflight: () => stub.live,
+    push: (signal) => controller?.enqueue(encoder.encode(`data: ${JSON.stringify(signal)}\n\n`)),
   };
   current = stub;
   sequence += 1;
@@ -164,31 +192,46 @@ function installStub(): Stub & Disposable {
     if (active === undefined) return originalFetch(input, init);
     const request = new Request(input, init);
     const url = new URL(request.url);
-    if (url.pathname === "/api/fork/workflows/runs/s1/events/stream") {
-      active.opened++;
+    if (url.pathname.endsWith("/events/stream")) {
+      active.streamsOpened++;
+      if (active.streamStatus !== 200)
+        return json(active.streamStatus, { error: "x", message: "m" });
       const body = new ReadableStream<Uint8Array>({
         start(started) {
           controller = started;
-          started.enqueue(
-            encoder.encode(`data: ${JSON.stringify({ runId: "s1", revision: 1 })}\n\n`),
-          );
+          started.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "ready" })}\n\n`));
         },
         cancel() {
-          active.cancelled++;
+          active.streamsCancelled++;
         },
       });
       return new Response(body, { headers: { "content-type": "text/event-stream" } });
     }
-    if (url.pathname === "/api/fork/workflows/runs/s1/events" && request.method === "GET") {
-      active.reads++;
-      return json(200, active.events);
+    if (/\/threads\/[^/]+\/runs$/.test(url.pathname)) {
+      return active.threadRuns === null
+        ? new Response("not found", { status: 404, headers: { "content-type": "text/plain" } })
+        : json(200, { version: 1, runs: active.threadRuns });
     }
-    if (url.pathname === "/api/fork/workflows/runs/s1/stop" && request.method === "POST") {
-      active.posts.push({
-        path: url.pathname,
-        body: (await request.json()) as Record<string, unknown>,
-      });
-      return json(200, { version: 1, runId: "s1", status: "cancelling" });
+    const read = /\/runs\/([^/]+)\/events$/.exec(url.pathname);
+    if (read !== null && request.method === "GET") {
+      const runId = decodeURIComponent(read[1]!);
+      active.reads.push(runId);
+      active.live++;
+      active.peakReads = Math.max(active.peakReads, active.live);
+      // An aborted read frees its connection at once, as in a browser.
+      const aborted = new Promise<never>((_, reject) =>
+        request.signal.addEventListener("abort", () =>
+          reject(new DOMException("aborted", "AbortError")),
+        ),
+      );
+      try {
+        await Promise.race([active.gate, aborted]);
+      } finally {
+        active.live--;
+      }
+      return active.readStatus === 200
+        ? json(200, active.events(runId))
+        : json(active.readStatus, { error: "unauthorized", message: "m" });
     }
     return new Response("not found", { status: 404 });
   }) as typeof fetch;
@@ -197,10 +240,20 @@ function installStub(): Stub & Disposable {
 }
 
 // The modal sheet puts an inert layer over the page, which a pointer click cannot cross in CSS-less tests.
-const press = async (name: string) => {
-  const button = page.getByRole("button", { name, exact: true });
+const press = async (name: string | RegExp) => {
+  const button = page.getByRole("button", { name, exact: typeof name === "string" });
   await expect.element(button).toBeVisible();
   await act(() => (button.element() as HTMLElement).click());
+};
+
+const modified = async (name: RegExp) => {
+  const button = page.getByRole("button", { name });
+  await expect.element(button).toBeVisible();
+  await act(() =>
+    (button.element() as HTMLElement).dispatchEvent(
+      new MouseEvent("click", { bubbles: true, ctrlKey: true, metaKey: true }),
+    ),
+  );
 };
 
 describe("ScriptRunsPanel", () => {
@@ -217,9 +270,10 @@ describe("ScriptRunsPanel", () => {
   it("renders nothing for a thread with no script run", async () => {
     using stub = installStub();
     state.about = { runs: [run({ runId: "x", workflow: "triage" })], questions: [] };
+    stub.threadRuns = [];
     await using screen = await mount();
     expect(screen.container.querySelector("button")).toBeNull();
-    expect(stub.opened).toBe(0);
+    expect(stub.streamsOpened).toBe(0);
   });
 
   it("renders nothing while hidden or for another environment", async () => {
@@ -231,8 +285,9 @@ describe("ScriptRunsPanel", () => {
     expect(other.container.querySelector("button")).toBeNull();
   });
 
-  it("shows the script's phases, agents, thread links, budget and live log lines", async () => {
+  it("shows the script's phases, agents, budget and live log lines, and offers no Stop", async () => {
     using stub = installStub();
+    stub.threadRuns = [threadRunOf("s1")];
     await using _screen = await mount();
     await press("Scripts 1 running");
     await expect.element(page.getByText("review the diff")).toBeVisible();
@@ -242,40 +297,118 @@ describe("ScriptRunsPanel", () => {
     await expect.element(page.getByText("2 running")).toBeVisible();
     await expect.element(page.getByText("120 / 500 tokens")).toBeVisible();
     await expect.element(page.getByText("[Plan] reading the diff")).toBeVisible();
-    const link = page.getByRole("link", { name: /Read files/ }).element() as HTMLAnchorElement;
-    expect(link.getAttribute("href")).toContain(`${ENVIRONMENT}/thread-child-1`);
-    expect(page.getByRole("link", { name: "Write summary" }).elements().length).toBe(0);
+    expect(page.getByRole("button", { name: /Read files/ }).elements().length).toBe(1);
+    expect(page.getByRole("button", { name: /Write summary/ }).elements().length).toBe(0);
+    expect(page.getByRole("button", { name: "Stop", exact: true }).elements().length).toBe(0);
     const open = page
       .getByRole("link", { name: "Open in Workflows" })
       .element() as HTMLAnchorElement;
     expect(open.getAttribute("href")).toContain("run=s1");
-    expect(stub.opened).toBe(1);
-    stub.events = eventsFor("s1", {
-      logs: [
-        { phase: "Plan", text: "reading the diff", at: "2026-01-01T00:00:01.000Z" },
-        { phase: null, text: "second line", at: "2026-01-01T00:00:02.000Z" },
-      ],
-      budget: { total: 500, spent: 300, usageUnknown: true },
-    });
-    await act(async () => stub.push(2));
+    await expect.poll(() => stub.streamsOpened).toBe(1);
+    stub.events = (runId) =>
+      eventsFor(runId, {
+        logs: [
+          { phase: "Plan", text: "reading the diff", at: "2026-01-01T00:00:01.000Z" },
+          { phase: null, text: "second line", at: "2026-01-01T00:00:02.000Z" },
+        ],
+        budget: { total: 500, spent: 300, usageUnknown: true },
+      });
+    await act(async () => stub.push({ type: "changed", runId: "s1" }));
     await expect.element(page.getByText("second line")).toBeVisible();
     await expect
       .element(page.getByText("300 / 500 tokens (usage unknown for some agents)"))
       .toBeVisible();
   });
 
-  it("stops the running script with its thread id", async () => {
+  it("opens a child agent's thread through the side-thread trigger, in either place", async () => {
     using stub = installStub();
-    await using _screen = await mount();
+    stub.threadRuns = [threadRunOf("s1")];
+    await using screen = await mount();
     await press("Scripts 1 running");
-    await press("Stop");
-    await expect
-      .poll(() => stub.posts)
-      .toEqual([{ path: "/api/fork/workflows/runs/s1/stop", body: { threadId: THREAD } }]);
+    const panelKey = scopedThreadKey(
+      rightPanelHostRef(scopeThreadRef(ENVIRONMENT, THREAD as ThreadId)),
+    );
+    const surfaces = () =>
+      (useRightPanelStore.getState().byThreadKey[panelKey]?.surfaces ?? []).filter(
+        (surface) => surface.kind === "thread",
+      );
+    const pathname = () => screen.router?.state.location.pathname;
+    const preferred = getClientSettings().sideThreadOpenTarget;
+    await press(/Read files/);
+    if (preferred === "panel") {
+      await expect.poll(() => surfaces().length).toBe(1);
+      expect(pathname()).not.toContain("thread-child-1");
+    } else {
+      await expect.poll(pathname).toContain(`${ENVIRONMENT}/thread-child-1`);
+    }
+    await modified(/Read files/);
+    if (preferred === "panel") {
+      await expect.poll(pathname).toContain(`${ENVIRONMENT}/thread-child-1`);
+    } else {
+      await expect.poll(() => surfaces().length).toBe(1);
+    }
   });
 
-  it("offers no Stop for a script that has ended", async () => {
-    using _stub = installStub();
+  it("reads a script behind 500 newer agent runs from the fork's own list", async () => {
+    using stub = installStub();
+    state.about = {
+      runs: Array.from({ length: 500 }, (_, n) =>
+        agentRun(`c${n}`, "s1", { startedAt: "2026-01-01T01:00:00.000Z" }),
+      ),
+      questions: [],
+    };
+    stub.threadRuns = [threadRunOf("s1")];
+    stub.events = (runId) => eventsFor(runId, { phases: [], logs: [] });
+    await using _screen = await mount();
+    await press("Scripts 1 running");
+    await expect.element(page.getByText("review the diff")).toBeVisible();
+    await expect.element(page.getByText("500 running")).toBeVisible();
+    await expect.poll(() => stub.streamsOpened).toBe(1);
+  });
+
+  it("falls back to upstream's list alone on a server without the fork's routes", async () => {
+    using stub = installStub();
+    stub.threadRuns = null;
+    await using _screen = await mount();
+    await press("Scripts 1 running");
+    await expect.element(page.getByText("review the diff")).toBeVisible();
+    expect(stub.streamsOpened).toBeGreaterThanOrEqual(0);
+  });
+
+  it("opens one stream for 3 active scripts among 11 and reads the rest once, without stalling", async () => {
+    using stub = installStub();
+    const done = Array.from({ length: 8 }, (_, n) => ({
+      ...scriptRun(`d${n}`),
+      title: `done ${n}`,
+      status: "completed" as const,
+      endedAt: "2026-01-01T00:01:00.000Z",
+    }));
+    const live = Array.from({ length: 3 }, (_, n) => ({
+      ...scriptRun(`l${n}`),
+      title: `live ${n}`,
+    }));
+    state.about = { runs: [...done, ...live], questions: [] };
+    stub.threadRuns = [...done, ...live].map((entry) =>
+      threadRunOf(entry.runId, { name: entry.title, status: entry.status, endedAt: entry.endedAt }),
+    );
+    stub.events = (runId) => eventsFor(runId, { phases: [], logs: [] });
+    let release = () => {};
+    stub.gate = new Promise<void>((resolve) => (release = resolve));
+    await using _screen = await mount();
+    await press("Scripts 3 running");
+    await expect.poll(() => stub.inflight() === 3 && stub.streamsOpened === 1).toBe(true);
+    expect(stub.reads).toHaveLength(3);
+    release();
+    await expect.poll(() => new Set(stub.reads).size).toBe(11);
+    await expect.element(page.getByText("120 / 500 tokens").first()).toBeVisible();
+    await expect.poll(() => page.getByText("120 / 500 tokens").elements().length).toBe(11);
+    expect(stub.peakReads).toBe(3);
+    expect(stub.streamsOpened).toBe(1);
+    expect(stub.reads.filter((id) => id.startsWith("d"))).toHaveLength(8);
+  });
+
+  it("opens no stream while every script has ended", async () => {
+    using stub = installStub();
     state.about = {
       runs: [
         { ...scriptRun("s1"), status: "completed", endedAt: "2026-01-01T00:01:00.000Z" },
@@ -286,28 +419,40 @@ describe("ScriptRunsPanel", () => {
     await using _screen = await mount();
     await press("Scripts 1");
     await expect.element(page.getByText("review the diff")).toBeVisible();
-    expect(page.getByRole("button", { name: "Stop", exact: true }).elements().length).toBe(0);
+    await expect.poll(() => stub.reads.length).toBe(1);
+    expect(stub.streamsOpened).toBe(0);
+  });
+
+  it("tells the person to sign in when the server refuses the read", async () => {
+    using stub = installStub();
+    stub.readStatus = 401;
+    stub.streamStatus = 401;
+    await using _screen = await mount();
+    await press("Scripts 1 running");
+    await expect
+      .element(page.getByText("Sign in again to view script logs and details.").first())
+      .toBeVisible();
   });
 
   it("closes the stream when the sheet closes, on unmount and on a thread switch", async () => {
     using stub = installStub();
     const screen = await mount();
     await press("Scripts 1 running");
-    await expect.poll(() => stub.opened).toBe(1);
+    await expect.poll(() => stub.streamsOpened).toBe(1);
     await press("Close");
-    await expect.poll(() => stub.cancelled).toBe(1);
+    await expect.poll(() => stub.streamsCancelled).toBe(1);
     await press("Scripts 1 running");
-    await expect.poll(() => stub.opened).toBe(2);
+    await expect.poll(() => stub.streamsOpened).toBe(2);
     const first = THREAD;
     sequence += 1;
     THREAD = `thread-scripts-${sequence}`;
     expect(THREAD).not.toBe(first);
     await screen.rerender(<ScriptRunsPanel target={target(THREAD)} hidden={false} />);
-    await expect.poll(() => stub.cancelled).toBe(2);
+    await expect.poll(() => stub.streamsCancelled).toBe(2);
     await press("Scripts 1 running");
-    await expect.poll(() => stub.opened).toBe(3);
+    await expect.poll(() => stub.streamsOpened).toBe(3);
     await screen.unmount();
-    await expect.poll(() => stub.cancelled).toBe(3);
+    await expect.poll(() => stub.streamsCancelled).toBe(3);
     await screen[Symbol.asyncDispose]();
   });
 });

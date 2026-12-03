@@ -6,12 +6,11 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import type * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { SqlError } from "effect/sql/SqlError";
 
 import * as ServerConfig from "../../config.ts";
-import { publishRun, runChanges } from "./changes.ts";
+import { publishThreadRun } from "./changes.ts";
 import { jsonText, newToken, parseJson } from "./names.ts";
 
 export class WorkflowsStoreError extends Schema.TaggedError<WorkflowsStoreError>()(
@@ -39,6 +38,19 @@ export interface JobRow {
   readonly outcome: JobOutcome | null;
   readonly outcomeDetail: string | null;
   readonly doneToken: string;
+}
+
+export interface ThreadJob extends JobRow {
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface Snapshot {
+  readonly job: JobRow;
+  readonly calls: ReadonlyArray<EventRow>;
+  readonly settles: ReadonlyArray<SettleSummary>;
+  readonly budgets: ReadonlyArray<EventRow>;
+  readonly logs: ReadonlyArray<EventRow>;
 }
 
 export interface JobInput {
@@ -118,6 +130,19 @@ export class WorkflowsJobStore extends Context.Service<
     readonly started: (startKey: string, runId: string) => Effect.Effect<void, Failure>;
     readonly job: (startKey: string) => Effect.Effect<JobRow | null, Failure>;
     readonly jobByRun: (runId: string) => Effect.Effect<JobRow | null, Failure>;
+    readonly jobsByCallerThread: (
+      callerThreadId: string,
+      limit?: number,
+    ) => Effect.Effect<ReadonlyArray<ThreadJob>, Failure>;
+    readonly readSnapshot: (
+      runId: string,
+      logLimit: number,
+    ) => Effect.Effect<Snapshot | null, Failure>;
+    readonly readSnapshotForThread: (
+      runId: string,
+      callerThreadId: string,
+      logLimit: number,
+    ) => Effect.Effect<Snapshot | null, Failure>;
     readonly openJobs: () => Effect.Effect<ReadonlyArray<JobRow>, Failure>;
     readonly events: (runId: string) => Effect.Effect<ReadonlyArray<EventRow>, Failure>;
     readonly call: (runId: string, name: string) => Effect.Effect<EventRow | null, Failure>;
@@ -188,8 +213,6 @@ export class WorkflowsJobStore extends Context.Service<
       commandId: string,
       outcome: WakeOutcome,
     ) => Effect.Effect<WakeRow | null, Failure>;
-    /** The feed's current revision, then one per write to the run's job or events (coalesced). */
-    readonly changes: (runId: string) => Stream.Stream<number>;
   }
 >()("t3/fork/workflows/store/WorkflowsJobStore") {}
 
@@ -276,9 +299,20 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
       `CREATE INDEX fork_wf_wakes_run ON fork_wf_wakes (run_id)`,
     ],
   ],
+  [
+    4,
+    [
+      `CREATE INDEX IF NOT EXISTS fork_wf_jobs_caller ON fork_wf_jobs (caller_thread_id, created_at)`,
+    ],
+  ],
 ];
 
 const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
+
+interface ThreadJobDbRow extends JobDbRow {
+  readonly created_at: string;
+  readonly updated_at: string;
+}
 
 interface JobDbRow {
   readonly start_key: string;
@@ -333,6 +367,12 @@ const toJob = (row: JobDbRow): JobRow => ({
   outcome: row.outcome,
   outcomeDetail: row.outcome_detail,
   doneToken: row.done_token ?? "",
+});
+
+const toThreadJob = (row: ThreadJobDbRow): ThreadJob => ({
+  ...toJob(row),
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
 });
 
 const toEvent = (row: EventDbRow): EventRow => ({
@@ -416,6 +456,12 @@ const make = Effect.gen(function* () {
       Effect.map((rows) => (rows[0] === undefined ? null : toJob(rows[0]))),
     );
 
+  const jobByRunIdForThread = (runId: string, callerThreadId: string) =>
+    sql<JobDbRow>`SELECT * FROM fork_wf_jobs
+      WHERE run_id = ${runId} AND caller_thread_id = ${callerThreadId}`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toJob(rows[0]))),
+    );
+
   const nextSeq = (runId: string) =>
     sql<{
       readonly n: number;
@@ -463,13 +509,19 @@ const make = Effect.gen(function* () {
       Effect.mapError(storeError("Could not remove a refused workflow script.")),
     );
 
+  const callers = new Map<string, string>();
+
   const started: WorkflowsJobStore["Service"]["started"] = Effect.fn("forkWorkflows.started")(
     function* (startKey, runId) {
       const at = yield* now;
       yield* sql`UPDATE fork_wf_jobs SET run_id = ${runId},
         state = CASE WHEN state = 'admitted' THEN 'running' ELSE state END, updated_at = ${at}
         WHERE start_key = ${startKey} AND (run_id IS NULL OR run_id = ${runId})`;
-      publishRun(runId);
+      const bound = yield* jobByRunId(runId);
+      if (bound !== null) {
+        callers.set(runId, bound.callerThreadId);
+        publishThreadRun(bound.callerThreadId, runId);
+      }
     },
     Effect.mapError(storeError("Could not record a started workflow script.")),
   );
@@ -538,21 +590,21 @@ const make = Effect.gen(function* () {
     );
 
   const settleOf = read("Could not read a workflow settle.", settleRow);
-  const calls = read("Could not read workflow calls.", (runId: string) =>
+  const callRows = (runId: string) =>
     sql<EventDbRow>`SELECT * FROM fork_wf_events WHERE run_id = ${runId} AND kind = 'call'
-      ORDER BY seq`.pipe(Effect.map((rows) => rows.map(toEvent))),
-  );
-  const budgets = read("Could not read workflow budget events.", (runId: string) =>
+      ORDER BY seq`.pipe(Effect.map((rows) => rows.map(toEvent)));
+  const budgetRows = (runId: string) =>
     sql<EventDbRow>`SELECT * FROM fork_wf_events WHERE run_id = ${runId} AND kind = 'budget'
-      ORDER BY seq`.pipe(Effect.map((rows) => rows.map(toEvent))),
-  );
-  const recentLogs = read("Could not read workflow logs.", (runId: string, limit: number) =>
+      ORDER BY seq`.pipe(Effect.map((rows) => rows.map(toEvent)));
+  const logRows = (runId: string, limit: number) =>
     sql<EventDbRow>`SELECT * FROM (SELECT * FROM fork_wf_events
       WHERE run_id = ${runId} AND kind = 'log' ORDER BY seq DESC LIMIT ${limit}) ORDER BY seq`.pipe(
       Effect.map((rows) => rows.map(toEvent)),
-    ),
-  );
-  const settleSummaries = read("Could not read workflow settles.", (runId: string) =>
+    );
+  const calls = read("Could not read workflow calls.", callRows);
+  const budgets = read("Could not read workflow budget events.", budgetRows);
+  const recentLogs = read("Could not read workflow logs.", logRows);
+  const settleRows = (runId: string) =>
     sql<{
       readonly call_name: string;
       readonly ok: number | null;
@@ -569,8 +621,43 @@ const make = Effect.gen(function* () {
           message: row.reason ?? row.error,
         })),
       ),
-    ),
+    );
+  const settleSummaries = read("Could not read workflow settles.", settleRows);
+
+  const jobsByCallerThread = read(
+    "Could not read workflow scripts.",
+    (callerThreadId: string, limit: number = 100) =>
+      sql<ThreadJobDbRow>`SELECT * FROM fork_wf_jobs
+        WHERE caller_thread_id = ${callerThreadId} AND run_id IS NOT NULL
+        ORDER BY created_at DESC, start_key DESC LIMIT ${limit}`.pipe(
+        Effect.map((rows) => rows.map(toThreadJob)),
+      ),
   );
+
+  // One read transaction, so a settle and its budget charge are seen together or not at all.
+  const snapshotOf = (loadJob: Effect.Effect<JobRow | null, SqlError>, logLimit: number) =>
+    tx(
+      "Could not read a workflow script.",
+      Effect.gen(function* () {
+        const job = yield* loadJob;
+        if (job === null || job.runId === null) return null;
+        const runId = job.runId;
+        return {
+          job,
+          calls: yield* callRows(runId),
+          settles: yield* settleRows(runId),
+          budgets: yield* budgetRows(runId),
+          logs: yield* logRows(runId, logLimit),
+        } satisfies Snapshot;
+      }),
+    );
+  const readSnapshot: WorkflowsJobStore["Service"]["readSnapshot"] = (runId, logLimit) =>
+    snapshotOf(jobByRunId(runId), logLimit);
+  const readSnapshotForThread: WorkflowsJobStore["Service"]["readSnapshotForThread"] = (
+    runId,
+    callerThreadId,
+    logLimit,
+  ) => snapshotOf(jobByRunIdForThread(runId, callerThreadId), logLimit);
 
   // The cumulative total is read and written in the caller's transaction, so it only ever grows.
   const chargeIn = Effect.fn("forkWorkflows.chargeIn")(function* (
@@ -724,13 +811,32 @@ const make = Effect.gen(function* () {
       }),
     );
 
+  const callerOf = Effect.fn("forkWorkflows.callerOf")(function* (runId: string) {
+    const known = callers.get(runId);
+    if (known !== undefined) return known;
+    const row = yield* jobByRunId(runId);
+    if (row !== null) callers.set(runId, row.callerThreadId);
+    return row?.callerThreadId;
+  });
+
   // Announced after the write returns, so a reader woken by it sees the committed rows.
   const announcing =
     <Args extends readonly [string, ...Array<unknown>], A>(
       write: (...args: Args) => Effect.Effect<A, Failure>,
     ) =>
     (...args: Args): Effect.Effect<A, Failure> =>
-      write(...args).pipe(Effect.tap(() => Effect.sync(() => publishRun(args[0]))));
+      write(...args).pipe(
+        Effect.tap(() =>
+          callerOf(args[0]).pipe(
+            Effect.tap((thread) =>
+              thread === undefined
+                ? Effect.void
+                : Effect.sync(() => publishThreadRun(thread, args[0])),
+            ),
+            Effect.ignore,
+          ),
+        ),
+      );
 
   return WorkflowsJobStore.of({
     admit,
@@ -738,6 +844,9 @@ const make = Effect.gen(function* () {
     started,
     job,
     jobByRun,
+    jobsByCallerThread,
+    readSnapshot,
+    readSnapshotForThread,
     openJobs,
     events,
     call,
@@ -761,7 +870,6 @@ const make = Effect.gen(function* () {
     wake,
     pendingWakes,
     markWake,
-    changes: runChanges,
   });
 });
 

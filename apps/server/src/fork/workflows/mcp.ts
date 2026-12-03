@@ -38,6 +38,7 @@ import {
   type ScriptPayload,
   ScriptTarget,
   startProblem,
+  STATUS_LOG_LINES,
 } from "./wire.ts";
 import { subjectReference } from "../../workflows/WorkflowForge.ts";
 
@@ -300,7 +301,11 @@ const handleControl = Effect.fn("forkWorkflows.handleControl")(function* (
     .pipe(Effect.mapError((error) => invalid(error.message)));
   if (job === null || job.callerThreadId !== scope.thread.threadId) return yield* denied(NOT_YOURS);
   if (input.action === "status") {
-    return yield* scriptStatus(job).pipe(Effect.mapError((error) => invalid(error.message)));
+    const snapshot = yield* store
+      .readSnapshot(input.runId, STATUS_LOG_LINES)
+      .pipe(Effect.mapError((error) => invalid(error.message)));
+    if (snapshot === null) return yield* denied(NOT_YOURS);
+    return yield* scriptStatus(snapshot);
   }
   if (job.state === "ended") return { runId: input.runId, status: job.outcome ?? "ended" };
   const workflows = yield* Workflows.Workflows;

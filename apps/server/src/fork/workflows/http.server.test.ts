@@ -48,20 +48,23 @@ const layerAuth = EnvironmentAuth.layer.pipe(
   Layer.provide(layerConfig),
 );
 
-const cancelled: Array<string> = [];
-
 const layerWorkflows = Layer.mock(Workflows.Workflows)({
   get: () =>
     Effect.succeed({
-      run: { status: "running", detail: null, result: null, endedAt: null },
+      run: {
+        status: "running",
+        detail: null,
+        result: null,
+        startedAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        endedAt: null,
+      },
       steps: [],
       references: [],
     } as never),
-  cancel: (runId) => Effect.sync(() => void cancelled.push(runId)),
 });
 
 const setup = Effect.gen(function* () {
-  cancelled.length = 0;
   const context = yield* Layer.build(
     Layer.mergeAll(layerAuth, layerWorkflows).pipe(
       Layer.provideMerge(layerConfig),
@@ -117,100 +120,53 @@ const setup = Effect.gen(function* () {
   return { send };
 });
 
-const stop = JSON.stringify({ threadId: THREAD });
-const json = { "content-type": "application/json" };
-const STOP = `/api/fork/workflows/runs/${RUN}/stop`;
+const EVENTS = `/api/fork/workflows/runs/${RUN}/events?threadId=${THREAD}`;
+const THREAD_RUNS = `/api/fork/workflows/threads/${THREAD}/runs`;
 
 const run = <A, E>(body: Effect.Effect<A, E, FileSystem.FileSystem | Scope.Scope>) =>
   Effect.scoped(body).pipe(
     Effect.provide(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer)),
   );
 
-it.live("rejects a cookie stop from another origin and accepts the app origin", () =>
+it.live("rejects a cookie read from another origin and accepts the app origin", () =>
   run(
     Effect.gen(function* () {
       const { send } = yield* setup;
-      const foreign = yield* send(STOP, {
-        method: "POST",
-        origin: "http://localhost:3000",
-        headers: { ...json, "sec-fetch-site": "same-site" },
-        body: stop,
-      });
-      expect(foreign.status).toBe(401);
-      expect(cancelled).toEqual([]);
-      const own = yield* send(STOP, {
-        method: "POST",
-        origin: APP_ORIGIN,
-        headers: json,
-        body: stop,
-      });
-      expect(own.status).toBe(200);
-      expect(cancelled).toEqual([RUN]);
+      for (const path of [EVENTS, THREAD_RUNS]) {
+        const foreign = yield* send(path, {
+          origin: "http://localhost:3000",
+          headers: { "sec-fetch-site": "same-site" },
+        });
+        expect(foreign.status).toBe(401);
+        const own = yield* send(path, { origin: APP_ORIGIN });
+        expect(own.status).toBe(200);
+      }
     }),
   ),
 );
 
-it.live("rejects a cookie read from another origin", () =>
+it.live("rejects a cookie stream from another origin before it opens", () =>
   run(
     Effect.gen(function* () {
       const { send } = yield* setup;
-      const foreign = yield* send(`/api/fork/workflows/runs/${RUN}/events?threadId=${THREAD}`, {
+      const foreign = yield* send(`/api/fork/workflows/threads/${THREAD}/events/stream`, {
         origin: "http://localhost:3000",
         headers: { "sec-fetch-site": "same-site" },
       });
       expect(foreign.status).toBe(401);
-      const own = yield* send(`/api/fork/workflows/runs/${RUN}/events?threadId=${THREAD}`, {
-        origin: APP_ORIGIN,
-      });
-      expect(own.status).toBe(200);
     }),
   ),
 );
 
-it.live("refuses a non-JSON stop and caps declared and chunked bodies at 16 KiB", () =>
-  run(
-    Effect.gen(function* () {
-      const { send } = yield* setup;
-      const text = yield* send(STOP, {
-        method: "POST",
-        origin: APP_ORIGIN,
-        headers: { "content-type": "text/plain" },
-        body: stop,
-      });
-      expect(text.status).toBe(415);
-      const body = JSON.stringify({ threadId: THREAD, pad: "x".repeat(17 * 1024) });
-      const declared = yield* send(STOP, {
-        method: "POST",
-        origin: APP_ORIGIN,
-        headers: { ...json, "content-length": String(body.length) },
-        body,
-      });
-      expect(declared.status).toBe(413);
-      const chunked = yield* send(STOP, {
-        method: "POST",
-        origin: APP_ORIGIN,
-        headers: json,
-        body: new Blob([body]).stream(),
-        duplex: "half",
-      } as RequestInit & { readonly origin: string });
-      expect(chunked.status).toBe(413);
-      expect(cancelled).toEqual([]);
-    }),
-  ),
-);
-
-it.live("answers the credentialed JSON preflight only for the app origin", () =>
+it.live("answers the credentialed preflight only for the app origin", () =>
   run(
     Effect.gen(function* () {
       const { send } = yield* setup;
       const preflight = (origin: string) =>
-        send(STOP, {
+        send(THREAD_RUNS, {
           method: "OPTIONS",
           origin,
-          headers: {
-            "access-control-request-method": "POST",
-            "access-control-request-headers": "content-type",
-          },
+          headers: { "access-control-request-method": "GET" },
         });
       const allowed = yield* preflight(APP_ORIGIN);
       expect(allowed.status).toBe(204);

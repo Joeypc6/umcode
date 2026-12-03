@@ -2,7 +2,7 @@ import type { WorkflowRun } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { buildScriptRun, groupScriptRuns, isActiveRun, NO_PHASE, VISIBLE_LOGS } from "./tree";
-import type { ScriptChild, ScriptRunEvents } from "./wire";
+import type { ScriptChild, ScriptRunEvents, ScriptThreadRun } from "./wire";
 
 const run = (over: Partial<WorkflowRun> & { runId: string }): WorkflowRun => ({
   workflow: "umcode-agent",
@@ -67,6 +67,60 @@ describe("groupScriptRuns", () => {
   it("is empty when a thread has no script run", () => {
     expect(groupScriptRuns([run({ runId: "x", workflow: "triage" })])).toEqual([]);
     expect(groupScriptRuns([])).toEqual([]);
+  });
+});
+
+describe("groupScriptRuns with the fork's own list", () => {
+  const parent = (over: Partial<ScriptThreadRun> = {}): ScriptThreadRun => ({
+    runId: "s1",
+    name: "review",
+    status: "running",
+    state: "running",
+    outcome: null,
+    startedAt: "2026-01-01T00:00:00.000Z",
+    endedAt: null,
+    updatedAt: "2026-01-01T00:00:05.000Z",
+    ...over,
+  });
+
+  it("keeps a script that 500 newer agent runs pushed out of upstream's list", () => {
+    const children = Array.from({ length: 500 }, (_, n) =>
+      agent(`a${n}`, { startedAt: `2026-01-01T01:${String(n % 60).padStart(2, "0")}:00.000Z` }),
+    );
+    expect(groupScriptRuns(children, [])).toEqual([]);
+    const groups = groupScriptRuns(children, [], [parent()]);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.script).toMatchObject({
+      runId: "s1",
+      workflow: "umcode-script",
+      title: "review",
+      status: "running",
+      endedAt: null,
+    });
+    expect(groups[0]!.agents).toHaveLength(500);
+    expect(isActiveRun(groups[0]!.script)).toBe(true);
+  });
+
+  it("takes upstream's row when both list the script, and adds only the missing one", () => {
+    const groups = groupScriptRuns(
+      [script, agent("a1")],
+      [],
+      [
+        parent({ status: "stopped" }),
+        parent({ runId: "s2", startedAt: "2026-01-02T00:00:00.000Z" }),
+      ],
+    );
+    expect(groups.map((group) => group.script.runId)).toEqual(["s2", "s1"]);
+    expect(groups[1]!.script.status).toBe("running");
+    expect(groups[1]!.agents.map((candidate) => candidate.runId)).toEqual(["a1"]);
+    expect(groups[0]!.agents).toEqual([]);
+  });
+
+  it("carries an ended script's end and shows an unknown status as stopped", () => {
+    const [ended] = groupScriptRuns([], [], [parent({ status: "completed", endedAt: "now" })]);
+    expect(ended!.script).toMatchObject({ status: "completed", endedAt: "now" });
+    const [odd] = groupScriptRuns([], [], [parent({ status: "mystery" })]);
+    expect(odd!.script.status).toBe("stopped");
   });
 });
 

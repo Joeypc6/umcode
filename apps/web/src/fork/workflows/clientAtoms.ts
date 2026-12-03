@@ -1,53 +1,53 @@
-/* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
 import * as Effect from "effect/Effect";
-import * as Stream from "effect/Stream";
 import { Atom } from "effect/reactivity";
 
 import * as PrimaryEnvironmentHttpLayer from "../../environments/primary/httpLayer";
 import { resolvePrimaryEnvironmentHttpUrl } from "../../environments/primary/target";
-import { eventsStreamAt, stopRunAt, type StopResult } from "./client";
+import {
+  createScriptSheet,
+  fetchThreadRunsAt,
+  type ScriptSheet,
+  type ThreadRunsFetch,
+} from "./client";
 
-const RUNS_PATH = "/api/fork/workflows/runs";
+const API = "/api/fork/workflows";
 
 const scriptRunsRuntime = Atom.runtime(PrimaryEnvironmentHttpLayer.layer);
 
-export const runKey = (threadId: string, runId: string) => JSON.stringify([threadId, runId]);
+const threadUrl = (threadId: string, suffix: string) =>
+  resolvePrimaryEnvironmentHttpUrl(`${API}/threads/${encodeURIComponent(threadId)}/${suffix}`);
 
-const runUrl = (runId: string, suffix: string, threadId?: string) =>
-  resolvePrimaryEnvironmentHttpUrl(
-    `${RUNS_PATH}/${encodeURIComponent(runId)}/${suffix}`,
-    threadId === undefined ? undefined : { threadId },
-  );
+const runUrl = (threadId: string, runId: string) =>
+  resolvePrimaryEnvironmentHttpUrl(`${API}/runs/${encodeURIComponent(runId)}/events`, {
+    threadId,
+  });
 
-export const scriptRunEventsAtomFamily = Atom.family((key: string) => {
-  const [threadId, runId] = JSON.parse(key) as [string, string];
-  // The primary environment may be off; then there is nothing to show.
-  const stream = Effect.try({
-    try: () => ({
-      read: runUrl(runId, "events", threadId),
-      changes: runUrl(runId, "events/stream", threadId),
-    }),
-    catch: () => "primary environment off" as const,
-  }).pipe(
-    Effect.map(eventsStreamAt),
-    Effect.orElseSucceed(() => Stream.empty),
-    Stream.unwrap,
-  );
-  return scriptRunsRuntime.atom(stream).pipe(Atom.withLabel(`fork-script-run:${key}`));
-});
-
-export const stopScriptRunAtom = scriptRunsRuntime.fn<{
-  readonly threadId: string;
-  readonly runId: string;
-}>()(({ threadId, runId }) =>
-  Effect.try({
-    try: () => runUrl(runId, "stop"),
-    catch: () => "primary environment off" as const,
-  }).pipe(
-    Effect.flatMap((url) => stopRunAt(url, { threadId })),
-    Effect.orElseSucceed((): StopResult => ({
-      _tag: "Failed",
-      message: "The primary environment is off.",
-    })),
-  ),
+/** The fork's own list of a thread's scripts, which upstream's capped list can push a running script out of. */
+export const scriptThreadRunsAtomFamily = Atom.family((threadId: string) =>
+  scriptRunsRuntime
+    .atom(
+      Effect.try({
+        try: () => threadUrl(threadId, "runs"),
+        catch: () => "primary environment off" as const,
+      }).pipe(
+        Effect.flatMap(fetchThreadRunsAt),
+        // The primary environment may be off; then there is nothing to show.
+        Effect.orElseSucceed((): ThreadRunsFetch => ({ _tag: "Unsupported" })),
+      ),
+    )
+    .pipe(Atom.withLabel(`fork-script-thread-runs:${threadId}`)),
 );
+
+/** A sheet for one thread, or null while the primary environment is off. It does nothing until it has targets. */
+export function createThreadSheet(threadId: string, onRunsStale: () => void): ScriptSheet | null {
+  try {
+    const streamUrl = threadUrl(threadId, "events/stream");
+    return createScriptSheet(PrimaryEnvironmentHttpLayer.layer, {
+      readUrl: (runId) => runUrl(threadId, runId),
+      streamUrl,
+      onRunsStale,
+    });
+  } catch {
+    return null;
+  }
+}

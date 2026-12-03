@@ -1,7 +1,14 @@
 import { groupWorkflowRuns } from "@t3tools/client-runtime/workflows";
-import type { WorkflowQuestion, WorkflowRun } from "@t3tools/contracts";
+import { WorkflowRunStatus, type WorkflowQuestion, type WorkflowRun } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 
-import type { ScriptBudget, ScriptChild, ScriptLog, ScriptRunEvents } from "./wire";
+import type {
+  ScriptBudget,
+  ScriptChild,
+  ScriptLog,
+  ScriptRunEvents,
+  ScriptThreadRun,
+} from "./wire";
 
 const SCRIPT_WORKFLOW = "umcode-script";
 const AGENT_WORKFLOW = "umcode-agent";
@@ -52,25 +59,58 @@ const phaseOf = (run: WorkflowRun): string => {
   return tag === undefined || tag === "phase:" ? NO_PHASE : tag.slice("phase:".length);
 };
 
+const isRunStatus = Schema.is(WorkflowRunStatus);
+
+// A script the fork lists but upstream's capped about list no longer holds, shaped as upstream would list it.
+const parentView = (parent: ScriptThreadRun): WorkflowRun => ({
+  runId: parent.runId,
+  workflow: SCRIPT_WORKFLOW,
+  version: 1,
+  title: parent.name,
+  status: isRunStatus(parent.status) ? parent.status : "stopped",
+  detail: null,
+  result: null,
+  pauses: 0,
+  retired: false,
+  resumesAt: null,
+  parentRunId: null,
+  parentStep: null,
+  startedAt: parent.startedAt,
+  updatedAt: parent.updatedAt,
+  endedAt: parent.endedAt,
+});
+
 /** The script runs about a thread, newest first, each with the agent runs it invoked. */
 export function groupScriptRuns(
   runs: ReadonlyArray<WorkflowRun>,
   questions: ReadonlyArray<WorkflowQuestion> = [],
+  forkParents: ReadonlyArray<ScriptThreadRun> = [],
 ): ReadonlyArray<ScriptGroup> {
   const groups = groupWorkflowRuns([], runs, questions);
   const roots = [
     ...groups.needsYou,
     ...groups.workflows.flatMap((section) => [...section.active, ...section.finished]),
   ];
-  return roots
+  const listed: Array<ScriptGroup> = roots
     .filter((node) => node.run.workflow === SCRIPT_WORKFLOW)
     .map((node) => ({
       script: node.run,
       agents: node.children
         .map((child) => child.run)
         .filter((run) => run.workflow === AGENT_WORKFLOW),
-    }))
-    .toSorted((left, right) => right.script.startedAt.localeCompare(left.script.startedAt));
+    }));
+  const known = new Set(listed.map((group) => group.script.runId));
+  const pushedOut = forkParents
+    .filter((parent) => !known.has(parent.runId))
+    .map((parent) => ({
+      script: parentView(parent),
+      agents: runs.filter(
+        (run) => run.workflow === AGENT_WORKFLOW && run.parentRunId === parent.runId,
+      ),
+    }));
+  return [...listed, ...pushedOut].toSorted((left, right) =>
+    right.script.startedAt.localeCompare(left.script.startedAt),
+  );
 }
 
 const stateOfRun = (status: WorkflowRun["status"]): ChildState =>
@@ -107,11 +147,7 @@ const keyedLogs = (logs: ReadonlyArray<ScriptLog>): ReadonlyArray<ScriptLogView>
 
 const COUNTS_ZERO = { running: 0, paused: 0, completed: 0, failed: 0 } as const;
 
-/**
- * What the panel shows of one script: the agent runs upstream lists, in the order the script
- * called them, joined to the fork's status of the same calls for their threads and for calls
- * that never got a run.
- */
+/** What the panel shows of one script: upstream's agent runs in call order, joined to the fork's calls for threads and unstarted calls. */
 export function buildScriptRun(
   group: ScriptGroup,
   events: ScriptRunEvents | undefined,

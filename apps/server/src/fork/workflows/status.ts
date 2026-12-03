@@ -4,8 +4,8 @@ import * as Result from "effect/Result";
 import * as Workflows from "../../workflows/Workflows.ts";
 import type { BudgetBody, CallBody } from "./driver.ts";
 import { parseJson } from "./names.ts";
-import { type EventRow, type JobRow, WorkflowsJobStore } from "./store.ts";
-import { effectiveBudget, type ScriptPayload, STATUS_LOG_LINES } from "./wire.ts";
+import type { EventRow, Snapshot } from "./store.ts";
+import { effectiveBudget, type ScriptPayload } from "./wire.ts";
 
 interface ChildStatus {
   readonly callName: string;
@@ -21,15 +21,12 @@ const NO_PHASE = "(no phase)";
 
 const budgetOf = (event: EventRow) => event.body as BudgetBody;
 
-export const scriptStatus = Effect.fn("forkWorkflows.scriptStatus")(function* (job: JobRow) {
-  const store = yield* WorkflowsJobStore;
+export const scriptStatus = Effect.fn("forkWorkflows.scriptStatus")(function* (snapshot: Snapshot) {
   const workflows = yield* Workflows.Workflows;
+  const { job, calls, budgets, logs } = snapshot;
   const runId = job.runId!;
   const payload = parseJson(job.payloadJson) as ScriptPayload;
-  const calls = yield* store.calls(runId);
-  const settles = new Map((yield* store.settleSummaries(runId)).map((row) => [row.callName, row]));
-  const budgets = yield* store.budgets(runId);
-  const logs = yield* store.recentLogs(runId, STATUS_LOG_LINES);
+  const settles = new Map(snapshot.settles.map((row) => [row.callName, row]));
   const threadOf = new Map(
     budgets.flatMap((event) => {
       const threadId = budgetOf(event).threadId;

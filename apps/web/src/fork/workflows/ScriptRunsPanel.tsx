@@ -1,27 +1,29 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
-import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
-import type { ScopedThreadRef, WorkflowRunsAbout } from "@t3tools/contracts";
-import { Link } from "@tanstack/react-router";
-import * as Exit from "effect/Exit";
-import * as Option from "effect/Option";
-import { AsyncResult } from "effect/reactivity";
-import { useState } from "react";
+import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
+import type { ScopedThreadRef, ThreadId } from "@t3tools/contracts";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { use, useEffect, useState, useSyncExternalStore } from "react";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Sheet, SheetHeader, SheetPopup, SheetTitle } from "~/components/ui/sheet";
+import { SideThreadsOpenContext, useSideThreadTrigger } from "~/hooks/useSideThreadTrigger";
+import { openSideThread } from "~/lib/sideChatPane";
 import { usePrimaryEnvironmentId } from "~/state/environments";
-import type { ThreadRouteTarget } from "~/threadRoutes";
-import { runKey, scriptRunEventsAtomFamily, stopScriptRunAtom } from "./clientAtoms";
+import { buildThreadRouteParams, type ThreadRouteTarget } from "~/threadRoutes";
+import type { CardState, ScriptSheet, SheetState, SheetTarget } from "./client";
+import { createThreadSheet } from "./clientAtoms";
 import {
   buildScriptRun,
   groupScriptRuns,
+  isActiveRun,
   type ChildState,
   type ScriptChildView,
   type ScriptGroup,
 } from "./tree";
-import { useScriptRunsAbout } from "./useScriptRunsAbout";
+import { type ScriptRunsSource, useScriptRunsAbout } from "./useScriptRunsAbout";
 
 const STATE_VARIANT: Record<ChildState, "info" | "warning" | "success" | "error"> = {
   running: "info",
@@ -48,20 +50,21 @@ export function ScriptRunsPanel({
 }
 
 function ScriptRunsWithAbout({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
-  const about = useScriptRunsAbout(threadRef.environmentId, threadRef.threadId);
-  return <ScriptRunsForThread threadRef={threadRef} about={about} />;
+  const source = useScriptRunsAbout(threadRef.environmentId, threadRef.threadId);
+  return <ScriptRunsForThread threadRef={threadRef} source={source} />;
 }
 
 /** Nothing renders until the thread has a script run, so a normal thread shows no trace of it. */
 function ScriptRunsForThread({
   threadRef,
-  about,
+  source,
 }: {
   readonly threadRef: ScopedThreadRef;
-  readonly about: WorkflowRunsAbout | null;
+  readonly source: ScriptRunsSource;
 }) {
   const [open, setOpen] = useState(false);
-  const groups = about === null ? [] : groupScriptRuns(about.runs, about.questions);
+  const { about, parents } = source;
+  const groups = groupScriptRuns(about?.runs ?? [], about?.questions ?? [], parents ?? []);
   if (groups.length === 0) return null;
   const running = groups.filter((group) => group.script.endedAt === null).length;
   return (
@@ -76,43 +79,88 @@ function ScriptRunsForThread({
           <SheetHeader>
             <SheetTitle>Scripts</SheetTitle>
           </SheetHeader>
-          <div className="flex min-h-0 flex-col gap-4 overflow-y-auto px-6 pb-6">
-            {groups.map((group) => (
-              <ScriptRunCard key={group.script.runId} threadRef={threadRef} group={group} />
-            ))}
-          </div>
+          {open ? (
+            <ScriptSheetBody
+              threadRef={threadRef}
+              groups={groups}
+              refreshParents={source.refreshParents}
+            />
+          ) : null}
         </SheetPopup>
       </Sheet>
     </>
   );
 }
 
+const NO_SUBSCRIBE = () => () => undefined;
+const NO_STATE: SheetState = { cards: new Map(), notice: null };
+const noState = () => NO_STATE;
+
+// The sheet exists only while its body is mounted, so closing it ends the thread's one stream.
+function useScriptSheet(
+  threadId: string,
+  targets: ReadonlyArray<SheetTarget>,
+  refreshParents: () => void,
+): SheetState {
+  const [sheet] = useState<ScriptSheet | null>(() => createThreadSheet(threadId, refreshParents));
+  const state = useSyncExternalStore(
+    sheet?.subscribe ?? NO_SUBSCRIBE,
+    sheet?.getSnapshot ?? noState,
+  );
+  const targetsKey = JSON.stringify(targets);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the sheet reads and streams outside React, so it is told which runs the list holds now
+  useEffect(() => {
+    sheet?.setTargets(JSON.parse(targetsKey) as ReadonlyArray<SheetTarget>);
+  }, [sheet, targetsKey]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- closing releases the sheet's thread stream and read fibers, which live outside React until unmount
+  useEffect(() => () => sheet?.close(), [sheet]);
+  return state;
+}
+
+function ScriptSheetBody({
+  threadRef,
+  groups,
+  refreshParents,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  readonly groups: ReadonlyArray<ScriptGroup>;
+  readonly refreshParents: () => void;
+}) {
+  const state = useScriptSheet(
+    threadRef.threadId,
+    groups.map((group) => ({ runId: group.script.runId, active: isActiveRun(group.script) })),
+    refreshParents,
+  );
+  return (
+    <div className="flex min-h-0 flex-col gap-4 overflow-y-auto px-6 pb-6">
+      {state.notice === null ? null : (
+        <p role="status" className="text-sm text-muted-foreground">
+          {state.notice}
+        </p>
+      )}
+      {groups.map((group) => (
+        <ScriptRunCard
+          key={group.script.runId}
+          threadRef={threadRef}
+          group={group}
+          card={state.cards.get(group.script.runId)}
+        />
+      ))}
+    </div>
+  );
+}
+
 function ScriptRunCard({
   threadRef,
   group,
+  card,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly group: ScriptGroup;
+  readonly card: CardState | undefined;
 }) {
   const { script } = group;
-  const events = Option.getOrUndefined(
-    AsyncResult.value(
-      useAtomValue(scriptRunEventsAtomFamily(runKey(threadRef.threadId, script.runId))),
-    ),
-  );
-  const stop = useAtomSet(stopScriptRunAtom, { mode: "promiseExit" });
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
-  const view = buildScriptRun(group, events);
-
-  const stopScript = async () => {
-    setBusy(true);
-    setMessage(null);
-    const exit = await stop({ threadId: threadRef.threadId, runId: script.runId });
-    setBusy(false);
-    if (Exit.isFailure(exit)) return setMessage("Could not reach the server.");
-    if (exit.value._tag === "Failed") setMessage(exit.value.message);
-  };
+  const view = buildScriptRun(group, card?.events);
 
   const budget = view.budget;
   return (
@@ -164,17 +212,12 @@ function ScriptRunCard({
           ))}
         </ol>
       )}
-      {message === null ? null : (
+      {card?.notice == null ? null : (
         <p role="status" className="text-sm">
-          {message}
+          {card.notice}
         </p>
       )}
       <div className="flex items-center gap-2">
-        {view.active ? (
-          <Button size="xs" variant="outline" disabled={busy} onClick={() => void stopScript()}>
-            Stop
-          </Button>
-        ) : null}
         <Link
           className="text-sm underline"
           to="/workflows"
@@ -194,6 +237,9 @@ function ChildRow({
   readonly threadRef: ScopedThreadRef;
   readonly child: ScriptChildView;
 }) {
+  const trigger = useSideThreadTrigger();
+  const canOpen = use(SideThreadsOpenContext);
+  const navigate = useNavigate();
   const label = (
     <>
       <span className="min-w-0 flex-1 truncate">{child.label}</span>
@@ -202,19 +248,30 @@ function ChildRow({
       </Badge>
     </>
   );
+  const childThreadId = child.threadId as ThreadId | null;
+  const open = (intent: SideThreadOpenIntent) => {
+    if (childThreadId === null) return;
+    openSideThread({
+      threadRef: scopeThreadRef(threadRef.environmentId, childThreadId),
+      panelRef: threadRef,
+      intent,
+      navigate: (target) =>
+        void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(target) }),
+    });
+  };
   return (
     <div className="flex flex-col gap-0.5">
       <div className="flex items-center gap-2">
-        {child.threadId === null ? (
+        {childThreadId === null || !canOpen ? (
           label
         ) : (
-          <Link
-            className="flex min-w-0 flex-1 items-center gap-2 underline"
-            to="/$environmentId/$threadId"
-            params={{ environmentId: threadRef.environmentId, threadId: child.threadId }}
+          <button
+            type="button"
+            className="flex min-w-0 flex-1 items-center gap-2 text-left underline"
+            {...trigger(open)}
           >
             {label}
-          </Link>
+          </button>
         )}
       </div>
       {child.detail === null ? null : (

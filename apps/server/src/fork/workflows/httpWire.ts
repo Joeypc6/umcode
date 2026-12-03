@@ -50,29 +50,32 @@ export const ScriptRunEvents = Schema.Struct({
 });
 export type ScriptRunEvents = typeof ScriptRunEvents.Type;
 
-export const ScriptRunChange = Schema.Struct({ runId: Schema.String, revision: Schema.Int });
-export type ScriptRunChange = typeof ScriptRunChange.Type;
-
-export const ScriptRunStopRequest = Schema.Struct({ threadId: Schema.String });
-export type ScriptRunStopRequest = typeof ScriptRunStopRequest.Type;
-
-export const ScriptRunStopResponse = Schema.Struct({
-  version: Schema.Literal(1),
+export const ScriptThreadRun = Schema.Struct({
   runId: Schema.String,
-  status: Schema.Literals(["cancelling", "ended"]),
+  name: Schema.String,
+  status: Schema.String,
+  state: ScriptJob.fields.state,
+  outcome: Schema.NullOr(Schema.String),
+  startedAt: Schema.String,
+  endedAt: Schema.NullOr(Schema.String),
+  updatedAt: Schema.String,
 });
-export type ScriptRunStopResponse = typeof ScriptRunStopResponse.Type;
+export type ScriptThreadRun = typeof ScriptThreadRun.Type;
+
+export const ScriptThreadRuns = Schema.Struct({
+  version: Schema.Literal(1),
+  runs: Schema.Array(ScriptThreadRun),
+});
+export type ScriptThreadRuns = typeof ScriptThreadRuns.Type;
+
+export const ScriptThreadSignal = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("ready") }),
+  Schema.Struct({ type: Schema.Literal("changed"), runId: Schema.String }),
+]);
+export type ScriptThreadSignal = typeof ScriptThreadSignal.Type;
 
 export const ScriptRunsErrorResponse = Schema.Struct({
-  error: Schema.Literals([
-    "unauthorized",
-    "forbidden",
-    "run_not_found",
-    "bad_request",
-    "too_large",
-    "unsupported_media_type",
-    "internal",
-  ]),
+  error: Schema.Literals(["unauthorized", "forbidden", "run_not_found", "bad_request", "internal"]),
   message: Schema.String,
 });
 export type ScriptRunsErrorResponse = typeof ScriptRunsErrorResponse.Type;

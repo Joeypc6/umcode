@@ -52,13 +52,17 @@ it.effect("migrates a fresh file and a second open of it", () =>
       const sql = yield* SqlClient.SqlClient;
       const [version] = yield* sql.unsafe<{ readonly user_version: number }>("PRAGMA user_version");
       const store = yield* Store.WorkflowsJobStore;
-      return { version: version?.user_version, job: yield* store.job("a") };
+      const indexes = yield* sql.unsafe<{ readonly name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'fork_wf_jobs_caller'",
+      );
+      return { version: version?.user_version, job: yield* store.job("a"), indexes };
     }).pipe(
       Effect.provide(
         Layer.mergeAll(Store.layerFile(filename), NodeSqliteClient.layer({ filename })),
       ),
     );
-    expect(after.version).toBe(3);
+    expect(after.version).toBe(4);
+    expect(after.indexes).toHaveLength(1);
     expect(after.job?.state).toBe("admitted");
     expect(after.job?.doneToken).toMatch(/^[0-9a-f]{64}$/);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
@@ -409,6 +413,79 @@ it.effect("reads calls, one settle and the settle summaries", () =>
         { callName: "x", ok: true, message: null },
         { callName: "y", ok: false, message: "no" },
         { callName: "z", ok: null, message: "cap" },
+      ]);
+    }),
+  ),
+);
+
+it.effect("reads a run's snapshot whole, and only for its own thread", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* running(store, "a", "run-a");
+      yield* store.appendCall("run-a", "x", { n: 1 });
+      yield* store.appendLog("run-a", { n: 1, text: "one", phase: null });
+      yield* store.appendLog("run-a", { n: 2, text: "two", phase: null });
+      yield* store.settleCharged(
+        "run-a",
+        "x",
+        { outcome: { ok: true, value: 1 } },
+        { delta: 7, usageUnknown: false },
+      );
+      const snapshot = yield* store.readSnapshot("run-a", 1);
+      expect(snapshot?.job.runId).toBe("run-a");
+      expect(snapshot?.calls.map((event) => event.callName)).toEqual(["x"]);
+      expect(snapshot?.settles).toEqual([{ callName: "x", ok: true, message: null }]);
+      expect(snapshot?.budgets).toHaveLength(1);
+      expect(snapshot?.logs.map((event) => (event.body as { text: string }).text)).toEqual(["two"]);
+      expect((yield* store.readSnapshotForThread("run-a", "thread-a", 5))?.job.runId).toBe("run-a");
+      expect(yield* store.readSnapshotForThread("run-a", "thread-b", 5)).toBeNull();
+      expect(yield* store.readSnapshot("nope", 5)).toBeNull();
+    }),
+  ),
+);
+
+it.effect("never reads a settle without the budget charge written with it", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* running(store, "a", "run-a");
+      const names = Array.from({ length: 40 }, (_, n) => `c${n}`);
+      const writer = Effect.forEach(
+        names,
+        (name) =>
+          store.settleCharged("run-a", name, { outcome: 1 }, { delta: 1, usageUnknown: false }),
+        { discard: true },
+      );
+      const reader = Effect.forEach(
+        names,
+        () =>
+          store
+            .readSnapshot("run-a", 5)
+            .pipe(
+              Effect.map(
+                (snapshot) => [snapshot!.settles.length, snapshot!.budgets.length] as const,
+              ),
+            ),
+        { concurrency: 1 },
+      );
+      const [, seen] = yield* Effect.all([writer, reader], { concurrency: "unbounded" });
+      for (const [settles, budgets] of seen) expect(settles).toBe(budgets);
+    }),
+  ),
+);
+
+it.effect("lists a thread's runs newest first, skipping runs without an id", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* running(store, "a", "run-a");
+      yield* running(store, "b", "run-b");
+      yield* store.admit(job("pending"));
+      yield* store.admit(job("other", { callerThreadId: "thread-b" }));
+      yield* store.started("other", "run-other");
+      const listed = yield* store.jobsByCallerThread("thread-a");
+      expect(listed.map((row) => row.runId)).toEqual(["run-b", "run-a"]);
+      expect(listed[0]?.createdAt).toEqual(expect.any(String));
+      expect((yield* store.jobsByCallerThread("thread-a", 1)).map((row) => row.runId)).toEqual([
+        "run-b",
       ]);
     }),
   ),
