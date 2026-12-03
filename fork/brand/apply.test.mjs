@@ -34,6 +34,9 @@ const REQUIRED_FILES = [
   "apps/web/src/components/sidebar/SidebarChrome.tsx",
   "apps/web/src/components/settings/AboutVersionTitle.tsx",
   "apps/web/src/components/chat/McpAppFrame.tsx",
+  "apps/web/src/components/chat/TimelineUserMessageRow.tsx",
+  "apps/web/src/components/chat/QueuedRunsControl.tsx",
+  "apps/web/src/i18n/translations/en.json",
   "apps/desktop/package.json",
   "apps/desktop/src/app/DesktopEnvironment.ts",
   "apps/desktop/src/app/DesktopEarlyElectronStartup.ts",
@@ -103,6 +106,21 @@ function makeSyntheticRepo(t) {
     dir,
     "apps/web/src/components/chat/McpAppFrame.tsx",
     "const ua = `t3-code/${APP_VERSION}`;",
+  );
+  writeFile(
+    dir,
+    "apps/web/src/components/chat/TimelineUserMessageRow.tsx",
+    "<p><T>Sent by T3 Code</T></p>",
+  );
+  writeFile(
+    dir,
+    "apps/web/src/components/chat/QueuedRunsControl.tsx",
+    "<p><T>Sent by T3 Code</T></p>",
+  );
+  writeFile(
+    dir,
+    "apps/web/src/i18n/translations/en.json",
+    '{"de5c52c3f47ff209": "Sent by T3 Code"}',
   );
   writeFile(dir, "apps/desktop/package.json", '{"productName": "T3 Code (Beta)"}');
   writeFile(
@@ -263,6 +281,16 @@ NodeTest.test(
       "utf8",
     );
     NodeAssert.match(about, /Unofficial fork based on the T3 Code source code/);
+
+    for (const rel of [
+      "apps/web/src/components/chat/TimelineUserMessageRow.tsx",
+      "apps/web/src/components/chat/QueuedRunsControl.tsx",
+      "apps/web/src/i18n/translations/en.json",
+    ]) {
+      const text = NodeFS.readFileSync(NodePath.join(dir, rel), "utf8");
+      NodeAssert.match(text, /Sent by Umcode/);
+      NodeAssert.doesNotMatch(text, /Sent by T3 Code/);
+    }
 
     const desktopCfg = NodeFS.readFileSync(
       NodePath.join(dir, "scripts/build-desktop-artifact.ts"),

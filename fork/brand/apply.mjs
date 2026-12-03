@@ -324,6 +324,30 @@ export function applyRebrand({ repoRoot, version = "", skipIcons = false } = {})
     },
   ]);
 
+  patchFile(root, "apps/web/src/components/chat/TimelineUserMessageRow.tsx", [
+    {
+      label: "timeline server attribution",
+      pattern: "<T>Sent by T3 Code</T>",
+      replace: "<T>Sent by Umcode</T>",
+    },
+  ]);
+
+  patchFile(root, "apps/web/src/components/chat/QueuedRunsControl.tsx", [
+    {
+      label: "queued run server attribution",
+      pattern: "<T>Sent by T3 Code</T>",
+      replace: "<T>Sent by Umcode</T>",
+    },
+  ]);
+
+  patchFile(root, "apps/web/src/i18n/translations/en.json", [
+    {
+      label: "en.json server attribution",
+      pattern: '"Sent by T3 Code"',
+      replace: '"Sent by Umcode"',
+    },
+  ]);
+
   patchFile(root, "apps/desktop/package.json", [
     {
       label: "desktop productName",
