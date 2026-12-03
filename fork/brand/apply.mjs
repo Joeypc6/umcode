@@ -5,7 +5,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
 const BRAND_DIR = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
-const FORK_REPO_URL = "https://github.com/UMCEKO/t3code";
+const FORK_REPO_URL = "https://github.com/UMCEKO/umcode";
 const UNOFFICIAL_NOTICE = "Unofficial fork based on the T3 Code source code";
 const UNOFFICIAL_NOTICE_LOWER = "unofficial fork based on the T3 Code source code";
 
@@ -536,7 +536,7 @@ export function applyRebrand({ repoRoot, version = "", skipIcons = false } = {})
     {
       label: "CLI release repository",
       pattern: 'const CLI_RELEASE_REPOSITORY = "pingdotgg/t3code";',
-      replace: 'const CLI_RELEASE_REPOSITORY = "UMCEKO/t3code";',
+      replace: 'const CLI_RELEASE_REPOSITORY = "UMCEKO/umcode";',
     },
     {
       label: "CLI archive file name",

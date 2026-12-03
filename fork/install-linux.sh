@@ -9,10 +9,10 @@ Usage: install-linux.sh [options]
 Installs the Umcode desktop AppImage (and the umcode CLI when a CLI archive is present),
 creates a desktop entry and writes the install receipt that `umcode update` reads.
 
-Source (default: newest nightly release of UMCEKO/t3code):
+Source (default: newest nightly release of UMCEKO/umcode):
   --from-dir DIR      install from a local build folder holding Umcode*.AppImage,
                       an optional SHA256SUMS and an optional umcode-*-linux-x64.tar.gz
-  --repo OWNER/NAME   GitHub repository to install from (default: UMCEKO/t3code)
+  --repo OWNER/NAME   GitHub repository to install from (default: UMCEKO/umcode)
   --channel CHANNEL   nightly or stable (default: nightly)
   --version VERSION   install this exact release instead of the newest one
   --base-url URL      download releases from URL/v<version>/<file> instead of GitHub
@@ -38,7 +38,7 @@ note() {
   printf '%s\n' "$*"
 }
 
-repo="UMCEKO/t3code"
+repo="UMCEKO/umcode"
 channel="nightly"
 pinned_version=""
 base_url=""

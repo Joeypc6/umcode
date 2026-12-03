@@ -62,7 +62,7 @@ const setup = Effect.gen(function* () {
 });
 
 const releaseReceipt = (appImagePath: string, installedVersion: string): InstallReceipt => ({
-  source: { kind: "release", repository: "UMCEKO/t3code", channel: "nightly" },
+  source: { kind: "release", repository: "UMCEKO/umcode", channel: "nightly" },
   appImagePath,
   installedVersion,
   updatedAt: "2026-12-01T00:00:00.000Z",
@@ -103,7 +103,7 @@ const makeReleaseClient = (opts: {
     const respond = (body: string, status = 200) =>
       Effect.succeed(HttpClientResponse.fromWeb(request, new Response(body, { status })));
     if (url.origin === "https://api.github.com") {
-      assert.equal(url.pathname, `/repos/${opts.repository ?? "UMCEKO/t3code"}/releases`);
+      assert.equal(url.pathname, `/repos/${opts.repository ?? "UMCEKO/umcode"}/releases`);
       return respond(JSON.stringify(opts.versions.map((tag_name) => ({ tag_name }))));
     }
     assert.equal(url.origin, "https://github.com");
@@ -187,13 +187,13 @@ it.layer(NodeServices.layer)("fork install receipt", (it) => {
         const { fs, path, baseDir } = yield* setup;
         yield* fs.writeFileString(
           path.join(baseDir, FORK_INSTALL_RECEIPT_FILE),
-          '{"source":{"kind":"release","repository":"UMCEKO/t3code","channel":"nightly","baseUrl":"https://m.example/x"},"appImagePath":"/home/u/.local/share/umcode/Umcode.AppImage","installedVersion":"0.1.14-nightly.20261203.9","updatedAt":"2026-12-02T15:00:35.000Z"}\n',
+          '{"source":{"kind":"release","repository":"UMCEKO/umcode","channel":"nightly","baseUrl":"https://m.example/x"},"appImagePath":"/home/u/.local/share/umcode/Umcode.AppImage","installedVersion":"0.1.14-nightly.20261203.9","updatedAt":"2026-12-02T15:00:35.000Z"}\n',
         );
         const receipt = Option.getOrThrow(yield* readInstallReceipt(baseDir));
         assert.equal(receipt.installedVersion, "0.1.14-nightly.20261203.9");
         assert.deepStrictEqual(receipt.source, {
           kind: "release",
-          repository: "UMCEKO/t3code",
+          repository: "UMCEKO/umcode",
           channel: "nightly",
           baseUrl: "https://m.example/x",
         });
@@ -217,7 +217,7 @@ it.layer(NodeServices.layer)("fork install receipt", (it) => {
           ...releaseReceipt(appImagePath, "0.1.13"),
           source: {
             kind: "release",
-            repository: "UMCEKO/t3code",
+            repository: "UMCEKO/umcode",
             channel: "stable",
             baseUrl: "https://mirror.example/download",
           },
@@ -460,8 +460,8 @@ it.layer(NodeServices.layer)("umcode update from a release", (it) => {
         assert.equal(result, "cli-updated");
         assert.deepStrictEqual(order, ["upstream after 1 requests"]);
         assert.deepStrictEqual(requests.slice(1), [
-          `https://github.com/UMCEKO/t3code/releases/download/${NEW_TAG}/SHA256SUMS`,
-          `https://github.com/UMCEKO/t3code/releases/download/${NEW_TAG}/${APPIMAGE_NAME}`,
+          `https://github.com/UMCEKO/umcode/releases/download/${NEW_TAG}/SHA256SUMS`,
+          `https://github.com/UMCEKO/umcode/releases/download/${NEW_TAG}/${APPIMAGE_NAME}`,
         ]);
         assert.equal(yield* fs.readFileString(appImagePath), NEW_BODY);
         assert.equal((yield* fs.stat(appImagePath)).mode & 0o777, 0o755);
@@ -481,7 +481,7 @@ it.layer(NodeServices.layer)("umcode update from a release", (it) => {
           ...releaseReceipt(appImagePath, "0.1.13-nightly.20261202.1"),
           source: {
             kind: "release",
-            repository: "UMCEKO/t3code",
+            repository: "UMCEKO/umcode",
             channel: "nightly",
             baseUrl: "https://mirror.example/umcode",
           },
@@ -590,7 +590,7 @@ it.layer(NodeServices.layer)("umcode update from a release", (it) => {
         const error = yield* runForkUpdate({ baseDir, assumeYes: true }, Effect.void, {
           isRunning: notRunning,
         }).pipe(provideClient(makeReleaseClient({ versions: ["v0.2.0"] })), Effect.flip);
-        assert.include(error.message, "No published nightly release was found on UMCEKO/t3code");
+        assert.include(error.message, "No published nightly release was found on UMCEKO/umcode");
       }),
     ),
   );
@@ -873,7 +873,7 @@ it.layer(NodeServices.layer)(
           assert.equal(receipt.installedVersion, "0.2.0");
           assert.deepStrictEqual(receipt.source, {
             kind: "release",
-            repository: "UMCEKO/t3code",
+            repository: "UMCEKO/umcode",
             channel: "stable",
           });
           const error = yield* runForkUpdateVersioned(
@@ -911,7 +911,7 @@ it.layer(NodeServices.layer)(
             ...releaseReceipt(appImagePath, NEW_VERSION),
             source: {
               kind: "release",
-              repository: "UMCEKO/t3code",
+              repository: "UMCEKO/umcode",
               channel: "nightly",
               baseUrl: "https://mirror.example/umcode",
             },
@@ -1789,13 +1789,13 @@ it.layer(NodeServices.layer)("umcode update stages against the resolved target",
             version: NEW_VERSION,
             sha256: sha256(NEW_BODY),
             channel: "nightly",
-            sourceKey: "release:UMCEKO/t3code@https://mirror.example/feed",
+            sourceKey: "release:UMCEKO/umcode@https://mirror.example/feed",
           }),
         );
         yield* apply(baseDir, makeReleaseClient({ versions: [NEW_TAG] }));
         assert.include(
           (yield* TestConsole.errorLines).join("\n"),
-          "release:UMCEKO/t3code@https://mirror.example/feed",
+          "release:UMCEKO/umcode@https://mirror.example/feed",
         );
         assert.equal(yield* fs.readFileString(appImagePath), NEW_BODY);
       }).pipe(Effect.provide(Layer.fresh(TestConsole.layer))),

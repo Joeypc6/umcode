@@ -1,6 +1,6 @@
 # Umcode Fork Rules
 
-This repository (`UMCEKO/t3code`) is an unofficial fork of `pingdotgg/t3code` built and distributed as **Umcode** (`umcode`).
+This repository (`UMCEKO/umcode`) is an unofficial fork of `pingdotgg/t3code` built and distributed as **Umcode** (`umcode`).
 Upstream moves at ~2,000+ commits per week; every rule below exists to keep the merge conflict surface near zero.
 
 ## Branch model

@@ -32,11 +32,11 @@ test("creates one tracking issue and sends ntfy when none is open", async () => 
 
   const result = await reportNightlyFailure(
     {
-      repo: "UMCEKO/t3code",
+      repo: "UMCEKO/umcode",
       token: "ghs_test",
       stage: "merge-conflict",
       detail: "AGENTS.md",
-      runUrl: "https://github.com/UMCEKO/t3code/actions/runs/123",
+      runUrl: "https://github.com/UMCEKO/umcode/actions/runs/123",
       upstreamSha: "abcdef1234",
       ntfyUrl: "https://ntfy.example/umcode",
       ntfyToken: "secret-token",
@@ -70,10 +70,10 @@ test("updates existing tracking issue instead of opening a duplicate and skips u
 
   const result = await reportNightlyFailure(
     {
-      repo: "UMCEKO/t3code",
+      repo: "UMCEKO/umcode",
       token: "ghs_test",
       stage: "typecheck",
-      runUrl: "https://github.com/UMCEKO/t3code/actions/runs/456",
+      runUrl: "https://github.com/UMCEKO/umcode/actions/runs/456",
       ntfyUrl: "",
     },
     fetchMock,
@@ -99,17 +99,17 @@ test("closes open tracking issue on resolve and no-ops when already clear", asyn
 
   const resolved = await resolveNightlyFailure(
     {
-      repo: "UMCEKO/t3code",
+      repo: "UMCEKO/umcode",
       token: "ghs_test",
       tag: "v0.1.13-nightly.20261202.1",
-      runUrl: "https://github.com/UMCEKO/t3code/actions/runs/789",
+      runUrl: "https://github.com/UMCEKO/umcode/actions/runs/789",
     },
     fetchOpen,
   );
   assert.deepEqual(resolved, { closed: true, issueNumber: 9 });
   assert.equal(JSON.parse(closedCalls[2].body).state, "closed");
 
-  const noop = await resolveNightlyFailure({ repo: "UMCEKO/t3code", token: "ghs_test" }, async () =>
+  const noop = await resolveNightlyFailure({ repo: "UMCEKO/umcode", token: "ghs_test" }, async () =>
     mockResponse(200, []),
   );
   assert.deepEqual(noop, { closed: false, issueNumber: null });
@@ -130,11 +130,11 @@ test("skips tracking issue cleanly when repository issues are disabled (410) and
 
   const failed = await reportNightlyFailure(
     {
-      repo: "UMCEKO/t3code",
+      repo: "UMCEKO/umcode",
       token: "ghs_test",
       stage: "fork-tests",
       detail: "Playwright missing",
-      runUrl: "https://github.com/UMCEKO/t3code/actions/runs/999",
+      runUrl: "https://github.com/UMCEKO/umcode/actions/runs/999",
       ntfyUrl: "https://ntfy.example/umcode",
     },
     fetchDisabled,
@@ -143,7 +143,7 @@ test("skips tracking issue cleanly when repository issues are disabled (410) and
   assert.equal(ntfyCalls.length, 1);
 
   const resolved = await resolveNightlyFailure(
-    { repo: "UMCEKO/t3code", token: "ghs_test" },
+    { repo: "UMCEKO/umcode", token: "ghs_test" },
     fetchDisabled,
   );
   assert.deepEqual(resolved, { closed: false, issueNumber: null });

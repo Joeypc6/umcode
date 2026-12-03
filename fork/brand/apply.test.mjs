@@ -283,7 +283,7 @@ NodeTest.test(
       NodePath.join(dir, "packages/shared/src/cliRelease.ts"),
       "utf8",
     );
-    NodeAssert.match(cliRelease, /CLI_RELEASE_REPOSITORY = "UMCEKO\/t3code"/);
+    NodeAssert.match(cliRelease, /CLI_RELEASE_REPOSITORY = "UMCEKO\/umcode"/);
     NodeAssert.match(cliRelease, /return `umcode-\$\{version\}-\$\{platformKey\}\./);
     NodeAssert.doesNotMatch(cliRelease, /pingdotgg/);
 
@@ -383,7 +383,7 @@ NodeTest.test(
       NodePath.join(staging, "packages/shared/src/cliRelease.ts"),
       "utf8",
     );
-    NodeAssert.match(cliRelease, /const CLI_RELEASE_REPOSITORY = "UMCEKO\/t3code";/);
+    NodeAssert.match(cliRelease, /const CLI_RELEASE_REPOSITORY = "UMCEKO\/umcode";/);
     NodeAssert.match(cliRelease, /return `umcode-\$\{version\}-\$\{platformKey\}\./);
 
     const pinnedRuntime = NodeFS.readFileSync(
