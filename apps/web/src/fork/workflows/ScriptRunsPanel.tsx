@@ -18,7 +18,7 @@ import { createThreadSheet } from "./clientAtoms";
 import {
   buildScriptRun,
   groupScriptRuns,
-  isActiveRun,
+  isLiveScript,
   type ChildState,
   type ScriptChildView,
   type ScriptGroup,
@@ -66,7 +66,7 @@ function ScriptRunsForThread({
   const { about, parents } = source;
   const groups = groupScriptRuns(about?.runs ?? [], about?.questions ?? [], parents ?? []);
   if (groups.length === 0) return null;
-  const running = groups.filter((group) => group.script.endedAt === null).length;
+  const running = groups.filter((group) => isLiveScript(group)).length;
   return (
     <>
       <div className="fixed right-0 top-[calc(50%+2.5rem)] z-30">
@@ -84,6 +84,7 @@ function ScriptRunsForThread({
               threadRef={threadRef}
               groups={groups}
               refreshParents={source.refreshParents}
+              onClose={() => setOpen(false)}
             />
           ) : null}
         </SheetPopup>
@@ -121,14 +122,16 @@ function ScriptSheetBody({
   threadRef,
   groups,
   refreshParents,
+  onClose,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly groups: ReadonlyArray<ScriptGroup>;
   readonly refreshParents: () => void;
+  readonly onClose: () => void;
 }) {
   const state = useScriptSheet(
     threadRef.threadId,
-    groups.map((group) => ({ runId: group.script.runId, active: isActiveRun(group.script) })),
+    groups.map((group) => ({ runId: group.script.runId, active: isLiveScript(group) })),
     refreshParents,
   );
   return (
@@ -144,6 +147,7 @@ function ScriptSheetBody({
           threadRef={threadRef}
           group={group}
           card={state.cards.get(group.script.runId)}
+          onClose={onClose}
         />
       ))}
     </div>
@@ -154,13 +158,15 @@ function ScriptRunCard({
   threadRef,
   group,
   card,
+  onClose,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly group: ScriptGroup;
   readonly card: CardState | undefined;
+  readonly onClose: () => void;
 }) {
-  const { script } = group;
   const view = buildScriptRun(group, card?.events);
+  const { script } = view;
 
   const budget = view.budget;
   return (
@@ -195,7 +201,7 @@ function ScriptRunCard({
         >
           <h4 className="text-xs font-medium text-muted-foreground">{phase.phase}</h4>
           {phase.children.map((child) => (
-            <ChildRow key={child.key} threadRef={threadRef} child={child} />
+            <ChildRow key={child.key} threadRef={threadRef} child={child} onClose={onClose} />
           ))}
         </div>
       ))}
@@ -233,9 +239,11 @@ function ScriptRunCard({
 function ChildRow({
   threadRef,
   child,
+  onClose,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly child: ScriptChildView;
+  readonly onClose: () => void;
 }) {
   const trigger = useSideThreadTrigger();
   const canOpen = use(SideThreadsOpenContext);
@@ -251,6 +259,7 @@ function ChildRow({
   const childThreadId = child.threadId as ThreadId | null;
   const open = (intent: SideThreadOpenIntent) => {
     if (childThreadId === null) return;
+    onClose();
     openSideThread({
       threadRef: scopeThreadRef(threadRef.environmentId, childThreadId),
       panelRef: threadRef,

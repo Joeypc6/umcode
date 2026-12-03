@@ -52,36 +52,39 @@ const retryable = (message: string): Fetched<never> => ({
 
 /** One read of a fork route. A server without the fork routes is Unsupported, never an error. */
 const fetchAt = <A, E>(url: string, decode: (text: string) => Effect.Effect<A, E>) =>
-  Effect.gen(function* () {
-    const client = yield* HttpClient.HttpClient;
-    const response = yield* client.get(url);
-    if (response.status >= 500) return retryable(`The server answered ${response.status}.`);
-    if (response.status === 401) return { _tag: "Unauthorized" } as const;
-    if (response.status === 403) return { _tag: "Forbidden" } as const;
-    // Unknown paths can fall through to the static route and answer HTML with 200.
-    if (!isJson(response.headers["content-type"])) return UNSUPPORTED;
-    const text = yield* response.text;
-    if (response.status === 200) {
-      return yield* decode(text).pipe(
-        Effect.map((data): Fetched<A> => ({ _tag: "Ok", data })),
-        Effect.orElseSucceed((): Fetched<A> => UNSUPPORTED),
-      );
-    }
-    const error = yield* decodeError(text).pipe(Effect.option);
-    // Only the fork's own error body proves the routes exist; any other 404 is a stock server.
-    if (Option.isNone(error)) {
-      return response.status === 404
-        ? UNSUPPORTED
-        : ({
-            _tag: "Failed",
-            message: `The server answered ${response.status}.`,
-            retryable: false,
-          } as const);
-    }
-    return error.value.error === "run_not_found"
-      ? ({ _tag: "NotFound" } as const)
-      : ({ _tag: "Failed", message: error.value.message, retryable: false } as const);
-  }).pipe(Effect.catch((error) => Effect.succeed(retryable(error.message)))) as Effect.Effect<
+  Effect.scoped(
+    Effect.gen(function* () {
+      // Scoping aborts any unread error body before returning or releasing a read permit.
+      const client = HttpClient.withScope(yield* HttpClient.HttpClient);
+      const response = yield* client.get(url);
+      if (response.status >= 500) return retryable(`The server answered ${response.status}.`);
+      if (response.status === 401) return { _tag: "Unauthorized" } as const;
+      if (response.status === 403) return { _tag: "Forbidden" } as const;
+      // Unknown paths can fall through to the static route and answer HTML with 200.
+      if (!isJson(response.headers["content-type"])) return UNSUPPORTED;
+      const text = yield* response.text;
+      if (response.status === 200) {
+        return yield* decode(text).pipe(
+          Effect.map((data): Fetched<A> => ({ _tag: "Ok", data })),
+          Effect.orElseSucceed((): Fetched<A> => UNSUPPORTED),
+        );
+      }
+      const error = yield* decodeError(text).pipe(Effect.option);
+      // Only the fork's own error body proves the routes exist; any other 404 is a stock server.
+      if (Option.isNone(error)) {
+        return response.status === 404
+          ? UNSUPPORTED
+          : ({
+              _tag: "Failed",
+              message: `The server answered ${response.status}.`,
+              retryable: false,
+            } as const);
+      }
+      return error.value.error === "run_not_found"
+        ? ({ _tag: "NotFound" } as const)
+        : ({ _tag: "Failed", message: error.value.message, retryable: false } as const);
+    }),
+  ).pipe(Effect.catch((error) => Effect.succeed(retryable(error.message)))) as Effect.Effect<
     Fetched<A>,
     never,
     HttpClient.HttpClient
@@ -96,6 +99,20 @@ export const fetchThreadRunsAt = (
 ): Effect.Effect<ThreadRunsFetch, never, HttpClient.HttpClient> =>
   fetchAt(url, (text) => Effect.map(decodeThreadRuns(text), (body) => body.runs));
 
+/** Reads a thread's script list, retrying transient 5xx and transport failures with backoff. */
+export const fetchThreadRunsWithRetry = Effect.fn("scriptRuns.fetchThreadRunsWithRetry")(function* (
+  url: string,
+  timing: Pick<SheetTiming, "retryBaseMs" | "retryMaxMs"> = SHEET_TIMING,
+): Effect.fn.Return<ThreadRunsFetch, never, HttpClient.HttpClient> {
+  let attempt = 0;
+  while (true) {
+    const result = yield* fetchThreadRunsAt(url);
+    if (result._tag !== "Failed" || !result.retryable) return result;
+    yield* Effect.sleep(backoff(timing.retryBaseMs, timing.retryMaxMs, attempt));
+    attempt += 1;
+  }
+});
+
 type StreamEnd =
   | { readonly _tag: "Unsupported" }
   | { readonly _tag: "Denied"; readonly status: 401 | 403 }
@@ -107,7 +124,7 @@ export const signalsAt = (
 ): Stream.Stream<ScriptThreadSignal, StreamEnd, HttpClient.HttpClient> =>
   Stream.unwrap(
     Effect.gen(function* () {
-      const client = yield* HttpClient.HttpClient;
+      const client = HttpClient.withScope(yield* HttpClient.HttpClient);
       const response = yield* client
         .get(url, { headers: { accept: "text/event-stream" } })
         .pipe(Effect.mapError((): StreamEnd => ({ _tag: "Disconnected" })));
@@ -200,6 +217,7 @@ export function createScriptSheet(
     for (const listener of listeners) listener();
   };
   const patchCard = (runId: string, patch: Partial<CardState>) => {
+    if (!current.has(runId)) return;
     const cards = new Map(state.cards);
     cards.set(runId, { ...(cards.get(runId) ?? EMPTY_CARD), ...patch });
     publish({ ...state, cards });
@@ -216,6 +234,30 @@ export function createScriptSheet(
   let permits: Semaphore.Semaphore | undefined;
   let stream: Fiber.Fiber<void> | undefined;
 
+  const isLive = (runId: string): boolean => {
+    const loaded = state.cards.get(runId)?.events;
+    if (loaded !== undefined) return loaded.job.state !== "ended";
+    return current.get(runId) === true;
+  };
+
+  const stopStream = () => {
+    if (stream === undefined) return;
+    Effect.runFork(Fiber.interrupt(stream));
+    stream = undefined;
+  };
+
+  const reconcileStream = () => {
+    let anyLive = false;
+    for (const runId of current.keys()) {
+      if (isLive(runId)) {
+        anyLive = true;
+        break;
+      }
+    }
+    if (anyLive && stream === undefined) stream = start(listen);
+    else if (!anyLive) stopStream();
+  };
+
   const request = (runId: string) => {
     const slot = slots.get(runId);
     if (slot !== undefined) Queue.offerUnsafe(slot.wake, undefined);
@@ -225,11 +267,14 @@ export function createScriptSheet(
     let attempt = 0;
     let missing = 0;
     while (true) {
+      if (!current.has(runId)) return;
       const result = yield* permits!.withPermits(1)(fetchEventsAt(config.readUrl(runId)));
+      if (!current.has(runId)) return;
       switch (result._tag) {
         case "Ok": {
           const before = state.cards.get(runId)?.events?.job;
           patchCard(runId, { events: result.data, notice: null });
+          reconcileStream();
           const job = result.data.job;
           if (before === undefined || before.state !== job.state || before.status !== job.status) {
             config.onRunsStale?.();
@@ -240,7 +285,7 @@ export function createScriptSheet(
           return;
         case "NotFound":
           // A script starting is listed a moment before the fork has bound its run.
-          if (current.get(runId) !== true || missing >= timing.notFoundRetries) {
+          if (!isLive(runId) || missing >= timing.notFoundRetries) {
             patchCard(runId, { notice: MISSING_NOTICE });
             return;
           }
@@ -273,18 +318,18 @@ export function createScriptSheet(
   };
 
   const refreshActive = () => {
-    for (const [runId, active] of current) if (active) request(runId);
+    for (const runId of current.keys()) if (isLive(runId)) request(runId);
   };
 
   const listen = Effect.gen(function* () {
     let delay = 0;
+    let everReady = false;
     while (true) {
-      let ready = false;
       const outcome = yield* signalsAt(config.streamUrl).pipe(
         Stream.runForEach((signal) =>
           Effect.sync(() => {
             if (signal.type === "ready") {
-              ready = true;
+              everReady = true;
               delay = 0;
               if (state.notice !== null) publish({ ...state, notice: null });
               config.onRunsStale?.();
@@ -297,7 +342,7 @@ export function createScriptSheet(
         Effect.result,
       );
       const end = Result.isFailure(outcome) ? outcome.failure : undefined;
-      if (end?._tag === "Unsupported" && !ready) return;
+      if (end?._tag === "Unsupported" && !everReady) return;
       if (end?._tag === "Denied") {
         publish({ ...state, notice: end.status === 401 ? SIGN_IN_NOTICE : FORBIDDEN_NOTICE });
         return;
@@ -308,25 +353,26 @@ export function createScriptSheet(
     }
   });
 
-  const stopStream = () => {
-    if (stream === undefined) return;
-    Effect.runFork(Fiber.interrupt(stream));
-    stream = undefined;
-  };
-
   return {
     setTargets: (targets) => {
       permits ??= Semaphore.makeUnsafe(timing.readPermits);
       const wasActive = new Map(current);
       current.clear();
       for (const target of targets) current.set(target.runId, target.active);
+      let cardsChanged = false;
+      const cards = new Map(state.cards);
+      for (const [runId, slot] of slots) {
+        if (current.has(runId)) continue;
+        Effect.runFork(Fiber.interrupt(slot.fiber));
+        slots.delete(runId);
+        if (cards.delete(runId)) cardsChanged = true;
+      }
+      if (cardsChanged) publish({ ...state, cards });
       for (const target of targets) {
         if (!slots.has(target.runId)) startSlot(target.runId);
         else if (wasActive.get(target.runId) === true && !target.active) request(target.runId);
       }
-      const anyActive = targets.some((target) => target.active);
-      if (anyActive && stream === undefined) stream = start(listen);
-      else if (!anyActive) stopStream();
+      reconcileStream();
     },
     subscribe: (listener) => {
       listeners.add(listener);

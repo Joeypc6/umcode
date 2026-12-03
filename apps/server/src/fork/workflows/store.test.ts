@@ -484,6 +484,13 @@ it.effect("lists a thread's runs newest first, skipping runs without an id", () 
       const listed = yield* store.jobsByCallerThread("thread-a");
       expect(listed.map((row) => row.runId)).toEqual(["run-b", "run-a"]);
       expect(listed[0]?.createdAt).toEqual(expect.any(String));
+      // Open runs are never capped by the ended-history limit.
+      expect((yield* store.jobsByCallerThread("thread-a", 1)).map((row) => row.runId)).toEqual([
+        "run-b",
+        "run-a",
+      ]);
+      yield* store.ended("run-a", "completed", null, wake("run-a"));
+      yield* store.ended("run-b", "completed", null, wake("run-b"));
       expect((yield* store.jobsByCallerThread("thread-a", 1)).map((row) => row.runId)).toEqual([
         "run-b",
       ]);
@@ -551,4 +558,21 @@ it.effect("migrates wakes written under the one-wake-per-run table, keeping them
     expect(migrated.kept).toMatchObject({ state: "sent", delivery: "started", attempts: 1 });
     expect(migrated.second).toBe(true);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("never drops an older open script behind newer ended scripts", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* running(store, "old-open", "run-open");
+      for (let i = 0; i < 4; i += 1) {
+        yield* running(store, `ended-${i}`, `run-ended-${i}`);
+        yield* store.ended(`run-ended-${i}`, "completed", null, wake(`run-ended-${i}`));
+      }
+      const listed = yield* store.jobsByCallerThread("thread-a", 2);
+      const open = yield* store.openJobsByCallerThread("thread-a");
+      expect(open.map((row) => row.runId)).toEqual(["run-open"]);
+      expect(listed.map((row) => row.runId)).toContain("run-open");
+      expect(listed).toHaveLength(3);
+    }),
+  ),
 );

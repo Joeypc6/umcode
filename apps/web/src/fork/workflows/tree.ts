@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 import type {
   ScriptBudget,
   ScriptChild,
+  ScriptJob,
   ScriptLog,
   ScriptRunEvents,
   ScriptThreadRun,
@@ -34,6 +35,7 @@ export interface ScriptPhaseView {
 export interface ScriptGroup {
   readonly script: WorkflowRun;
   readonly agents: ReadonlyArray<WorkflowRun>;
+  readonly forkState?: ScriptJob["state"] | null;
 }
 
 interface ScriptLogView extends ScriptLog {
@@ -51,8 +53,15 @@ export interface ScriptRunView {
 
 const ACTIVE = new Set<WorkflowRun["status"]>(["running", "waiting", "paused"]);
 
-/** A run that can still be stopped: one that has not ended. */
+/** A run whose upstream status has not ended. */
 export const isActiveRun = (run: Pick<WorkflowRun, "status">): boolean => ACTIVE.has(run.status);
+
+/** True while a script is still running or finalizing in the fork store. */
+export const isLiveScript = (group: ScriptGroup, events?: ScriptRunEvents): boolean => {
+  if (events !== undefined) return events.job.state !== "ended";
+  if (group.forkState != null) return group.forkState !== "ended";
+  return isActiveRun(group.script);
+};
 
 const phaseOf = (run: WorkflowRun): string => {
   const tag = run.tags?.find((candidate) => candidate.startsWith("phase:"));
@@ -80,6 +89,21 @@ const parentView = (parent: ScriptThreadRun): WorkflowRun => ({
   endedAt: parent.endedAt,
 });
 
+// Reconcile a cached upstream row with a fresher fork parent so stale about rows cannot keep a finished run open.
+const reconcileParent = (run: WorkflowRun, parent: ScriptThreadRun): WorkflowRun => {
+  const fresher =
+    parent.updatedAt > run.updatedAt ||
+    (parent.state === "ended" && run.endedAt === null) ||
+    (parent.endedAt !== null && run.endedAt === null);
+  if (!fresher) return run;
+  return {
+    ...run,
+    status: isRunStatus(parent.status) ? parent.status : run.status,
+    endedAt: parent.endedAt ?? (parent.state === "ended" ? parent.updatedAt : run.endedAt),
+    updatedAt: parent.updatedAt > run.updatedAt ? parent.updatedAt : run.updatedAt,
+  };
+};
+
 /** The script runs about a thread, newest first, each with the agent runs it invoked. */
 export function groupScriptRuns(
   runs: ReadonlyArray<WorkflowRun>,
@@ -91,14 +115,19 @@ export function groupScriptRuns(
     ...groups.needsYou,
     ...groups.workflows.flatMap((section) => [...section.active, ...section.finished]),
   ];
+  const forkByRun = new Map(forkParents.map((parent) => [parent.runId, parent]));
   const listed: Array<ScriptGroup> = roots
     .filter((node) => node.run.workflow === SCRIPT_WORKFLOW)
-    .map((node) => ({
-      script: node.run,
-      agents: node.children
-        .map((child) => child.run)
-        .filter((run) => run.workflow === AGENT_WORKFLOW),
-    }));
+    .map((node) => {
+      const parent = forkByRun.get(node.run.runId);
+      return {
+        script: parent === undefined ? node.run : reconcileParent(node.run, parent),
+        agents: node.children
+          .map((child) => child.run)
+          .filter((run) => run.workflow === AGENT_WORKFLOW),
+        forkState: parent?.state ?? null,
+      };
+    });
   const known = new Set(listed.map((group) => group.script.runId));
   const pushedOut = forkParents
     .filter((parent) => !known.has(parent.runId))
@@ -107,6 +136,7 @@ export function groupScriptRuns(
       agents: runs.filter(
         (run) => run.workflow === AGENT_WORKFLOW && run.parentRunId === parent.runId,
       ),
+      forkState: parent.state,
     }));
   return [...listed, ...pushedOut].toSorted((left, right) =>
     right.script.startedAt.localeCompare(left.script.startedAt),
@@ -123,11 +153,11 @@ const stateOfRun = (status: WorkflowRun["status"]): ChildState =>
         : "failed";
 
 const stateOf = (run: WorkflowRun | undefined, call: ScriptChild | undefined): ChildState => {
-  if (call?.status === "refused" || (call?.status === "failed" && run === undefined)) {
-    return "failed";
-  }
+  if (call?.status === "refused") return "failed";
   if (call?.outcome !== undefined) return call.outcome === "failed" ? "failed" : "completed";
+  if (call !== undefined && isRunStatus(call.status)) return stateOfRun(call.status);
   if (run !== undefined) return stateOfRun(run.status);
+  if (call?.status === "failed") return "failed";
   return "running";
 };
 
@@ -197,12 +227,23 @@ export function buildScriptRun(
     if (existing === undefined) phases.push({ phase, children: [view] });
     else existing.children.push(view);
   }
+  const script =
+    events !== undefined && isRunStatus(events.job.status)
+      ? {
+          ...group.script,
+          status: events.job.status,
+          endedAt:
+            events.job.state === "ended"
+              ? (group.script.endedAt ?? group.script.updatedAt)
+              : group.script.endedAt,
+        }
+      : group.script;
   return {
-    script: group.script,
+    script,
     phases,
     counts,
     budget: events?.budget ?? null,
     logs: keyedLogs((events?.logs ?? []).slice(-VISIBLE_LOGS)),
-    active: isActiveRun(group.script),
+    active: isLiveScript(group, events),
   };
 }

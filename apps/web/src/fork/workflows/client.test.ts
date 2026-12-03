@@ -3,13 +3,14 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
-import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import { vi } from "vite-plus/test";
 
 import {
   createScriptSheet,
   fetchEventsAt,
   fetchThreadRunsAt,
+  fetchThreadRunsWithRetry,
   FORBIDDEN_NOTICE,
   MISSING_NOTICE,
   OFFLINE_NOTICE,
@@ -307,6 +308,7 @@ describe("createScriptSheet", () => {
 
   it("opens no stream at all while every run has ended", async () => {
     const server = fake();
+    server.responders.read = (runId) => jsonResponse(200, eventsBody(runId, "ended"));
     const sheet = open(server);
     sheet.setTargets(runs(8, false, "done"));
     await settled(() => sheet.getSnapshot().cards.size === 8);
@@ -456,6 +458,7 @@ describe("createScriptSheet", () => {
 
   it("asks for the run list again when a run's job state moves", async () => {
     const server = fake();
+    server.responders.read = (runId) => jsonResponse(200, eventsBody(runId, "ended"));
     let stale = 0;
     const sheet = open(server, () => void (stale += 1));
     sheet.setTargets([{ runId: "a", active: false }]);
@@ -463,4 +466,143 @@ describe("createScriptSheet", () => {
     expect(stale).toBe(1);
     sheet.close();
   });
+
+  it("aborts unread error bodies before releasing permits or retrying", async () => {
+    const signals: Array<AbortSignal> = [];
+    let attempt = 0;
+    const layer = Layer.provide(
+      FetchHttpClient.layer,
+      Layer.succeed(FetchHttpClient.Fetch, ((_url: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.signal) signals.push(init.signal);
+        attempt += 1;
+        if (attempt <= 3) {
+          const endless = new ReadableStream<Uint8Array>({ start() {} });
+          return Promise.resolve(new Response(endless, { status: 503 }));
+        }
+        return Promise.resolve(jsonResponse(200, eventsBody("a", "ended")));
+      }) as typeof fetch),
+    );
+    const sheet = createScriptSheet(
+      layer,
+      {
+        readUrl: (runId) => `http://test/api/fork/workflows/runs/${runId}/events?threadId=t1`,
+        streamUrl: "http://test/api/fork/workflows/threads/t1/events/stream",
+      },
+      TIMING,
+    );
+    sheet.setTargets([{ runId: "a", active: false }]);
+    await settled(() => sheet.getSnapshot().cards.get("a")?.events !== undefined);
+    expect(signals.slice(0, 3).every((signal) => signal.aborted)).toBe(true);
+    sheet.close();
+  });
+
+  it("keeps SSE open while a cancelled script is finalizing and closes once ended", async () => {
+    const server = fake();
+    let jobState: "stopping" | "ended" = "stopping";
+    server.responders.read = (runId) =>
+      jsonResponse(200, {
+        ...JSON.parse(eventsBody(runId, jobState)),
+        job: { name: "r", status: "cancelled", state: jobState, outcome: null },
+      });
+    let cancelled = 0;
+    let push = (_text: string) => {};
+    server.responders.stream = () =>
+      held(
+        () => {
+          cancelled += 1;
+        },
+        (send) => {
+          push = send;
+        },
+      );
+    const sheet = open(server);
+    sheet.setTargets([{ runId: "a", active: true }]);
+    await settled(() => sheet.getSnapshot().cards.get("a")?.events?.job.state === "stopping");
+    // Upstream marks the parent cancelled while the fork is still draining children.
+    sheet.setTargets([{ runId: "a", active: false }]);
+    await settled(() => server.reads.length >= 2);
+    expect(cancelled).toBe(0);
+    jobState = "ended";
+    push('data: {"type":"changed","runId":"a"}\n\n');
+    await settled(() => sheet.getSnapshot().cards.get("a")?.events?.job.state === "ended");
+    await settled(() => cancelled === 1);
+    sheet.close();
+  });
+
+  it("keeps retrying after a transient 404 when the stream was previously ready", async () => {
+    const server = fake();
+    server.responders.stream = (opened) =>
+      opened === 1
+        ? new Response('data: {"type":"ready"}\n\n', {
+            headers: { "content-type": "text/event-stream" },
+          })
+        : opened === 2
+          ? new Response("<html>404</html>", {
+              status: 404,
+              headers: { "content-type": "text/html" },
+            })
+          : held();
+    const sheet = open(server);
+    sheet.setTargets([{ runId: "a", active: true }]);
+    await settled(() => server.streams.opened >= 3);
+    await settled(() => sheet.getSnapshot().notice === null);
+    sheet.close();
+  });
+
+  it("stops retrying removed runs and reads them fresh if they return", async () => {
+    const server = fake();
+    let healthy = false;
+    server.responders.read = (runId) =>
+      healthy
+        ? jsonResponse(200, eventsBody(runId, "ended"))
+        : new Response("down", { status: 503, headers: { "content-type": "text/plain" } });
+    const sheet = open(server);
+    sheet.setTargets([{ runId: "a", active: false }]);
+    await settled(() => sheet.getSnapshot().cards.get("a")?.notice === OFFLINE_NOTICE);
+    sheet.setTargets([]);
+    await settled(() => !sheet.getSnapshot().cards.has("a"));
+    const countAfterRemove = server.reads.length;
+    healthy = true;
+    sheet.setTargets([{ runId: "a", active: false }]);
+    await settled(() => sheet.getSnapshot().cards.get("a")?.events !== undefined);
+    expect(server.reads.length).toBeGreaterThan(countAfterRemove);
+    sheet.close();
+  });
+
+  it.live("retries transient thread-run list 503s until the server answers", () =>
+    Effect.gen(function* () {
+      let calls = 0;
+      const layer = Layer.provide(
+        FetchHttpClient.layer,
+        Layer.succeed(FetchHttpClient.Fetch, (() => {
+          calls += 1;
+          return Promise.resolve(
+            calls < 3
+              ? new Response("down", { status: 503 })
+              : jsonResponse(200, {
+                  version: 1,
+                  runs: [
+                    {
+                      runId: "s1",
+                      name: "review",
+                      status: "running",
+                      state: "running",
+                      outcome: null,
+                      startedAt: "t",
+                      endedAt: null,
+                      updatedAt: "t",
+                    },
+                  ],
+                }),
+          );
+        }) as typeof fetch),
+      );
+      const result = yield* fetchThreadRunsWithRetry(
+        "http://test/api/fork/workflows/threads/t1/runs",
+        TIMING,
+      ).pipe(Effect.provide(layer));
+      expect(calls).toBe(3);
+      expect(result._tag).toBe("Ok");
+    }),
+  );
 });

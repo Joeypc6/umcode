@@ -86,6 +86,7 @@ const agentRun = (id: string, script: string, over: Partial<WorkflowRun> = {}) =
 interface Stub {
   events: (runId: string) => unknown;
   threadRuns: unknown;
+  threadRunsStatus: number;
   readStatus: number;
   streamStatus: number;
   streamsOpened: number;
@@ -155,6 +156,7 @@ function installStub(): Stub & Disposable {
   const stub: Stub = {
     events: (runId) => eventsFor(runId),
     threadRuns: null,
+    threadRunsStatus: 200,
     readStatus: 200,
     streamStatus: 200,
     streamsOpened: 0,
@@ -208,6 +210,9 @@ function installStub(): Stub & Disposable {
       return new Response(body, { headers: { "content-type": "text/event-stream" } });
     }
     if (/\/threads\/[^/]+\/runs$/.test(url.pathname)) {
+      if (active.threadRunsStatus !== 200) {
+        return new Response("down", { status: active.threadRunsStatus });
+      }
       return active.threadRuns === null
         ? new Response("not found", { status: 404, headers: { "content-type": "text/plain" } })
         : json(200, { version: 1, runs: active.threadRuns });
@@ -335,13 +340,16 @@ describe("ScriptRunsPanel", () => {
     const pathname = () => screen.router?.state.location.pathname;
     const preferred = getClientSettings().sideThreadOpenTarget;
     await press(/Read files/);
+    await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
     if (preferred === "panel") {
       await expect.poll(() => surfaces().length).toBe(1);
       expect(pathname()).not.toContain("thread-child-1");
     } else {
       await expect.poll(pathname).toContain(`${ENVIRONMENT}/thread-child-1`);
     }
+    await press("Scripts 1 running");
     await modified(/Read files/);
+    await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
     if (preferred === "panel") {
       await expect.poll(pathname).toContain(`${ENVIRONMENT}/thread-child-1`);
     } else {
@@ -389,9 +397,24 @@ describe("ScriptRunsPanel", () => {
     }));
     state.about = { runs: [...done, ...live], questions: [] };
     stub.threadRuns = [...done, ...live].map((entry) =>
-      threadRunOf(entry.runId, { name: entry.title, status: entry.status, endedAt: entry.endedAt }),
+      threadRunOf(entry.runId, {
+        name: entry.title,
+        status: entry.status,
+        state: entry.endedAt === null ? "running" : "ended",
+        endedAt: entry.endedAt,
+      }),
     );
-    stub.events = (runId) => eventsFor(runId, { phases: [], logs: [] });
+    stub.events = (runId) =>
+      eventsFor(runId, {
+        job: {
+          name: runId,
+          status: runId.startsWith("d") ? "completed" : "running",
+          state: runId.startsWith("d") ? "ended" : "running",
+          outcome: runId.startsWith("d") ? "completed" : null,
+        },
+        phases: [],
+        logs: [],
+      });
     let release = () => {};
     stub.gate = new Promise<void>((resolve) => (release = resolve));
     await using _screen = await mount();
@@ -416,6 +439,10 @@ describe("ScriptRunsPanel", () => {
       ],
       questions: [],
     };
+    stub.events = (runId) =>
+      eventsFor(runId, {
+        job: { name: "review", status: "completed", state: "ended", outcome: "completed" },
+      });
     await using _screen = await mount();
     await press("Scripts 1");
     await expect.element(page.getByText("review the diff")).toBeVisible();
@@ -454,5 +481,19 @@ describe("ScriptRunsPanel", () => {
     await screen.unmount();
     await expect.poll(() => stub.streamsCancelled).toBe(3);
     await screen[Symbol.asyncDispose]();
+  });
+
+  it("keeps the script and open sheet alive when a fork run-list refresh hits 503", async () => {
+    using stub = installStub();
+    state.about = { runs: [], questions: [] };
+    stub.threadRuns = [threadRunOf("s1")];
+    await using _screen = await mount();
+    await press("Scripts 1 running");
+    await expect.element(page.getByText("review the diff")).toBeVisible();
+    stub.threadRunsStatus = 503;
+    await act(async () => stub.push({ type: "ready" }));
+    await expect.element(page.getByText("review the diff")).toBeVisible();
+    expect(stub.streamsCancelled).toBe(0);
+    stub.threadRunsStatus = 200;
   });
 });

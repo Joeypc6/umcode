@@ -1,7 +1,14 @@
 import type { WorkflowRun } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { buildScriptRun, groupScriptRuns, isActiveRun, NO_PHASE, VISIBLE_LOGS } from "./tree";
+import {
+  buildScriptRun,
+  groupScriptRuns,
+  isActiveRun,
+  isLiveScript,
+  NO_PHASE,
+  VISIBLE_LOGS,
+} from "./tree";
 import type { ScriptChild, ScriptRunEvents, ScriptThreadRun } from "./wire";
 
 const run = (over: Partial<WorkflowRun> & { runId: string }): WorkflowRun => ({
@@ -101,12 +108,12 @@ describe("groupScriptRuns with the fork's own list", () => {
     expect(isActiveRun(groups[0]!.script)).toBe(true);
   });
 
-  it("takes upstream's row when both list the script, and adds only the missing one", () => {
+  it("takes upstream's row when both list the script at the same timestamp, and adds only the missing one", () => {
     const groups = groupScriptRuns(
       [script, agent("a1")],
       [],
       [
-        parent({ status: "stopped" }),
+        parent({ status: "stopped", updatedAt: script.updatedAt }),
         parent({ runId: "s2", startedAt: "2026-01-02T00:00:00.000Z" }),
       ],
     );
@@ -220,5 +227,96 @@ describe("isActiveRun", () => {
     for (const status of ["completed", "stopped", "cancelled", "skipped"] as const) {
       expect(isActiveRun({ status })).toBe(false);
     }
+  });
+});
+
+describe("reconciliation and child statuses", () => {
+  it("reconciles stale upstream rows against fresher fork parents and tracks finalization", () => {
+    const stale = run({
+      runId: "s1",
+      workflow: "umcode-script",
+      title: "review",
+      status: "running",
+      endedAt: null,
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const [ended] = groupScriptRuns(
+      [stale],
+      [],
+      [
+        {
+          runId: "s1",
+          name: "review",
+          status: "completed",
+          state: "ended",
+          outcome: "completed",
+          startedAt: "2026-01-01T00:00:00.000Z",
+          endedAt: "2026-01-01T00:02:00.000Z",
+          updatedAt: "2026-01-01T00:02:00.000Z",
+        },
+      ],
+    );
+    expect(ended!.script.status).toBe("completed");
+    expect(isLiveScript(ended!)).toBe(false);
+
+    const cancelled = run({
+      runId: "s2",
+      workflow: "umcode-script",
+      title: "review",
+      status: "cancelled",
+      endedAt: "2026-01-01T00:01:00.000Z",
+      updatedAt: "2026-01-01T00:01:00.000Z",
+    });
+    const [draining] = groupScriptRuns(
+      [cancelled],
+      [],
+      [
+        {
+          runId: "s2",
+          name: "review",
+          status: "cancelled",
+          state: "stopping",
+          outcome: null,
+          startedAt: "2026-01-01T00:00:00.000Z",
+          endedAt: "2026-01-01T00:01:00.000Z",
+          updatedAt: "2026-01-01T00:01:00.000Z",
+        },
+      ],
+    );
+    expect(isLiveScript(draining!)).toBe(true);
+    expect(
+      isLiveScript(
+        draining!,
+        events({
+          job: { name: "review", status: "cancelled", state: "ended", outcome: "cancelled" },
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it("uses recognized child statuses from events even when the child is missing from about", () => {
+    const view = buildScriptRun(
+      { script, agents: [] },
+      events({
+        phases: [
+          {
+            phase: "Work",
+            children: [
+              call("c1", { childRunId: "r1", status: "paused" }),
+              call("c2", { childRunId: "r2", status: "cancelled" }),
+              call("c3", { childRunId: "r3", status: "completed" }),
+              call("c4", { childRunId: "r4", status: "stopped" }),
+            ],
+          },
+        ],
+      }),
+    );
+    expect(view.phases[0]!.children.map((child) => child.state)).toEqual([
+      "paused",
+      "failed",
+      "completed",
+      "failed",
+    ]);
+    expect(view.counts).toEqual({ running: 0, paused: 1, completed: 1, failed: 2 });
   });
 });

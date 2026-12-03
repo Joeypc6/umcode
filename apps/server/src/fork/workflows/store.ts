@@ -134,6 +134,9 @@ export class WorkflowsJobStore extends Context.Service<
       callerThreadId: string,
       limit?: number,
     ) => Effect.Effect<ReadonlyArray<ThreadJob>, Failure>;
+    readonly openJobsByCallerThread: (
+      callerThreadId: string,
+    ) => Effect.Effect<ReadonlyArray<ThreadJob>, Failure>;
     readonly readSnapshot: (
       runId: string,
       logLimit: number,
@@ -624,15 +627,37 @@ const make = Effect.gen(function* () {
     );
   const settleSummaries = read("Could not read workflow settles.", settleRows);
 
-  const jobsByCallerThread = read(
-    "Could not read workflow scripts.",
-    (callerThreadId: string, limit: number = 100) =>
+  const openJobsByCallerThread = read(
+    "Could not read open workflow scripts.",
+    (callerThreadId: string) =>
       sql<ThreadJobDbRow>`SELECT * FROM fork_wf_jobs
-        WHERE caller_thread_id = ${callerThreadId} AND run_id IS NOT NULL
-        ORDER BY created_at DESC, start_key DESC LIMIT ${limit}`.pipe(
-        Effect.map((rows) => rows.map(toThreadJob)),
-      ),
+        WHERE caller_thread_id = ${callerThreadId} AND run_id IS NOT NULL AND state <> 'ended'
+        ORDER BY created_at DESC, start_key DESC`.pipe(Effect.map((rows) => rows.map(toThreadJob))),
   );
+
+  // Open scripts are never capped; the history limit applies only to ended runs.
+  const jobsByCallerThread: WorkflowsJobStore["Service"]["jobsByCallerThread"] = (
+    callerThreadId: string,
+    limit: number = 100,
+  ) =>
+    tx(
+      "Could not read workflow scripts.",
+      Effect.gen(function* () {
+        const open = yield* sql<ThreadJobDbRow>`SELECT * FROM fork_wf_jobs
+          WHERE caller_thread_id = ${callerThreadId} AND run_id IS NOT NULL AND state <> 'ended'
+          ORDER BY created_at DESC, start_key DESC`;
+        const ended = yield* sql<ThreadJobDbRow>`SELECT * FROM fork_wf_jobs
+          WHERE caller_thread_id = ${callerThreadId} AND run_id IS NOT NULL AND state = 'ended'
+          ORDER BY created_at DESC, start_key DESC LIMIT ${limit}`;
+        return [...open, ...ended]
+          .toSorted(
+            (left, right) =>
+              right.created_at.localeCompare(left.created_at) ||
+              right.start_key.localeCompare(left.start_key),
+          )
+          .map(toThreadJob);
+      }),
+    );
 
   // One read transaction, so a settle and its budget charge are seen together or not at all.
   const snapshotOf = (loadJob: Effect.Effect<JobRow | null, SqlError>, logLimit: number) =>
@@ -845,6 +870,7 @@ const make = Effect.gen(function* () {
     job,
     jobByRun,
     jobsByCallerThread,
+    openJobsByCallerThread,
     readSnapshot,
     readSnapshotForThread,
     openJobs,

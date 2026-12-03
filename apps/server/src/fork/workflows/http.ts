@@ -241,9 +241,7 @@ const threadStreamRoute = (store: WorkflowsJobStore["Service"]) =>
             const seen = new Map<string, string>();
             // Only runs that can still change upstream are looked at; the rest are announced by the fork's own writes.
             const changedRuns = Effect.gen(function* () {
-              const open = (yield* jobs.jobsByCallerThread(threadId, THREAD_RUN_LIMIT)).filter(
-                (job) => job.state !== "ended",
-              );
+              const open = yield* jobs.openJobsByCallerThread(threadId);
               const changed: Array<string> = [];
               for (const job of open) {
                 const runId = job.runId!;
