@@ -73,6 +73,7 @@ const fakeThreads = () => {
     land: (command: Dispatch): string | null =>
       command.dispatchMode.type === "steer_active" ? command.dispatchMode.targetRunId : null,
     fail: null as string | null,
+    failReads: 0,
     onRead: null as ((count: number) => Effect.Effect<void>) | null,
     view: null as ((records: FakeRecords, count: number) => FakeRecords) | null,
   };
@@ -83,6 +84,10 @@ const fakeThreads = () => {
       Effect.suspend(() => {
         state.reads.push(`${id}:${fields.join(",")}`);
         const count = state.reads.length;
+        if (state.failReads > 0) {
+          state.failReads -= 1;
+          return Effect.fail({ _tag: "OrchestratorReadError", message: "read failed" } as never);
+        }
         return (state.onRead?.(count) ?? Effect.void).pipe(
           Effect.map(() => {
             const records: FakeRecords = {
@@ -486,6 +491,161 @@ it.effect("steers only the pinned call and attempt, never a sibling with the sam
         callName: "worker~2",
         childThreadId: "worker-api",
         state: "steered",
+      });
+    }),
+  ),
+);
+
+it.effect(
+  "keeps an accepted steer whose landing read failed indexed until the follower lands it",
+  () =>
+    withUnitWorld((world, store) =>
+      Effect.gen(function* () {
+        const { state } = world.threads;
+        yield* seedCall(store, "fix-auth~1", "Fix auth", "child-auth");
+        state.land = () => "followup-run";
+        state.failReads = 1;
+        expect((yield* steerScriptWorker(input())).state).toBe("pending");
+        expect(state.receipts.has(Store.steerIds(RUN, 1).commandId)).toBe(true);
+        expect(hasQueuedSteer("worker-auth")).toBe(true);
+        state.runs.set("followup-run", { id: "followup-run", status: "running" });
+        yield* reconcileQueuedSteersForThread("worker-auth");
+        expect(yield* store.getSteer(RUN, 1)).toMatchObject({
+          state: "started_followup",
+          landedRunId: "followup-run",
+        });
+        expect(hasQueuedSteer("worker-auth")).toBe(false);
+      }),
+    ),
+);
+
+it.effect("keeps a steer indexed when a moving pointer hits the read cap", () =>
+  withUnitWorld((world, store) =>
+    Effect.gen(function* () {
+      const { state } = world.threads;
+      yield* seedCall(store, "fix-auth~1", "Fix auth", "child-auth");
+      state.land = () => "followup-run";
+      const moving = Store.steerIds(RUN, 1).messageId;
+      state.view = (records, count) => ({
+        ...records,
+        messages: records.messages.map((message) =>
+          message.id === moving ? { ...message, runId: `moving-${count}` } : message,
+        ),
+      });
+      expect((yield* steerScriptWorker(input())).state).toBe("pending");
+      expect(state.reads).toHaveLength(3);
+      expect(hasQueuedSteer("worker-auth")).toBe(true);
+      state.view = null;
+      state.runs.set("followup-run", { id: "followup-run", status: "running" });
+      yield* reconcileQueuedSteersForThread("worker-auth");
+      expect((yield* store.getSteer(RUN, 1))?.state).toBe("started_followup");
+      expect(hasQueuedSteer("worker-auth")).toBe(false);
+    }),
+  ),
+);
+
+it.effect("never reconciles a pending steer whose dispatch has not been accepted", () =>
+  withUnitWorld((world, store) =>
+    Effect.gen(function* () {
+      yield* seedCall(store, "fix-auth~1", "Fix auth", "child-auth");
+      world.threads.state.land = () => "queued-run";
+      world.threads.state.runs.set("queued-run", { id: "queued-run", status: "queued" });
+      expect((yield* steerScriptWorker(input())).state).toBe("queued");
+      yield* store.insertSteer({
+        runId: RUN,
+        callName: "fix-auth~1",
+        attemptIndex: 0,
+        childRunId: "child-auth",
+        childThreadId: "worker-auth",
+        targetRunId: "turn-auth",
+        text: "still dispatching",
+        by: "agent",
+        seq: 2,
+      });
+      yield* reconcileQueuedSteersForThread("worker-auth");
+      expect((yield* store.getSteer(RUN, 2))?.state).toBe("pending");
+      expect(hasQueuedSteer("worker-auth")).toBe(true);
+    }),
+  ),
+);
+
+it.effect("a cleanup that read before another cleanup never drops a steer queued after both", () =>
+  withUnitWorld((world, store) =>
+    Effect.gen(function* () {
+      const { state } = world.threads;
+      expect(hasQueuedSteer("worker-api")).toBe(false);
+      yield* seedCall(store, "fix-api~1", "Fix api", "child-api");
+      state.land = () => "queued-1";
+      state.runs.set("queued-1", { id: "queued-1", status: "queued" });
+      expect((yield* steerScriptWorker(input({ label: "Fix api" }))).state).toBe("queued");
+      state.runs.set("queued-1", { id: "queued-1", status: "running" });
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let openReads = 0;
+      const paused: Store.WorkflowsJobStore["Service"] = {
+        ...store,
+        pendingOrQueuedSteers: () =>
+          store.pendingOrQueuedSteers().pipe(
+            Effect.tap(() => {
+              openReads += 1;
+              return openReads === 2
+                ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+                : Effect.void;
+            }),
+          ),
+      };
+      const first = yield* reconcileQueuedSteersForThread("worker-api").pipe(
+        Effect.provideService(Store.WorkflowsJobStore, paused),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.await(entered);
+      expect((yield* store.getSteer(RUN, 1))?.state).toBe("started_followup");
+      yield* reconcileQueuedSteersForThread("worker-api");
+      expect(hasQueuedSteer("worker-api")).toBe(false);
+      state.land = () => "queued-2";
+      state.runs.set("queued-2", { id: "queued-2", status: "queued" });
+      expect((yield* steerScriptWorker(input({ label: "Fix api" }))).state).toBe("queued");
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(first);
+      expect(hasQueuedSteer("worker-api")).toBe(true);
+      state.runs.set("queued-2", { id: "queued-2", status: "running" });
+      yield* reconcileQueuedSteersForThread("worker-api");
+      expect((yield* store.getSteer(RUN, 2))?.state).toBe("started_followup");
+    }),
+  ),
+);
+
+it.effect("the startup scan never rejects a live steer paused between insert and dispatch", () =>
+  withUnitWorld((world, store) =>
+    Effect.gen(function* () {
+      const { state } = world.threads;
+      yield* seedCall(store, "fix-auth~1", "Fix auth", "child-auth");
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const live = yield* steerScriptWorker(input()).pipe(
+        Effect.provideService(ThreadManagementService.ThreadManagementService, {
+          ...threads,
+          dispatch: (command) =>
+            Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.andThen(threads.dispatch(command)),
+            ),
+        }),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.await(entered);
+      expect((yield* store.getSteer(RUN, 1))?.state).toBe("pending");
+      yield* reconcileSteersOnBoot((commandId) => Effect.succeed(state.receipts.has(commandId)));
+      expect((yield* store.getSteer(RUN, 1))?.state).toBe("pending");
+      yield* Deferred.succeed(release, undefined);
+      const outcome = yield* Fiber.join(live);
+      expect(state.dispatched).toHaveLength(1);
+      expect(state.messages.get(Store.steerIds(RUN, 1).messageId)).toBe("turn-auth");
+      expect(outcome).toMatchObject({ state: "steered", landedRunId: "turn-auth" });
+      expect(yield* store.getSteer(RUN, 1)).toMatchObject({
+        state: "steered",
+        landedRunId: "turn-auth",
       });
     }),
   ),

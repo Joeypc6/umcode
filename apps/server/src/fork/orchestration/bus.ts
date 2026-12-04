@@ -20,9 +20,12 @@ export type BusEvent =
 
 // Process-wide, so the follower, the handlers and every route share one feed whichever layer built them.
 const subscribers = new Set<Queue.Queue<BusEvent>>();
+const summarySubscribers = new Set<Queue.Queue<void>>();
 
 export const publish = (event: BusEvent): void => {
   for (const queue of subscribers) Queue.offerUnsafe(queue, event);
+  if (event.type === "summary")
+    for (const queue of summarySubscribers) Queue.offerUnsafe(queue, undefined);
 };
 
 export const subscribe: Effect.Effect<Stream.Stream<BusEvent>, never, Scope.Scope> = Effect.gen(
@@ -33,6 +36,20 @@ export const subscribe: Effect.Effect<Stream.Stream<BusEvent>, never, Scope.Scop
         return created;
       }),
       (created) => Effect.sync(() => void subscribers.delete(created)),
+    );
+    return Stream.fromQueue(queue);
+  },
+);
+
+// A one-slot wake per subscriber, so no burst of other events can evict the last capacity wake.
+export const subscribeSummary: Effect.Effect<Stream.Stream<void>, never, Scope.Scope> = Effect.gen(
+  function* () {
+    const queue = yield* Effect.acquireRelease(
+      Effect.map(Queue.sliding<void>(1), (created) => {
+        summarySubscribers.add(created);
+        return created;
+      }),
+      (created) => Effect.sync(() => void summarySubscribers.delete(created)),
     );
     return Stream.fromQueue(queue);
   },

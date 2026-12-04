@@ -687,14 +687,8 @@ export const admissionLayer = Layer.effectDiscard(
     holdScriptHooks("admission");
     installScriptHooks(hooks);
     const stopListening = onJobChange(onJobChanged);
-    const feed = yield* Bus.subscribe;
-    yield* Effect.forkScoped(
-      Stream.runForEach(feed, (event) =>
-        Effect.sync(() => {
-          if (event.type === "summary") capacityFreed();
-        }),
-      ),
-    );
+    const wakes = yield* Bus.subscribeSummary;
+    yield* Effect.forkScoped(Stream.runForEach(wakes, () => Effect.sync(capacityFreed)));
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         stopListening();

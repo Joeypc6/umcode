@@ -71,20 +71,29 @@ const recordNotice = ({
   }
 };
 
+type ShownSteer = { text: string; failed: boolean; followUp: SteerRecord | null };
+
+const recordShown = (record: SteerRecord): ShownSteer => ({
+  ...recordNotice(record),
+  followUp: record.state === "started_followup" && record.landedRunId !== null ? record : null,
+});
+
 /** What a steer shows now: the timeline's record of it once it has one, else the POST's answer. */
 const steerShown = (
   outcome: SteerOutcome,
   steers: ReadonlyArray<ScriptTimelineSteer> | undefined,
-): { text: string; failed: boolean; followUp: SteerRecord | null } => {
+): ShownSteer => {
   if (outcome._tag === "Failed") return { text: outcome.message, failed: true, followUp: null };
   if (outcome._tag === "Stale") {
     return { text: "The run changed; try again.", failed: true, followUp: null };
   }
-  const record = steers?.find((steer) => steer.seq === outcome.value.seq) ?? outcome.value;
-  const followUp =
-    record.state === "started_followup" && record.landedRunId !== null ? record : null;
-  return { ...recordNotice(record), followUp };
+  return recordShown(steers?.find((steer) => steer.seq === outcome.value.seq) ?? outcome.value);
 };
+
+const steersOf = (steers: ReadonlyArray<ScriptTimelineSteer> | undefined, bar: TimelineBar) =>
+  (steers ?? []).filter(
+    (steer) => steer.callName === bar.callName && steer.attemptIndex === bar.attempt,
+  );
 
 /** A clock for running bars that ticks once a second, and only while something is running. */
 function useNow(live: boolean): number {
@@ -114,11 +123,13 @@ function SteerPopover({
   bar,
   threadRef,
   steers,
+  canSubmit,
   onSteer,
 }: {
   readonly bar: TimelineBar;
   readonly threadRef: ScopedThreadRef;
   readonly steers: ReadonlyArray<ScriptTimelineSteer> | undefined;
+  readonly canSubmit: boolean;
   readonly onSteer: (request: SteerRequest) => Promise<SteerOutcome>;
 }) {
   const trigger = useSideThreadTrigger();
@@ -127,10 +138,15 @@ function SteerPopover({
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [sent, setSent] = useState<SteerOutcome | null>(null);
-  const shown = sent === null ? null : steerShown(sent, steers);
+  const latest = steersOf(steers, bar).reduce<ScriptTimelineSteer | null>(
+    (best, steer) => (best === null || steer.seq > best.seq ? steer : best),
+    null,
+  );
+  const shown =
+    sent !== null ? steerShown(sent, steers) : latest === null ? null : recordShown(latest);
   const send = async () => {
     const trimmed = text.trim();
-    if (trimmed === "" || sending) return;
+    if (trimmed === "" || sending || !canSubmit) return;
     setSending(true);
     const outcome = await onSteer({
       label: bar.label,
@@ -145,9 +161,15 @@ function SteerPopover({
   return (
     <Popover>
       <PopoverTrigger
-        render={<Button size="xs" variant="outline" aria-label={`Steer ${bar.label}`} />}
+        render={
+          <Button
+            size="xs"
+            variant="outline"
+            aria-label={canSubmit ? `Steer ${bar.label}` : `Steer result ${bar.label}`}
+          />
+        }
       >
-        Steer
+        {canSubmit ? "Steer" : "Steered"}
       </PopoverTrigger>
       <PopoverPopup width="md" align="end">
         <form
@@ -157,16 +179,20 @@ function SteerPopover({
             void send();
           }}
         >
-          <Textarea
-            aria-label={`Steer ${bar.label} with`}
-            value={text}
-            onChange={(event) => setText(event.target.value)}
-            placeholder="Tell this worker what to do differently"
-          />
+          {canSubmit ? (
+            <Textarea
+              aria-label={`Steer ${bar.label} with`}
+              value={text}
+              onChange={(event) => setText(event.target.value)}
+              placeholder="Tell this worker what to do differently"
+            />
+          ) : null}
           <div className="flex items-center gap-2">
-            <Button type="submit" size="xs" disabled={sending || text.trim() === ""}>
-              Send
-            </Button>
+            {canSubmit ? (
+              <Button type="submit" size="xs" disabled={sending || text.trim() === ""}>
+                Send
+              </Button>
+            ) : null}
             {shown === null ? null : (
               <div className="flex flex-col gap-1">
                 <p
@@ -179,9 +205,10 @@ function SteerPopover({
                   <button
                     type="button"
                     className="text-left text-xs underline"
+                    data-landed-run-id={shown.followUp.landedRunId}
                     {...trigger((intent) => openWorker(shown.followUp!.childThreadId, intent))}
                   >
-                    {`Open follow-up ${shown.followUp.landedRunId}`}
+                    {`Open worker thread (follow-up ${shown.followUp.landedRunId})`}
                   </button>
                 ) : (
                   <span className="text-xs">{`Follow-up ${shown.followUp.landedRunId}`}</span>
@@ -213,6 +240,7 @@ function Bar({
   const trigger = useSideThreadTrigger();
   const canOpen = use(SideThreadsOpenContext);
   const openWorker = useOpenWorker(threadRef);
+  const hasPopover = steerable || steersOf(steers, bar).length > 0;
   const model = bar.model ?? "unknown model";
   const summary = `${bar.label} · ${model} · ${formatDuration(bar.durationMs)}`;
   const outcome = bar.outcome === null ? "running" : bar.outcome;
@@ -239,9 +267,9 @@ function Bar({
       className={`absolute flex h-6 min-w-1 items-center gap-1 overflow-hidden rounded-sm border px-1 text-xs ${bar.swatch}`}
       style={{
         top: bar.lane * LANE_PX,
-        left: steerable ? `min(${left}%, calc(100% - ${STEER_MIN_REM}rem))` : `${left}%`,
+        left: hasPopover ? `min(${left}%, calc(100% - ${STEER_MIN_REM}rem))` : `${left}%`,
         width: `${width}%`,
-        minWidth: steerable ? `${STEER_MIN_REM}rem` : undefined,
+        minWidth: hasPopover ? `${STEER_MIN_REM}rem` : undefined,
       }}
     >
       {threadId === null || !canOpen ? (
@@ -262,8 +290,14 @@ function Bar({
           {body}
         </button>
       )}
-      {steerable ? (
-        <SteerPopover bar={bar} threadRef={threadRef} steers={steers} onSteer={onSteer} />
+      {hasPopover ? (
+        <SteerPopover
+          bar={bar}
+          threadRef={threadRef}
+          steers={steers}
+          canSubmit={steerable}
+          onSteer={onSteer}
+        />
       ) : null}
     </div>
   );

@@ -144,6 +144,37 @@ const mount = async (
   return render(<TimelineView timeline={data} threadRef={ref} onSteer={onSteer} />);
 };
 
+const settledTimeline = (steers: ReadonlyArray<ScriptTimelineSteer>) => ({
+  ...liveTimeline(),
+  endedAt: iso(12_000),
+  calls: [
+    {
+      callName: "a·1",
+      label: "Read files",
+      phase: "Plan",
+      phaseSeq: 0,
+      attempts: [attempt({ startedAt: iso(0), endedAt: iso(4_000), outcome: "completed" })],
+    },
+  ],
+  steers,
+});
+
+const expectThreadOpened = async (screen: Awaited<ReturnType<typeof mount>>, threadId: string) => {
+  const key = scopedThreadKey(rightPanelHostRef(ref));
+  if (getClientSettings().sideThreadOpenTarget === "panel") {
+    await expect
+      .poll(
+        () =>
+          (useRightPanelStore.getState().byThreadKey[key]?.surfaces ?? []).filter(
+            (surface) => surface.kind === "thread",
+          ).length,
+      )
+      .toBe(1);
+  } else {
+    await expect.poll(() => screen.router?.state.location.pathname).toContain(threadId);
+  }
+};
+
 const steerWith = async (text: string) => {
   const trigger = page.getByRole("button", { name: "Steer Read files" });
   await expect.element(trigger).toBeVisible();
@@ -299,21 +330,69 @@ describe("TimelineView interaction", () => {
     );
     await using screen = await mount(liveTimeline(), onSteer);
     await steerWith("go left");
-    const link = page.getByRole("button", { name: "Open follow-up follow-9" });
+    const link = page.getByRole("button", { name: "Open worker thread (follow-up follow-9)" });
     await expect.element(link).toBeVisible();
     await act(() => (link.element() as HTMLElement).click());
-    const key = scopedThreadKey(rightPanelHostRef(ref));
-    if (getClientSettings().sideThreadOpenTarget === "panel") {
-      await expect
-        .poll(
-          () =>
-            (useRightPanelStore.getState().byThreadKey[key]?.surfaces ?? []).filter(
-              (surface) => surface.kind === "thread",
-            ).length,
-        )
-        .toBe(1);
-    } else {
-      await expect.poll(() => screen.router?.state.location.pathname).toContain("child-followup");
-    }
+    await expectThreadOpened(screen, "child-followup");
+  });
+
+  it("keeps the final steer result when one refresh settles the attempt and lands the follow-up", async () => {
+    const onSteer = vi.fn(async () => steerResponse({ seq: 7, state: "queued" }));
+    await using screen = await mount(liveTimeline(), onSteer);
+    await steerWith("go left");
+    await expect.element(page.getByText(/^Queued to steer/)).toBeVisible();
+    await screen.rerender(
+      <TimelineView
+        timeline={settledTimeline([
+          steerRecord({
+            seq: 7,
+            state: "started_followup",
+            landedRunId: "follow-9",
+            childThreadId: "child-followup",
+          }),
+        ])}
+        threadRef={ref}
+        onSteer={onSteer}
+      />,
+    );
+    await expect.element(page.getByText(/^The worker's turn had just ended/)).toBeVisible();
+    expect(page.getByText(/^Queued to steer/).elements()).toHaveLength(0);
+    expect(page.getByRole("textbox", { name: "Steer Read files with" }).elements()).toHaveLength(0);
+    expect(page.getByRole("button", { name: "Send" }).elements()).toHaveLength(0);
+    const link = page.getByRole("button", { name: "Open worker thread (follow-up follow-9)" });
+    await expect.element(link).toBeVisible();
+    expect(link.element().getAttribute("data-landed-run-id")).toBe("follow-9");
+    await act(() => (link.element() as HTMLElement).click());
+    await expectThreadOpened(screen, "child-followup");
+  });
+
+  it("lets a settled bar's recorded steer be inspected read-only", async () => {
+    await using _screen = await mount(settledTimeline([steerRecord({ seq: 3, state: "steered" })]));
+    const trigger = page.getByRole("button", { name: "Steer result Read files" });
+    await expect.element(trigger).toBeVisible();
+    expect(page.getByRole("button", { name: "Steer Read files" }).elements()).toHaveLength(0);
+    await act(() => (trigger.element() as HTMLElement).click());
+    await expect.element(page.getByText(/^Steered: the worker took/)).toBeVisible();
+    expect(page.getByRole("textbox", { name: "Steer Read files with" }).elements()).toHaveLength(0);
+  });
+
+  it("shows the latest recorded steer for a settled bar without the operate scope", async () => {
+    await using _screen = await mount(
+      settledTimeline([
+        steerRecord({ seq: 3, state: "steered" }),
+        steerRecord({ seq: 4, state: "rejected", error: "The worker is gone." }),
+      ]),
+      undefined,
+      false,
+    );
+    const trigger = page.getByRole("button", { name: "Steer result Read files" });
+    await act(() => (trigger.element() as HTMLElement).click());
+    await expect.element(page.getByText("Rejected: The worker is gone.")).toBeVisible();
+  });
+
+  it("offers no steer control on a settled bar with no recorded steer", async () => {
+    await using _screen = await mount(settledTimeline([]));
+    await expect.element(page.getByRole("img", { name: /^Read files/ })).toBeVisible();
+    expect(page.getByRole("button", { name: /^Steer/ }).elements()).toHaveLength(0);
   });
 });

@@ -814,6 +814,28 @@ it.effect("repairs every script crash point of the admission table on boot", () 
   }).pipe(Effect.provide(scriptEnv())),
 );
 
+it.effect("delivers a capacity wake even when a burst of other bus events follows it", () =>
+  Effect.gen(function* () {
+    yield* Layer.build(admissionLayer);
+    const offered = yield* Deferred.make<void>();
+    const stop = registerHeldRun("run-held", {
+      callerThreadId: "root",
+      offer: () => Deferred.doneUnsafe(offered, Effect.void),
+    });
+    yield* Effect.sync(() => {
+      Bus.publish({ type: "summary", rootThreadId: "root" });
+      for (let index = 0; index < 300; index++) {
+        if (index % 3 === 0) Bus.publish({ type: "ops", rootThreadId: "root", sections: ["tree"] });
+        else if (index % 3 === 1) Bus.publish({ type: "roles", rootThreadId: "root" });
+        else Bus.publish({ type: "members", rootThreadId: "root", threadIds: ["root"] });
+      }
+    });
+    yield* Deferred.await(offered);
+    stop();
+    installScriptHooks(undefined);
+  }).pipe(Effect.scoped, Effect.provide(env())),
+);
+
 it.effect("wakes a run held in another tree when a slot under a shared role limit frees", () => {
   const fake = new FakeWorld();
   fake.add("root-a");

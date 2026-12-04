@@ -2242,6 +2242,37 @@ it.effect(
     }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
 );
 
+it.effect("persists the cancelling settle when the cancel fence trips during a drain", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup({ crashOnce: ["umcode-agent"] });
+    installScriptHooks(recordingHooks().hooks);
+    const first = yield* crashedCall(kit);
+    const before = yield* callOf(kit, first.runId);
+    expect(
+      yield* kit
+        .inspect((store) => store.attempt(first.runId, before.callName!))
+        .pipe(Effect.orDie),
+    ).toMatchObject({ status: "admitted", reservationId: "res-1" });
+    const seen = recordingHooks({
+      fence: () =>
+        Effect.succeed({ ok: false, reason: "this subtree is being cancelled", cancelling: true }),
+    });
+    const attempt = yield* drainAfterCrash(kit, first.runId, seen.hooks);
+    expect(kit.agents.countFor("x")).toBe(0);
+    expect(attempt).toMatchObject({
+      status: "stopped",
+      refusal: { kind: "refused", reason: ANCESTOR_CANCELLING },
+    });
+    const releases = seen.log.filter((line) => line.startsWith("release:"));
+    expect(releases[0]).toBe("release:cancelling");
+    expect(releases).not.toContain("release:refused");
+    const settle = yield* kit
+      .inspect((store) => store.settleOf(first.runId, before.callName!))
+      .pipe(Effect.orDie);
+    expect(settle?.body).toEqual({ outcome: { ok: false, reason: ANCESTOR_CANCELLING } });
+  }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
 it.effect("settles a journaled call as ScriptStopping on drain without starting its agent", () =>
   Effect.gen(function* () {
     const { kit } = yield* setup({ crashOnce: ["umcode-agent"] });
