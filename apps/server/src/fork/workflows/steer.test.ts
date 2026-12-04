@@ -717,6 +717,106 @@ it.effect(
     ),
 );
 
+it.effect(
+  "wakes the watcher on interruption after dispatch and on second-write failure after queued",
+  () =>
+    withUnitWorld((world, store) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { state } = world.threads;
+          yield* seedCall(store, "fix-auth~1", "Fix auth", "child-auth");
+          state.land = () => "followup-1";
+          state.runs.set("followup-1", { id: "followup-1", status: "running" });
+          const reachedPersist = yield* Deferred.make<void>();
+          const settledOne = yield* Deferred.make<void>();
+          const settledTwo = yield* Deferred.make<void>();
+          let failSecondWrite = false;
+          let writesOnTwo = 0;
+          const watchedStore: Store.WorkflowsJobStore["Service"] = {
+            ...store,
+            updateSteer: (runId, seq, patch) => {
+              if (seq === 1 && !failSecondWrite) {
+                return store
+                  .updateSteer(runId, seq, patch)
+                  .pipe(
+                    Effect.tap((row) =>
+                      row?.state === "started_followup"
+                        ? Deferred.succeed(settledOne, undefined)
+                        : Effect.void,
+                    ),
+                  );
+              }
+              if (seq === 2) {
+                writesOnTwo += 1;
+                if (writesOnTwo === 1) {
+                  // Promote the queued run right after write 1 commits `queued`, so read 2 sees follow-up.
+                  return store.updateSteer(runId, seq, patch).pipe(
+                    Effect.tap(() =>
+                      Effect.sync(() => {
+                        state.runs.set("queued-2", { id: "queued-2", status: "running" });
+                      }),
+                    ),
+                  );
+                }
+                if (writesOnTwo === 2) {
+                  return Effect.fail(
+                    new Store.WorkflowsStoreError({ message: "second write failed" }),
+                  );
+                }
+                return store
+                  .updateSteer(runId, seq, patch)
+                  .pipe(
+                    Effect.tap((row) =>
+                      row?.state === "started_followup"
+                        ? Deferred.succeed(settledTwo, undefined)
+                        : Effect.void,
+                    ),
+                  );
+              }
+              return store.updateSteer(runId, seq, patch);
+            },
+          };
+          const watcher = yield* watchUnresolvedSteers(Duration.millis(5)).pipe(
+            Effect.provideService(Store.WorkflowsJobStore, watchedStore),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          // Case 1: interrupt the request right after dispatch succeeds, before updateSteer commits.
+          const stallingStore: Store.WorkflowsJobStore["Service"] = {
+            ...watchedStore,
+            updateSteer: () =>
+              Deferred.succeed(reachedPersist, undefined).pipe(Effect.andThen(Effect.never)),
+          };
+          const interrupted = yield* steerScriptWorker(input()).pipe(
+            Effect.provideService(Store.WorkflowsJobStore, stallingStore),
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* Deferred.await(reachedPersist);
+          yield* Fiber.interrupt(interrupted);
+          yield* Deferred.await(settledOne);
+          expect(yield* store.getSteer(RUN, 1)).toMatchObject({
+            state: "started_followup",
+            landedRunId: "followup-1",
+          });
+          // Case 2: first write records queued, second read sees followup, second write fails.
+          failSecondWrite = true;
+          state.land = () => "queued-2";
+          state.runs.set("queued-2", { id: "queued-2", status: "queued" });
+          const second = yield* steerScriptWorker(input()).pipe(
+            Effect.provideService(Store.WorkflowsJobStore, watchedStore),
+            Effect.flip,
+          );
+          expect(second.code).toBe("internal");
+          yield* Deferred.await(settledTwo);
+          expect(yield* store.getSteer(RUN, 2)).toMatchObject({
+            state: "started_followup",
+            landedRunId: "queued-2",
+          });
+          yield* Fiber.interrupt(watcher);
+        }),
+      ),
+    ),
+);
+
 it.effect("a cleanup that read before another cleanup never drops a steer queued after both", () =>
   withUnitWorld((world, store) =>
     Effect.gen(function* () {

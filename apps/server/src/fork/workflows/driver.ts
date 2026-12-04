@@ -1462,7 +1462,7 @@ export const makeDriver = (env: DriverEnv) => {
                 : latest.status === "refused"
                   ? "refused"
                   : "terminal";
-            yield* scriptHooks.release(attemptFor(runId, name, call), releaseReason);
+            yield* db(scriptHooks.releaseStrict(attemptFor(runId, name, call), releaseReason));
           }
           yield* db(
             store.appendSettle(runId, name, {

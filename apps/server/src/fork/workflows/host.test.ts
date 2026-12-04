@@ -2311,6 +2311,69 @@ it.effect(
     }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
 );
 
+it.effect(
+  "retries drain instead of persisting a refusal settle while reservation release fails",
+  () =>
+    Effect.gen(function* () {
+      const { kit } = yield* setup({ crashOnce: ["umcode-agent"] });
+      installScriptHooks(recordingHooks().hooks);
+      const first = yield* crashedCall(kit);
+      const before = yield* callOf(kit, first.runId);
+      yield* kit
+        .inspect((store) =>
+          store.closeUnboundAttempt(
+            first.runId,
+            before.callName!,
+            {
+              status: "stopped",
+              refusal: { kind: "refused", reason: ANCESTOR_CANCELLING },
+            },
+            before.callName!,
+          ),
+        )
+        .pipe(Effect.orDie);
+      let failReleases = 1;
+      const seen = recordingHooks();
+      const flakyHooks: ScriptHooks = {
+        ...seen.hooks,
+        release: (attempt, reason) =>
+          failReleases > 0
+            ? Effect.sync(() => {
+                failReleases -= 1;
+                seen.log.push(`release-failed:${reason}`);
+              }).pipe(Effect.andThen(Effect.fail({ message: "orch sqlite busy" })))
+            : seen.hooks.release(attempt, reason),
+      };
+      yield* kit
+        .inspect((store) =>
+          store.stopping(first.runId, ["running"], "completed", '{"ok":true,"result":1}'),
+        )
+        .pipe(Effect.orDie);
+      installScriptHooks(flakyHooks);
+      yield* serve(
+        kit,
+        Effect.gen(function* () {
+          yield* until(() => seen.log.includes("release-failed:cancelling"));
+          // The settle must not be written before release succeeds; retry on backstop finishes both.
+          const midSettle = yield* kit
+            .inspect((store) => store.settleOf(first.runId, before.callName!))
+            .pipe(Effect.orDie);
+          expect(midSettle).toBeNull();
+          yield* TestClock.adjust("1 minute");
+          expect(yield* finished(first.runId)).toMatchObject({ status: "completed", result: 1 });
+        }),
+      );
+      expect(seen.log.filter((line) => line.startsWith("release"))).toEqual([
+        "release-failed:cancelling",
+        "release:cancelling",
+      ]);
+      const settle = yield* kit
+        .inspect((store) => store.settleOf(first.runId, before.callName!))
+        .pipe(Effect.orDie);
+      expect(settle?.body).toEqual({ outcome: { ok: false, reason: ANCESTOR_CANCELLING } });
+    }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
 it.effect("settles a journaled call as ScriptStopping on drain without starting its agent", () =>
   Effect.gen(function* () {
     const { kit } = yield* setup({ crashOnce: ["umcode-agent"] });

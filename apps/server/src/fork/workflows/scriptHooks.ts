@@ -99,7 +99,7 @@ export interface ScriptHooks {
   readonly release: (
     attempt: Pick<ScriptAttempt, "scriptRunId" | "attemptKey">,
     reason: "terminal" | "refused" | "stopped" | "cancelling" | "held",
-  ) => Effect.Effect<void>;
+  ) => Effect.Effect<void, { readonly message: string }>;
   readonly route?: (request: ScriptRouteRequest) => Effect.Effect<ScriptRoute>;
   readonly classify?: (workerThreadId: string) => Effect.Effect<ScriptFailureClass>;
 }
@@ -191,13 +191,21 @@ export const awaitScriptHooks: Effect.Effect<void> = Effect.suspend(() => {
   });
 });
 
-export const scriptHooks: Required<ScriptHooks> = {
+export const scriptHooks: Omit<Required<ScriptHooks>, "release"> & {
+  readonly release: (
+    attempt: Pick<ScriptAttempt, "scriptRunId" | "attemptKey">,
+    reason: "terminal" | "refused" | "stopped" | "cancelling" | "held",
+  ) => Effect.Effect<void>;
+  readonly releaseStrict: ScriptHooks["release"];
+} = {
   admit: (attempt) => (installed === undefined ? Effect.succeed(open) : installed.admit(attempt)),
   fence: (attempt, reservationId) =>
     installed === undefined ? Effect.succeed(open) : installed.fence(attempt, reservationId),
   bind: (attempt, childRunId) =>
     installed === undefined ? Effect.void : installed.bind(attempt, childRunId),
   release: (attempt, reason) =>
+    installed === undefined ? Effect.void : installed.release(attempt, reason).pipe(Effect.ignore),
+  releaseStrict: (attempt, reason) =>
     installed === undefined ? Effect.void : installed.release(attempt, reason),
   route: (request) =>
     installed?.route === undefined

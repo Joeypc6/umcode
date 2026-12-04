@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -220,6 +221,7 @@ const persist = Effect.fn("forkWorkflows.steerPersist")(function* (
   row: SteerRow,
   patch: SteerUpdate | null,
   wakeOnPending = true,
+  keepPending = false,
 ) {
   const store = yield* WorkflowsJobStore;
   let next = row;
@@ -230,7 +232,7 @@ const persist = Effect.fn("forkWorkflows.steerPersist")(function* (
   if (next.state === "pending") {
     trackPending(next, wakeOnPending);
   } else {
-    acceptedPending.delete(steerKey(next));
+    if (!keepPending) acceptedPending.delete(steerKey(next));
     if (!TERMINAL.has(next.state)) track(next.childThreadId);
   }
   return next;
@@ -238,10 +240,25 @@ const persist = Effect.fn("forkWorkflows.steerPersist")(function* (
 
 /** Reconciles one sent steer from the projection; a fresh `queued` is read once more so a landing in between is not missed. */
 const reconcileSent = Effect.fn("forkWorkflows.steerReconcileSent")(function* (row: SteerRow) {
-  const first = yield* persist(row, yield* landing(row));
+  const first = yield* persist(row, yield* landing(row), true, true);
   if (first.state !== "queued" || row.state === "queued") return first;
-  return yield* persist(first, yield* landing(first));
+  return yield* persist(first, yield* landing(first), true, true);
 });
+
+/** Keeps an accepted steer in the retry map across reconciliation and wakes the watcher on failure or interruption. */
+const reconcileAccepted = (row: SteerRow) =>
+  Effect.sync(() => trackPending(row, false)).pipe(
+    Effect.andThen(reconcileSent(row)),
+    Effect.onExit((exit) =>
+      Effect.sync(() => {
+        if (Exit.isFailure(exit)) {
+          signalWake();
+        } else if (exit.value.state !== "pending") {
+          acceptedPending.delete(steerKey(exit.value));
+        }
+      }),
+    ),
+  );
 
 interface LiveCall {
   readonly callName: string;
@@ -428,11 +445,7 @@ const send = Effect.fn("forkWorkflows.steerSend")(function* (
   }
   const failure = yield* dispatchSteer(row, input);
   if (failure !== null) return yield* finish(row, { state: "rejected", error: failure });
-  trackPending(row, false);
-  const settled = yield* reconcileSent(row).pipe(
-    Effect.tapError(() => Effect.sync(signalWake)),
-    Effect.mapError(internal),
-  );
+  const settled = yield* reconcileAccepted(row).pipe(Effect.mapError(internal));
   if (TERMINAL.has(settled.state)) {
     yield* forgetSettledThreads([row.childThreadId]).pipe(Effect.ignore);
   }
@@ -457,13 +470,7 @@ const settleExisting = Effect.fn("forkWorkflows.steerExisting")(function* (row: 
   if (row.state === "pending" && !(yield* threads.hasReceipt(CommandId.make(row.commandId)))) {
     return outcomeOf(row);
   }
-  if (row.state === "pending") trackPending(row, false);
-  return outcomeOf(
-    yield* reconcileSent(row).pipe(
-      Effect.tapError(() => Effect.sync(signalWake)),
-      Effect.mapError(internal),
-    ),
-  );
+  return outcomeOf(yield* reconcileAccepted(row).pipe(Effect.mapError(internal)));
 });
 
 const reconcileRow = Effect.fn("forkWorkflows.steerReconcileRow")(function* (
@@ -473,10 +480,7 @@ const reconcileRow = Effect.fn("forkWorkflows.steerReconcileRow")(function* (
   if (row.state === "pending" && !(yield* hasReceipt(row.commandId))) {
     return yield* persist(row, { state: "rejected", error: NOT_SENT });
   }
-  if (row.state === "pending") trackPending(row, false);
-  return yield* persist(row, yield* landing(row)).pipe(
-    Effect.tapError(() => Effect.sync(signalWake)),
-  );
+  return yield* reconcileAccepted(row);
 });
 
 /** Drops threads with no open row left, unless one was tracked again since `gens` was taken. */
@@ -488,10 +492,10 @@ const forgetSettledThreads = Effect.fn("forkWorkflows.steerForgetSettled")(funct
   const gens = new Map([...ids].map((id) => [id, trackedGen.get(id)]));
   const open = yield* store.pendingOrQueuedSteers();
   const openThreads = new Set(open.map((row) => row.childThreadId));
-  const pendingKeys = new Set(open.filter((row) => row.state === "pending").map(steerKey));
+  const openKeys = new Set(open.map(steerKey));
   for (const [key, threadId] of acceptedPending) {
     if (
-      !pendingKeys.has(key) &&
+      !openKeys.has(key) &&
       ids.has(threadId) &&
       trackedGen.get(threadId) === gens.get(threadId)
     ) {
