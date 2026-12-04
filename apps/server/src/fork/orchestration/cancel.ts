@@ -649,6 +649,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
   const barrierIds = new Set<string>(initial.collected.threads.keys());
   const reason = input.reason ?? "stopped by ancestor cancel";
   const execution: ExecuteInput = { scope: caller, run, reason, stopped: new Set([input.taskId]) };
+  let handoffPending = false;
   const result = yield* Effect.gen(function* () {
     raiseBarrier(barrierIds, token);
     return yield* services.store.withRootLock(
@@ -669,20 +670,25 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
         let journalKey: string | undefined;
         const persistActions = (actions: ReadonlyArray<PlanAction>) =>
           actions.length === 0
-            ? Effect.void
+            ? Effect.succeed(true)
             : recordCascadeIntent(services.store, {
                 ownerThreadId: ownerId,
                 childThreadId: target.threadId,
                 taskId: input.taskId,
                 plan: { effectiveCeiling, actions },
               }).pipe(
-                Effect.tap((recorded) => Effect.sync(() => void (journalKey = recorded.key))),
-                Effect.asVoid,
+                Effect.tap((recorded) =>
+                  Effect.sync(() => {
+                    journalKey = recorded.key;
+                    handoffPending = true;
+                  }),
+                ),
+                Effect.as(true),
                 Effect.catch((error) =>
                   Effect.logWarning("Could not journal cancel actions before stopping.", {
                     taskId: input.taskId,
                     message: String(error),
-                  }),
+                  }).pipe(Effect.as(false)),
                 ),
               );
         const acknowledge = (resolved: ReadonlyArray<PlanAction>, deleteIfEmpty: boolean) =>
@@ -701,10 +707,14 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
                   }).pipe(Effect.as(1)),
                 ),
               );
-        yield* persistActions(initial.actions);
-        const first = yield* executeCancellationPlan(services, initial, execution);
-        const unresolved: Array<PlanAction> = [...first.unresolved];
-        yield* acknowledge(first.resolved, false);
+        const unresolved: Array<PlanAction> = [];
+        if (yield* persistActions(initial.actions)) {
+          const first = yield* executeCancellationPlan(services, initial, execution);
+          unresolved.push(...first.unresolved);
+          yield* acknowledge(first.resolved, false);
+        } else {
+          unresolved.push(...initial.actions);
+        }
         const sweep = yield* collect(services, target.threadId);
         for (const id of sweep.threads.keys()) {
           barrierIds.add(id);
@@ -719,22 +729,34 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
           });
         } else {
           const sweepPlan = planCancellation(sweep, effectiveCeiling, initial.collected);
-          yield* persistActions(sweepPlan.actions);
-          const second = yield* executeCancellationPlan(services, sweepPlan, execution);
-          unresolved.push(...second.unresolved);
-          remaining = yield* acknowledge(second.resolved, unresolved.length === 0);
+          if (yield* persistActions(sweepPlan.actions)) {
+            const second = yield* executeCancellationPlan(services, sweepPlan, execution);
+            unresolved.push(...second.unresolved);
+            remaining = yield* acknowledge(second.resolved, unresolved.length === 0);
+          } else {
+            unresolved.push(...sweepPlan.actions);
+            remaining = yield* acknowledge([], false);
+          }
         }
         if (unresolved.length > 0 || remaining > 0) {
-          yield* wakeCascades;
+          handoffPending = true;
           yield* Effect.logWarning(
             "Parts of a cancelled subtree could not be stopped yet; the task's cascade retries them.",
             { taskId: input.taskId, unresolved: unresolved.map(actionKey), remaining },
           );
+        } else {
+          handoffPending = false;
         }
         return outcome;
       }),
     );
-  }).pipe(Effect.ensuring(Effect.sync(() => lowerBarrier(barrierIds, token))));
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => lowerBarrier(barrierIds, token)).pipe(
+        Effect.andThen(Effect.suspend(() => (handoffPending ? wakeCascades : Effect.void))),
+      ),
+    ),
+  );
   yield* provided(
     enqueueAncestorCancel({
       ownerThreadId: ownerId,

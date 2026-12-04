@@ -4,6 +4,7 @@ import type {
   OrchestratorMcpTaskCancelResult,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -19,9 +20,9 @@ import {
   forkCancelTask,
   rememberCancelRunner,
 } from "./cancel.ts";
-import { drainPendingCascades, handleStoredEvent } from "./membership.ts";
+import { drainPendingCascades, handleStoredEvent, pumpCascades } from "./membership.ts";
 import { putMember } from "./membershipCache.ts";
-import { OrchStore } from "./store.ts";
+import { OrchStore, OrchStoreError } from "./store.ts";
 import { FakeWorld, layerWithRoots, withProjection } from "./testkit.ts";
 
 const scopeOf = (threadId: string): McpInvocationContext.McpThreadInvocationScope =>
@@ -660,6 +661,121 @@ it.effect(
           },
         } as never);
         expect(yield* drainPendingCascades()).toBe(0);
+        expect(seen.map((entry) => `${entry.threadId}:${entry.taskId}`)).toEqual([
+          "lead:task-worker",
+          "sw:task-nested",
+        ]);
+        expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+      }).pipe(
+        Effect.provide(workerEnv(fake, stopped)),
+        Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "wakes the cascade pump when an interrupted late sweep exits after the follower already handled the terminal event",
+  () => {
+    const fake = tree();
+    const stoppedLate = Deferred.makeUnsafe<void>();
+    const seen: Array<string> = [];
+    let interruptLateOnce = true;
+    const run = (
+      scope: McpInvocationContext.McpInvocationScope,
+      input: OrchestratorMcpTaskCancelInput,
+    ) => {
+      if (input.taskId === "task-worker") {
+        fake.child("worker", "late", "task-late");
+        seen.push(`${scope.thread!.threadId}:${input.taskId}`);
+        return Effect.succeed(cancelled);
+      }
+      if (input.taskId === "task-late" && interruptLateOnce) {
+        interruptLateOnce = false;
+        return Effect.interrupt;
+      }
+      seen.push(`${scope.thread!.threadId}:${input.taskId}`);
+      if (input.taskId === "task-late") Deferred.doneUnsafe(stoppedLate, Exit.void);
+      return Effect.succeed(cancelled);
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* seed;
+      rememberCancelRunner(run);
+      const pump = yield* Effect.forkChild(pumpCascades());
+      yield* Effect.yieldNow;
+      yield* handleStoredEvent({
+        sequence: 1,
+        commandId: null,
+        event: {
+          eventId: "e-before",
+          occurredAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+          type: "subagent.updated",
+          payload: {
+            id: "task-worker",
+            threadId: "lead",
+            childThreadId: "worker",
+            origin: "app_owned",
+            status: "cancelled",
+          },
+        },
+      } as never);
+      expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+      const cancelFiber = yield* Effect.forkChild(
+        forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run),
+      );
+      const exit = yield* Fiber.await(cancelFiber);
+      expect(Exit.isFailure(exit)).toBe(true);
+      yield* Deferred.await(stoppedLate);
+      yield* Effect.yieldNow;
+      expect(seen).toEqual(["lead:task-worker", "worker:task-late"]);
+      expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+      yield* Fiber.interrupt(pump);
+    }).pipe(
+      Effect.provide(env(fake)),
+      Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),
+    );
+  },
+);
+
+it.effect(
+  "refuses to execute stops when journaling the cancel plan fails, leaving the subtree intact for replay",
+  () => {
+    const fake = workerWorld();
+    const stopped: Array<string> = [];
+    const { seen, run } = recorder();
+    return withSw(
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* seedWorker(stopped);
+        const failingJournal = Layer.succeed(OrchStore, {
+          ...store,
+          setMeta: () => Effect.fail(new OrchStoreError({ message: "SQLITE_BUSY" })),
+        });
+        yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
+          Effect.provide(failingJournal),
+        );
+        expect(stopped).toEqual([]);
+        expect(seen.map((entry) => `${entry.threadId}:${entry.taskId}`)).toEqual([
+          "lead:task-worker",
+        ]);
+        yield* handleStoredEvent({
+          sequence: 1,
+          commandId: null,
+          event: {
+            eventId: "e-replay",
+            occurredAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+            type: "subagent.updated",
+            payload: {
+              id: "task-worker",
+              threadId: "lead",
+              childThreadId: "worker",
+              origin: "app_owned",
+              status: "cancelled",
+            },
+          },
+        } as never);
+        expect(stopped).toEqual(["run-leaf"]);
         expect(seen.map((entry) => `${entry.threadId}:${entry.taskId}`)).toEqual([
           "lead:task-worker",
           "sw:task-nested",

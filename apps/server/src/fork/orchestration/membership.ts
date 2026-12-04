@@ -536,7 +536,7 @@ const runCascade = Effect.fn("OrchMembership.runCascade")(
     effect.pipe(
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
-          ? Effect.failCause(cause as Cause.Cause<never>)
+          ? cascadesPending.open.pipe(Effect.andThen(Effect.failCause(cause as Cause.Cause<never>)))
           : Effect.logWarning("Could not stop the scripts of a cancelled task.", {
               key,
               cause: Cause.pretty(cause),
