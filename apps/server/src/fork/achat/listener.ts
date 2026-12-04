@@ -9,12 +9,13 @@ import * as NodePath from "node:path";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../../config.ts";
@@ -66,21 +67,27 @@ const encodeBlocked = Schema.encodeEffect(BlockedJson);
 
 // Process-wide, so the HTTP routes read the daemon's flags synchronously.
 const blocked = new Map<string, BlockedRecord>();
+// Lock contention is local and transient: shown as blocked, but the daemon keeps retrying.
+const busy = new Map<string, BlockedRecord>();
 
-const isBlockedAt = (binding: AChatBindingRow): boolean => {
-  const record = blocked.get(binding.rootThreadId);
-  return (
-    record !== undefined &&
+const recordAt = (
+  records: ReadonlyMap<string, BlockedRecord>,
+  binding: AChatBindingRow,
+): BlockedRecord | null => {
+  const record = records.get(binding.rootThreadId);
+  return record !== undefined &&
     record.identity === binding.identity &&
     record.revision === binding.revision
-  );
+    ? record
+    : null;
 };
+
+const isBlockedAt = (binding: AChatBindingRow): boolean => recordAt(blocked, binding) !== null;
 
 export const listenerStatusOf = (binding: AChatBindingRow | null): AChatListenerSnapshot => {
   if (binding === null) return { state: "off", blockedDetail: null };
-  if (isBlockedAt(binding)) {
-    return { state: "blocked", blockedDetail: blocked.get(binding.rootThreadId)!.detail };
-  }
+  const record = recordAt(blocked, binding) ?? recordAt(busy, binding);
+  if (record !== null) return { state: "blocked", blockedDetail: record.detail };
   return binding.listenerEnabled
     ? { state: "on", blockedDetail: null }
     : { state: "off", blockedDetail: null };
@@ -88,6 +95,7 @@ export const listenerStatusOf = (binding: AChatBindingRow | null): AChatListener
 
 export const clearListenerBlock = (rootThreadId: string): void => {
   blocked.delete(rootThreadId);
+  busy.delete(rootThreadId);
 };
 
 export const clearListenerBlockPersistent: (
@@ -111,10 +119,14 @@ const hydrateBlocked = Effect.gen(function* () {
 const blockListener = Effect.fn("AChatListener.block")(function* (
   rootThreadId: string,
   identity: string,
+  expectedRevision: number,
   detail: string,
 ) {
   const store = yield* OrchStore;
-  const row = yield* store.disableAChatListener(rootThreadId, detail);
+  const row = yield* store.disableAChatListener(rootThreadId, detail, {
+    identity,
+    revision: expectedRevision,
+  });
   if (row === null || row.identity !== identity) return;
   const record = { identity, revision: row.revision, detail };
   const json = yield* encodeBlocked(record).pipe(Effect.orDie);
@@ -187,17 +199,31 @@ const argvOf = async (path: string): Promise<ReadonlyArray<string> | null> => {
   }
 };
 
-const asFlagOf = (argv: ReadonlyArray<string>): string | null => {
-  for (let index = 0; index < argv.length; index += 1) {
+const isAgentChatScript = (arg: string) =>
+  arg === "agent_chat.py" || arg.endsWith("/agent_chat.py");
+
+const VALUE_FLAGS = new Set(["--as", "--api", "--home", "--config"]);
+
+/** The subcommand is the first positional after the script, so "listen" inside message text never counts. */
+const parseAgentChatArgv = (
+  argv: ReadonlyArray<string>,
+): { readonly command: string; readonly as: string | null } | null => {
+  const script = argv.findIndex(isAgentChatScript);
+  if (script < 0) return null;
+  let as: string | null = null;
+  for (let index = script + 1; index < argv.length; index += 1) {
     const arg = argv[index]!;
-    if (arg === "--as") return argv[index + 1] ?? null;
-    if (arg.startsWith("--as=")) return arg.slice("--as=".length);
+    if (VALUE_FLAGS.has(arg)) {
+      if (arg === "--as") as = argv[index + 1] ?? null;
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--as=")) as = arg.slice("--as=".length);
+    if (arg.startsWith("-")) continue;
+    return { command: arg, as };
   }
   return null;
 };
-
-const isAgentChatScript = (arg: string) =>
-  arg === "agent_chat.py" || arg.endsWith("/agent_chat.py");
 
 /** Best effort: misses listeners in other PID namespaces, under other users, or started after the scan. */
 export const scanExternalListener = async (
@@ -215,8 +241,9 @@ export const scanExternalListener = async (
     const pid = Number(name);
     if (pid === process.pid) continue;
     const argv = await argvOf(NodePath.join(procRoot, name, "cmdline"));
-    if (argv === null || !argv.some(isAgentChatScript) || !argv.includes("listen")) continue;
-    const as = asFlagOf(argv);
+    const parsed = argv === null ? null : parseAgentChatArgv(argv);
+    if (parsed === null || parsed.command !== "listen") continue;
+    const as = parsed.as;
     if (as !== null) {
       if (as === identity) return { pid };
       continue;
@@ -274,11 +301,18 @@ const messageOf = (error: unknown) =>
 const asAChatError = (error: unknown) =>
   error instanceof AChatError ? error : new AChatError(messageOf(error), "upstream_error");
 
+const sha24 = (input: string): string =>
+  NodeCrypto.createHash("sha256").update(input).digest("hex").slice(0, 24);
+
 export const batchIdOf = (messageIds: ReadonlyArray<string>): string =>
-  NodeCrypto.createHash("sha256")
-    .update([...new Set(messageIds)].toSorted().join(","))
-    .digest("hex")
-    .slice(0, 24);
+  sha24([...new Set(messageIds)].toSorted().join(","));
+
+const dedupeKeyOf = (identity: string, batchId: string, suffix: string | null): string =>
+  suffix === null ? `achat:${identity}:${batchId}` : `achat:${identity}:${suffix}:${batchId}`;
+
+/** Unique per (identity, target, batch), so two identities seeing one message never share an outbox row. */
+export const receiptIdOf = (identity: string, batchId: string, suffix: string | null): string =>
+  sha24(dedupeKeyOf(identity, batchId, suffix));
 
 const noteFor = (
   identity: string,
@@ -287,14 +321,13 @@ const noteFor = (
   suffix: string | null,
   messages: ReadonlyArray<AChatMessage>,
 ): OutboxInput => {
-  const id = suffix === null ? batchId : `${batchId}:${suffix}`;
+  const id = receiptIdOf(identity, batchId, suffix);
   return {
     commandId: `command:umcode-achat:${id}`,
     messageId: `message:umcode-achat:${id}`,
     threadId,
     kind: "achat",
-    dedupeKey:
-      suffix === null ? `achat:${identity}:${batchId}` : `achat:${identity}:${suffix}:${batchId}`,
+    dedupeKey: dedupeKeyOf(identity, batchId, suffix),
     text: [deliveryHeader(identity), ...messages.map((msg) => formatBatchLine(msg, identity))].join(
       "\n",
     ),
@@ -310,7 +343,7 @@ const runListener = Effect.fn("AChatListener.run")(function* (
   const store = yield* OrchStore;
   const root = binding.rootThreadId;
   const identity = binding.identity;
-  const block = (detail: string) => blockListener(root, identity, detail);
+  const block = (detail: string) => blockListener(root, identity, binding.revision, detail);
   const externalSeen = Effect.gen(function* () {
     const hit = yield* Effect.promise(() => scanExternalListener(identity, deps.procRoot));
     if (hit === null) return null;
@@ -426,16 +459,46 @@ const runListener = Effect.fn("AChatListener.run")(function* (
   const lockDir = NodePath.join(stateDir, "fork", "achat");
   NodeFS.mkdirSync(lockDir, { recursive: true });
   const lockPath = NodePath.join(lockDir, `${identityDirName(identity)}.lock`);
-  const lock = yield* deps.acquireLock(lockPath);
-  if (lock === "busy") {
-    blocked.set(root, {
-      identity,
-      revision: binding.revision,
-      detail: `another Umcode listener is already running for ${identity}`,
-    });
+  const publishStatus = () => {
     Bus.publish({ type: "ops", rootThreadId: root, sections: ["achat", "summary"] });
     Bus.publish({ type: "summary", rootThreadId: root });
-    return;
+  };
+  const busyRecord: BlockedRecord = {
+    identity,
+    revision: binding.revision,
+    detail: `another Umcode listener is already running for ${identity}`,
+  };
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      if (busy.get(root) === busyRecord) busy.delete(root);
+    }),
+  );
+  const outer = yield* Effect.scope;
+  const takeLock = Effect.gen(function* () {
+    const attempt = yield* Scope.fork(outer);
+    const outcome = yield* deps.acquireLock(lockPath).pipe(Scope.provide(attempt));
+    if (outcome !== "held") yield* Scope.close(attempt, Exit.void);
+    return outcome;
+  });
+  const stillWanted = Effect.map(
+    store.getAChatBinding(root),
+    (current) =>
+      current !== null &&
+      current.identity === identity &&
+      current.revision === binding.revision &&
+      current.listenerEnabled,
+  );
+  let lock = yield* takeLock;
+  if (lock === "busy") {
+    busy.set(root, busyRecord);
+    publishStatus();
+    while (lock === "busy") {
+      yield* Effect.sleep(Duration.millis(deps.backoffMaxMs));
+      if (!(yield* stillWanted)) return;
+      lock = yield* takeLock;
+    }
+    busy.delete(root);
+    publishStatus();
   }
   if (lock === "failed") return yield* block(`the listener lock ${lockPath} could not be taken`);
 

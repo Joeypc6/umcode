@@ -4,6 +4,7 @@ import {
   type ServerAuthSessionMethod,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -14,7 +15,6 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
-import { eventStreamResponse } from "../../eventStreamResponse.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as Bus from "../orchestration/bus.ts";
 import { resolveMembership } from "../orchestration/membership.ts";
@@ -32,7 +32,6 @@ import {
   type AChatErrorResponse,
   type AChatHistoryResponse,
   type AChatIdentitiesResponse,
-  type AChatMessage,
 } from "./wire.ts";
 
 const NO_STORE = { "cache-control": "no-store" };
@@ -48,6 +47,8 @@ const DEFAULT_HISTORY_LIMIT = 50;
 const MAX_FILE_ID_LENGTH = 256;
 const MAX_FILENAME_LENGTH = 128;
 const LIVE_QUEUE_CAPACITY = 256;
+const HEARTBEAT_INTERVAL = Duration.seconds(20);
+const BARE_CHANNEL = /^[a-z0-9_-]{1,64}$/;
 
 export interface AChatProtocol {
   readonly channels: typeof Protocol.channels;
@@ -55,7 +56,7 @@ export interface AChatProtocol {
   readonly poll: (
     ...args: [...Parameters<typeof Protocol.poll>, signal?: AbortSignal]
   ) => ReturnType<typeof Protocol.poll>;
-  readonly downloadFile: typeof Protocol.downloadFile;
+  readonly downloadFileStream: typeof Protocol.downloadFileStream;
 }
 
 export interface AChatHttpOptions {
@@ -77,6 +78,32 @@ const ok = (body: AChatIdentitiesResponse | AChatChannelsResponse | AChatHistory
   HttpServerResponse.jsonUnsafe(body, { headers: NO_STORE });
 
 const encodeStreamEvent = Schema.encodeEffect(Schema.fromJsonString(AChatStreamEvent));
+
+const frameOf = (event: AChatStreamEvent, json: string) =>
+  event.type === "revoked" ? `event: revoked\ndata: ${json}\n\n` : `data: ${json}\n\n`;
+
+/** Like eventStreamResponse, but a revocation goes out as a named `revoked` event. */
+const achatEventStream = (events: Stream.Stream<AChatStreamEvent>) => {
+  const data = events.pipe(
+    Stream.mapEffect((event) =>
+      encodeStreamEvent(event).pipe(
+        Effect.map((json) => [frameOf(event, json)]),
+        Effect.catch(() =>
+          Effect.logWarning("Dropped an a-chat event that failed to encode.").pipe(Effect.as([])),
+        ),
+      ),
+    ),
+    Stream.flattenIterable,
+  );
+  const heartbeat = Stream.tick(HEARTBEAT_INTERVAL).pipe(Stream.map(() => ": ping\n\n"));
+  return HttpServerResponse.stream(
+    data.pipe(Stream.merge(heartbeat, { haltStrategy: "left" }), Stream.encodeText),
+    {
+      contentType: "text/event-stream",
+      headers: { "cache-control": "no-store, no-transform", "x-accel-buffering": "no" },
+    },
+  );
+};
 
 const upstreamFailure = (error: unknown) => {
   if (!(error instanceof AChatError)) return fail(500, "internal", "Agent Chat failed.");
@@ -166,8 +193,10 @@ export const sniffContentType = (bytes: Uint8Array): string => {
   return "application/octet-stream";
 };
 
+type LiveEvent = Exclude<AChatStreamEvent, { readonly type: "ready" }>;
+
 interface LiveFeed {
-  readonly queues: Set<Queue.Queue<AChatMessage>>;
+  readonly queues: Set<Queue.Queue<LiveEvent>>;
   fiber: Fiber.Fiber<unknown> | null;
 }
 
@@ -180,12 +209,22 @@ export const makeLiveFeeds = (options: {
   const feeds = new Map<string, LiveFeed>();
 
   const loop = Effect.fn("achat.liveFeed.loop")(function* (
+    key: string,
     feed: LiveFeed,
     identity: AChatIdentityConfig,
+    stillBound: () => Effect.Effect<boolean>,
   ) {
     let after: string | undefined;
     let delayMs = options.retryDelayMs;
+    const revokeUnlessBound = Effect.gen(function* () {
+      if (yield* stillBound()) return false;
+      if (feeds.get(key) === feed) feeds.delete(key);
+      const revoked: LiveEvent = { type: "revoked", reason: "binding_changed" };
+      for (const queue of feed.queues) Queue.offerUnsafe(queue, revoked);
+      return true;
+    });
     while (true) {
+      if (yield* revokeUnlessBound) return;
       const input =
         after === undefined
           ? { fromNow: true, waitS: options.waitS }
@@ -201,10 +240,11 @@ export const makeLiveFeeds = (options: {
         continue;
       }
       delayMs = options.retryDelayMs;
+      if (yield* revokeUnlessBound) return;
       if (page.value.cursor !== null) after = page.value.cursor;
       for (const message of page.value.messages) {
-        const escaped = escapeMessage(message);
-        for (const queue of feed.queues) Queue.offerUnsafe(queue, escaped);
+        const event: LiveEvent = { type: "message", message: escapeMessage(message) };
+        for (const queue of feed.queues) Queue.offerUnsafe(queue, event);
       }
     }
   });
@@ -220,9 +260,10 @@ export const makeLiveFeeds = (options: {
   const subscribe = Effect.fn("achat.liveFeed.subscribe")(function* (
     key: string,
     identity: AChatIdentityConfig,
+    stillBound: () => Effect.Effect<boolean>,
   ) {
     const queue = yield* Effect.acquireRelease(
-      Queue.sliding<AChatMessage>(LIVE_QUEUE_CAPACITY),
+      Queue.sliding<LiveEvent>(LIVE_QUEUE_CAPACITY),
       (created) =>
         Effect.suspend(() => {
           const feed = feeds.get(key);
@@ -238,9 +279,9 @@ export const makeLiveFeeds = (options: {
     } else {
       const feed: LiveFeed = { queues: new Set([queue]), fiber: null };
       feeds.set(key, feed);
-      feed.fiber = yield* Effect.forkDetach(loop(feed, identity));
+      feed.fiber = yield* Effect.forkDetach(loop(key, feed, identity, stillBound));
     }
-    return Stream.fromQueue(queue);
+    return Stream.fromQueue(queue).pipe(Stream.takeUntil((event) => event.type === "revoked"));
   });
 
   return { subscribe, stop, size: () => feeds.size };
@@ -364,7 +405,11 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
               fail(422, "bad_request", "limit must be a whole number from 1 to 100."),
             );
           }
-          const channel = params.get("channel") ?? undefined;
+          const rawChannel = params.get("channel") ?? undefined;
+          const channel =
+            rawChannel !== undefined && BARE_CHANNEL.test(rawChannel)
+              ? `#${rawChannel}`
+              : rawChannel;
           if (channel !== undefined && !ACHAT_TARGET_PATTERN.test(channel)) {
             return yield* Effect.fail(
               fail(422, "bad_request", "channel must be #channel, @login or @login/agent."),
@@ -419,7 +464,9 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
                   reason: "binding_changed",
                 });
               }
-              const messages = yield* live.subscribe(key, identity);
+              const messages = yield* live.subscribe(key, identity, () =>
+                stillBound(rootThreadId, startingRevision).pipe(Effect.provideContext(services)),
+              );
               const revoked = feed.pipe(
                 Stream.filter(
                   (event) =>
@@ -438,19 +485,11 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
                 ),
               );
               return Stream.make(ready).pipe(
-                Stream.concat(
-                  messages.pipe(
-                    Stream.map((message): AChatStreamEvent => ({ type: "message", message })),
-                    Stream.merge(revoked, { haltStrategy: "right" }),
-                  ),
-                ),
+                Stream.concat(messages.pipe(Stream.merge(revoked, { haltStrategy: "either" }))),
               );
             }).pipe(Effect.provideContext(services)),
           );
-          return eventStreamResponse(
-            events.pipe(Stream.interruptWhen(sessionRevoked)),
-            encodeStreamEvent,
-          );
+          return achatEventStream(events.pipe(Stream.interruptWhen(sessionRevoked)));
         }),
       ),
     );
@@ -468,14 +507,17 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
           }
           const name = (yield* searchParams()).get("name");
           const { binding, identity } = yield* boundRoot();
-          const downloaded = yield* callProtocol(() =>
-            protocol.downloadFile(
+          const download = yield* callProtocol(() =>
+            protocol.downloadFileStream(
               { identity, sessions },
               { fileId, approvedHosts: binding.storageHosts },
             ),
           );
-          return HttpServerResponse.uint8Array(downloaded.bytes, {
-            contentType: sniffContentType(downloaded.bytes),
+          const body = Stream.fromAsyncIterable(download.body, (cause) => cause).pipe(
+            Stream.ensuring(Effect.sync(download.destroy)),
+          );
+          return HttpServerResponse.stream(body, {
+            contentType: sniffContentType(download.head),
             headers: {
               ...NO_STORE,
               "content-disposition": `attachment; filename="${sanitizeFilename(name ?? fileId)}"`,

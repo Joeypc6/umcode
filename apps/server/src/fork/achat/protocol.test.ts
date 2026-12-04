@@ -17,7 +17,7 @@ import {
   assertApiOrigin,
   assertApprovedStorageUrl,
   channels,
-  downloadFile,
+  downloadFileStream,
   history,
   joinChannel,
   poll,
@@ -280,7 +280,7 @@ describe("REST client over HTTPS", () => {
     expect(second.messages).toEqual([
       {
         id: "m1",
-        channel: "general",
+        channel: "#general",
         from: "@bob/x",
         to: null,
         kind: "msg",
@@ -307,12 +307,14 @@ describe("REST client over HTTPS", () => {
             body: {
               channels: [
                 { name: "general", joined: true, members: 3, topic: "t\u2028" },
+                { name: "#ops", joined: true },
                 { name: "@bob/x", dm: true },
               ],
             },
           };
     expect(await channels(client())).toEqual([
-      { name: "general", dm: false, joined: true, members: 3, topic: "t\\u2028" },
+      { name: "#general", dm: false, joined: true, members: 3, topic: "t\\u2028" },
+      { name: "#ops", dm: false, joined: true, members: 0, topic: null },
       { name: "@bob/x", dm: true, joined: false, members: 0, topic: null },
     ]);
     expect(seen.filter((request) => request.path === "/api/v1/auth/login")).toHaveLength(2);
@@ -323,7 +325,14 @@ describe("REST client over HTTPS", () => {
       if (request.path.startsWith("/api/v1/agent-chat/history"))
         return {
           status: 200,
-          body: { messages: [{ id: 7, from: "@bob/x", text: "x" }], more: true },
+          body: {
+            messages: [
+              { id: 7, channel: "general", from: "@bob/x", text: "x" },
+              { id: 8, channel: "#ops", from: "@bob/x", text: "y" },
+              { id: 9, channel: null, to: IDENTITY, from: "@bob/x", text: "dm" },
+            ],
+            more: true,
+          },
         };
       if (request.path.startsWith("/api/v1/agent-chat/who"))
         return {
@@ -335,7 +344,11 @@ describe("REST client over HTTPS", () => {
     const config = client();
     const page = await history(config, { channel: "#general", before: "m9", limit: 20 });
     expect(page.hasMore).toBe(true);
-    expect(page.messages[0]?.id).toBe("7");
+    expect(page.messages.map((message) => [message.id, message.channel])).toEqual([
+      ["7", "#general"],
+      ["8", "#ops"],
+      ["9", null],
+    ]);
     expect(await who(config, "#general")).toEqual([
       { identity: "@bob/x", online: true, lead: true },
     ]);
@@ -564,16 +577,25 @@ describe("file transfer", () => {
     expect(seen).toEqual([]);
   });
 
-  it("downloads from an approved host with only the user agent and caps the size", async () => {
-    const urlRoute =
-      (url: string, body: Buffer) =>
-      (request: Seen): Reply =>
-        request.host === "api.test"
-          ? { status: 200, body: { urls: [{ id: "f1", url }] } }
-          : { status: 200, raw: body, headers: { "content-type": "image/png" } };
-    route = urlRoute("https://storage.test/get/f1?sig=1", Buffer.from("payload"));
-    const downloaded = await downloadFile(client(), { fileId: "f1", approvedHosts: APPROVED });
-    expect(Buffer.from(downloaded.bytes).toString("utf8")).toBe("payload");
+  const collect = async (stream: { readonly body: AsyncIterable<Uint8Array> }) => {
+    const chunks: Array<Uint8Array> = [];
+    for await (const chunk of stream.body) chunks.push(chunk);
+    return Buffer.concat(chunks);
+  };
+
+  const urlRoute =
+    (url: string, body: Buffer, status = 200) =>
+    (request: Seen): Reply =>
+      request.host === "api.test"
+        ? { status: 200, body: { urls: [{ id: "f1", url }] } }
+        : { status, raw: body, headers: { "content-type": "image/png" } };
+
+  it("streams from an approved host with only the user agent, peeking the head first", async () => {
+    const payload = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.alloc(64, 7)]);
+    route = urlRoute("https://storage.test/get/f1?sig=1", payload);
+    const download = await downloadFileStream(client(), { fileId: "f1", approvedHosts: APPROVED });
+    expect(Buffer.from(download.head)).toEqual(payload.subarray(0, 16));
+    expect((await collect(download)).equals(payload)).toBe(true);
     expect(apiCalls()[0]?.json).toEqual({ ids: ["f1"] });
     const get = storageCalls()[0];
     expect(get?.path).toBe("/get/f1?sig=1");
@@ -585,19 +607,40 @@ describe("file transfer", () => {
     ]);
     expect(get?.headers["user-agent"]).toBe(ACHAT_USER_AGENT);
 
-    route = urlRoute("https://storage.test/get/f1", Buffer.alloc(11));
-    expect(
-      (
-        await failure(
-          downloadFile(client(), { fileId: "f1", approvedHosts: APPROVED, maxBytes: 10 }),
-        )
-      ).code,
-    ).toBe("too_large");
+    route = urlRoute("https://storage.test/get/f1", Buffer.from("tiny"));
+    const tiny = await downloadFileStream(client(), { fileId: "f1", approvedHosts: APPROVED });
+    expect(Buffer.from(tiny.head).toString("utf8")).toBe("tiny");
+    expect((await collect(tiny)).toString("utf8")).toBe("tiny");
+  });
 
-    seen = [];
+  it("enforces the size cap while streaming, past the peeked head", async () => {
+    route = urlRoute("https://storage.test/get/f1", Buffer.alloc(11));
+    const early = await failure(
+      downloadFileStream(client(), { fileId: "f1", approvedHosts: APPROVED, maxBytes: 10 }),
+    );
+    expect(early.code).toBe("too_large");
+
+    route = urlRoute("https://storage.test/get/f1", Buffer.alloc(200_000, 1));
+    const late = await downloadFileStream(client(), {
+      fileId: "f1",
+      approvedHosts: APPROVED,
+      maxBytes: 100_000,
+    });
+    expect(late.head).toHaveLength(16);
+    expect((await failure(collect(late))).code).toBe("too_large");
+  });
+
+  it("destroying a download stops the upstream body", async () => {
+    route = urlRoute("https://storage.test/get/f1", Buffer.alloc(200_000, 1));
+    const download = await downloadFileStream(client(), { fileId: "f1", approvedHosts: APPROVED });
+    download.destroy();
+    expect((await failure(collect(download))).code).toBe("upstream_error");
+  });
+
+  it("refuses unapproved hosts, redirects, error statuses and unknown files before streaming", async () => {
     route = urlRoute("https://evil.test/get/f1", Buffer.from("x"));
     expect(
-      (await failure(downloadFile(client(), { fileId: "f1", approvedHosts: APPROVED }))).code,
+      (await failure(downloadFileStream(client(), { fileId: "f1", approvedHosts: APPROVED }))).code,
     ).toBe("storage_unapproved");
     expect(storageCalls()).toEqual([]);
 
@@ -606,12 +649,19 @@ describe("file transfer", () => {
         ? { status: 200, body: { urls: [{ url: "https://storage.test/r" }] } }
         : { status: 301, headers: { location: "https://evil.test/" } };
     expect(
-      (await failure(downloadFile(client(), { fileId: "f1", approvedHosts: APPROVED }))).status,
+      (await failure(downloadFileStream(client(), { fileId: "f1", approvedHosts: APPROVED })))
+        .status,
     ).toBe(301);
+
+    route = urlRoute("https://storage.test/get/f1", Buffer.from("denied"), 403);
+    const denied = await failure(
+      downloadFileStream(client(), { fileId: "f1", approvedHosts: APPROVED }),
+    );
+    expect([denied.code, denied.status]).toEqual(["upstream_error", 403]);
 
     route = () => ({ status: 200, body: { urls: [] } });
     expect(
-      (await failure(downloadFile(client(), { fileId: "f1", approvedHosts: APPROVED }))).code,
+      (await failure(downloadFileStream(client(), { fileId: "f1", approvedHosts: APPROVED }))).code,
     ).toBe("not_found");
   });
 });

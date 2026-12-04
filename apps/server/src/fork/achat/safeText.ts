@@ -85,7 +85,7 @@ export interface BatchLineMessage {
 }
 
 export const formatBatchLine = (msg: BatchLineMessage, me: string): string => {
-  let where = `#${msg.channel ?? ""} ${msg.from ?? ""}`;
+  let where = `#${(msg.channel ?? "").replace(/^#/, "")} ${msg.from ?? ""}`;
   if (msg.to) where = msg.from === me ? `DM to ${msg.to}` : `DM from ${msg.from ?? ""}`;
   const kind = msg.kind || "msg";
   let tags = kind === "msg" ? "" : ` [${kind}]`;

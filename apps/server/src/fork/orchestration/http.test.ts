@@ -922,6 +922,11 @@ it.live(
     );
     const prevHome = process.env.AGENT_CHAT_HOME;
     process.env.AGENT_CHAT_HOME = home;
+    const cleanup = () => {
+      if (prevHome === undefined) delete process.env.AGENT_CHAT_HOME;
+      else process.env.AGENT_CHAT_HOME = prevHome;
+      NodeFS.rmSync(home, { recursive: true, force: true });
+    };
     const put = (client: HttpClient.HttpClient, threadId: string, body: unknown) =>
       client.put(`/api/fork/orchestration/threads/${threadId}/achat`, { body: json(body) }).pipe(
         Effect.flatMap((response) =>
@@ -1009,14 +1014,6 @@ it.live(
           }),
         ),
       [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthRelayConfigureScope],
-    ).pipe(
-      Effect.ensuring(
-        Effect.sync(() => {
-          if (prevHome === undefined) delete process.env.AGENT_CHAT_HOME;
-          else process.env.AGENT_CHAT_HOME = prevHome;
-          NodeFS.rmSync(home, { recursive: true, force: true });
-        }),
-      ),
-    );
+    ).pipe(Effect.ensuring(Effect.sync(cleanup)));
   },
 );

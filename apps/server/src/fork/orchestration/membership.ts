@@ -938,8 +938,6 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
           Bus.publish({ type: "members", rootThreadId: id, threadIds: evicted });
         }),
       );
-      // The thread lock is taken only after the event's transaction, in lock-then-transaction order.
-      defer(revokeDeletedRootAChat(id));
     }
     const row = yield* store.softDeleteMember(id, at);
     yield* dropDeletedThread(store, id);
@@ -967,7 +965,7 @@ const commitStoredEvent = Effect.fn("OrchMembership.commitEvent")(function* (
   const store = yield* OrchStore;
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const after: Array<Deferred> = [];
-  const relevant = yield* store.transaction(
+  const run = store.transaction(
     Effect.gen(function* () {
       const handled = yield* applyStoredEvent(stored, (effect) => void after.push(effect)).pipe(
         Effect.provideService(OrchStore, store),
@@ -977,6 +975,11 @@ const commitStoredEvent = Effect.fn("OrchMembership.commitEvent")(function* (
       return handled;
     }),
   );
+  // Lock before the transaction on root deletion so outbox delivery cannot race with binding removal.
+  const relevant =
+    stored.type === "thread.deleted"
+      ? yield* store.withThreadLock(stored.threadId, run)
+      : yield* run;
   for (const effect of after) yield* effect;
   return relevant;
 });
@@ -1075,12 +1078,15 @@ const rootIsLive = Effect.fn("OrchMembership.rootIsLive")(function* (rootThreadI
     .pipe(Effect.mapError(storeFailure));
   if (shell !== null && shell.deletedAt === null) return true;
   const at = DateTime.formatIso(yield* DateTime.now);
-  if (yield* store.deleteRoot(rootThreadId, at)) {
+  const deleted = yield* store.withThreadLock(
+    rootThreadId,
+    store.transaction(store.deleteRoot(rootThreadId, at)),
+  );
+  if (deleted) {
     const evicted = evictTree(rootThreadId);
     Bus.publish({ type: "mode", threadId: rootThreadId, enabled: false });
     Bus.publish({ type: "members", rootThreadId, threadIds: evicted });
   }
-  yield* revokeDeletedRootAChat(rootThreadId);
   return false;
 });
 
@@ -1089,7 +1095,15 @@ export const bootScan = Effect.fn("OrchMembership.bootScan")(function* (
   only?: ReadonlyArray<string>,
 ) {
   const store = yield* OrchStore;
-  const modes = (yield* store.listModes()).filter(
+  const allModes = yield* store.listModes();
+  const modeById = new Map(allModes.map((mode) => [mode.threadId, mode]));
+  for (const binding of yield* store.listAChatBindings()) {
+    const mode = modeById.get(binding.rootThreadId);
+    if (mode === undefined || mode.deletedAt !== null) {
+      yield* revokeDeletedRootAChat(binding.rootThreadId);
+    }
+  }
+  const modes = allModes.filter(
     (mode) =>
       mode.enabled &&
       mode.deletedAt === null &&

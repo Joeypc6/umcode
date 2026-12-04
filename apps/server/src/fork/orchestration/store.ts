@@ -38,6 +38,10 @@ export class OrchConflict extends Schema.TaggedError<OrchConflict>()("OrchConfli
   rootThreadId: Schema.String,
 }) {}
 
+export class OrchModeDisabled extends Schema.TaggedError<OrchModeDisabled>()("OrchModeDisabled", {
+  message: Schema.String,
+}) {}
+
 export type MemberKindValue = "subagent" | "script_worker";
 export type MemberSource = "delegate" | "follower" | "fallback" | "boot" | "grandfather";
 export type RoleSource = "delegate_role" | "orch_delegate" | "script_opt";
@@ -231,6 +235,7 @@ export interface AChatBindingInput {
   readonly storageHosts: ReadonlyArray<string>;
   readonly boundBySession: string;
   readonly expectedRevision: number;
+  readonly requireEnabledMode?: boolean | undefined;
 }
 
 export interface AChatCursorRow {
@@ -472,7 +477,10 @@ export class OrchStore extends Context.Service<
     /** Bind, rebind or change a binding; always bumps the revision and abandons the root's pending a-chat notes. */
     readonly putAChatBinding: (
       input: AChatBindingInput,
-    ) => Effect.Effect<AChatBindingRow, OrchStoreError | OrchStale | OrchConflict>;
+    ) => Effect.Effect<
+      AChatBindingRow,
+      OrchStoreError | OrchStale | OrchConflict | OrchModeDisabled
+    >;
     readonly deleteAChatBinding: (
       rootThreadId: string,
       expectedRevision: number | null,
@@ -481,10 +489,11 @@ export class OrchStore extends Context.Service<
       { readonly removed: boolean; readonly revision: number },
       OrchStoreError | OrchStale
     >;
-    /** Null when the root has no binding; an already-off listener is returned unchanged. */
+    /** Null when the root has no binding or does not match `expected`; an already-off listener is returned unchanged when `expected` is omitted. */
     readonly disableAChatListener: (
       rootThreadId: string,
       reason: string,
+      expected?: { readonly identity: string; readonly revision: number },
     ) => StoreResult<AChatBindingRow | null>;
     readonly abandonPendingAChatOutbox: (
       rootThreadId: string,
@@ -1307,20 +1316,35 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
   const deleteRoot: OrchStore["Service"]["deleteRoot"] = (threadId, at) =>
     query(
       "Could not disable the deleted root.",
-      sql`UPDATE fork_orch_modes SET enabled = 0, disabled_at = COALESCE(disabled_at, ${at}),
-          deleted_at = ${at}, revision = revision + 1, updated_at = ${at}
-        WHERE thread_id = ${threadId} AND deleted_at IS NULL`.pipe(
-        Effect.flatMap(
-          () =>
-            sql<{
-              readonly n: number;
-            }>`SELECT count(*) AS n FROM fork_orch_modes WHERE thread_id = ${threadId} AND deleted_at = ${at}`,
-        ),
-        Effect.tap(
-          () => sql`DELETE FROM fork_orch_request_routes WHERE root_thread_id = ${threadId}`,
-        ),
-        Effect.map((rows) => rows[0]!.n > 0),
-      ),
+      Effect.gen(function* () {
+        yield* sql`UPDATE fork_orch_modes SET enabled = 0, disabled_at = COALESCE(disabled_at, ${at}),
+            deleted_at = ${at}, revision = revision + 1, updated_at = ${at}
+          WHERE thread_id = ${threadId} AND deleted_at IS NULL`;
+        const [count] = yield* sql<{
+          readonly n: number;
+        }>`SELECT count(*) AS n FROM fork_orch_modes WHERE thread_id = ${threadId} AND deleted_at = ${at}`;
+        yield* sql`DELETE FROM fork_orch_request_routes WHERE root_thread_id = ${threadId}`;
+        yield* abandonAChat(threadId, ACHAT_BINDING_CHANGED, at);
+        const binding = yield* readAChatBinding(threadId);
+        if (binding !== null) {
+          const revision = yield* nextAChatRevision(threadId, binding);
+          yield* sql`DELETE FROM fork_orch_achat_bindings WHERE root_thread_id = ${threadId}`;
+          yield* sql.afterCommit(
+            Effect.sync(() => {
+              deleteBoundRoot(threadId);
+              Bus.publish({
+                type: "achat_revoked",
+                rootThreadId: threadId,
+                revision,
+                reason: "thread_deleted",
+              });
+              Bus.publish({ type: "ops", rootThreadId: threadId, sections: ["achat", "summary"] });
+              Bus.publish({ type: "summary", rootThreadId: threadId });
+            }),
+          );
+        }
+        return count!.n > 0;
+      }),
     );
 
   const upsertMember: OrchStore["Service"]["upsertMember"] = (input) =>
@@ -1904,6 +1928,14 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
         "Could not save the a-chat binding.",
         sql.withTransaction(
           Effect.gen(function* () {
+            if (input.requireEnabledMode === true) {
+              const mode = yield* readMode(input.rootThreadId);
+              if (mode?.enabled !== true || mode.deletedAt !== null) {
+                return yield* new OrchModeDisabled({
+                  message: "That thread is not in an orchestration.",
+                });
+              }
+            }
             const existing = yield* readAChatBinding(input.rootThreadId);
             const currentRevision = existing?.revision ?? 0;
             if (input.expectedRevision !== currentRevision) {
@@ -1979,6 +2011,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
   const disableAChatListener: OrchStore["Service"]["disableAChatListener"] = (
     rootThreadId,
     reason,
+    expected,
   ) =>
     withThreadLock(
       rootThreadId,
@@ -1987,7 +2020,15 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
         sql.withTransaction(
           Effect.gen(function* () {
             const existing = yield* readAChatBinding(rootThreadId);
-            if (existing === null || !existing.listenerEnabled) return existing;
+            if (
+              existing === null ||
+              !existing.listenerEnabled ||
+              (expected !== undefined &&
+                (existing.identity !== expected.identity ||
+                  existing.revision !== expected.revision))
+            ) {
+              return expected === undefined ? existing : null;
+            }
             const at = yield* now;
             const revision = yield* nextAChatRevision(rootThreadId, existing);
             yield* sql`UPDATE fork_orch_achat_bindings SET listener_enabled = 0, revision = ${revision}

@@ -136,6 +136,92 @@ export const httpRequest = (input: HttpRequestInput): Promise<HttpResponse> =>
     request.end(input.body === undefined ? undefined : Buffer.from(input.body));
   });
 
+export interface HttpStreamResponse {
+  readonly status: number;
+  readonly headers: NodeHttp.IncomingHttpHeaders;
+  readonly body: AsyncIterable<Buffer>;
+  readonly destroy: () => void;
+}
+
+/** Resolves on the response headers; `body` enforces `maxResponseBytes` while it is read. */
+export const httpRequestStream = (input: HttpRequestInput): Promise<HttpStreamResponse> =>
+  new Promise((resolve, reject) => {
+    const { url, transport } = input;
+    const isHttps = url.protocol === "https:";
+    if (!isHttps && url.protocol !== "http:") {
+      reject(new AChatError(`unsupported URL scheme ${url.protocol}`, "bad_request"));
+      return;
+    }
+    if (input.signal?.aborted) {
+      reject(new AChatError("request aborted", "upstream_error"));
+      return;
+    }
+    let failure: AChatError | null = null;
+    let responded = false;
+    const onAbort = () => fail(new AChatError("request aborted", "upstream_error"));
+    const cleanup = () => {
+      clearTimeout(timer);
+      input.signal?.removeEventListener("abort", onAbort);
+    };
+    const fail = (error: AChatError) => {
+      if (failure !== null) return;
+      failure = error;
+      cleanup();
+      request.destroy(error);
+      if (!responded) reject(error);
+    };
+    const options = { method: input.method, headers: { ...input.headers } };
+    const request = isHttps
+      ? NodeHttps.request(url, { ...options, agent: transport?.httpsAgent })
+      : NodeHttp.request(url, { ...options, agent: transport?.httpAgent });
+    const timer = setTimeout(
+      () => fail(new AChatError(`${url.host} did not answer in time`, "upstream_error")),
+      input.timeoutMs,
+    );
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+    request.on("error", () => fail(new AChatError(`can't reach ${url.host}`, "upstream_error")));
+    request.on("response", (response) => {
+      const status = response.statusCode ?? 0;
+      if (status >= 300 && status < 400) {
+        response.resume();
+        fail(new AChatError(`refused a redirect from ${url.host}`, "upstream_error", status));
+        return;
+      }
+      responded = true;
+      response.on("error", () => fail(new AChatError(`can't reach ${url.host}`, "upstream_error")));
+      response.on("end", cleanup);
+      const tooLarge = () =>
+        new AChatError(
+          `${url.host} sent more than ${input.maxResponseBytes} bytes`,
+          "too_large",
+          status,
+        );
+      async function* body(): AsyncGenerator<Buffer> {
+        let size = 0;
+        try {
+          for await (const chunk of response as AsyncIterable<Buffer>) {
+            size += chunk.length;
+            if (size > input.maxResponseBytes) fail(tooLarge());
+            if (failure !== null) throw failure;
+            yield chunk;
+          }
+        } catch {
+          throw failure ?? new AChatError(`can't reach ${url.host}`, "upstream_error");
+        } finally {
+          if (!response.complete) fail(new AChatError("download stopped", "upstream_error"));
+        }
+        if (failure !== null) throw failure;
+      }
+      resolve({
+        status,
+        headers: response.headers,
+        body: body(),
+        destroy: () => fail(new AChatError("download stopped", "upstream_error")),
+      });
+    });
+    request.end(input.body === undefined ? undefined : Buffer.from(input.body));
+  });
+
 const codeForStatus = (status: number): AChatErrorCode => {
   switch (status) {
     case 400:
@@ -251,10 +337,11 @@ export class AChatSessions {
     if (cached && cached.api === config.api && cached.expiresUnixMs - RENEW_MS > this.#now()) {
       return Promise.resolve(cached.token);
     }
-    const running = this.#inflight.get(config.identity);
+    const key = `${config.identity}\0${config.api}`;
+    const running = this.#inflight.get(key);
     if (running) return running;
-    const login = this.#login(config).finally(() => this.#inflight.delete(config.identity));
-    this.#inflight.set(config.identity, login);
+    const login = this.#login(config).finally(() => this.#inflight.delete(key));
+    this.#inflight.set(key, login);
     return login;
   }
 

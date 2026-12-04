@@ -605,3 +605,43 @@ it.effect("remembers which root sent a message for 14 days and seen ids for 7", 
     }),
   ),
 );
+
+it.effect(
+  "deleteRoot atomically removes a-chat binding and abandons pending notes; disableAChatListener checks expected revision; putAChatBinding rejects disabled root when required",
+  () =>
+    inMemory(
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+        yield* store.putMode("other", { enabled: true, source: "owner" }, null);
+        const bound = yield* store.putAChatBinding(binding({ requireEnabledMode: true }));
+        const note = yield* store.enqueueOutbox(
+          achatNote("del-1", { bindingRevision: bound.revision }),
+        );
+
+        const wrongRev = yield* store.disableAChatListener("root", "stale", {
+          identity: "@umcode/main",
+          revision: 99,
+        });
+        expect(wrongRev).toBeNull();
+        expect((yield* store.getAChatBinding("root"))?.listenerEnabled).toBe(true);
+
+        const deleted = yield* store.transaction(
+          store.deleteRoot("root", "2026-12-04T12:00:00.000Z"),
+        );
+        expect(deleted).toBe(true);
+        expect(yield* store.getAChatBinding("root")).toBeNull();
+        expect(yield* store.getOutbox(note.commandId)).toMatchObject({ state: "abandoned" });
+
+        const freed = yield* store.putAChatBinding(
+          binding({ rootThreadId: "other", requireEnabledMode: true }),
+        );
+        expect(freed.listenerEnabled).toBe(true);
+
+        const disabledErr = yield* store
+          .putAChatBinding(binding({ rootThreadId: "root", requireEnabledMode: true }))
+          .pipe(Effect.flip);
+        expect(disabledErr._tag).toBe("OrchModeDisabled");
+      }),
+    ),
+);

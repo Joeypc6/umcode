@@ -9,6 +9,7 @@ import {
   ACHAT_USER_AGENT,
   AChatError,
   httpRequest,
+  httpRequestStream,
   type AChatSessions,
   type HttpResponse,
 } from "./session.ts";
@@ -104,6 +105,10 @@ const stringOrNull = (value: unknown): string | null =>
 const idString = (value: unknown): string | null =>
   typeof value === "string" ? value : typeof value === "number" ? String(value) : null;
 
+/** Agent Chat names rooms bare ("general"); Umcode's wire always says "#general". */
+const normalizeChannelName = (name: string): string =>
+  name === "" || name.startsWith("#") || name.startsWith("@") ? name : `#${name}`;
+
 const timestampOf = (record: Record<string, unknown>): string => {
   for (const key of ["at", "createdAt", "sentAt"]) {
     if (typeof record[key] === "string") return record[key];
@@ -115,6 +120,9 @@ const timestampOf = (record: Record<string, unknown>): string => {
   return "";
 };
 
+const channelOf = (channel: string | null): string | null =>
+  channel === null ? null : normalizeChannelName(channel);
+
 const decodeMessage = (raw: unknown): AChatMessage | null => {
   const record = asRecord(raw);
   const id = record ? idString(record.id) : null;
@@ -123,7 +131,7 @@ const decodeMessage = (raw: unknown): AChatMessage | null => {
   const mentions = Array.isArray(record.mentions) ? record.mentions : [];
   return escapeMessage({
     id,
-    channel: stringOrNull(record.channel),
+    channel: channelOf(stringOrNull(record.channel)),
     from: typeof record.from === "string" ? record.from : "",
     to: stringOrNull(record.to),
     kind: typeof record.kind === "string" && record.kind !== "" ? record.kind : "msg",
@@ -228,10 +236,11 @@ export const channels = async (config: AChatClientConfig): Promise<ReadonlyArray
     if (entry === null || typeof entry.name !== "string") return [];
     const members = Number(entry.members ?? 0);
     const topic = stringOrNull(entry.topic);
+    const dm = entry.dm === true;
     return [
       {
-        name: safeText(entry.name),
-        dm: entry.dm === true,
+        name: safeText(dm ? entry.name : normalizeChannelName(entry.name)),
+        dm,
         joined: entry.joined === true,
         members: Number.isInteger(members) ? members : 0,
         topic: topic === null ? null : safeText(topic),
@@ -494,10 +503,19 @@ export interface DownloadInput {
   readonly maxBytes?: number;
 }
 
-export const downloadFile = async (
+export interface DownloadStream {
+  readonly head: Uint8Array;
+  readonly body: AsyncIterable<Uint8Array>;
+  readonly destroy: () => void;
+}
+
+const SNIFF_BYTES = 16;
+
+/** Peeks the first bytes for type sniffing; `body` replays them, then streams the rest under the cap. */
+export const downloadFileStream = async (
   config: AChatClientConfig,
   input: DownloadInput,
-): Promise<{ bytes: Uint8Array }> => {
+): Promise<DownloadStream> => {
   const reply = await config.sessions.call(config.identity, {
     method: "POST",
     path: "/api/v1/agent-chat/files:urls",
@@ -508,8 +526,56 @@ export const downloadFile = async (
     throw new AChatError("no such file, or not in a conversation you can read", "not_found", 404);
   }
   const url = assertApprovedStorageUrl(first.url, config.identity.identity, input.approvedHosts);
-  const response = await storageRequest(config, url, "GET", {}, input.maxBytes ?? MAX_FILE_BYTES);
+  const response = await httpRequestStream({
+    url,
+    method: "GET",
+    headers: { "user-agent": ACHAT_USER_AGENT },
+    timeoutMs: STORAGE_TIMEOUT_MS,
+    maxResponseBytes: input.maxBytes ?? MAX_FILE_BYTES,
+    transport: config.sessions.transport,
+  });
+  if (response.status < 200 || response.status >= 300) {
+    response.destroy();
+    throw new AChatError(
+      `the file store answered HTTP ${response.status}`,
+      "upstream_error",
+      response.status,
+    );
+  }
+  const iterator = response.body[Symbol.asyncIterator]();
+  const peeked: Array<Buffer> = [];
+  let peekedBytes = 0;
+  let done = false;
+  try {
+    while (peekedBytes < SNIFF_BYTES) {
+      const next = await iterator.next();
+      if (next.done) {
+        done = true;
+        break;
+      }
+      peeked.push(next.value);
+      peekedBytes += next.value.length;
+    }
+  } catch (error) {
+    response.destroy();
+    throw error;
+  }
+  async function* body(): AsyncGenerator<Uint8Array> {
+    try {
+      yield* peeked;
+      if (done) return;
+      while (true) {
+        const next = await iterator.next();
+        if (next.done) return;
+        yield next.value;
+      }
+    } finally {
+      await iterator.return?.();
+    }
+  }
   return {
-    bytes: new Uint8Array(response.body.buffer, response.body.byteOffset, response.body.byteLength),
+    head: Buffer.concat(peeked).subarray(0, SNIFF_BYTES),
+    body: body(),
+    destroy: response.destroy,
   };
 };

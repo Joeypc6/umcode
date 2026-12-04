@@ -36,7 +36,7 @@ import {
   type AChatProtocol,
 } from "./http.ts";
 import type { AChatIdentityConfig } from "./identities.ts";
-import type { PollInput } from "./protocol.ts";
+import type { DownloadStream, PollInput } from "./protocol.ts";
 import { AChatError, AChatSessions } from "./session.ts";
 import type { AChatMessage } from "./wire.ts";
 
@@ -79,6 +79,22 @@ const message = (id: string, text = BIDI): AChatMessage => ({
   at: "2026-12-04T00:00:00.000Z",
 });
 
+type Chunks = ReadonlyArray<Uint8Array | Error>;
+
+const streamOf = (chunks: Chunks, onDestroy: () => void): DownloadStream => {
+  const first = chunks[0];
+  return {
+    head: first instanceof Uint8Array ? first.subarray(0, 16) : new Uint8Array(),
+    body: (async function* () {
+      for (const chunk of chunks) {
+        if (chunk instanceof Error) throw chunk;
+        yield chunk;
+      }
+    })(),
+    destroy: onDestroy,
+  };
+};
+
 interface PollCall {
   readonly input: PollInput;
   readonly signal: AbortSignal | undefined;
@@ -89,7 +105,8 @@ class FakeProtocol {
   readonly polls: Array<PollCall> = [];
   readonly histories: Array<unknown> = [];
   readonly downloads: Array<{ fileId: string; approvedHosts: ReadonlyArray<string> }> = [];
-  download: () => Promise<{ bytes: Uint8Array }> = async () => ({ bytes: PNG });
+  download: () => Promise<Chunks> = async () => [PNG];
+  destroyed = Promise.withResolvers<void>();
   readonly #backlog: Array<PollCall> = [];
   readonly #waiters: Array<(call: PollCall) => void> = [];
 
@@ -114,9 +131,9 @@ class FakeProtocol {
         if (waiter) waiter(call);
         else this.#backlog.push(call);
       }),
-    downloadFile: (_config, input) => {
+    downloadFileStream: async (_config, input) => {
       this.downloads.push({ fileId: input.fileId, approvedHosts: input.approvedHosts });
-      return this.download();
+      return streamOf(await this.download(), this.destroyed.resolve);
     },
   };
 }
@@ -380,13 +397,38 @@ describe("channels and history", () => {
       Effect.gen(function* () {
         yield* bind(ROOT);
         const base = `/api/fork/achat/threads/${ROOT}/history`;
-        for (const query of ["limit=0", "limit=101", "limit=abc", "limit=1.5", "channel=nope"]) {
+        for (const query of [
+          "limit=0",
+          "limit=101",
+          "limit=abc",
+          "limit=1.5",
+          "channel=Nope",
+          "channel=%23%23general",
+          "channel=gen%20eral",
+        ]) {
           const response = yield* client.get(`${base}?${query}`, as("standard"));
           expect(response.status, query).toBe(422);
           expect(yield* response.json).toMatchObject({ error: "bad_request" });
         }
         expect((yield* client.get(base, as("standard"))).status).toBe(200);
         expect(fake.histories).toEqual([{ limit: 50 }]);
+      }),
+    ),
+  );
+
+  it.live("accepts a bare channel name as Agent Chat lists it and sends it as #channel", () =>
+    run((client, _revoked, fake) =>
+      Effect.gen(function* () {
+        yield* bind(ROOT);
+        const base = `/api/fork/achat/threads/${ROOT}/history`;
+        for (const query of ["channel=general", "channel=%23general", "channel=%40bob%2Fmain"]) {
+          expect((yield* client.get(`${base}?${query}`, as("standard"))).status, query).toBe(200);
+        }
+        expect(fake.histories).toEqual([
+          { limit: 50, channel: "#general" },
+          { limit: 50, channel: "#general" },
+          { limit: 50, channel: "@bob/main" },
+        ]);
       }),
     ),
   );
@@ -439,6 +481,38 @@ describe("live events", () => {
     ),
   );
 
+  it.live("revokes when another server changes the binding, before any later message", () =>
+    run((client, _revoked, fake) =>
+      Effect.gen(function* () {
+        const binding = yield* bind(ROOT);
+        const response = yield* client.get(
+          `/api/fork/achat/threads/${ROOT}/events`,
+          as("standard"),
+        );
+        const wire = yield* response.stream.pipe(
+          Stream.decodeText,
+          Stream.mkString,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        const call = yield* Effect.promise(fake.nextPoll);
+        yield* bind(ROOT, binding.revision);
+        call.resolve({ messages: [message("m-late")], cursor: "c1" });
+        const text = yield* Fiber.join(wire);
+        expect(text).toContain(
+          'event: revoked\ndata: {"type":"revoked","reason":"binding_changed"}\n\n',
+        );
+        expect(text).not.toContain("m-late");
+        expect(
+          text
+            .split("\n")
+            .filter((line) => line.startsWith("data: "))
+            .map((line) => JSON.parse(line.slice("data: ".length))),
+        ).toEqual([{ type: "ready" }, { type: "revoked", reason: "binding_changed" }]);
+        expect(fake.polls).toHaveLength(1);
+      }),
+    ),
+  );
+
   it.live("ends the stream when the session is invalidated", () =>
     run((client, revoked, fake) =>
       Effect.gen(function* () {
@@ -472,16 +546,17 @@ describe("live events", () => {
           const pending = yield* client
             .get(`/api/fork/achat/threads/${ROOT}/events`, as("standard"))
             .pipe(
-              Effect.flatMap((response) => Stream.runCollect(events(response))),
+              Effect.flatMap((response) =>
+                response.stream.pipe(Stream.decodeText, Stream.mkString),
+              ),
               Effect.forkChild({ startImmediately: true }),
             );
           yield* Effect.promise(() => entered.promise);
           yield* store.deleteAChatBinding(ROOT, binding.revision);
           release.resolve();
-          expect(yield* Fiber.join(pending)).toEqual([
-            { type: "ready" },
-            { type: "revoked", reason: "binding_changed" },
-          ]);
+          expect((yield* Fiber.join(pending)).replaceAll(": ping\n\n", "")).toBe(
+            'data: {"type":"ready"}\n\nevent: revoked\ndata: {"type":"revoked","reason":"binding_changed"}\n\n',
+          );
           expect(fake.polls).toHaveLength(0);
         }),
       {
@@ -504,6 +579,7 @@ describe("live feed fiber", () => {
     model: null,
     ownersOnly: null,
   };
+  const bound = () => Effect.succeed(true);
 
   it.live("runs one poll loop per binding and stops when the last subscriber leaves", () =>
     Effect.gen(function* () {
@@ -517,10 +593,10 @@ describe("live feed fiber", () => {
       const one = yield* Scope.make();
       const two = yield* Scope.make();
       yield* live
-        .subscribe("root:1", config)
+        .subscribe("root:1", config, bound)
         .pipe(Effect.provideService(Scope.Scope, one), Effect.asVoid);
       yield* live
-        .subscribe("root:1", config)
+        .subscribe("root:1", config, bound)
         .pipe(Effect.provideService(Scope.Scope, two), Effect.asVoid);
       const call = yield* Effect.promise(fake.nextPoll);
       expect(live.size()).toBe(1);
@@ -531,6 +607,52 @@ describe("live feed fiber", () => {
       yield* aborted(call);
       expect(fake.polls).toHaveLength(1);
     }),
+  );
+
+  it.live(
+    "checks the durable binding before and after each poll and revokes every subscriber",
+    () =>
+      Effect.gen(function* () {
+        const fake = new FakeProtocol();
+        let stillBound = true;
+        let checks = 0;
+        const live = makeLiveFeeds({
+          poll: fake.api.poll,
+          sessions: new AChatSessions(),
+          waitS: 1,
+          retryDelayMs: 1,
+        });
+        const check = () =>
+          Effect.sync(() => {
+            checks += 1;
+            return stillBound;
+          });
+        const scope = yield* Scope.make();
+        const streams = yield* Effect.all([
+          live.subscribe("root:3", config, check),
+          live.subscribe("root:3", config, check),
+        ]).pipe(Effect.provideService(Scope.Scope, scope));
+        const collected = yield* Effect.forEach(streams, (stream) =>
+          Stream.runCollect(stream).pipe(Effect.forkChild({ startImmediately: true })),
+        );
+        const first = yield* Effect.promise(fake.nextPoll);
+        expect(checks).toBe(1);
+        first.resolve({ messages: [message("m1", "ok")], cursor: "c1" });
+        const second = yield* Effect.promise(fake.nextPoll);
+        expect(checks).toBe(3);
+        stillBound = false;
+        second.resolve({ messages: [message("m2", "late")], cursor: "c2" });
+        for (const fiber of collected) {
+          expect(yield* Fiber.join(fiber)).toEqual([
+            { type: "message", message: message("m1", "ok") },
+            { type: "revoked", reason: "binding_changed" },
+          ]);
+        }
+        expect(checks).toBe(4);
+        expect(live.size()).toBe(0);
+        expect(fake.polls).toHaveLength(2);
+        yield* Scope.close(scope, Exit.void);
+      }),
   );
 
   it.live("backs off and resumes after a failed poll", () =>
@@ -551,7 +673,7 @@ describe("live feed fiber", () => {
       });
       const scope = yield* Scope.make();
       yield* live
-        .subscribe("root:2", config)
+        .subscribe("root:2", config, bound)
         .pipe(Effect.provideService(Scope.Scope, scope), Effect.asVoid);
       const call = yield* Effect.promise(fake.nextPoll);
       expect(failures).toBe(2);
@@ -583,6 +705,42 @@ describe("file downloads", () => {
     ),
   );
 
+  it.live("streams the body chunk by chunk and releases the upstream afterwards", () =>
+    run((client, _revoked, fake) =>
+      Effect.gen(function* () {
+        yield* bind(ROOT);
+        const tail = Uint8Array.from([1, 2, 3]);
+        fake.download = async () => [PNG, tail];
+        const response = yield* client.get(
+          `/api/fork/achat/threads/${ROOT}/files/f1`,
+          as("standard"),
+        );
+        expect(response.headers["content-type"]).toBe("image/png");
+        expect(new Uint8Array(yield* response.arrayBuffer)).toEqual(
+          Uint8Array.from([...PNG, ...tail]),
+        );
+        yield* Effect.promise(() => fake.destroyed.promise);
+      }),
+    ),
+  );
+
+  it.live("aborts the response and releases the upstream when the cap trips mid-stream", () =>
+    run((client, _revoked, fake) =>
+      Effect.gen(function* () {
+        yield* bind(ROOT);
+        fake.download = async () => [PNG, new AChatError("too big", "too_large", 200)];
+        const result = yield* client
+          .get(`/api/fork/achat/threads/${ROOT}/files/f1`, as("standard"))
+          .pipe(
+            Effect.flatMap((response) => response.arrayBuffer),
+            Effect.exit,
+          );
+        expect(result._tag).toBe("Failure");
+        yield* Effect.promise(() => fake.destroyed.promise);
+      }),
+    ),
+  );
+
   it.live("never serves HTML or SVG as anything but octet-stream", () =>
     run((client, _revoked, fake) =>
       Effect.gen(function* () {
@@ -591,7 +749,7 @@ describe("file downloads", () => {
           "<html><script>x</script>",
           '<svg xmlns="http://www.w3.org/2000/svg">',
         ]) {
-          fake.download = async () => ({ bytes: new TextEncoder().encode(body) });
+          fake.download = async () => [new TextEncoder().encode(body)];
           const response = yield* client.get(
             `/api/fork/achat/threads/${ROOT}/files/f1`,
             as("standard"),

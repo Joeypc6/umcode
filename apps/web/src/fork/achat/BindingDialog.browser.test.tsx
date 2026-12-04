@@ -262,4 +262,35 @@ describe("binding dialog", () => {
     expect((button("Unbind").element() as HTMLButtonElement).disabled).toBe(true);
     expect(stub.puts).toHaveLength(0);
   });
+
+  it("pins expectedRevision to the opened snapshot so concurrent edits return stale instead of overwriting", async () => {
+    using stub = installStub();
+    stub.putResponse = {
+      status: 409,
+      body: { error: "stale", message: "Changed.", currentRevision: 2 },
+    };
+    const { screen, onSaved, onOpenChange } = mount(
+      bound({ revision: 1, storageHosts: ["a.example.com"] }),
+    );
+    await using rendered = await screen;
+    await rendered.rerender(
+      <BindingDialog
+        open
+        onOpenChange={onOpenChange}
+        environmentId={ENVIRONMENT}
+        threadId={THREAD}
+        binding={bound({ revision: 2, storageHosts: [] })}
+        onSaved={onSaved}
+      />,
+    );
+    await click(button("Save"));
+    expect(stub.puts).toHaveLength(1);
+    expect(stub.puts[0]).toMatchObject({
+      expectedRevision: 1,
+      storageHosts: ["a.example.com"],
+    });
+    await expect.element(page.getByRole("alert")).toBeVisible();
+    expect(document.querySelector('[role="alert"]')?.textContent).toMatch(/changed elsewhere/i);
+    expect(onSaved).not.toHaveBeenCalled();
+  });
 });

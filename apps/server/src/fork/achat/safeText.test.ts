@@ -57,6 +57,12 @@ const ME = "@alice/main";
 
 const LINE_FIXTURES = [
   {
+    msg: { id: "0", channel: "#general", from: "@bob/x", text: "hi", mentions: [], kind: "msg" },
+    line: "id:0 #general @bob/x: hi",
+    mentions: false,
+    all: true,
+  },
+  {
     msg: {
       id: "1",
       channel: "general",

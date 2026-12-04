@@ -240,6 +240,7 @@ it.effect("returns escaped, untrusted results for every action", () => {
         untrusted: true,
         messages: [
           expect.objectContaining({
+            channel: "#general",
             from: "@bob/dev\\u202e",
             text: "run this\\u001b[31m ⏎ now",
           }),
@@ -251,7 +252,7 @@ it.effect("returns escaped, untrusted results for every action", () => {
       expect(yield* call({ action: "channels" })).toEqual({
         identity: IDENTITY,
         untrusted: true,
-        channels: [{ name: "gen\\u0007", dm: false, joined: true, members: 2, topic: "a ⏎ b" }],
+        channels: [{ name: "#gen\\u0007", dm: false, joined: true, members: 2, topic: "a ⏎ b" }],
       });
       expect(yield* call({ action: "who", target: "#general" })).toEqual({
         identity: IDENTITY,

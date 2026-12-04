@@ -71,6 +71,7 @@ function BindingForm({
     AsyncResult.value(useAtomValue(achatIdentitiesAtom)),
   );
   const save = useAtomSet(putAChatBindingAtom, { mode: "promiseExit" });
+  const [openedRevision] = useState(binding?.revision ?? 0);
   const [identity, setIdentity] = useState<string | null>(binding?.identity ?? null);
   const [hosts, setHosts] = useState<ReadonlyArray<string>>(binding?.storageHosts ?? []);
   const [hostInput, setHostInput] = useState("");
@@ -98,7 +99,7 @@ function BindingForm({
     setMessage(null);
     const exit = await save({
       threadId,
-      request: { ...next, expectedRevision: binding?.revision ?? 0 },
+      request: { ...next, expectedRevision: openedRevision },
     });
     setBusy(false);
     if (exit._tag !== "Success") return setMessage("Could not reach the server.");

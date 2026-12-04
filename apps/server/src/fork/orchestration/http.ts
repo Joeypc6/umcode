@@ -51,6 +51,7 @@ import {
 } from "./roles/store.ts";
 import {
   type AChatBindingRow,
+  type OrchStale,
   OrchStore,
   storeLayer,
   type ModeRow,
@@ -1074,6 +1075,7 @@ const achatBindingRoute = (services: Services) =>
             storageHosts,
             boundBySession: session.sessionId,
             expectedRevision: body.expectedRevision,
+            requireEnabledMode: true,
           })
           .pipe(
             Effect.mapError((error) => {
@@ -1087,6 +1089,9 @@ const achatBindingRoute = (services: Services) =>
               }
               if (error._tag === "OrchConflict") {
                 return fail(409, "conflict", error.message);
+              }
+              if (error._tag === "OrchModeDisabled") {
+                return fail(404, "member_not_found", error.message);
               }
               return fail(500, "internal", "Could not save the Agent Chat binding.");
             }),

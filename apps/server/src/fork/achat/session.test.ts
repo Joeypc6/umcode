@@ -190,6 +190,45 @@ describe("AChatSessions", () => {
     );
   });
 
+  it("never joins a pending sign-in for another API origin", async () => {
+    const other = api.replace("127.0.0.1", "localhost");
+    const hostOf = (request: Seen) => String(request.headers.host).split(":")[0];
+    handler = (request) =>
+      request.path === "/api/v1/auth/login"
+        ? { status: 200, body: { sessionToken: `tok-${hostOf(request)}`, expiresUnixMs: 600_000 } }
+        : (authRoutes(request) ?? { status: 200, body: { ok: true } });
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let signs = 0;
+    const sessions = new AChatSessions({
+      transport: FROZEN,
+      sign: async (input) => {
+        signs += 1;
+        if (signs === 1) {
+          entered.resolve();
+          await release.promise;
+        }
+        return fakeSign(input);
+      },
+    });
+    const pendingA = sessions.token(config());
+    await entered.promise;
+    const pendingB = sessions.call(config({ api: other }), { method: "GET", path: "/b" });
+    release.resolve();
+    expect(await pendingB).toEqual({ ok: true });
+    expect(await pendingA).toBe("tok-127.0.0.1");
+    expect(seen.find((request) => request.path === "/b")?.headers).toMatchObject({
+      host: expect.stringMatching(/^localhost:/),
+      authorization: "Bearer tok-localhost",
+    });
+    expect(
+      seen
+        .filter((request) => request.path === "/api/v1/auth/login")
+        .map(hostOf)
+        .toSorted(),
+    ).toEqual(["127.0.0.1", "localhost"]);
+  });
+
   it("signs in again once on 401 and retries with the fresh token", async () => {
     handler = (request) => {
       const auth = authRoutes(request);
