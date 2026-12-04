@@ -427,6 +427,7 @@ const CascadeIntent = Schema.Struct({
   taskId: Schema.String,
   plan: Schema.optional(CascadePlan),
   sweepPending: Schema.optional(Schema.Boolean),
+  state: Schema.optional(Schema.Literals(["prepared", "active"])),
 });
 type CascadeIntent = typeof CascadeIntent.Type;
 const decodeIntent = Schema.decodeUnknownEffect(Schema.fromJsonString(CascadeIntent));
@@ -447,6 +448,7 @@ export const recordCascadeIntent = Effect.fn("OrchMembership.recordCascade")(fun
       const prior = raw === null ? Option.none() : yield* decodeIntent(raw).pipe(Effect.option);
       const priorPlan = Option.isSome(prior) ? prior.value.plan : undefined;
       const priorSweep = Option.isSome(prior) ? prior.value.sweepPending === true : false;
+      const priorActive = Option.isSome(prior) ? prior.value.state !== "prepared" : false;
       const plan =
         priorPlan === undefined
           ? intent.plan
@@ -457,12 +459,14 @@ export const recordCascadeIntent = Effect.fn("OrchMembership.recordCascade")(fun
                 actions: mergePlanActions(priorPlan.actions, intent.plan.actions),
               };
       const sweepPending = priorSweep || intent.sweepPending === true;
+      const state = priorActive || intent.state !== "prepared" ? "active" : "prepared";
       const next: CascadeIntent = {
         ownerThreadId: intent.ownerThreadId,
         childThreadId: intent.childThreadId,
         taskId: intent.taskId,
         ...(plan === undefined ? {} : { plan }),
         ...(sweepPending ? { sweepPending: true } : {}),
+        ...(state === "prepared" ? { state: "prepared" } : {}),
       };
       yield* store.setMeta(key, yield* encodeIntent(next).pipe(Effect.mapError(storeFailure)));
       return next;
@@ -470,6 +474,53 @@ export const recordCascadeIntent = Effect.fn("OrchMembership.recordCascade")(fun
   );
   return { key, intent: merged };
 });
+
+/** Deletes a prepared cancel anchor only if it was never promoted to active. */
+export const discardPreparedCascade = Effect.fn("OrchMembership.discardPreparedCascade")(function* (
+  store: OrchStore["Service"],
+  key: string,
+) {
+  return yield* store.transaction(
+    Effect.gen(function* () {
+      const raw = yield* store.getMeta(key);
+      if (raw === null) return true;
+      const decoded = yield* decodeIntent(raw).pipe(Effect.option);
+      if (Option.isNone(decoded) || decoded.value.state === "prepared") {
+        yield* store.deleteMeta(key);
+        return true;
+      }
+      return false;
+    }),
+  );
+});
+
+/** Promotes a prepared cancel anchor to active while preserving its original ceiling and actions. */
+export const activatePreparedCascade = Effect.fn("OrchMembership.activatePreparedCascade")(
+  function* (store: OrchStore["Service"], key: string) {
+    return yield* store.transaction(
+      Effect.gen(function* () {
+        const raw = yield* store.getMeta(key);
+        if (raw === null) return false;
+        const decoded = yield* decodeIntent(raw).pipe(Effect.option);
+        if (Option.isNone(decoded)) {
+          yield* store.deleteMeta(key);
+          return false;
+        }
+        const current = decoded.value;
+        if (current.state !== "prepared") return true;
+        const active: CascadeIntent = {
+          ownerThreadId: current.ownerThreadId,
+          childThreadId: current.childThreadId,
+          taskId: current.taskId,
+          ...(current.plan === undefined ? {} : { plan: current.plan }),
+          ...(current.sweepPending ? { sweepPending: true } : {}),
+        };
+        yield* store.setMeta(key, yield* encodeIntent(active).pipe(Effect.mapError(storeFailure)));
+        return true;
+      }),
+    );
+  },
+);
 
 /** Atomically acknowledges only the resolved actions and deletes the intent only when nothing else remains. */
 export const acknowledgeCascadeActions = Effect.fn("OrchMembership.acknowledgeCascade")(function* (
@@ -510,6 +561,7 @@ export const acknowledgeCascadeActions = Effect.fn("OrchMembership.acknowledgeCa
         taskId: current.taskId,
         plan: { effectiveCeiling: current.plan.effectiveCeiling, actions: remaining },
         ...(sweepPending ? { sweepPending: true } : {}),
+        ...(current.state === "prepared" ? { state: "prepared" } : {}),
       };
       yield* store.setMeta(key, yield* encodeIntent(updated).pipe(Effect.mapError(storeFailure)));
       return remaining.length + (sweepPending ? 1 : 0);
@@ -524,7 +576,7 @@ const cascadesPending = Latch.makeUnsafe(false);
 
 export const wakeCascades: Effect.Effect<void> = cascadesPending.open;
 
-/** Runs one persisted cascade using atomic action acknowledgments; leaves the row if any action failed or arrived mid-flight. */
+/** Runs one persisted cascade using atomic action acknowledgments; never executes a prepared row without durable stop evidence. */
 const runCascade = Effect.fn("OrchMembership.runCascade")(
   function* (key: string, fallback: CascadeIntent) {
     const store = yield* OrchStore;
@@ -547,8 +599,12 @@ const runCascade = Effect.fn("OrchMembership.runCascade")(
     return yield* cascadeCancelledChild({
       ownerThreadId: intent.ownerThreadId,
       childThreadId: intent.childThreadId,
+      taskId: intent.taskId,
+      prepared: intent.state === "prepared",
       persisted: intent.plan,
       sweepPending: intent.sweepPending,
+      activate: () => activatePreparedCascade(store, key),
+      discard: () => discardPreparedCascade(store, key),
       recordPlan,
       acknowledge,
     });

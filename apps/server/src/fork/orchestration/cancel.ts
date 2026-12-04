@@ -23,6 +23,8 @@ import { barrierOver, lowerBarrier, newId, raiseBarrier } from "./admission.ts";
 import { linkOf } from "./context.ts";
 import {
   acknowledgeCascadeActions,
+  activatePreparedCascade,
+  discardPreparedCascade,
   recordCascadeIntent,
   resolveMembership,
   wakeCascades,
@@ -331,6 +333,17 @@ const taskActive = Effect.fn("OrchCancel.taskActive")(function* (
   return records.subagents.some((task) => task.id === taskId && ACTIVE.has(task.status));
 });
 
+const taskCancelled = Effect.fn("OrchCancel.taskCancelled")(function* (
+  services: Services,
+  ownerId: string,
+  taskId: string,
+) {
+  const records = yield* services.threads.getThreadRecords(ThreadId.make(ownerId), ["subagents"], {
+    subagentIds: [NodeId.make(taskId)],
+  });
+  return records.subagents.some((task) => task.id === taskId && task.status === "cancelled");
+});
+
 export interface PersistedCascadePlan {
   readonly effectiveCeiling: Modes;
   readonly actions: ReadonlyArray<PlanAction>;
@@ -485,8 +498,12 @@ const FOLLOWER_NAMESPACE = "umcode-orch-follower";
 export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (input: {
   readonly ownerThreadId: string;
   readonly childThreadId: string;
+  readonly taskId?: string | undefined;
+  readonly prepared?: boolean | undefined;
   readonly persisted?: PersistedCascadePlan | undefined;
   readonly sweepPending?: boolean | undefined;
+  readonly activate?: (() => Effect.Effect<boolean, OrchStoreError>) | undefined;
+  readonly discard?: (() => Effect.Effect<boolean, OrchStoreError>) | undefined;
   readonly recordPlan?:
     | ((plan: PersistedCascadePlan) => Effect.Effect<PersistedCascadePlan, OrchStoreError>)
     | undefined;
@@ -503,6 +520,17 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
   const jobs = Option.getOrUndefined(yield* Effect.serviceOption(WorkflowsJobStore));
   const workflows = Option.getOrUndefined(yield* Effect.serviceOption(Workflows.Workflows));
   const services: Services = { store, threads, jobs, workflows };
+  const sweepActive = () => barrierOver(input.childThreadId) !== undefined;
+  if (input.prepared === true) {
+    if (sweepActive()) return false;
+    const stopped =
+      input.taskId !== undefined &&
+      (yield* taskCancelled(services, input.ownerThreadId, input.taskId));
+    if (!stopped) {
+      return input.discard === undefined ? true : yield* input.discard();
+    }
+    if (input.activate !== undefined && !(yield* input.activate())) return true;
+  }
   const owner = yield* threads.getThreadShell(ThreadId.make(input.ownerThreadId));
   const child = yield* threads.getThreadShell(ThreadId.make(input.childThreadId));
   let freshActions: ReadonlyArray<PlanAction> = [];
@@ -525,7 +553,6 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
   }
   const effectiveCeiling = input.persisted?.effectiveCeiling ?? freshCeiling;
   const merged = mergePlanActions(input.persisted?.actions ?? [], freshActions);
-  const sweepActive = () => barrierOver(input.childThreadId) !== undefined;
   if (effectiveCeiling === undefined || merged.length === 0) {
     if (input.acknowledge === undefined) return true;
     const canFinish = !sweepActive();
@@ -730,14 +757,43 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
           taskId: input.taskId,
           plan: { effectiveCeiling, actions: initial.actions },
           sweepPending: true,
+          state: "prepared",
         }).pipe(Effect.mapError(unexpected));
         journalKey = recorded.key;
         const outcome = yield* run(ownerScope, input).pipe(
-          Effect.onExit((exit) =>
-            Exit.isSuccess(exit)
-              ? Effect.sync(() => void (handoffPending = true))
-              : acknowledge(initial.actions, true, true).pipe(Effect.asVoid),
-          ),
+          Effect.onExit((exit) => {
+            if (Exit.isSuccess(exit)) {
+              handoffPending = true;
+              return activatePreparedCascade(services.store, recorded.key).pipe(
+                Effect.asVoid,
+                Effect.catch((error) =>
+                  Effect.logWarning("Could not activate prepared cancel anchor.", {
+                    taskId: input.taskId,
+                    message: String(error),
+                  }),
+                ),
+              );
+            }
+            return exitUnlessInterrupted(taskCancelled(services, ownerId, input.taskId)).pipe(
+              Effect.flatMap((checked) => {
+                if (Exit.isFailure(checked)) {
+                  handoffPending = true;
+                  return Effect.void;
+                }
+                if (checked.value) {
+                  handoffPending = true;
+                  return activatePreparedCascade(services.store, recorded.key).pipe(
+                    Effect.asVoid,
+                    Effect.catch(() => Effect.void),
+                  );
+                }
+                return discardPreparedCascade(services.store, recorded.key).pipe(
+                  Effect.asVoid,
+                  Effect.catch(() => Effect.sync(() => void (handoffPending = true))),
+                );
+              }),
+            );
+          }),
         );
         const unresolved: Array<PlanAction> = [];
         const first = yield* executeCancellationPlan(services, initial, execution);
