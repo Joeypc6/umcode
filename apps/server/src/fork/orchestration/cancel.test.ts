@@ -644,6 +644,7 @@ it.effect(
         ]);
         expect(yield* jobs.openJobsByCallerThread("worker")).toEqual([]);
         expect(yield* jobs.liveWorkersOfRun("run-leaf")).toEqual([]);
+        fake.threads.get("worker")!.tasks[0]!.status = "cancelled";
         yield* handleStoredEvent({
           sequence: 1,
           commandId: null,
@@ -686,6 +687,7 @@ it.effect(
       input: OrchestratorMcpTaskCancelInput,
     ) => {
       if (input.taskId === "task-worker") {
+        fake.threads.get("worker")!.tasks[0]!.status = "cancelled";
         fake.child("worker", "late", "task-late");
         seen.push(`${scope.thread!.threadId}:${input.taskId}`);
         return Effect.succeed(cancelled);
@@ -739,7 +741,7 @@ it.effect(
 );
 
 it.effect(
-  "refuses to execute stops when journaling the cancel plan fails, leaving the subtree intact for replay",
+  "refuses to execute stops when journaling the initial cancel anchor fails, leaving the subtree intact",
   () => {
     const fake = workerWorld();
     const stopped: Array<string> = [];
@@ -752,39 +754,94 @@ it.effect(
           ...store,
           setMeta: () => Effect.fail(new OrchStoreError({ message: "SQLITE_BUSY" })),
         });
-        yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
+        const error = yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
           Effect.provide(failingJournal),
+          Effect.flip,
         );
+        expect(error.message).toContain("SQLITE_BUSY");
         expect(stopped).toEqual([]);
-        expect(seen.map((entry) => `${entry.threadId}:${entry.taskId}`)).toEqual([
-          "lead:task-worker",
-        ]);
-        yield* handleStoredEvent({
-          sequence: 1,
-          commandId: null,
-          event: {
-            eventId: "e-replay",
-            occurredAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
-            type: "subagent.updated",
-            payload: {
-              id: "task-worker",
-              threadId: "lead",
-              childThreadId: "worker",
-              origin: "app_owned",
-              status: "cancelled",
-            },
-          },
-        } as never);
-        expect(stopped).toEqual(["run-leaf"]);
-        expect(seen.map((entry) => `${entry.threadId}:${entry.taskId}`)).toEqual([
-          "lead:task-worker",
-          "sw:task-nested",
-        ]);
-        expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+        expect(seen).toEqual([]);
       }).pipe(
         Effect.provide(workerEnv(fake, stopped)),
         Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),
       ),
+    );
+  },
+);
+
+it.effect(
+  "retries a late sweep under the original ancestor ceiling when the sweep journal write fails after the follower cleared its intent",
+  () => {
+    const fake = tree();
+    fake.threads.get("root")!.runtimeMode = "auto-accept-edits";
+    fake.threads.get("lead")!.runtimeMode = "auto-accept-edits";
+    fake.threads.get("worker")!.runtimeMode = "auto-accept-edits";
+    fake.threads.get("leaf")!.runtimeMode = "auto-accept-edits";
+    const stoppedLate = Deferred.makeUnsafe<void>();
+    const seen: Array<string> = [];
+    const run = (
+      scope: McpInvocationContext.McpInvocationScope,
+      input: OrchestratorMcpTaskCancelInput,
+    ) => {
+      if (input.taskId === "task-worker") {
+        fake.threads.get("worker")!.tasks[0]!.status = "cancelled";
+        fake.child("worker", "late", "task-late");
+        fake.threads.get("late")!.runtimeMode = "auto-accept-edits";
+        fake.threads.get("lead")!.runtimeMode = "full-access";
+      }
+      seen.push(`${scope.thread!.threadId}:${input.taskId}`);
+      if (input.taskId === "task-late") Deferred.doneUnsafe(stoppedLate, Exit.void);
+      return Effect.succeed(cancelled);
+    };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* seed;
+      rememberCancelRunner(run);
+      const pump = yield* Effect.forkChild(pumpCascades());
+      yield* Effect.yieldNow;
+      yield* handleStoredEvent({
+        sequence: 1,
+        commandId: null,
+        event: {
+          eventId: "e-before-sweep-fail",
+          occurredAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+          type: "subagent.updated",
+          payload: {
+            id: "task-worker",
+            threadId: "lead",
+            childThreadId: "worker",
+            origin: "app_owned",
+            status: "cancelled",
+          },
+        },
+      } as never);
+      expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+      let sweepWriteFailed = false;
+      const flakySweepStore = Layer.succeed(OrchStore, {
+        ...store,
+        setMeta: (key, value) => {
+          if (!sweepWriteFailed && value.includes("task-late")) {
+            sweepWriteFailed = true;
+            return Effect.fail(new OrchStoreError({ message: "SQLITE_BUSY" }));
+          }
+          return store.setMeta(key, value);
+        },
+      });
+      yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
+        Effect.provide(flakySweepStore),
+      );
+      expect(sweepWriteFailed).toBe(true);
+      expect(seen).toEqual(["lead:task-worker"]);
+      fake.child("worker", "elevated", "task-elevated");
+      fake.threads.get("elevated")!.runtimeMode = "full-access";
+      yield* Deferred.await(stoppedLate);
+      yield* Effect.yieldNow;
+      expect(seen).toEqual(["lead:task-worker", "worker:task-late"]);
+      expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+      yield* Fiber.interrupt(pump);
+    }).pipe(
+      Effect.provide(env(fake)),
+      Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),
     );
   },
 );

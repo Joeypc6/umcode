@@ -19,7 +19,7 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import * as Workflows from "../../workflows/Workflows.ts";
 import { exitUnlessInterrupted } from "../workflows/scriptHooks.ts";
 import { type JobRow, WorkflowsJobStore } from "../workflows/store.ts";
-import { lowerBarrier, newId, raiseBarrier } from "./admission.ts";
+import { barrierOver, lowerBarrier, newId, raiseBarrier } from "./admission.ts";
 import { linkOf } from "./context.ts";
 import {
   acknowledgeCascadeActions,
@@ -263,11 +263,12 @@ const refusalOf = (collected: Collected, ceiling: Modes) => {
   return undefined;
 };
 
-/** What a cancel stops beyond upstream's cancel of the target: scripts, linked tasks, live workers' tasks, late children. */
+/** What a cancel stops beyond upstream's cancel of the target: scripts, linked tasks, live workers' tasks, late children (or all still-active tasks during cascade recovery). */
 const planCancellation = (
   collected: Collected,
   effectiveCeiling: Modes,
   known?: Collected,
+  includeAllTasks = false,
 ): CancellationPlan => {
   const actions: Array<PlanAction> = [];
   for (const [runId, entry] of collected.jobs) {
@@ -276,7 +277,7 @@ const planCancellation = (
   for (const [taskId, task] of collected.tasks) {
     const late =
       known !== undefined && task.childThreadId !== null && !known.threads.has(task.childThreadId);
-    if (collected.workers.has(task.ownerThreadId) || late) {
+    if (includeAllTasks || collected.workers.has(task.ownerThreadId) || late) {
       actions.push({ _tag: "Task", taskId, ...task });
     }
   }
@@ -485,6 +486,7 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
   readonly ownerThreadId: string;
   readonly childThreadId: string;
   readonly persisted?: PersistedCascadePlan | undefined;
+  readonly sweepPending?: boolean | undefined;
   readonly recordPlan?:
     | ((plan: PersistedCascadePlan) => Effect.Effect<PersistedCascadePlan, OrchStoreError>)
     | undefined;
@@ -492,6 +494,7 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
     | ((
         resolvedKeys: ReadonlySet<string>,
         deleteIfEmpty: boolean,
+        clearSweep?: boolean,
       ) => Effect.Effect<number, OrchStoreError>)
     | undefined;
 }) {
@@ -512,14 +515,21 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
         childThreadId: input.childThreadId,
       });
     } else {
-      freshActions = planCancellation(collected, freshCeiling).actions;
+      freshActions = planCancellation(
+        collected,
+        input.persisted?.effectiveCeiling ?? freshCeiling,
+        undefined,
+        input.sweepPending === true,
+      ).actions;
     }
   }
   const effectiveCeiling = input.persisted?.effectiveCeiling ?? freshCeiling;
   const merged = mergePlanActions(input.persisted?.actions ?? [], freshActions);
+  const sweepActive = () => barrierOver(input.childThreadId) !== undefined;
   if (effectiveCeiling === undefined || merged.length === 0) {
     if (input.acknowledge === undefined) return true;
-    return (yield* input.acknowledge(new Set(), true)) === 0;
+    const canFinish = !sweepActive();
+    return (yield* input.acknowledge(new Set(), canFinish, canFinish)) === 0;
   }
   const activePlan =
     input.recordPlan !== undefined
@@ -555,9 +565,11 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
     stopped: new Set<string>(),
   });
   if (input.acknowledge !== undefined) {
+    const canFinish = unresolved.length === 0 && !sweepActive();
     const remaining = yield* input.acknowledge(
       new Set(resolved.map(actionKey)),
-      unresolved.length === 0,
+      canFinish,
+      canFinish,
     );
     return unresolved.length === 0 && remaining === 0;
   }
@@ -666,16 +678,16 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
           }
         }
         const ownerScope = ownerScopeOf(caller, ownerId, ownerShell.providerInstanceId);
-        const outcome = yield* run(ownerScope, input);
         let journalKey: string | undefined;
-        const persistActions = (actions: ReadonlyArray<PlanAction>) =>
-          actions.length === 0
+        const persistActions = (actions: ReadonlyArray<PlanAction>, alwaysCommit = false) =>
+          !alwaysCommit && actions.length === 0
             ? Effect.succeed(true)
             : recordCascadeIntent(services.store, {
                 ownerThreadId: ownerId,
                 childThreadId: target.threadId,
                 taskId: input.taskId,
                 plan: { effectiveCeiling, actions },
+                sweepPending: true,
               }).pipe(
                 Effect.tap((recorded) =>
                   Effect.sync(() => {
@@ -691,7 +703,11 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
                   }).pipe(Effect.as(false)),
                 ),
               );
-        const acknowledge = (resolved: ReadonlyArray<PlanAction>, deleteIfEmpty: boolean) =>
+        const acknowledge = (
+          resolved: ReadonlyArray<PlanAction>,
+          deleteIfEmpty: boolean,
+          clearSweep = false,
+        ) =>
           journalKey === undefined
             ? Effect.succeed(0)
             : acknowledgeCascadeActions(
@@ -699,6 +715,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
                 journalKey,
                 new Set(resolved.map(actionKey)),
                 deleteIfEmpty,
+                clearSweep,
               ).pipe(
                 Effect.catch((error) =>
                   Effect.logWarning("Could not acknowledge resolved cancel actions.", {
@@ -707,14 +724,25 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
                   }).pipe(Effect.as(1)),
                 ),
               );
+        const recorded = yield* recordCascadeIntent(services.store, {
+          ownerThreadId: ownerId,
+          childThreadId: target.threadId,
+          taskId: input.taskId,
+          plan: { effectiveCeiling, actions: initial.actions },
+          sweepPending: true,
+        }).pipe(Effect.mapError(unexpected));
+        journalKey = recorded.key;
+        const outcome = yield* run(ownerScope, input).pipe(
+          Effect.onExit((exit) =>
+            Exit.isSuccess(exit)
+              ? Effect.sync(() => void (handoffPending = true))
+              : acknowledge(initial.actions, true, true).pipe(Effect.asVoid),
+          ),
+        );
         const unresolved: Array<PlanAction> = [];
-        if (yield* persistActions(initial.actions)) {
-          const first = yield* executeCancellationPlan(services, initial, execution);
-          unresolved.push(...first.unresolved);
-          yield* acknowledge(first.resolved, false);
-        } else {
-          unresolved.push(...initial.actions);
-        }
+        const first = yield* executeCancellationPlan(services, initial, execution);
+        unresolved.push(...first.unresolved);
+        yield* acknowledge(first.resolved, false, false);
         const sweep = yield* collect(services, target.threadId);
         for (const id of sweep.threads.keys()) {
           barrierIds.add(id);
@@ -723,7 +751,8 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
         const late = sweep.overflow ? undefined : refusalOf(sweep, effectiveCeiling);
         let remaining = 0;
         if (sweep.overflow || late !== undefined) {
-          remaining = yield* acknowledge([], unresolved.length === 0);
+          const clear = unresolved.length === 0;
+          remaining = yield* acknowledge([], clear, clear);
           yield* Effect.logWarning("Late children of a cancelled subtree were left running.", {
             message: late?.message ?? "the subtree grew beyond the check limit",
           });
@@ -732,10 +761,11 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
           if (yield* persistActions(sweepPlan.actions)) {
             const second = yield* executeCancellationPlan(services, sweepPlan, execution);
             unresolved.push(...second.unresolved);
-            remaining = yield* acknowledge(second.resolved, unresolved.length === 0);
+            const clear = unresolved.length === 0;
+            remaining = yield* acknowledge(second.resolved, clear, clear);
           } else {
             unresolved.push(...sweepPlan.actions);
-            remaining = yield* acknowledge([], false);
+            remaining = yield* acknowledge([], false, false);
           }
         }
         if (unresolved.length > 0 || remaining > 0) {

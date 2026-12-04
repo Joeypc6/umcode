@@ -426,6 +426,7 @@ const CascadeIntent = Schema.Struct({
   childThreadId: Schema.String,
   taskId: Schema.String,
   plan: Schema.optional(CascadePlan),
+  sweepPending: Schema.optional(Schema.Boolean),
 });
 type CascadeIntent = typeof CascadeIntent.Type;
 const decodeIntent = Schema.decodeUnknownEffect(Schema.fromJsonString(CascadeIntent));
@@ -445,6 +446,7 @@ export const recordCascadeIntent = Effect.fn("OrchMembership.recordCascade")(fun
       const raw = yield* store.getMeta(key);
       const prior = raw === null ? Option.none() : yield* decodeIntent(raw).pipe(Effect.option);
       const priorPlan = Option.isSome(prior) ? prior.value.plan : undefined;
+      const priorSweep = Option.isSome(prior) ? prior.value.sweepPending === true : false;
       const plan =
         priorPlan === undefined
           ? intent.plan
@@ -454,7 +456,14 @@ export const recordCascadeIntent = Effect.fn("OrchMembership.recordCascade")(fun
                 effectiveCeiling: priorPlan.effectiveCeiling,
                 actions: mergePlanActions(priorPlan.actions, intent.plan.actions),
               };
-      const next: CascadeIntent = plan === undefined ? intent : { ...intent, plan };
+      const sweepPending = priorSweep || intent.sweepPending === true;
+      const next: CascadeIntent = {
+        ownerThreadId: intent.ownerThreadId,
+        childThreadId: intent.childThreadId,
+        taskId: intent.taskId,
+        ...(plan === undefined ? {} : { plan }),
+        ...(sweepPending ? { sweepPending: true } : {}),
+      };
       yield* store.setMeta(key, yield* encodeIntent(next).pipe(Effect.mapError(storeFailure)));
       return next;
     }),
@@ -468,6 +477,7 @@ export const acknowledgeCascadeActions = Effect.fn("OrchMembership.acknowledgeCa
   key: string,
   resolvedKeys: ReadonlySet<string>,
   deleteIfEmpty: boolean,
+  clearSweep = false,
 ) {
   return yield* store.transaction(
     Effect.gen(function* () {
@@ -479,23 +489,30 @@ export const acknowledgeCascadeActions = Effect.fn("OrchMembership.acknowledgeCa
         return 0;
       }
       const current = decoded.value;
+      const sweepPending = clearSweep ? false : current.sweepPending === true;
       if (current.plan === undefined) {
-        if (deleteIfEmpty) yield* store.deleteMeta(key);
-        return 0;
+        if (deleteIfEmpty && !sweepPending) {
+          yield* store.deleteMeta(key);
+          return 0;
+        }
+        return sweepPending ? 1 : 0;
       }
       const remaining = current.plan.actions.filter(
         (action) => !resolvedKeys.has(actionKey(action)),
       );
-      if (remaining.length === 0 && deleteIfEmpty) {
+      if (remaining.length === 0 && deleteIfEmpty && !sweepPending) {
         yield* store.deleteMeta(key);
         return 0;
       }
       const updated: CascadeIntent = {
-        ...current,
+        ownerThreadId: current.ownerThreadId,
+        childThreadId: current.childThreadId,
+        taskId: current.taskId,
         plan: { effectiveCeiling: current.plan.effectiveCeiling, actions: remaining },
+        ...(sweepPending ? { sweepPending: true } : {}),
       };
       yield* store.setMeta(key, yield* encodeIntent(updated).pipe(Effect.mapError(storeFailure)));
-      return remaining.length;
+      return remaining.length + (sweepPending ? 1 : 0);
     }),
   );
 });
@@ -522,21 +539,26 @@ const runCascade = Effect.fn("OrchMembership.runCascade")(
         taskId: intent.taskId,
         plan,
       }).pipe(Effect.map((recorded) => recorded.intent.plan ?? plan));
-    const acknowledge = (resolvedKeys: ReadonlySet<string>, deleteIfEmpty: boolean) =>
-      acknowledgeCascadeActions(store, key, resolvedKeys, deleteIfEmpty);
+    const acknowledge = (
+      resolvedKeys: ReadonlySet<string>,
+      deleteIfEmpty: boolean,
+      clearSweep = false,
+    ) => acknowledgeCascadeActions(store, key, resolvedKeys, deleteIfEmpty, clearSweep);
     return yield* cascadeCancelledChild({
       ownerThreadId: intent.ownerThreadId,
       childThreadId: intent.childThreadId,
       persisted: intent.plan,
+      sweepPending: intent.sweepPending,
       recordPlan,
       acknowledge,
     });
   },
   (effect, key) =>
     effect.pipe(
+      Effect.onInterrupt(() => cascadesPending.open),
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
-          ? cascadesPending.open.pipe(Effect.andThen(Effect.failCause(cause as Cause.Cause<never>)))
+          ? Effect.failCause(cause as Cause.Cause<never>)
           : Effect.logWarning("Could not stop the scripts of a cancelled task.", {
               key,
               cause: Cause.pretty(cause),

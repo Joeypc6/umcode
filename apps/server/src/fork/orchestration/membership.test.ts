@@ -1207,3 +1207,54 @@ it.effect(
     );
   },
 );
+
+it.effect(
+  "wakes the cascade pump when an external fiber interrupts a running follower cascade",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.child("root", "lead", "task-lead");
+    const stopped: Array<string> = [];
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const jobs = yield* WorkflowsJobStore;
+      yield* openJob(jobs, "k-ext-int", "script-ext", "lead");
+      const entered = yield* Deferred.make<void>();
+      const finished = yield* Deferred.make<void>();
+      let first = true;
+      const workflows = Layer.mock(Workflows)({
+        cancel: (runId) => {
+          if (first) {
+            first = false;
+            return Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never));
+          }
+          stopped.push(runId);
+          return Deferred.succeed(finished, undefined).pipe(Effect.asVoid);
+        },
+      });
+      const pump = yield* Effect.forkChild(pumpCascades().pipe(Effect.provide(workflows)));
+      yield* Effect.yieldNow;
+      const follower = yield* Effect.forkChild(
+        handleStoredEvent(
+          stored(9, "subagent.updated", "root", {
+            id: "task-lead",
+            threadId: "root",
+            childThreadId: "lead",
+            origin: "app_owned",
+            status: "cancelled",
+          }),
+        ).pipe(Effect.provide(workflows)),
+      );
+      yield* Deferred.await(entered);
+      yield* Fiber.interrupt(follower);
+      yield* Deferred.await(finished);
+      yield* Effect.yieldNow;
+      expect(stopped).toEqual(["script-ext"]);
+      expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+      yield* Fiber.interrupt(pump);
+    }).pipe(
+      Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer, workflowsLayer)),
+      Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),
+    );
+  },
+);
