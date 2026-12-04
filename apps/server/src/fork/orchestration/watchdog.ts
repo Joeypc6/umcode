@@ -15,7 +15,7 @@ import { linkOf } from "./context.ts";
 import { deliver } from "./outbox.ts";
 import { providerSnapshot } from "./roles/cache.ts";
 import { OrchStore, type MemberRow } from "./store.ts";
-import { isOpenTodo, type TodoRow } from "./todoStore.ts";
+import type { TodoRow } from "./todoStore.ts";
 import { publishTodoChange } from "./todos.ts";
 
 const TICK = Duration.seconds(60);
@@ -25,7 +25,6 @@ const LIVE_TASK: ReadonlySet<string> = new Set(["pending", "running", "waiting"]
 const ACTIVE_ITEM: ReadonlySet<OrchestrationV2TurnItemStatus> =
   new Set<OrchestrationV2TurnItemStatus>(["pending", "running", "waiting"]);
 const TERMINAL: ReadonlySet<string> = new Set(["completed", "failed", "cancelled", "interrupted"]);
-const RECHECK_TODO_LIMIT = 2_000;
 const LIVE_WORK_PREFIX = "live_work:";
 const LIVE_WORK_FLUSH = Duration.seconds(5);
 
@@ -134,6 +133,9 @@ export const evaluateQuiet = Effect.fn("OrchWatchdog.evaluate")(function* (
   const minutes = Math.floor((nowMs - last) / 60_000);
   const note = yield* store.transaction(
     Effect.gen(function* () {
+      // Activity noted while the records read was in flight starts a new episode; nothing to report.
+      if ((lastActivity.get(member.threadId) ?? last) > last) return null;
+      quietThreads.add(member.threadId);
       const raised = yield* store.todos.raiseFlag({
         threadId: member.threadId,
         kind: "quiet",
@@ -160,7 +162,6 @@ export const evaluateQuiet = Effect.fn("OrchWatchdog.evaluate")(function* (
       return row;
     }),
   );
-  quietThreads.add(member.threadId);
   if (note === null) return false;
   yield* publishTodoChange(store, member.threadId).pipe(Effect.ignore);
   yield* deliver(note).pipe(Effect.ignore);
@@ -373,8 +374,10 @@ export const recheckScan = Effect.fn("OrchWatchdog.recheckScan")(function* (boot
       }
       return null;
     });
-    for (const row of yield* store.todos.listForThreads(listIds, null, RECHECK_TODO_LIMIT)) {
-      if (!isOpenTodo(row) || open.has(`${row.threadId}\u0000${row.id}`)) continue;
+    const rows: Array<TodoRow> = [];
+    for (const threadId of listIds) rows.push(...(yield* store.todos.list(threadId)));
+    for (const row of rows) {
+      if (open.has(`${row.threadId}\u0000${row.id}`)) continue;
       const reason = yield* reasonOf(row);
       if (reason === null) continue;
       const created = yield* store.todos.raiseFlag({

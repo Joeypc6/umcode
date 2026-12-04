@@ -1,16 +1,21 @@
 import { expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import { attemptKeyOf } from "../workflows/names.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import { bubbledKey, reconcile } from "./bubbleUp.ts";
+import { deliver } from "./outbox.ts";
 import { putMember } from "./membershipCache.ts";
 import { endMember, member, Phase3World, seedTodos } from "./phase3.testkit.ts";
 import { layerMemory, OrchStore, OrchStoreError } from "./store.ts";
 import { statusNoteFor } from "./status.ts";
 import { layerWithRoots } from "./testkit.ts";
 import { isOpenTodo } from "./todoStore.ts";
-import { afterAgentWrite, logTodo, upsertTodo } from "./todos.ts";
+import { afterAgentWrite, logTodo, ownerTodoAction, upsertTodo } from "./todos.ts";
 
 const ROOT = "thread:bub-root";
 const CHILD = "thread:bub-child";
@@ -422,3 +427,194 @@ it.effect("the status note still goes out when holds are the only outstanding wo
     expect(note?.text).toContain("Tree holds: 1 running, 0 waiting.");
   }).pipe(provide(world));
 });
+
+const FRONT = { state: "parked" as const, why: "w", unparkCondition: "u" };
+
+const unpark = (threadId: string, todoId: string) =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const row = (yield* store.todos.get(threadId, todoId))!;
+    return yield* ownerTodoAction(store, threadId, todoId, row.revision, "unpark", true);
+  });
+
+it.effect(
+  "a front created and unparked after the lock snapshot is relocked; bubble-up waits for the in-flight send and never abandons it",
+  () => {
+    const world = new Phase3World().idle(ROOT);
+    ended(world, CHILD, "task-c");
+    const started = Deferred.makeUnsafe<void>();
+    const gate = Deferred.makeUnsafe<void>();
+    let hook: Effect.Effect<void> | undefined;
+    let armed = false;
+    let bubbleTookLate = false;
+    const racing = Layer.effect(
+      OrchStore,
+      Effect.map(OrchStore, (inner) =>
+        OrchStore.of({
+          ...inner,
+          withThreadLock: (threadId, effect) => {
+            const run = threadId === ROOT ? hook : undefined;
+            if (run !== undefined) hook = undefined;
+            return run === undefined
+              ? inner.withThreadLock(threadId, effect)
+              : run.pipe(Effect.andThen(inner.withThreadLock(threadId, effect)));
+          },
+          withTodoLock: (threadId, todoId, effect) => {
+            if (!armed || threadId !== CHILD || todoId !== "late")
+              return inner.withTodoLock(threadId, todoId, effect);
+            bubbleTookLate = true;
+            return Deferred.succeed(gate, undefined).pipe(
+              Effect.andThen(inner.withTodoLock(threadId, todoId, effect)),
+            );
+          },
+        }),
+      ),
+    ).pipe(Layer.provide(layerMemory));
+    const gatedThreads = Layer.effect(
+      ThreadManagementService.ThreadManagementService,
+      Effect.map(ThreadManagementService.ThreadManagementService, (inner) =>
+        ThreadManagementService.ThreadManagementService.of({
+          ...inner,
+          sendToThread: (input) =>
+            String(input.commandId).startsWith("fork-fronts-unpark")
+              ? Deferred.succeed(started, undefined).pipe(
+                  Effect.andThen(Deferred.await(gate)),
+                  Effect.andThen(inner.sendToThread(input)),
+                )
+              : inner.sendToThread(input),
+        }),
+      ),
+    ).pipe(Layer.provide(world.layer));
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const services = yield* Effect.context<
+        OrchStore | ThreadManagementService.ThreadManagementService
+      >();
+      yield* member(CHILD, ROOT, ROOT, { taskId: "task-c" });
+      yield* upsertTodo(store, CHILD, { id: "a", title: "A" });
+      let sending: Fiber.Fiber<unknown, unknown> | undefined;
+      let noteId = "";
+      hook = Effect.gen(function* () {
+        yield* upsertTodo(store, CHILD, { id: "late", title: "Late", front: FRONT });
+        const { notify } = yield* unpark(CHILD, "late");
+        noteId = notify!.commandId;
+        sending = yield* deliver(notify!).pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(started);
+        armed = true;
+      }).pipe(Effect.provideContext(services), Effect.orDie);
+      const [result] = yield* reconcile(ROOT);
+      yield* Deferred.succeed(gate, undefined);
+      yield* Fiber.join(sending!);
+      expect(bubbleTookLate).toBe(true);
+      expect(result).toMatchObject({ moved: 2, stayed: 0 });
+      expect((yield* openOn(ROOT)).map((row) => row.id)).toEqual(["a", "late"]);
+      expect(yield* store.getOutbox(noteId)).toMatchObject({ state: "sent" });
+      expect((yield* store.getOutbox(noteId))?.lastError ?? null).toBeNull();
+      expect(world.sent.filter((note) => note.commandId === noteId)).toHaveLength(1);
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots([ROOT], racing), gatedThreads)));
+  },
+);
+
+it.effect(
+  "a handed-up id keeps its revision on the child, so a reused id unparks afresh instead of replaying the old receipt",
+  () => {
+    const world = new Phase3World().idle(ROOT);
+    ended(world, CHILD, "task-c");
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* member(CHILD, ROOT, ROOT, { taskId: "task-c" });
+      yield* upsertTodo(store, CHILD, { id: "same", title: "First", front: FRONT });
+      const first = yield* unpark(CHILD, "same");
+      expect(first.row.revision).toBe(2);
+      yield* deliver(first.notify!);
+      expect(yield* store.getOutbox(first.notify!.commandId)).toMatchObject({ state: "sent" });
+      expect(yield* reconcile(ROOT)).toMatchObject([{ moved: 1 }]);
+      expect((yield* openOn(ROOT)).map((row) => row.title)).toEqual(["First"]);
+      expect(yield* store.todos.get(CHILD, "same")).toMatchObject({
+        status: "dropped",
+        frontState: null,
+        closedBy: "system",
+        closeReason: "handed_up",
+        revision: 3,
+      });
+      expect(yield* store.todos.openCounts(CHILD)).toEqual({ open: 0, fronts: 0 });
+      world.task(ROOT, { id: "task-c2", childThreadId: CHILD, status: "running" });
+      yield* member(CHILD, ROOT, ROOT, { taskId: "task-c2" });
+      const reused = yield* upsertTodo(store, CHILD, { id: "same", title: "Second", front: FRONT });
+      expect(reused.revision).toBeGreaterThan(2);
+      const second = yield* unpark(CHILD, "same");
+      expect(second.replayed).toBe(false);
+      expect(second.notify).toMatchObject({ title: "Second", fromRevision: reused.revision });
+      expect(second.notify!.commandId).not.toBe(first.notify!.commandId);
+      expect(second.notify!.state).toBe("pending");
+    }).pipe(provide(world));
+  },
+);
+
+it.effect(
+  "an ended script worker without a terminal attempt row never bubbles, flags or records an episode",
+  () => {
+    const world = new Phase3World().idle(ROOT).idle(CHILD);
+    let attempts: Effect.Effect<ReadonlyArray<unknown>, unknown> = Effect.succeed([]);
+    const jobs = Layer.mock(WorkflowsJobStore)({
+      attemptsOf: () => attempts as never,
+      openJobsByCallerThread: () => Effect.succeed([]),
+    });
+    const episode = `run-s:${attemptKeyOf("work", 0)}`;
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* member(CHILD, ROOT, ROOT, {
+        kind: "script_worker",
+        taskId: null,
+        scriptRunId: "run-s",
+        callName: "work",
+        attempt: 0,
+      });
+      yield* upsertTodo(store, CHILD, { id: "a", title: "A" });
+      yield* endMember(CHILD);
+      const untouched = Effect.gen(function* () {
+        expect(yield* reconcile(ROOT)).toEqual([]);
+        expect((yield* openOn(CHILD)).map((row) => row.id)).toEqual(["a"]);
+        expect(yield* openOn(ROOT)).toEqual([]);
+        expect(yield* store.todos.openFlags([CHILD])).toEqual([]);
+        expect(yield* store.getMeta(bubbledKey(episode))).toBeNull();
+      });
+      yield* untouched;
+      attempts = Effect.fail(new OrchStoreError({ message: "jobs down" }));
+      yield* untouched;
+      attempts = Effect.succeed([{ attemptIndex: 0, status: "admitted" }]);
+      yield* untouched;
+      attempts = Effect.succeed([{ attemptIndex: 0, status: "settled" }]);
+      expect(yield* reconcile(ROOT)).toMatchObject([{ episode, moved: 1 }]);
+    }).pipe(provide(world), Effect.provide(jobs));
+  },
+);
+
+it.effect(
+  "one root pass hands a grandchild's todo up through its ended parent, and waits while the grandchild is not quiet",
+  () => {
+    const world = new Phase3World().idle(ROOT);
+    ended(world, CHILD, "task-c");
+    world
+      .idle(GRAND)
+      .task(CHILD, { id: "task-g", childThreadId: GRAND, status: "completed", result: "done" })
+      .run(GRAND, { id: "run-g", ordinal: 1, status: "running" });
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* member(CHILD, ROOT, ROOT, { taskId: "task-c" });
+      yield* member(GRAND, CHILD, ROOT, { taskId: "task-g" });
+      yield* upsertTodo(store, GRAND, { id: "g", title: "Grand work" });
+      expect(yield* reconcile(ROOT)).toEqual([]);
+      expect(yield* store.getMeta(bubbledKey(`${CHILD}:task-c`))).toBeNull();
+      expect((yield* openOn(GRAND)).map((row) => row.id)).toEqual(["g"]);
+      world.run(GRAND, { id: "run-g", ordinal: 1, status: "completed" });
+      expect(yield* reconcile(ROOT)).toMatchObject([{ episode: `${CHILD}:task-c`, moved: 1 }]);
+      expect((yield* openOn(ROOT)).map((row) => [row.id, row.title])).toEqual([
+        ["g", "Grand work"],
+      ]);
+      expect(yield* openOn(CHILD)).toEqual([]);
+      expect(yield* openOn(GRAND)).toEqual([]);
+      expect(yield* store.getMeta(bubbledKey(`${GRAND}:task-g`))).not.toBeNull();
+    }).pipe(provide(world));
+  },
+);

@@ -1,9 +1,13 @@
 import { expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+
 import { computeHolds } from "./holds.ts";
-import { member, Phase3World } from "./phase3.testkit.ts";
+import { member, Phase3World, seedTodos } from "./phase3.testkit.ts";
 import { resetLiveRolesForTests, setProviders } from "./roles/cache.ts";
 import { OrchStore, OrchStoreError, type MemberRow } from "./store.ts";
 import { fakeProvider, layerWithRoots } from "./testkit.ts";
@@ -133,6 +137,39 @@ it.effect(
       world.task(CHILD, { id: "task-done", childThreadId: "thread:dog-done", status: "completed" });
       expect(yield* evaluateQuiet(row, QUIET, late)).toBe(true);
       expect(world.sent).toHaveLength(1);
+    }).pipe(provide(world));
+  },
+);
+
+it.effect(
+  "activity noted while the records read is in flight raises no flag and sends no note",
+  () => {
+    const world = new Phase3World().idle(ROOT).working(CHILD);
+    return Effect.gen(function* () {
+      const row = yield* setup(world);
+      const store = yield* OrchStore;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const paused = {
+        ...threads,
+        getThreadRecords: ((...args: Parameters<typeof threads.getThreadRecords>) =>
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.andThen(threads.getThreadRecords(...args)),
+          )) as typeof threads.getThreadRecords,
+      };
+      const fiber = yield* evaluateQuiet(row, QUIET, T0 + QUIET + 60_000).pipe(
+        Effect.provideService(ThreadManagementService.ThreadManagementService, paused),
+        Effect.forkChild,
+      );
+      yield* Deferred.await(entered);
+      noteActivity(CHILD, T0 + QUIET + 30_000);
+      yield* Deferred.succeed(release, undefined);
+      expect(yield* Fiber.join(fiber)).toBe(false);
+      expect(yield* quietFlags).toEqual([]);
+      expect(yield* store.getOutbox(`command:umcode-orch:quiet:${CHILD}:${T0}`)).toBeNull();
+      expect(world.sent).toEqual([]);
     }).pipe(provide(world));
   },
 );
@@ -349,3 +386,37 @@ it.effect(
     }).pipe(provide(world));
   },
 );
+
+it.effect("needs_recheck reaches every list in a tree holding more than 2,000 open todos", () => {
+  const pr = "https://github.test/o/r/pull/11";
+  const siblings = Array.from(
+    { length: 11 },
+    (_, index) => `thread:dog-sib-${String(index).padStart(2, "0")}`,
+  );
+  const last = siblings.at(-1)!;
+  const world = new Phase3World().idle(ROOT).idle(last, {
+    pullRequests: [{ url: pr, number: 11, watch: {} }] as never,
+  });
+  for (const sibling of siblings.slice(0, -1)) world.idle(sibling);
+  return Effect.gen(function* () {
+    resetWatchdogForTests();
+    const store = yield* OrchStore;
+    for (const sibling of siblings) {
+      yield* member(sibling, ROOT, ROOT, { taskId: null });
+      yield* seedTodos(sibling, 199);
+    }
+    yield* upsertTodo(store, last, { id: "watch", title: "Watch PR #11", ref: pr });
+    yield* refreshLiveWork([ROOT, ...siblings]);
+    resetWatchdogForTests();
+    world.idle(last, { pullRequests: [] });
+    expect(yield* recheckScan("boot-6")).toBe(200);
+    const flags = (yield* store.todos.openFlags([last])).filter(
+      (flag) => flag.kind === "needs_recheck",
+    );
+    expect(flags).toHaveLength(200);
+    expect(flags.find((flag) => flag.detail.todoId === "watch")?.detail.message).toBe(
+      `Recheck "Watch PR #11": a PR watch on its thread did not survive the restart.`,
+    );
+    expect(yield* store.getMeta(`live_work:${last}`)).toBeNull();
+  }).pipe(provide(world));
+});

@@ -20,12 +20,13 @@ const TERMINAL: ReadonlySet<string> = new Set(["completed", "failed", "cancelled
 const RUN_SETTLED: ReadonlySet<string> = new Set([...TERMINAL, "rolled_back"]);
 const UNSETTLED_RUNS = ["preparing", "queued", "starting", "running", "waiting"] as const;
 const LIVE_RUN: ReadonlySet<string> = new Set(["preparing", "starting", "running", "waiting"]);
-const ATTEMPT_ENDED: ReadonlySet<string> = new Set(["settled", "stopped"]);
+const ATTEMPT_ENDED: ReadonlySet<string> = new Set(["settled", "refused", "stopped"]);
 const WAKE_PENDING: ReadonlySet<string> = new Set(["pending", "claimed"]);
 const FRONTS_LIMIT = 50;
 const TICK = Duration.seconds(60);
 const RECENT_MS = 24 * 60 * 60_000;
 const ID_MAX = 48;
+const RELOCK_ROUNDS = 4;
 
 export const bubbledKey = (episode: string) => `bubbled:${episode}`;
 
@@ -51,7 +52,7 @@ interface ChildEpisode {
   readonly at: number;
 }
 
-/** Every canonical terminal episode of this parent's children: app-owned task records and ended script attempts, whatever the member row says. */
+/** Every canonical terminal episode of this parent's children: app-owned task records and terminal script attempt rows, whatever the member row says. */
 const episodesOf = Effect.fn("OrchBubble.episodes")(function* (
   parentThreadId: string,
   children: ReadonlyArray<MemberRow>,
@@ -85,15 +86,13 @@ const episodesOf = Effect.fn("OrchBubble.episodes")(function* (
   for (const child of children) {
     if (child.kind !== "script_worker" || child.scriptRunId === null || child.callName === null)
       continue;
+    if (Option.isNone(jobs)) continue;
     const attempt = child.attempt ?? 0;
-    const attempts = Option.isSome(jobs)
-      ? yield* jobs.value
-          .attemptsOf(child.scriptRunId, child.callName)
-          .pipe(Effect.orElseSucceed(() => []))
-      : [];
+    const attempts = yield* jobs.value
+      .attemptsOf(child.scriptRunId, child.callName)
+      .pipe(Effect.orElseSucceed(() => []));
     const row = attempts.find((entry) => entry.attemptIndex === attempt);
-    const ended = row === undefined ? child.endedAt !== null : ATTEMPT_ENDED.has(row.status);
-    if (!ended) continue;
+    if (row === undefined || !ATTEMPT_ENDED.has(row.status)) continue;
     found.push({
       child,
       at: Date.parse(child.endedAt ?? "") || 0,
@@ -236,25 +235,26 @@ const processChild = Effect.fn("OrchBubble.child")(function* (
     (shell !== null && (yield* finalRunSpoke(child.threadId)));
   const watched = (shell?.pullRequests ?? []).filter((pr) => pr.watch !== undefined);
 
-  const lockIds = [
-    ...new Set([
-      ...(yield* store.todos.list(child.threadId)).filter(isOpenTodo).map((row) => row.id),
-      ...(yield* store.todos.pendingUnparks(child.threadId)).flatMap((row) =>
-        row.subjectId === null ? [] : [row.subjectId],
-      ),
-    ]),
-  ].toSorted();
-  const withChildTodoLocks = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-    lockIds.reduceRight((acc, id) => store.withTodoLock(child.threadId, id, acc), effect);
+  const childRows = Effect.gen(function* () {
+    const open = (yield* store.todos.list(child.threadId)).filter(isOpenTodo);
+    const unparks = yield* store.todos.pendingUnparks(child.threadId);
+    const ids = [
+      ...open.map((row) => row.id),
+      ...unparks.flatMap((row) => (row.subjectId === null ? [] : [row.subjectId])),
+    ];
+    return { open, ids };
+  });
 
-  const result = yield* withChildTodoLocks(
+  const handOff = (locked: ReadonlySet<string>) =>
     store.withThreadLock(
       parentThreadId,
       store.transaction(
         Effect.gen(function* () {
           if ((yield* store.getMeta(bubbledKey(episode.key))) !== null) return null;
+          const { open, ids } = yield* childRows;
+          const unlocked = ids.filter((id) => !locked.has(id));
+          if (unlocked.length > 0) return { _tag: "Relock" as const, ids: unlocked };
           const at = DateTime.formatIso(yield* DateTime.now);
-          const open = (yield* store.todos.list(child.threadId)).filter(isOpenTodo);
           const n = open.length;
           const parentRows = yield* store.todos.list(parentThreadId, false);
           const parentOpen = parentRows.filter(isOpenTodo);
@@ -290,7 +290,22 @@ const processChild = Effect.fn("OrchBubble.child")(function* (
           for (const row of movedRows) {
             yield* store.todos.abandonUnpark(child.threadId, row.id, "handed up to the parent");
             const id = alloc(row.id);
-            yield* store.todos.remove(child.threadId, row.id);
+            const parentLink = linkOf(parentThreadId);
+            // The tombstone keeps the source id's revision monotonic, so a later todo reusing the id never meets old owner revisions or unpark receipts.
+            yield* store.todos.write({
+              ...row,
+              status: "dropped",
+              frontState: null,
+              lastFrontState: row.frontState ?? row.lastFrontState,
+              ownerThreadId: null,
+              closedAt: at,
+              closedBy: "system",
+              closeReason: "handed_up",
+              handedUpFrom: null,
+              revision: row.revision + 1,
+              updatedAt: at,
+              journal: withJournal(row.journal, at, "system", `handed up to ${parentLink}`),
+            });
             const next: TodoRow = {
               ...row,
               threadId: parentThreadId,
@@ -429,9 +444,27 @@ const processChild = Effect.fn("OrchBubble.child")(function* (
           } satisfies BubbleResult;
         }).pipe(Effect.provideService(OrchStore, store)),
       ),
-    ),
-  );
-  if (result === null) return null;
+    );
+
+  let locked = new Set((yield* childRows).ids);
+  let result: BubbleResult | null = null;
+  for (let round = 0; result === null; round++) {
+    if (round === RELOCK_ROUNDS) {
+      yield* Effect.logWarning("Orchestration bubble-up deferred: child todos kept changing.", {
+        childThreadId: child.threadId,
+      });
+      return null;
+    }
+    const outcome = yield* [...locked]
+      .toSorted()
+      .reduceRight(
+        (acc, id) => store.withTodoLock(child.threadId, id, acc),
+        handOff(new Set(locked)),
+      );
+    if (outcome === null) return null;
+    if ("_tag" in outcome) locked = new Set([...locked, ...outcome.ids]);
+    else result = outcome;
+  }
   yield* publishTodoChange(store, parentThreadId).pipe(Effect.ignore);
   if (result.note !== null) yield* deliver(result.note).pipe(Effect.ignore);
   return result;
@@ -466,28 +499,60 @@ const deferred = (childThreadId: string) => (error: { readonly message?: string 
     message: String(error.message ?? error),
   }).pipe(Effect.as(null));
 
-/** Processes every canonical terminal episode of this parent's children that has not bubbled yet, oldest first. */
-export const reconcile = Effect.fn("OrchBubble.reconcile")(function* (parentThreadId: string) {
-  const store = yield* OrchStore;
-  const results: Array<BubbleResult> = [];
-  const children = (yield* store.membersByParent(parentThreadId)).filter(
-    (row) => row.deletedAt === null,
-  );
-  if (children.length === 0) return results;
-  const episodes = yield* episodesOf(parentThreadId, children).pipe(
-    Effect.catch(deferred(parentThreadId)),
-  );
-  const blocked = new Set<string>();
-  for (const { child, episode } of episodes ?? []) {
-    if (blocked.has(child.threadId)) continue;
-    if ((yield* store.getMeta(bubbledKey(episode.key))) !== null) continue;
-    const result = yield* processChild(parentThreadId, child, episode).pipe(
-      Effect.catch(deferred(child.threadId)),
+interface TreePass {
+  readonly results: Array<BubbleResult>;
+  readonly pending: boolean;
+}
+
+/** Bottom-up: a child's own children hand up to it before its episode hands up here; `pending` means something below stayed back. */
+const reconcileTree: (
+  parentThreadId: string,
+  visiting: ReadonlySet<string>,
+) => Effect.Effect<TreePass, never, OrchStore | ThreadManagementService.ThreadManagementService> =
+  Effect.fn("OrchBubble.reconcileTree")(function* (
+    parentThreadId: string,
+    visiting: ReadonlySet<string>,
+  ) {
+    const store = yield* OrchStore;
+    const results: Array<BubbleResult> = [];
+    const children = yield* store
+      .membersByParent(parentThreadId)
+      .pipe(Effect.catch(deferred(parentThreadId)));
+    if (children === null) return { results, pending: true };
+    const live = children.filter((row) => row.deletedAt === null);
+    if (live.length === 0) return { results, pending: false };
+    const episodes = yield* episodesOf(parentThreadId, live).pipe(
+      Effect.catch(deferred(parentThreadId)),
     );
-    if (result === null) blocked.add(child.threadId);
-    else results.push(result);
-  }
-  return results;
+    const below = new Set([...visiting, parentThreadId]);
+    const descended = new Map<string, boolean>();
+    const blocked = new Set<string>();
+    for (const { child, episode } of episodes ?? []) {
+      if (blocked.has(child.threadId)) continue;
+      const bubbled = yield* store
+        .getMeta(bubbledKey(episode.key))
+        .pipe(Effect.catch(deferred(child.threadId)));
+      if (bubbled !== null) continue;
+      if (!descended.has(child.threadId)) {
+        const pass = below.has(child.threadId)
+          ? { pending: false }
+          : yield* reconcileTree(child.threadId, below);
+        descended.set(child.threadId, pass.pending);
+      }
+      const result = descended.get(child.threadId)
+        ? null
+        : yield* processChild(parentThreadId, child, episode).pipe(
+            Effect.catch(deferred(child.threadId)),
+          );
+      if (result === null) blocked.add(child.threadId);
+      else results.push(result);
+    }
+    return { results, pending: episodes === null || blocked.size > 0 };
+  });
+
+/** Processes every canonical terminal episode of this parent's children that has not bubbled yet, oldest first, descendants first. */
+export const reconcile = Effect.fn("OrchBubble.reconcile")(function* (parentThreadId: string) {
+  return (yield* reconcileTree(parentThreadId, new Set())).results;
 });
 
 /** Parents with a live or recently ended child: the ticker's catch-all for episodes that were not quiet yet or whose member row lags. */

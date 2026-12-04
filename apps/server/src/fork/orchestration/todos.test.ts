@@ -350,3 +350,85 @@ it.effect("re-parking or closing an unparked todo abandons its pending unpark no
     }),
   );
 });
+
+it.effect(
+  "Retry after an agent journal edit still replays the pending unpark and delivers it",
+  () => {
+    const world = freshWorld();
+    world.sendFailures = 1;
+    return run(world, (call) =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* upsertTodo(store, ROOT, parkedA);
+        const note = (yield* ownerTodoAction(store, ROOT, "a", 1, "unpark", true)).notify!;
+        expect((yield* deliver(note))?.state).toBe("pending");
+        const logged = yield* call({ action: "log", id: "a", line: "picked it back up" });
+        expect(logged.changed.revision).toBe(3);
+        const retry = yield* ownerTodoAction(store, ROOT, "a", 1, "unpark", true);
+        expect(retry).toMatchObject({
+          replayed: true,
+          row: { revision: 3 },
+          notify: { commandId: note.commandId, state: "pending" },
+        });
+        expect((yield* deliver(retry.notify!))?.state).toBe("sent");
+        expect(world.sent.map((sent) => sent.commandId)).toEqual([note.commandId]);
+      }),
+    );
+  },
+);
+
+it.effect("Retry after the agent re-parks the todo is stale because the note was abandoned", () => {
+  const world = freshWorld();
+  world.sendFailures = 1;
+  return run(world, (call) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* upsertTodo(store, ROOT, parkedA);
+      const note = (yield* ownerTodoAction(store, ROOT, "a", 1, "unpark", true)).notify!;
+      expect((yield* deliver(note))?.state).toBe("pending");
+      yield* call({ action: "log", id: "a", line: "still blocked" });
+      yield* call({
+        action: "front",
+        id: "a",
+        front: { state: "parked", why: "blocked again", unparkCondition: "later" },
+      });
+      expect((yield* store.getOutbox(note.commandId))?.state).toBe("abandoned");
+      const stale = yield* ownerTodoAction(store, ROOT, "a", 1, "unpark", true).pipe(Effect.flip);
+      expect(stale).toMatchObject({ _tag: "TodoStale", currentRevision: 4 });
+      expect(world.sent).toEqual([]);
+    }),
+  );
+});
+
+it.effect("upsert revives a handed-up tombstone as a fresh item at a later revision", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* upsertTodo(store, ROOT, parkedA);
+    const open = (yield* store.todos.get(ROOT, "a"))!;
+    yield* store.todos.write({
+      ...open,
+      status: "dropped",
+      frontState: null,
+      lastFrontState: "parked",
+      ownerThreadId: CHILD,
+      handedUpFrom: CHILD,
+      closedAt: open.updatedAt,
+      closedBy: "system",
+      closeReason: "handed_up",
+      revision: 5,
+    });
+    const revived = yield* upsertTodo(store, ROOT, { id: "a", title: "A again" });
+    expect(revived).toMatchObject({
+      status: "pending",
+      title: "A again",
+      revision: 6,
+      frontState: null,
+      lastFrontState: null,
+      ownerThreadId: null,
+      handedUpFrom: null,
+      closedAt: null,
+      closedBy: null,
+      closeReason: null,
+    });
+  }).pipe(Effect.provide(layerWithRoots([ROOT]))),
+);

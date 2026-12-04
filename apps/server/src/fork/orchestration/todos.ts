@@ -274,7 +274,7 @@ const locked = <A, E>(
 
 const REVIVED = "revived by the agent";
 
-/** Reopens a closed row for an agent write: cap check, and its pending unpark notes are abandoned. */
+/** Reopens a closed row for an agent write as a fresh item: cap check, and its pending unpark notes are abandoned. */
 const revive = Effect.fn("OrchTodos.revive")(function* (
   store: Store,
   row: TodoRow,
@@ -282,7 +282,12 @@ const revive = Effect.fn("OrchTodos.revive")(function* (
 ) {
   yield* ensureCapacity(store, row.threadId, true, fronting);
   yield* store.todos.abandonUnpark(row.threadId, row.id, REVIVED);
-  return reopened(row);
+  return {
+    ...reopened(row),
+    lastFrontState: null,
+    handedUpFrom: null,
+    ownerThreadId: null,
+  } satisfies TodoRow;
 });
 
 export interface FrontInput {
@@ -319,6 +324,18 @@ export const upsertTodo = (store: Store, threadId: string, input: UpsertInput) =
         }
         yield* ensureCapacity(store, threadId, true, fronting);
         base = blank(threadId, input.id, input.title, at, yield* store.todos.nextSortKey(threadId));
+      } else if (!isOpenTodo(existing) && existing.closeReason === "handed_up") {
+        if (input.title === undefined) {
+          return yield* new TodoInvalid({
+            message: `No todo "${input.id}"; upsert needs a title to create it.`,
+          });
+        }
+        yield* ensureCapacity(store, threadId, true, fronting);
+        yield* store.todos.abandonUnpark(threadId, input.id, REVIVED);
+        base = {
+          ...blank(threadId, input.id, input.title, at, yield* store.todos.nextSortKey(threadId)),
+          revision: existing.revision,
+        };
       } else if (!isOpenTodo(existing)) {
         base = yield* revive(store, existing, fronting);
       } else {
@@ -496,6 +513,9 @@ const lastOwnerLine = (row: TodoRow) => {
   return last !== undefined && last.by === "owner" ? last.text : null;
 };
 
+const isUnparked = (row: TodoRow) =>
+  isOpenTodo(row) && row.frontState === null && row.lastFrontState !== null;
+
 const isReplay = (row: TodoRow, expected: number, action: OwnerTodoAction): boolean => {
   if (row.revision !== expected + 1) return false;
   switch (action) {
@@ -507,10 +527,7 @@ const isReplay = (row: TodoRow, expected: number, action: OwnerTodoAction): bool
       return isOpenTodo(row) && lastOwnerLine(row) === OWNER_LINES.reopen;
     case "unpark":
       return (
-        (isOpenTodo(row) &&
-          row.frontState === null &&
-          row.lastFrontState !== null &&
-          lastOwnerLine(row) === OWNER_LINES.unpark) ||
+        (isUnparked(row) && lastOwnerLine(row) === OWNER_LINES.unpark) ||
         (row.closedBy === "owner" && row.closeReason === "unparked")
       );
   }
@@ -596,6 +613,18 @@ export const ownerTodoAction = (
             action === "unpark" ? yield* store.todos.unparkNote(threadId, todoId, expected) : null,
           threadRevision: yield* store.threadRevision(threadId),
         };
+      }
+      // Superseding writes abandon pending notes, so a pending one still belongs to this unparked generation.
+      if (action === "unpark" && row.revision > expected && isUnparked(row)) {
+        const note = yield* store.todos.unparkNote(threadId, todoId, expected);
+        if (note !== null && note.state === "pending") {
+          return {
+            row,
+            replayed: true,
+            notify: note,
+            threadRevision: yield* store.threadRevision(threadId),
+          };
+        }
       }
       return yield* new TodoStale({ currentRevision: row.revision });
     }),
