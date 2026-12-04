@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../../config.ts";
@@ -18,7 +19,7 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import { holdScriptHooks, openScriptHooksAfter } from "../workflows/scriptHooks.ts";
 import * as Bus from "./bus.ts";
-import { cascadeCancelledChild } from "./cancel.ts";
+import { awaitCancelRunner, cascadeCancelledChild } from "./cancel.ts";
 import {
   adoptChain,
   admittedWorkerOf,
@@ -57,6 +58,7 @@ export { membershipOf, type Membership } from "./membershipCache.ts";
 
 const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted"]);
 const WATERMARK_KEY = "follower_seq";
+const CASCADE_PREFIX = "cascade:";
 const FLUSH_EVERY_MS = 2000;
 const EVENT_RETRIES = 5;
 const RETRY_BASE_MS = 250;
@@ -372,7 +374,56 @@ const workerTerminal = Effect.fn("OrchMembership.workerTerminal")(function* (
   worker: WorkerOrigin & { readonly childRunId: string },
 ) {
   const sources = yield* terminalSourcesFromContext;
-  return (yield* resolveWorkerTerminalState(sources, worker)).terminal;
+  const state = yield* resolveWorkerTerminalState(sources, worker);
+  if (state.probe === "failed") {
+    return yield* new OrchStoreError({
+      message: `Could not probe worker run ${worker.childRunId}: ${state.failure ?? "unknown error"}`,
+    });
+  }
+  return state.probe !== "live";
+});
+
+const CascadeIntent = Schema.Struct({
+  ownerThreadId: Schema.String,
+  childThreadId: Schema.String,
+  taskId: Schema.String,
+});
+type CascadeIntent = typeof CascadeIntent.Type;
+const decodeIntent = Schema.decodeUnknownEffect(Schema.fromJsonString(CascadeIntent));
+const encodeIntent = Schema.encodeEffect(Schema.fromJsonString(CascadeIntent));
+
+const cascadeKey = (intent: CascadeIntent) =>
+  `${CASCADE_PREFIX}${intent.childThreadId}:${intent.taskId}`;
+
+/** Runs one persisted cascade and forgets it only once it is done; a failure leaves it for the next boot. */
+const runCascade = Effect.fn("OrchMembership.runCascade")(
+  function* (key: string, intent: CascadeIntent) {
+    const store = yield* OrchStore;
+    const done = yield* cascadeCancelledChild({
+      ownerThreadId: intent.ownerThreadId,
+      childThreadId: intent.childThreadId,
+    });
+    if (done) yield* store.deleteMeta(key);
+  },
+  (effect, key) =>
+    effect.pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Could not stop the scripts of a cancelled task.", {
+          key,
+          message: String(error),
+        }),
+      ),
+    ),
+);
+
+/** Finishes every cascade a cancelled task committed but did not get to run. */
+export const drainPendingCascades = Effect.fn("OrchMembership.drainCascades")(function* () {
+  const store = yield* OrchStore;
+  for (const { key, value } of yield* store.metaWithPrefix(CASCADE_PREFIX)) {
+    const intent = yield* decodeIntent(value).pipe(Effect.option);
+    if (Option.isNone(intent)) yield* store.deleteMeta(key);
+    else yield* runCascade(key, intent.value);
+  }
 });
 
 /** The root a thread belonged to, read from the durable rows, so a switched-off root still resolves. */
@@ -499,16 +550,14 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         "terminal",
       );
       if (task.status === "cancelled" && task.childThreadId !== null && owner !== undefined) {
-        const childThreadId = task.childThreadId;
-        defer(
-          cascadeCancelledChild({ ownerThreadId: task.threadId, childThreadId }).pipe(
-            Effect.catch((error) =>
-              Effect.logWarning("Could not stop the scripts of a cancelled task.", {
-                message: String(error),
-              }),
-            ),
-          ),
-        );
+        const intent = {
+          ownerThreadId: task.threadId,
+          childThreadId: task.childThreadId,
+          taskId: task.id,
+        };
+        const key = cascadeKey(intent);
+        yield* store.setMeta(key, yield* encodeIntent(intent).pipe(Effect.mapError(storeFailure)));
+        defer(runCascade(key, intent));
       }
     }
     publish({ type: "summary", rootThreadId });
@@ -593,22 +642,20 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
     if (next.depth >= MAX_WALK_HOPS) continue;
     const children = yield* threads
       .listAppOwnedChildThreadIds(ThreadId.make(next.id))
-      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ThreadId>));
+      .pipe(Effect.mapError(storeFailure));
     const records = yield* threads
       .getThreadRecords(ThreadId.make(next.id), ["subagents"])
-      .pipe(Effect.option);
+      .pipe(Effect.mapError(storeFailure));
     const statusOf = new Map<string, string>();
-    if (Option.isSome(records)) {
-      for (const task of records.value.subagents) {
-        if (task.origin === "app_owned" && task.childThreadId !== null) {
-          statusOf.set(task.childThreadId, task.status);
-        }
+    for (const task of records.subagents) {
+      if (task.origin === "app_owned" && task.childThreadId !== null) {
+        statusOf.set(task.childThreadId, task.status);
       }
     }
     for (const child of children) {
       if (seen.has(child)) continue;
       seen.add(child);
-      const shell = yield* threads.getThreadShell(child).pipe(Effect.orElseSucceed(() => null));
+      const shell = yield* threads.getThreadShell(child).pipe(Effect.mapError(storeFailure));
       if (shell === null || shell.deletedAt !== null) continue;
       const facts = shellFacts(shell);
       if (facts.relationship !== "subagent") continue;
@@ -633,7 +680,7 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
     if (Option.isNone(workflows)) continue;
     const workers = yield* workflows.value
       .workersByCaller(next.id)
-      .pipe(Effect.orElseSucceed(() => []));
+      .pipe(Effect.mapError(storeFailure));
     for (const worker of workers) {
       const threadId = runThreads.get(worker.childRunId);
       if (threadId === undefined || seen.has(threadId)) continue;
@@ -915,6 +962,14 @@ export const membershipDaemon = Effect.fn("OrchMembership.daemon")(function* () 
           message: String(error.message ?? error),
           failures,
         }),
+      );
+      yield* Effect.forkScoped(
+        awaitCancelRunner.pipe(
+          Effect.andThen(drainPendingCascades()),
+          warnOnly(
+            "Pending orchestration cascades could not be drained; they retry at the next start.",
+          ),
+        ),
       );
       yield* follow(afterSequence);
     }),

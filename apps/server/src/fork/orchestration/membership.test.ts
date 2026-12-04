@@ -1,6 +1,8 @@
 import * as NodeSqlite from "node:sqlite";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -17,15 +19,17 @@ import {
   WorkflowsStoreError,
 } from "../workflows/store.ts";
 import { reserveSlot } from "./admission.ts";
-import { rememberCancelRunner } from "./cancel.ts";
+import { awaitCancelRunner, rememberCancelRunner } from "./cancel.ts";
 import * as Bus from "./bus.ts";
 import {
   applyMode,
   bootScan,
+  drainPendingCascades,
   flushTreePings,
   follow,
   grandfather,
   handleStoredEvent,
+  refreshCache,
   resolveMembership,
 } from "./membership.ts";
 import {
@@ -38,7 +42,7 @@ import {
   type ThreadFacts,
 } from "./membershipCache.ts";
 import { FakeWorld, layerWithRoots, withProjection } from "./testkit.ts";
-import { OrchStore, OrchStoreError } from "./store.ts";
+import { layerFile, OrchStore, OrchStoreError } from "./store.ts";
 
 const rootMode = {
   enabledAt: "2026-01-01T00:00:00.000Z",
@@ -856,3 +860,101 @@ it.effect(
     );
   },
 );
+
+const failingWorkers = Layer.effect(
+  WorkflowsJobStore,
+  Effect.gen(function* () {
+    const jobs = yield* WorkflowsJobStore;
+    return WorkflowsJobStore.of({
+      ...jobs,
+      workersByCaller: () =>
+        Effect.fail(new WorkflowsStoreError({ message: "workersByCaller failed" } as never)),
+    });
+  }),
+).pipe(Layer.provideMerge(workflowsLayer));
+
+it.effect.each([
+  ["descendants", "listAppOwnedChildThreadIds:root"],
+  ["subagent records", "getThreadRecords:root"],
+  ["a child shell", "getThreadShell:kid"],
+  ["script workers", null],
+] as const)(
+  "fails the boot scan when the %s lookup fails instead of skipping members",
+  ([, failing]) => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.child("root", "kid", "task-kid");
+    if (failing !== null) world.failing.add(failing);
+    return Effect.gen(function* () {
+      const failure = yield* bootScan("boot").pipe(Effect.flip);
+      expect(failure.message).toContain("failed");
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          layerWithRoots(["root"]),
+          world.layer,
+          failing === null ? failingWorkers : workflowsLayer,
+        ),
+      ),
+    );
+  },
+);
+
+it.effect("drains a cascade whose intent committed with the watermark before a crash", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  world.child("root", "lead", "task-lead");
+  world.events.push({
+    ...(stored(9, "subagent.updated", "root", {
+      id: "task-lead",
+      threadId: "root",
+      childThreadId: "lead",
+      origin: "app_owned",
+      status: "cancelled",
+    }) as object),
+    sequence: 9,
+  });
+  const stopped: Array<string> = [];
+  return Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "fork-orch-cascade-" });
+    const filename = path.join(directory, "orchestration.sqlite");
+    const jobs = yield* WorkflowsJobStore;
+    yield* openJob(jobs, "k-lead", "run-lead", "lead");
+    const entered = yield* Deferred.make<void>();
+    const crashing = Layer.mock(Workflows)({
+      cancel: () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
+    });
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      resetForTests();
+      applyMode(yield* store.putMode("root", { enabled: true, source: "owner" }, null));
+      const fiber = yield* Effect.forkChild(Effect.scoped(follow(0)));
+      yield* Deferred.await(entered);
+      yield* Fiber.interrupt(fiber);
+      expect(yield* store.getMeta("follower_seq")).toBe("9");
+      expect((yield* store.metaWithPrefix("cascade:")).map((row) => row.key)).toEqual([
+        "cascade:lead:task-lead",
+      ]);
+    }).pipe(Effect.provide(Layer.mergeAll(layerFile(filename), world.layer, crashing)));
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      resetForTests();
+      yield* refreshCache();
+      yield* bootScan("boot");
+      const drained = yield* Effect.forkChild(
+        awaitCancelRunner.pipe(Effect.andThen(drainPendingCascades())),
+      );
+      yield* Effect.yieldNow;
+      expect(stopped).toEqual([]);
+      rememberCancelRunner(() => Effect.die("no delegate should be cancelled"));
+      yield* Fiber.join(drained);
+      expect(stopped).toEqual(["run-lead"]);
+      expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.mergeAll(layerFile(filename), world.layer, cancelSpy(stopped))),
+      Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),
+    );
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(workflowsLayer, NodeServices.layer)));
+});

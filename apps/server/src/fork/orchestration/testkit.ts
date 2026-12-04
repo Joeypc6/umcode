@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
 
 import * as McpToolAccessTestkit from "../../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
@@ -14,7 +15,10 @@ import { resetBarriers } from "./admission.ts";
 import { layerMemory, OrchStore } from "./store.ts";
 
 /** An in-memory store whose given threads are enabled roots, in the store and in the sync cache. */
-export const layerWithRoots = (threadIds: ReadonlyArray<string>) =>
+export const layerWithRoots = (
+  threadIds: ReadonlyArray<string>,
+  base: typeof layerMemory = layerMemory,
+) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const store = yield* OrchStore;
@@ -25,7 +29,7 @@ export const layerWithRoots = (threadIds: ReadonlyArray<string>) =>
         applyMode(mode);
       }
     }),
-  ).pipe(Layer.provideMerge(layerMemory));
+  ).pipe(Layer.provideMerge(base));
 
 export interface FakeTask {
   readonly id: string;
@@ -56,6 +60,9 @@ export class FakeWorld {
     readonly commandId: string;
   }> = [];
   readonly calls: Array<string> = [];
+  readonly events: Array<{ readonly sequence: number }> = [];
+  /** Lookups that fail, as `method:threadId`. */
+  readonly failing = new Set<string>();
   sendFailures = 0;
 
   add(
@@ -82,38 +89,45 @@ export class FakeWorld {
     this.threads.get(parent)!.tasks.push({ id: taskId, childThreadId: id, status: "running" });
   }
 
+  shellOf(id: ThreadId) {
+    const thread = this.threads.get(id);
+    if (thread === undefined) return null;
+    const base = McpToolAccessTestkit.liveThreadShell(id, {
+      runtimeMode: thread.runtimeMode,
+      interactionMode: thread.interactionMode,
+    });
+    return {
+      ...base,
+      deletedAt: thread.deleted ? base.createdAt : null,
+      lineage: {
+        rootThreadId: ThreadId.make(thread.parent ?? thread.id),
+        parentThreadId: thread.parent === null ? null : ThreadId.make(thread.parent),
+        relationshipToParent: thread.relationship,
+      },
+      ...(thread.workflowRunId === null
+        ? {}
+        : {
+            workflowRun: { runId: thread.workflowRunId },
+            lineage: {
+              rootThreadId: ThreadId.make(thread.parent ?? thread.id),
+              parentThreadId: thread.parent === null ? null : ThreadId.make(thread.parent),
+              relationshipToParent: null,
+              workflowStep: true,
+            },
+          }),
+    } as never;
+  }
+
   get layer() {
     const world = this;
+    const fails = (method: string, id: string) =>
+      world.failing.has(`${method}:${id}`)
+        ? Effect.fail({ _tag: "ProjectionUnavailable", message: `${method} failed` } as never)
+        : undefined;
     return Layer.mock(ThreadManagementService.ThreadManagementService)({
-      getThreadShell: (id) => {
-        const thread = world.threads.get(id);
-        if (thread === undefined) return Effect.succeed(null);
-        const base = McpToolAccessTestkit.liveThreadShell(id, {
-          runtimeMode: thread.runtimeMode,
-          interactionMode: thread.interactionMode,
-        });
-        return Effect.succeed({
-          ...base,
-          deletedAt: thread.deleted ? base.createdAt : null,
-          lineage: {
-            rootThreadId: ThreadId.make(thread.parent ?? thread.id),
-            parentThreadId: thread.parent === null ? null : ThreadId.make(thread.parent),
-            relationshipToParent: thread.relationship,
-          },
-          ...(thread.workflowRunId === null
-            ? {}
-            : {
-                workflowRun: { runId: thread.workflowRunId },
-                lineage: {
-                  rootThreadId: ThreadId.make(thread.parent ?? thread.id),
-                  parentThreadId: thread.parent === null ? null : ThreadId.make(thread.parent),
-                  relationshipToParent: null,
-                  workflowStep: true,
-                },
-              }),
-        } as never);
-      },
+      getThreadShell: (id) => fails("getThreadShell", id) ?? Effect.succeed(world.shellOf(id)),
       listAppOwnedChildThreadIds: (id) =>
+        fails("listAppOwnedChildThreadIds", id) ??
         Effect.succeed(
           [...world.threads.values()]
             .filter((thread) => thread.parent === id && thread.relationship === "subagent")
@@ -121,6 +135,8 @@ export class FakeWorld {
         ),
       getThreadRecords: (id, fields) => {
         world.calls.push(`getThreadRecords:${id}:${(fields ?? []).join(",")}`);
+        const failed = fails("getThreadRecords", id);
+        if (failed !== undefined) return failed;
         const thread = world.threads.get(id);
         return Effect.succeed({
           thread: {},
@@ -145,6 +161,10 @@ export class FakeWorld {
           runs: [],
         } as never);
       },
+      streamStoredEventsFrom: (input) =>
+        Stream.fromIterable(
+          world.events.filter((event) => event.sequence > (input?.afterSequence ?? 0)),
+        ) as never,
       hasReceipt: (commandId) => Effect.succeed(world.receipts.has(commandId)),
       sendToThread: (input) => {
         if (world.sendFailures > 0) {

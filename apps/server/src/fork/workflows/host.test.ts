@@ -1950,6 +1950,40 @@ it.effect("sends a replayed call through admission again when its attempt has no
 );
 
 it.effect(
+  "reattaches a replayed admitted call to its recorded child without passing the fence",
+  () =>
+    Effect.gen(function* () {
+      const { kit } = yield* setup();
+      installScriptHooks(recordingHooks().hooks);
+      const first = yield* heldCall(kit);
+      let fenced = 0;
+      const seen = recordingHooks({
+        fence: () => {
+          fenced += 1;
+          return Effect.succeed({ ok: false, reason: "its slot is bound" });
+        },
+      });
+      installScriptHooks(seen.hooks);
+      yield* serve(
+        kit,
+        Effect.gen(function* () {
+          yield* until(() => seen.log.some((line) => line.startsWith("bind:")));
+        }),
+      );
+      const call = yield* callOf(kit, first.runId);
+      const attempt = yield* kit
+        .inspect((store) => store.attempt(first.runId, call.callName!))
+        .pipe(Effect.orDie);
+      expect(fenced).toBe(0);
+      expect(seen.log).not.toContain(`admit:${call.callName}`);
+      expect(seen.log).not.toContain("release:refused");
+      expect(seen.log).toContain(`bind:${call.childRunId}`);
+      expect(attempt).toMatchObject({ status: "admitted", childRunId: call.childRunId });
+      expect(kit.agents.countFor("work")).toBe(1);
+    }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect(
   "refuses a replayed call that admission turns down, without starting its agent again",
   () =>
     Effect.gen(function* () {
@@ -1974,42 +2008,84 @@ it.effect(
     }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
 );
 
-it.effect("checks the fence before a drain starts a call whose agent was never recorded", () =>
+const crashedCall = (kit: Kit) =>
+  serve(
+    kit,
+    Effect.gen(function* () {
+      const submitted = yield* kit.submit(`agent("x"); return 1;`);
+      for (let i = 0; i < 200; i++) {
+        const events = yield* kit.inspect((s) => s.events(submitted.runId)).pipe(Effect.orDie);
+        if (events.some((event) => event.kind === "call")) break;
+        yield* real(10);
+      }
+      return submitted;
+    }),
+  );
+
+const drainAfterCrash = (kit: Kit, runId: string, hooks: ScriptHooks) =>
   Effect.gen(function* () {
-    const { kit } = yield* setup({ crashOnce: ["umcode-agent"] });
-    const first = yield* serve(
-      kit,
-      Effect.gen(function* () {
-        const submitted = yield* kit.submit(`agent("x"); return 1;`);
-        for (let i = 0; i < 200; i++) {
-          const events = yield* kit.inspect((s) => s.events(submitted.runId)).pipe(Effect.orDie);
-          if (events.some((event) => event.kind === "call")) break;
-          yield* real(10);
-        }
-        return submitted;
-      }),
-    );
     yield* kit
-      .inspect((store) =>
-        store.stopping(first.runId, ["running"], "completed", '{"ok":true,"result":1}'),
-      )
+      .inspect((store) => store.stopping(runId, ["running"], "completed", '{"ok":true,"result":1}'))
       .pipe(Effect.orDie);
-    const seen = recordingHooks({
-      fence: () => Effect.succeed({ ok: false, reason: "this subtree is being cancelled" }),
-    });
-    installScriptHooks(seen.hooks);
+    installScriptHooks(hooks);
     yield* serve(
       kit,
       Effect.gen(function* () {
-        expect(yield* finished(first.runId)).toMatchObject({ status: "completed", result: 1 });
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: 1 });
       }),
     );
+    const call = yield* callOf(kit, runId);
+    return yield* kit.inspect((store) => store.attempt(runId, call.callName!)).pipe(Effect.orDie);
+  });
+
+it.effect(
+  "checks the fence before a drain starts an admitted call whose agent was never recorded",
+  () =>
+    Effect.gen(function* () {
+      const { kit } = yield* setup({ crashOnce: ["umcode-agent"] });
+      installScriptHooks(recordingHooks().hooks);
+      const first = yield* crashedCall(kit);
+      const before = yield* callOf(kit, first.runId);
+      expect(
+        yield* kit
+          .inspect((store) => store.attempt(first.runId, before.callName!))
+          .pipe(Effect.orDie),
+      ).toMatchObject({ status: "admitted", reservationId: "res-1" });
+      const seen = recordingHooks({
+        fence: () => Effect.succeed({ ok: false, reason: "this subtree is being cancelled" }),
+      });
+      const attempt = yield* drainAfterCrash(kit, first.runId, seen.hooks);
+      expect(kit.agents.countFor("x")).toBe(0);
+      expect(attempt?.status).toBe("refused");
+      expect(seen.log).toContain("release:refused");
+    }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect("settles a journaled call as ScriptStopping on drain without starting its agent", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup({ crashOnce: ["umcode-agent"] });
+    const first = yield* crashedCall(kit);
+    const before = yield* callOf(kit, first.runId);
+    expect(
+      yield* kit
+        .inspect((store) => store.attempt(first.runId, before.callName!))
+        .pipe(Effect.orDie),
+    ).toMatchObject({ status: "journaled", reservationId: null });
+    let fenced = 0;
+    const seen = recordingHooks({
+      fence: () => {
+        fenced += 1;
+        return Effect.succeed({ ok: true });
+      },
+    });
+    const attempt = yield* drainAfterCrash(kit, first.runId, seen.hooks);
     expect(kit.agents.countFor("x")).toBe(0);
-    const call = yield* callOf(kit, first.runId);
-    const attempt = yield* kit
-      .inspect((store) => store.attempt(first.runId, call.callName!))
+    expect(fenced).toBe(0);
+    expect(attempt?.status).toBe("stopped");
+    expect(seen.log).toContain("release:stopped");
+    const settle = yield* kit
+      .inspect((store) => store.settleOf(first.runId, before.callName!))
       .pipe(Effect.orDie);
-    expect(attempt?.status).toBe("refused");
-    expect(seen.log).toContain("release:refused");
+    expect(settle?.body).toMatchObject({ error: { name: "ScriptStopping" } });
   }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
 );

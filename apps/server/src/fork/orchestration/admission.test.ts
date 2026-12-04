@@ -26,7 +26,11 @@ import * as Bus from "./bus.ts";
 import { putMember } from "./membershipCache.ts";
 import { layerFile, OrchStore } from "./store.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
-import { Workflows } from "../../workflows/Workflows.ts";
+import {
+  WorkflowInputError,
+  WorkflowRunNotFoundError,
+  Workflows,
+} from "../../workflows/Workflows.ts";
 import { layerMemory as workflowsLayer, WorkflowsJobStore } from "../workflows/store.ts";
 import { publishJobChange } from "../workflows/changes.ts";
 import { installScriptHooks, scriptHooks } from "../workflows/scriptHooks.ts";
@@ -574,4 +578,66 @@ it.effect("tells the dock when a sweep abandons a receipt-less local reservation
         ?.releaseReason,
     ).toBe("abandoned");
   }).pipe(Effect.provide(env())),
+);
+
+it.effect(
+  "refuses a bound reservation at the fence and checks a supplied one on a cache miss",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* reserveAttempt("bound");
+      yield* store.bindReservation("res-bound", { childRunId: "child-bound" });
+      expect(yield* checkFence(attemptOf("bound"), "res-bound")).toMatchObject({ ok: false });
+      const stranger = { callerThreadId: "stranger", scriptRunId: "run", attemptKey: "s" };
+      yield* reserveAttempt("s");
+      expect(yield* checkFence(stranger, "res-s")).toEqual({ ok: true });
+      yield* store.releaseReservation("res-s", "interrupted");
+      expect(yield* checkFence(stranger, "res-s")).toMatchObject({ ok: false });
+      expect(yield* checkFence(stranger, "res-missing")).toMatchObject({ ok: false });
+      expect(yield* checkFence(stranger, null)).toEqual({ ok: true });
+    }).pipe(Effect.provide(env())),
+);
+
+const probingEnv = Layer.mergeAll(
+  env(),
+  workflowsLayer,
+  Layer.mock(Workflows)({
+    get: (runId: string) =>
+      runId === "child-flaky"
+        ? Effect.fail(new WorkflowInputError({ problem: "the workflow store is busy" }))
+        : runId === "child-gone"
+          ? Effect.fail(new WorkflowRunNotFoundError({ runId }))
+          : Effect.succeed({ run: { endedAt: null } } as never),
+  }),
+);
+
+it.effect("leaves a script reservation untouched when its child run cannot be probed", () =>
+  Effect.gen(function* () {
+    const store = yield* reserveAttempt("flaky");
+    yield* reserveAttempt("gone");
+    const jobs = yield* WorkflowsJobStore;
+    yield* jobs.admit({
+      startKey: "key",
+      hostVersion: 1,
+      callerThreadId: "root",
+      projectId: "p",
+      payloadJson: "{}",
+    });
+    yield* jobs.started("key", "run");
+    for (const name of ["flaky", "gone"]) {
+      yield* jobs.appendCall("run", name, { callHash: name, call: {} });
+      yield* jobs.journalAttempt({
+        runId: "run",
+        callName: name,
+        payloadJson: "{}",
+        payloadHash: name,
+        reservationId: `res-${name}`,
+      });
+      yield* jobs.bindAttemptChild("run", name, `child-${name}`);
+    }
+    const failure = yield* reconcile().pipe(Effect.flip);
+    expect(failure.message).toContain("busy");
+    const read = (name: string) => store.reservationByKey("script_attempt", `run/${name}`);
+    expect(yield* read("flaky")).toMatchObject({ state: "reserved", childRunId: null });
+    expect(yield* read("gone")).toMatchObject({ state: "released", releaseReason: "terminal" });
+  }).pipe(Effect.provide(probingEnv)),
 );

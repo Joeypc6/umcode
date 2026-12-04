@@ -179,11 +179,26 @@ export type RunCancel = (
 ) => Effect.Effect<OrchestratorMcpTaskCancelResult, OrchestratorMcpFailure>;
 
 let cancelRunner: RunCancel | undefined;
+let runnerWaiters: Array<() => void> = [];
 
 /** The upstream cancel the last `task_cancel` call used; the follower cascade runs the same plan through it. */
 export const rememberCancelRunner = (run: RunCancel | undefined): void => {
   cancelRunner = run;
+  if (run === undefined) return;
+  const wake = runnerWaiters;
+  runnerWaiters = [];
+  for (const resume of wake) resume();
 };
+
+export const awaitCancelRunner: Effect.Effect<void> = Effect.suspend(() =>
+  cancelRunner !== undefined
+    ? Effect.void
+    : Effect.callback<void>((resume) => {
+        const wake = () => resume(Effect.void);
+        runnerWaiters.push(wake);
+        return Effect.sync(() => void (runnerWaiters = runnerWaiters.filter((w) => w !== wake)));
+      }),
+);
 
 export type PlanAction =
   | { readonly _tag: "Script"; readonly runId: string; readonly modes: Modes | null }
@@ -373,7 +388,7 @@ const executeCancellationPlan = Effect.fn("OrchCancel.execute")(function* (
 
 const FOLLOWER_NAMESPACE = "umcode-orch-follower";
 
-/** An upstream cancel of a delegated task has no script cascade of its own; the follower asks for it here. */
+/** An upstream cancel of a delegated task has no script cascade of its own; the follower asks for it here. Answers whether it is done. */
 export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (input: {
   readonly ownerThreadId: string;
   readonly childThreadId: string;
@@ -382,11 +397,11 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const jobs = Option.getOrUndefined(yield* Effect.serviceOption(WorkflowsJobStore));
   const workflows = Option.getOrUndefined(yield* Effect.serviceOption(Workflows.Workflows));
-  if (jobs === undefined || workflows === undefined) return;
+  if (jobs === undefined || workflows === undefined) return true;
   const services: Services = { store, threads, jobs, workflows };
   const owner = yield* threads.getThreadShell(ThreadId.make(input.ownerThreadId));
   const child = yield* threads.getThreadShell(ThreadId.make(input.childThreadId));
-  if (owner === null || child === null) return;
+  if (owner === null || child === null) return true;
   const planned = yield* buildCancellationPlan(services, {
     start: input.childThreadId,
     effectiveCeiling: ceilingOf([owner, child]),
@@ -398,7 +413,7 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
       }).pipe(Effect.as(undefined)),
     ),
   );
-  if (planned === undefined) return;
+  if (planned === undefined) return true;
   const at = yield* DateTime.now;
   const run = cancelRunner;
   const scope = {
@@ -414,7 +429,9 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
     capabilities: new Set(["orchestration"]),
     issuedAt: at.epochMilliseconds,
   } as unknown as McpInvocationContext.McpThreadInvocationScope;
-  if (run === undefined && planned.actions.some((action) => action._tag !== "Script")) {
+  const missingRunner =
+    run === undefined && planned.actions.some((action) => action._tag !== "Script");
+  if (missingRunner) {
     yield* Effect.logWarning(
       "Delegates under a cancelled task were not stopped: no cancel runner yet.",
       {
@@ -428,6 +445,7 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
     reason: "stopped because its owner task was cancelled",
     stopped: new Set<string>(),
   });
+  return !missingRunner;
 });
 
 export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (

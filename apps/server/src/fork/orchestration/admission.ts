@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../../serverActivation.ts";
@@ -19,13 +20,13 @@ import {
 } from "../workflows/scriptHooks.ts";
 import * as Bus from "./bus.ts";
 import { cachedMembership, registerAdmittedWorker, rootModeOf } from "./membershipCache.ts";
-import { OrchStore, type ReservationKind, type ReservationRow } from "./store.ts";
+import { OrchStore, OrchStoreError, type ReservationKind, type ReservationRow } from "./store.ts";
 import { resolveWorkerTerminalState, terminalSourcesFromContext } from "./workerTerminal.ts";
 import { CommandId } from "@t3tools/contracts";
 
 const LEASE_MS = 2 * 60 * 60 * 1000;
 const ABANDON_AFTER_MS = 2 * 60 * 1000;
-const PRUNE_AFTER_MS = 24 * 60 * 60 * 1000;
+const PRUNE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 const SWEEP_EVERY = Duration.minutes(1);
 const MAX_ANCESTORS = 64;
 
@@ -169,7 +170,7 @@ const releaseScriptRow = Effect.fn("OrchAdmission.releaseScriptRow")(function* (
   yield* endWorkerOf(childRunId ?? row.childRunId);
 });
 
-/** A script reservation survives only while its attempt is admitted or its child run is live. */
+/** A script reservation survives only while its attempt is admitted or its child run is live; a failed probe leaves it as it is. */
 const reconcileScriptAttempt = Effect.fn("OrchAdmission.reconcileScript")(function* (
   row: ReservationRow,
 ) {
@@ -181,7 +182,14 @@ const reconcileScriptAttempt = Effect.fn("OrchAdmission.reconcileScript")(functi
     scriptRunId: row.requestKey.slice(0, separator),
     callName: row.requestKey.slice(separator + 1),
   });
-  if (state.terminal) return yield* releaseScriptRow(row, state.childRunId, "terminal");
+  if (state.probe === "failed") {
+    return yield* new ProbeFailed({
+      message: `Could not probe child run ${state.childRunId}: ${state.failure ?? "unknown error"}`,
+    });
+  }
+  if (state.probe === "terminal" || (state.probe === "missing" && state.childRunId !== null)) {
+    return yield* releaseScriptRow(row, state.childRunId, "terminal");
+  }
   if (state.childRunId !== null) {
     yield* store.bindReservation(row.id, { childRunId: state.childRunId });
     return;
@@ -189,6 +197,10 @@ const reconcileScriptAttempt = Effect.fn("OrchAdmission.reconcileScript")(functi
   if (state.attempt?.status === "admitted") return;
   yield* releaseSlot(row, "interrupted");
 });
+
+class ProbeFailed extends Schema.TaggedError<ProbeFailed>()("OrchProbeFailed", {
+  message: Schema.String,
+}) {}
 
 const reconcileOne = Effect.fn("OrchAdmission.reconcileOne")(function* (row: ReservationRow) {
   const store = yield* OrchStore;
@@ -204,18 +216,26 @@ const reconcileOne = Effect.fn("OrchAdmission.reconcileOne")(function* (row: Res
   }
 });
 
-/** The boot reconciler: each kind's probe decides whether a stranded reservation is a child or a hole. */
+/** The boot reconciler: each kind's probe decides whether a stranded reservation is a child or a hole; an unanswered probe fails the pass so it is retried. */
 export const reconcile = Effect.fn("OrchAdmission.reconcile")(function* () {
   const store = yield* OrchStore;
+  const unprobed: Array<string> = [];
   for (const row of yield* store.liveReservations()) {
     yield* reconcileOne(row).pipe(
       Effect.catch((error) =>
-        Effect.logWarning("Could not reconcile an orchestration reservation.", {
-          requestKey: row.requestKey,
-          message: String(error),
-        }),
+        error._tag === "OrchProbeFailed"
+          ? Effect.sync(() => void unprobed.push(`${row.requestKey} (${error.message})`))
+          : Effect.logWarning("Could not reconcile an orchestration reservation.", {
+              requestKey: row.requestKey,
+              message: String(error),
+            }),
       ),
     );
+  }
+  if (unprobed.length > 0) {
+    return yield* new OrchStoreError({
+      message: `Left ${unprobed.length} script reservation(s) unreconciled: ${unprobed.join("; ")}`,
+    });
   }
 });
 
@@ -260,8 +280,6 @@ export const checkFence = Effect.fn("OrchAdmission.checkFence")(function* (
   reservationId: string | null,
 ) {
   const store = yield* OrchStore;
-  const root = rootOfCaller(attempt.callerThreadId);
-  if (root === undefined) return { ok: true } as const;
   if (barrierOver(attempt.callerThreadId) !== undefined) {
     const row =
       reservationId === null
@@ -277,7 +295,7 @@ export const checkFence = Effect.fn("OrchAdmission.checkFence")(function* (
   }
   if (reservationId === null) return { ok: true } as const;
   const row = yield* store.getReservation(reservationId);
-  if (row === null || row.state === "released") {
+  if (row === null || row.state !== "reserved") {
     return {
       ok: false,
       reason: row?.releaseReason === "cancelling" ? CANCELLING_REASON : UNRESERVED_REASON,

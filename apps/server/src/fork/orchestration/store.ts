@@ -200,6 +200,10 @@ export class OrchStore extends Context.Service<
   {
     readonly getMeta: (key: string) => StoreResult<string | null>;
     readonly setMeta: (key: string, value: string) => StoreResult<void>;
+    readonly metaWithPrefix: (
+      prefix: string,
+    ) => StoreResult<ReadonlyArray<{ readonly key: string; readonly value: string }>>;
+    readonly deleteMeta: (key: string) => StoreResult<void>;
     readonly transaction: <A, E>(
       effect: Effect.Effect<A, E>,
     ) => Effect.Effect<A, Exclude<E, SqlError> | OrchStoreError>;
@@ -703,6 +707,19 @@ const make = Effect.gen(function* () {
         ON CONFLICT (key) DO UPDATE SET value = excluded.value`.pipe(Effect.asVoid),
     );
 
+  const metaWithPrefix: OrchStore["Service"]["metaWithPrefix"] = (prefix) =>
+    query(
+      "Could not read orchestration metadata.",
+      sql<{ readonly key: string; readonly value: string }>`SELECT key, value FROM fork_orch_meta
+        WHERE substr(key, 1, ${prefix.length}) = ${prefix} ORDER BY key`,
+    );
+
+  const deleteMeta: OrchStore["Service"]["deleteMeta"] = (key) =>
+    query(
+      "Could not delete orchestration metadata.",
+      sql`DELETE FROM fork_orch_meta WHERE key = ${key}`.pipe(Effect.asVoid),
+    );
+
   const threadRevision: OrchStore["Service"]["threadRevision"] = (threadId) =>
     query(
       "Could not read the orchestration revision.",
@@ -1137,6 +1154,8 @@ const make = Effect.gen(function* () {
   return OrchStore.of({
     getMeta,
     setMeta,
+    metaWithPrefix,
+    deleteMeta,
     transaction,
     withThreadLock,
     withRootLock,

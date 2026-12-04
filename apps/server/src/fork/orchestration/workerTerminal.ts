@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 
 import * as Workflows from "../../workflows/Workflows.ts";
 import { type AttemptRow, WorkflowsJobStore } from "../workflows/store.ts";
@@ -10,10 +11,13 @@ export interface WorkerRef {
   readonly childRunId?: string | null | undefined;
 }
 
+export type WorkerProbe = "live" | "terminal" | "missing" | "failed";
+
 export interface WorkerTerminalState {
-  readonly terminal: boolean;
+  readonly probe: WorkerProbe;
   readonly childRunId: string | null;
   readonly attempt: AttemptRow | null;
+  readonly failure?: string | undefined;
 }
 
 export interface TerminalSources {
@@ -39,9 +43,10 @@ export const resolveWorkerTerminalState = Effect.fn("OrchWorker.terminalState")(
 ) {
   const { jobs, workflows } = sources;
   if (jobs === undefined) {
+    const childRunId = worker.childRunId ?? null;
     return {
-      terminal: false,
-      childRunId: worker.childRunId ?? null,
+      probe: childRunId === null ? "missing" : "live",
+      childRunId,
       attempt: null,
     } satisfies WorkerTerminalState;
   }
@@ -52,11 +57,21 @@ export const resolveWorkerTerminalState = Effect.fn("OrchWorker.terminalState")(
     attempt?.childRunId ??
     (yield* jobs.call(scriptRunId, callName))?.childRunId ??
     null;
-  const state = (terminal: boolean): WorkerTerminalState => ({ terminal, childRunId, attempt });
-  if (attempt !== null && CLOSED.has(attempt.status)) return state(true);
-  if ((yield* jobs.settleOf(scriptRunId, callName)) !== null) return state(true);
-  if ((yield* jobs.jobByRun(scriptRunId))?.state === "ended") return state(true);
-  if (childRunId === null || workflows === undefined) return state(false);
-  const detail = yield* workflows.get(childRunId).pipe(Effect.option);
-  return state(Option.isSome(detail) && detail.value.run.endedAt !== null);
+  const state = (probe: WorkerProbe, failure?: string): WorkerTerminalState => ({
+    probe,
+    childRunId,
+    attempt,
+    failure,
+  });
+  if (attempt !== null && CLOSED.has(attempt.status)) return state("terminal");
+  if ((yield* jobs.settleOf(scriptRunId, callName)) !== null) return state("terminal");
+  if ((yield* jobs.jobByRun(scriptRunId))?.state === "ended") return state("terminal");
+  if (childRunId === null) return state("missing");
+  if (workflows === undefined) return state("live");
+  const detail = yield* workflows.get(childRunId).pipe(Effect.result);
+  if (Result.isSuccess(detail))
+    return state(detail.success.run.endedAt === null ? "live" : "terminal");
+  return detail.failure._tag === "WorkflowRunNotFoundError"
+    ? state("missing")
+    : state("failed", detail.failure.message);
 });

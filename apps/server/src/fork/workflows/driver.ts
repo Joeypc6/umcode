@@ -600,24 +600,34 @@ export const makeDriver = (env: DriverEnv) => {
       return fenced.ok ? yield* startAgent(call) : Result.fail({ message: fenced.reason });
     });
 
+    const admitAttempt = Effect.fn("forkWorkflows.admitAttempt")(function* (
+      name: string,
+      call: AgentCall,
+    ) {
+      const verdict = yield* scriptHooks.admit(attemptOf(name, call));
+      if (!verdict.ok) return Result.fail({ message: verdict.reason });
+      return Result.succeed(
+        yield* db(
+          store.journalAttempt({
+            runId,
+            callName: name,
+            payloadJson: jsonText(call),
+            payloadHash: hashOf(call),
+            reservationId: verdict.reservationId ?? null,
+          }),
+        ),
+      );
+    });
+
     const admitAndStart = Effect.fn("forkWorkflows.admitAndStart")(function* (
       name: string,
       call: AgentCall,
       prior: AttemptRow | null,
     ) {
       if (prior?.status === "admitted") return yield* fencedStart(name, call, prior.reservationId);
-      const verdict = yield* scriptHooks.admit(attemptOf(name, call));
-      if (!verdict.ok) return Result.fail({ message: verdict.reason });
-      const journaled = yield* db(
-        store.journalAttempt({
-          runId,
-          callName: name,
-          payloadJson: jsonText(call),
-          payloadHash: hashOf(call),
-          reservationId: verdict.reservationId ?? null,
-        }),
-      );
-      return yield* fencedStart(name, call, journaled.reservationId);
+      const admitted = yield* admitAttempt(name, call);
+      if (Result.isFailure(admitted)) return admitted;
+      return yield* fencedStart(name, call, admitted.success.reservationId);
     });
 
     const startChild = Effect.fn("forkWorkflows.startChild")(function* (
@@ -640,9 +650,9 @@ export const makeDriver = (env: DriverEnv) => {
         yield* wakeInbox;
         return;
       }
+      yield* db(store.setChild(runId, name, started.success.runId));
       yield* scriptHooks.bind(attempt, started.success.runId);
       childOf.set(name, started.success.runId);
-      yield* db(store.setChild(runId, name, started.success.runId));
       if (!settledNames.has(name)) yield* watchChild(name, started.success.runId);
     });
 
@@ -727,10 +737,15 @@ export const makeDriver = (env: DriverEnv) => {
 
     const repair = Effect.fn("forkWorkflows.repair")(function* (event: EventRow, body: CallBody) {
       const name = event.callName!;
-      if (event.childRunId !== null) childOf.set(name, event.childRunId);
       const prior = yield* db(store.attempt(runId, name));
       if (prior !== null && closedAttempt(prior)) return;
-      const started = yield* admitAndStart(name, body.call, prior);
+      const known = event.childRunId ?? prior?.childRunId ?? null;
+      const started =
+        known === null
+          ? yield* admitAndStart(name, body.call, prior)
+          : prior?.status === "journaled"
+            ? Result.map(yield* admitAttempt(name, body.call), () => ({ runId: known }))
+            : Result.succeed({ runId: known });
       if (Result.isFailure(started)) {
         yield* db(
           store.patchCall(runId, name, { startRefused: { reason: started.failure.message } }),
@@ -740,11 +755,11 @@ export const makeDriver = (env: DriverEnv) => {
         settleQ.push({ name, body: { outcome: { ok: false, reason: started.failure.message } } });
         return;
       }
-      yield* scriptHooks.bind(attemptOf(name, body.call), started.success.runId);
-      childOf.set(name, started.success.runId);
       if (event.childRunId !== started.success.runId) {
         yield* db(store.setChild(runId, name, started.success.runId));
       }
+      yield* scriptHooks.bind(attemptOf(name, body.call), started.success.runId);
+      childOf.set(name, started.success.runId);
     });
 
     const replayCall = (message: CallMessage) =>
@@ -897,12 +912,28 @@ export const makeDriver = (env: DriverEnv) => {
       Effect.fn("forkWorkflows.reconcile")(function* (event: EventRow) {
         const prior = yield* db(store.attempt(runId, event.callName!));
         if (prior === null || closedAttempt(prior)) return;
+        if (prior.childRunId !== null) {
+          return yield* db(store.setChild(runId, event.callName!, prior.childRunId));
+        }
         const call = (event.body as CallBody).call;
         const attempt = {
           callerThreadId: call.callerThreadId,
           scriptRunId: runId,
           attemptKey: event.callName!,
         };
+        if (prior.status !== "admitted") {
+          yield* db(
+            store.appendSettle(runId, event.callName!, {
+              error: {
+                name: "ScriptStopping",
+                message: "the script stopped before this agent was admitted",
+              },
+            }),
+          );
+          yield* db(store.closeAttempt(runId, event.callName!, "stopped"));
+          yield* scriptHooks.release(attempt, "stopped");
+          return;
+        }
         const fenced = yield* scriptHooks.fence(attempt, prior.reservationId);
         const started = fenced.ok
           ? yield* startAgent(call)

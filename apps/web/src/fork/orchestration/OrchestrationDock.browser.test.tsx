@@ -114,6 +114,8 @@ const mode = (threadId: string) => ({
 interface Stub {
   modes: ModesFixture;
   tree: ReadonlyArray<object>;
+  modeOverride: Partial<ReturnType<typeof mode>>;
+  opsFetches: number;
   remoteMembers: Map<string, object>;
   modesFetches: number;
   memberFetches: Array<string>;
@@ -121,6 +123,7 @@ interface Stub {
   fronts: Map<string, ReadonlyArray<object>>;
   putResponse: { status: number; body: unknown };
   publish: (event: object) => Promise<void>;
+  publishOps: (event: object) => Promise<void>;
 }
 
 const json = (status: number, body: unknown) =>
@@ -129,6 +132,7 @@ const json = (status: number, body: unknown) =>
 const encoder = new TextEncoder();
 let current: Stub | undefined;
 let modesController: ReadableStreamDefaultController<Uint8Array> | undefined;
+let opsController: ReadableStreamDefaultController<Uint8Array> | undefined;
 const originalFetch = globalThis.fetch;
 let installed = false;
 let wrapper: typeof fetch = originalFetch;
@@ -138,6 +142,8 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
   const stub: Stub = {
     modes: { roots: [], members: [], truncated: false, ...modes },
     tree: [],
+    modeOverride: {},
+    opsFetches: 0,
     remoteMembers: new Map(),
     modesFetches: 0,
     memberFetches: [],
@@ -146,6 +152,10 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
     putResponse: { status: 200, body: null },
     publish: async (event) => {
       modesController?.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+      await act(async () => undefined);
+    },
+    publishOps: async (event) => {
+      opsController?.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
       await act(async () => undefined);
     },
   };
@@ -228,6 +238,7 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
         return new Response(
           new ReadableStream<Uint8Array>({
             start(started) {
+              opsController = started;
               started.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "ready" })}\n\n`));
             },
           }),
@@ -238,9 +249,10 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
         active.puts.push({ threadId: id, body: (await request.json()) as Record<string, unknown> });
         return json(active.putResponse.status, active.putResponse.body);
       }
+      active.opsFetches++;
       return json(200, {
         version: 1,
-        mode: mode(id),
+        mode: { ...mode(id), ...active.modeOverride },
         summary: { active: 0, activeScripts: 0 },
         tree: active.tree,
       });
@@ -1034,6 +1046,56 @@ describe("settings", () => {
         scriptsForLeads: false,
       },
     });
+  });
+
+  it("pins edits and expectedRevision to the opened snapshot across concurrent mode updates and unrounded quietAfterMs", async () => {
+    const stub = installStub({ roots: [root("root-concurrent")] });
+    using _stub = stub;
+    stub.modeOverride = { quietAfterMs: 555_000 };
+    stub.putResponse = { status: 409, body: { error: "stale_revision", message: "Stale." } };
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    await using _screen = await render(harness("root-concurrent"));
+    await expect.element(page.getByText("max depth 3")).toBeVisible();
+    await expect
+      .poll(
+        () =>
+          (
+            page
+              .getByRole("button", { name: "Orchestration settings" })
+              .element() as HTMLButtonElement
+          ).disabled,
+      )
+      .toBe(false);
+    await press("Orchestration settings");
+    const depth = page.getByLabelText("Max depth (1–4)");
+    await expect.element(depth).toBeVisible();
+    const fetchesBefore = stub.opsFetches;
+    stub.modeOverride = {
+      revision: 6,
+      maxActive: 12,
+      scriptsForLeads: false,
+      quietAfterMs: 555_000,
+    };
+    await stub.publishOps({ type: "changed", sections: ["mode"] });
+    await expect.poll(() => stub.opsFetches).toBeGreaterThan(fetchesBefore);
+    await act(async () => {
+      const input = depth.element() as HTMLInputElement;
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      set.call(input, "2");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await press("Save");
+    await expect.poll(() => stub.puts).toHaveLength(1);
+    expect(stub.puts[0]).toEqual({
+      threadId: "root-concurrent",
+      body: {
+        enabled: true,
+        expectedRevision: 5,
+        maxDepth: 2,
+      },
+    });
+    await expect.element(page.getByText("The settings changed. Try again.")).toBeVisible();
   });
 
   it("is disabled without the operate scope", async () => {

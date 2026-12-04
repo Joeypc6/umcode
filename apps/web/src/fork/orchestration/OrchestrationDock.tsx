@@ -518,6 +518,7 @@ function ModeSettings({
   const mode: Mode | undefined = opsValue?._tag === "Ok" ? opsValue.data.mode : undefined;
   const save = useAtomSet(setModeAtom, { mode: "promiseExit" });
   const [open, setOpen] = useState(false);
+  const [opened, setOpened] = useState<Mode | null>(null);
   const [depth, setDepth] = useState("");
   const [active, setActive] = useState("");
   const [quiet, setQuiet] = useState("");
@@ -526,15 +527,15 @@ function ModeSettings({
   const [busy, setBusy] = useState(false);
 
   const submit = async () => {
-    if (mode === undefined) return;
+    if (opened === null) return;
     const nextDepth = Number(depth);
     const nextActive = Number(active);
-    const nextQuietMs = Number(quiet) * 60_000;
+    const nextQuiet = Number(quiet);
     const patch = {
-      ...(nextDepth !== mode.maxDepth ? { maxDepth: nextDepth } : {}),
-      ...(nextActive !== mode.maxActive ? { maxActive: nextActive } : {}),
-      ...(nextQuietMs !== mode.quietAfterMs ? { quietAfterMs: nextQuietMs } : {}),
-      ...(scripts !== mode.scriptsForLeads ? { scriptsForLeads: scripts } : {}),
+      ...(nextDepth !== opened.maxDepth ? { maxDepth: nextDepth } : {}),
+      ...(nextActive !== opened.maxActive ? { maxActive: nextActive } : {}),
+      ...(nextQuiet !== minutesOf(opened) ? { quietAfterMs: nextQuiet * 60_000 } : {}),
+      ...(scripts !== opened.scriptsForLeads ? { scriptsForLeads: scripts } : {}),
     };
     if (Object.keys(patch).length === 0) {
       setOpen(false);
@@ -546,7 +547,7 @@ function ModeSettings({
       threadId: root.threadId,
       request: {
         enabled: true,
-        expectedRevision: mode.revision,
+        expectedRevision: opened.revision,
         ...patch,
       },
     });
@@ -563,11 +564,14 @@ function ModeSettings({
       onOpenChange={(next) => {
         if (next) {
           if (mode === undefined) return;
+          setOpened(mode);
           setDepth(String(mode.maxDepth));
           setActive(String(mode.maxActive));
           setQuiet(String(minutesOf(mode)));
           setScripts(mode.scriptsForLeads);
           setMessage(null);
+        } else {
+          setOpened(null);
         }
         setOpen(next);
       }}
