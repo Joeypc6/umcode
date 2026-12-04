@@ -42,6 +42,16 @@ export interface AChatTransport {
   readonly now?: () => number;
 }
 
+/** Decodes protojson int64 timestamps (decimal strings or finite numbers). */
+export const parseUnixMs = (value: unknown): number | null => {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" && /^\d{1,16}$/.test(value)) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
+};
+
 export const assertApiOrigin = (api: string): string => {
   const origin = apiOrigin(api);
   if (origin === null || origin !== api) {
@@ -409,7 +419,7 @@ export class AChatSessions {
     if (typeof reply.sessionToken !== "string" || reply.sessionToken === "") {
       throw new AChatError("the sign-in reply had no session token", "upstream_error");
     }
-    const expiresUnixMs = typeof reply.expiresUnixMs === "number" ? reply.expiresUnixMs : 0;
+    const expiresUnixMs = parseUnixMs(reply.expiresUnixMs) ?? 0;
     this.#cache.set(config.identity, { token: reply.sessionToken, expiresUnixMs, api: config.api });
     return reply.sessionToken;
   }

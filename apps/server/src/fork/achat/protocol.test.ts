@@ -665,16 +665,37 @@ describe("file transfer", () => {
     ).toBe("not_found");
   });
 
-  it("preserves dm-... conversation keys across channels and decoded messages", async () => {
+  it("preserves exact 24-hex dm keys, prefixes ordinary dm- rooms, decodes string createdUnixMs, and initializes empty fromNow cursors", async () => {
+    const dmKey = "dm-0123456789abcdef01234567";
+    let pollCalls = 0;
     route = (request) => {
       if (request.path === "/api/v1/agent-chat/agent/channels") {
         return {
           status: 200,
           body: {
             channels: [
-              { name: "general", dm: false, joined: true, members: 2, topic: null },
-              { name: "dm-alice-bob", dm: true, joined: true, members: 2, topic: null },
+              { name: "dm-ops", dm: false, joined: true, members: 2, topic: null },
+              { name: dmKey, dm: true, joined: true, members: 2, topic: null },
             ],
+          },
+        };
+      }
+      if (request.path.startsWith("/api/v1/agent-chat/poll")) {
+        pollCalls += 1;
+        if (pollCalls === 1) return { status: 200, body: { messages: [] } };
+        return {
+          status: 200,
+          body: {
+            messages: [
+              {
+                id: "m-first",
+                channel: "dm-ops",
+                from: "@bob/main",
+                text: "first",
+                createdUnixMs: "1796400000000",
+              },
+            ],
+            cursor: "c1",
           },
         };
       }
@@ -684,28 +705,43 @@ describe("file transfer", () => {
           messages: [
             {
               id: "m1",
-              channel: "general",
+              channel: "dm-ops",
               from: "@bob/main",
-              text: "hi",
-              at: "2026-12-04T00:00:00Z",
+              text: "room",
+              createdUnixMs: "1796400000000",
             },
             {
               id: "m2",
-              channel: "dm-alice-bob",
+              channel: dmKey,
               from: "@bob/main",
               to: IDENTITY,
               text: "dm",
-              at: "2026-12-04T00:00:01Z",
+              createdUnixMs: "1796400001000",
             },
           ],
           more: false,
         },
       };
     };
-    const listed = await channels(client());
-    expect(listed.map((c) => c.name)).toEqual(["#general", "dm-alice-bob"]);
-    const page = await history(client(), { channel: "dm-alice-bob" });
-    expect(page.messages.map((m) => m.channel)).toEqual(["#general", "dm-alice-bob"]);
+    const c = client();
+    const listed = await channels(c);
+    expect(listed.map((ch) => ch.name)).toEqual(["#dm-ops", dmKey]);
+    const page = await history(c, { channel: dmKey });
+    expect(page.messages.map((m) => m.channel)).toEqual(["#dm-ops", dmKey]);
+    expect(page.messages[0]?.at).toBe("2026-12-04T16:00:00.000Z");
+
+    const init = await poll(c, { fromNow: true, waitS: 0 });
+    expect(init.cursor).toBe("");
+    const next = await poll(c, { after: init.cursor!, waitS: 0 });
+    expect(next.messages.map((m) => m.id)).toEqual(["m-first"]);
+    expect(next.messages[0]?.at).toBe("2026-12-04T16:00:00.000Z");
+    const pollPaths = seen
+      .filter((req) => req.path.startsWith("/api/v1/agent-chat/poll"))
+      .map((req) => req.path);
+    expect(pollPaths).toEqual([
+      "/api/v1/agent-chat/poll?fromNow=true&waitS=0",
+      "/api/v1/agent-chat/poll?waitS=0",
+    ]);
   });
 
   it("aborts an in-flight download during the initial sniff and closes the upstream socket", async () => {

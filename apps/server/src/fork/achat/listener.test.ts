@@ -434,6 +434,29 @@ describe("page commits", () => {
     },
   );
 
+  it.live(
+    "treats an omitted initial fromNow cursor as initialized so the first message is delivered",
+    () => {
+      const world = worldWith("root-a");
+      const fake = new FakeChat();
+      const firstMsg = message("m-first", { text: "very first" });
+      fake.pages.push({ messages: [], cursor: null }, { messages: [firstMsg], cursor: "c1" });
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* bind("root-a");
+        const daemon = yield* startDaemon(fake);
+        yield* fake.waitCalls(4);
+        expect(fake.calls[0]).toMatchObject({ fromNow: true });
+        expect(fake.calls[1]).toMatchObject({ after: "" });
+        expect(fake.calls[1]?.fromNow).toBeUndefined();
+        expect((yield* store.getAChatCursor(IDENTITY))?.after).toBe("c1");
+        expect(world.sent).toHaveLength(1);
+        expect(world.sent[0]?.text).toContain("id:m-first");
+        yield* stopDaemon(daemon);
+      }).pipe(Effect.provide(envLayer(world, ["root-a"], scratch)));
+    },
+  );
+
   it.live("batches mentions inside the window under the exact untrusted header", () => {
     const world = worldWith("root-a");
     const fake = new FakeChat();

@@ -437,7 +437,7 @@ const runListener = Effect.fn("AChatListener.run")(function* (
         : { after: cursor.after, waitS: deps.pollWaitS },
     );
     let waking = first.messages.filter((msg) => wakes(msg, identity, "mentions"));
-    let next = first.cursor;
+    let next = first.cursor ?? (fromNow ? "" : null);
     if (waking.length > 0 && next !== null) {
       yield* Effect.sleep(deps.batchWindow);
       const more = yield* pollOnce(config, { after: next, waitS: 0 });

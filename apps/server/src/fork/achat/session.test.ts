@@ -281,6 +281,27 @@ describe("AChatSessions", () => {
     ).rejects.toThrow(AChatError);
     expect(seen).toEqual([]);
   });
+
+  it("reuses a cached session when expiresUnixMs is encoded as a decimal string", async () => {
+    let logins = 0;
+    handler = (request) => {
+      if (request.path === "/api/v1/auth/challenge") {
+        return { status: 200, body: { nonce: Buffer.from("n").toString("base64") } };
+      }
+      if (request.path === "/api/v1/auth/login") {
+        logins += 1;
+        return {
+          status: 200,
+          body: { sessionToken: `tok-${logins}`, expiresUnixMs: String(1_000_000 + RENEW_MS) },
+        };
+      }
+      return { status: 200, body: { ok: true } };
+    };
+    const sessions = new AChatSessions({ sign: fakeSign, transport: { now: () => 0 } });
+    expect(await sessions.call(config(), { method: "GET", path: "/a" })).toEqual({ ok: true });
+    expect(await sessions.call(config(), { method: "GET", path: "/b" })).toEqual({ ok: true });
+    expect(logins).toBe(1);
+  });
 });
 
 describe("apiJson transport", () => {

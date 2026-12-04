@@ -87,6 +87,7 @@ export const AChatHistoryResponse = Schema.Struct({
   identity: Schema.String,
   messages: Schema.Array(AChatMessage),
   hasMore: Schema.Boolean,
+  nextBefore: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 export type AChatHistoryResponse = typeof AChatHistoryResponse.Type;
 

@@ -420,27 +420,144 @@ describe("channels and history", () => {
     ),
   );
 
-  it.live("accepts bare channels, #channels, @targets and dm-... keys consistently", () =>
-    run((client, _revoked, fake) =>
-      Effect.gen(function* () {
-        yield* bind(ROOT);
-        const base = `/api/fork/achat/threads/${ROOT}/history`;
-        for (const query of [
-          "channel=general",
-          "channel=%23general",
-          "channel=%40bob%2Fmain",
-          "channel=dm-alice-bob",
-        ]) {
-          expect((yield* client.get(`${base}?${query}`, as("standard"))).status, query).toBe(200);
-        }
-        expect(fake.histories).toEqual([
-          expect.objectContaining({ limit: 50, channel: "#general" }),
-          expect.objectContaining({ limit: 50, channel: "#general" }),
-          expect.objectContaining({ limit: 50, channel: "@bob/main" }),
-          expect.objectContaining({ limit: 50, channel: "dm-alice-bob" }),
-        ]);
-      }),
-    ),
+  it.live(
+    "accepts bare channels, #channels, @targets, exact 24-hex dm keys, and prefixes ordinary dm- rooms",
+    () =>
+      run((client, _revoked, fake) =>
+        Effect.gen(function* () {
+          yield* bind(ROOT);
+          const dmKey = "dm-0123456789abcdef01234567";
+          const base = `/api/fork/achat/threads/${ROOT}/history`;
+          for (const query of [
+            "channel=general",
+            "channel=%23general",
+            "channel=dm-ops",
+            "channel=%40bob%2Fmain",
+            `channel=${dmKey}`,
+          ]) {
+            expect((yield* client.get(`${base}?${query}`, as("standard"))).status, query).toBe(200);
+          }
+          expect(fake.histories).toEqual([
+            expect.objectContaining({ limit: 50, channel: "#general" }),
+            expect.objectContaining({ limit: 50, channel: "#general" }),
+            expect.objectContaining({ limit: 50, channel: "#dm-ops" }),
+            expect.objectContaining({ limit: 50, channel: "@bob/main" }),
+            expect.objectContaining({ limit: 50, channel: dmKey }),
+          ]);
+        }),
+      ),
+  );
+
+  it.live(
+    "paginates Mentions per conversation across >16 conversations and through empty filtered pages",
+    () => {
+      const calls: Array<{ channel?: string; before?: string }> = [];
+      const joined = Array.from({ length: 18 }, (_, i) => ({
+        name: `#room-${i}`,
+        dm: false,
+        joined: true,
+        members: 2,
+        topic: null,
+      }));
+      const customProtocol: AChatProtocol = {
+        channels: async () => joined,
+        history: async (_config, input = {}) => {
+          calls.push({
+            ...(input.channel === undefined ? {} : { channel: input.channel }),
+            ...(input.before === undefined ? {} : { before: input.before }),
+          });
+          if (input.channel === "#room-17") {
+            if (input.before === undefined) {
+              return {
+                messages: [{ ...message("r17-new", "chatter"), channel: "#room-17" }],
+                hasMore: true,
+              };
+            }
+            expect(input.before).toBe("r17-new");
+            return {
+              messages: [
+                {
+                  ...message("r17-old", "older ping"),
+                  channel: "#room-17",
+                  mentions: [IDENTITY],
+                },
+              ],
+              hasMore: false,
+            };
+          }
+          if (input.channel === "#room-0" && input.before === undefined) {
+            return {
+              messages: [{ ...message("r0-new", "other"), channel: "#room-0" }],
+              hasMore: true,
+            };
+          }
+          if (input.channel === "#room-0") {
+            expect(input.before).toBe("r0-new");
+          }
+          return { messages: [], hasMore: false };
+        },
+        poll: async () => ({ messages: [], cursor: "" }),
+        downloadFileStream: async () => {
+          throw new AChatError("unused", "not_found", 404);
+        },
+      };
+      return run(
+        (client) =>
+          Effect.gen(function* () {
+            yield* bind(ROOT);
+            const base = `/api/fork/achat/threads/${ROOT}/history`;
+            const page1 = (yield* (yield* client.get(`${base}?limit=50`, as("standard")))
+              .json) as any;
+            expect(page1.messages).toEqual([]);
+            expect(page1.hasMore).toBe(true);
+            expect(typeof page1.nextBefore).toBe("string");
+            expect(calls.filter((c) => c.channel === "#room-17")).toHaveLength(1);
+
+            const rawBad = yield* client.get(`${base}?before=r17-new`, as("standard"));
+            expect(rawBad.status).toBe(422);
+
+            const page2 = (yield* (yield* client.get(
+              `${base}?limit=50&before=${encodeURIComponent(page1.nextBefore)}`,
+              as("standard"),
+            )).json) as any;
+            expect(page2.messages.map((m: any) => m.id)).toEqual(["r17-old"]);
+            expect(page2.hasMore).toBe(false);
+            expect(page2.nextBefore).toBeNull();
+          }),
+        { protocol: customProtocol },
+      );
+    },
+  );
+
+  it.live("live feed does not repeat fromNow when the initial poll omits an empty cursor", () =>
+    Effect.gen(function* () {
+      const fake = new FakeProtocol();
+      const live = makeLiveFeeds({
+        poll: fake.api.poll,
+        sessions: new AChatSessions(),
+        waitS: 1,
+        retryDelayMs: 1,
+      });
+      const scope = yield* Scope.make();
+      const idConfig: AChatIdentityConfig = {
+        identity: IDENTITY,
+        api: "https://api.test",
+        keyPath,
+        publicKey: null,
+        model: null,
+        ownersOnly: null,
+      };
+      yield* live
+        .subscribe("root:empty-cursor", idConfig, () => Effect.succeed(true))
+        .pipe(Effect.provideService(Scope.Scope, scope), Effect.asVoid);
+      const first = yield* Effect.promise(fake.nextPoll);
+      expect(first.input.fromNow).toBe(true);
+      first.resolve({ messages: [], cursor: null });
+      const second = yield* Effect.promise(fake.nextPoll);
+      expect(second.input.fromNow).toBeUndefined();
+      expect(second.input.after).toBe("");
+      yield* Scope.close(scope, Exit.void);
+    }),
   );
 });
 

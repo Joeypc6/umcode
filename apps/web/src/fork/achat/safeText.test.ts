@@ -58,9 +58,14 @@ describe("isImageFile", () => {
 describe("isMentionMessage", () => {
   const me = "@alice/agent";
 
-  it("matches a DM to the identity", () => {
+  it("matches a DM to the identity and exact 24-hex dm keys, but not ordinary dm- rooms", () => {
     expect(isMentionMessage(message({ channel: null, to: me }), me)).toBe(true);
     expect(isMentionMessage(message({ channel: null, to: "@carol/x" }), me)).toBe(false);
+    expect(
+      isMentionMessage(message({ channel: "dm-0123456789abcdef01234567", to: null }), me),
+    ).toBe(true);
+    expect(isMentionMessage(message({ channel: "#dm-ops", to: null }), me)).toBe(false);
+    expect(isMentionMessage(message({ channel: "dm-ops", to: null }), me)).toBe(false);
   });
 
   it("matches the identity, the login and @everyone in mentions", () => {

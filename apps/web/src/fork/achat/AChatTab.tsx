@@ -62,7 +62,14 @@ function AChatTabInner({ threadId, binding, onBindingRevoked }: TabProps) {
   const identity = binding.identity;
   const [selected, setSelected] = useState(MENTIONS);
   const [older, setOlder] = useState<
-    Record<string, { readonly messages: ReadonlyArray<AChatMessage>; readonly hasMore: boolean }>
+    Record<
+      string,
+      {
+        readonly messages: ReadonlyArray<AChatMessage>;
+        readonly hasMore: boolean;
+        readonly nextBefore: string | null | undefined;
+      }
+    >
   >({});
   const [live, setLive] = useState<ReadonlyArray<AChatMessage>>([]);
   const [unread, setUnread] = useState<Readonly<Record<string, number>>>({});
@@ -119,6 +126,12 @@ function AChatTabInner({ threadId, binding, onBindingRevoked }: TabProps) {
       : raw.filter((message) => channelOf(message, identity) === selected);
   const hasMore =
     older[selected]?.hasMore ?? (history?._tag === "Ok" ? history.data.hasMore : false);
+  const nextBefore =
+    older[selected] !== undefined
+      ? older[selected].nextBefore
+      : history?._tag === "Ok"
+        ? history.data.nextBefore
+        : undefined;
 
   const choose = (key: string) => {
     setSelected(key);
@@ -127,11 +140,12 @@ function AChatTabInner({ threadId, binding, onBindingRevoked }: TabProps) {
   };
 
   const loadOlder = async () => {
-    const oldest = raw[0];
-    if (oldest === undefined || paging) return;
+    const before =
+      nextBefore !== undefined ? nextBefore : selected === MENTIONS ? null : (raw[0]?.id ?? null);
+    if (before === null || paging) return;
     setPaging(true);
     setPageError(null);
-    const result = await loadAChatHistory(threadId, { ...query, before: oldest.id });
+    const result = await loadAChatHistory(threadId, { ...query, before });
     setPaging(false);
     if (result._tag !== "Ok") {
       setPageError(result._tag === "Failed" ? result.message : "Could not load older messages.");
@@ -142,6 +156,7 @@ function AChatTabInner({ threadId, binding, onBindingRevoked }: TabProps) {
       [selected]: {
         messages: merge(current[selected]?.messages ?? [], result.data.messages),
         hasMore: result.data.hasMore,
+        nextBefore: result.data.nextBefore,
       },
     }));
   };

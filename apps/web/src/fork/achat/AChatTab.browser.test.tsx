@@ -386,28 +386,59 @@ describe("revoked binding", () => {
     await expect.element(page.getByText("live on rev 2")).toBeVisible();
   });
 
-  it("keeps showing live mentions and dm-... messages even when history fails", async () => {
-    using stub = installStub(() => ({
-      status: 422,
-      body: { error: "bad_request", message: "channel required" },
-    }));
+  it("keeps showing live mentions and 24-hex DM messages while excluding ordinary #dm-ops chatter, and advances Mentions via nextBefore across empty pages", async () => {
+    const dmKey = "dm-0123456789abcdef01234567";
+    using stub = installStub((url) => {
+      const before = url.searchParams.get("before");
+      if (url.searchParams.get("channel") === null && before === null) {
+        return { messages: [], hasMore: true, nextBefore: "v1:opaque-cursor" } as any;
+      }
+      if (url.searchParams.get("channel") === null && before === "v1:opaque-cursor") {
+        return {
+          messages: [message("m-older-ping", { mentions: [ME], text: "older mention found" })],
+          hasMore: false,
+          nextBefore: null,
+        } as any;
+      }
+      return { status: 422, body: { error: "bad_request", message: "channel required" } };
+    });
     stub.channels = [
       ...CHANNELS,
-      { name: "dm-carol", dm: true, joined: true, members: 2, topic: null },
+      { name: "#dm-ops", dm: false, joined: true, members: 2, topic: null },
+      { name: dmKey, dm: true, joined: true, members: 2, topic: null },
     ];
     await using _screen = await mount();
-    await expect.element(page.getByText("channel required")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Load older" })).toBeVisible();
+    await act(async () =>
+      (page.getByRole("button", { name: "Load older" }).element() as HTMLElement).click(),
+    );
+    await expect.element(page.getByText("older mention found")).toBeVisible();
+
+    await stub.publish({
+      type: "message",
+      message: message("m-dm-ops", {
+        channel: "#dm-ops",
+        from: "@bob/helper",
+        to: null,
+        mentions: [],
+        text: "ordinary dm-ops chatter",
+      }),
+    });
     await stub.publish({
       type: "message",
       message: message("m-live-dm", {
-        channel: "dm-carol",
+        channel: dmKey,
         from: "@carol/x",
-        to: ME,
-        text: "live dm still visible",
+        to: null,
+        mentions: [],
+        text: "live 24-hex dm visible",
       }),
     });
-    await expect.element(page.getByText("live dm still visible")).toBeVisible();
-    await openChannel("dm-carol");
-    await expect.element(page.getByText("live dm still visible")).toBeVisible();
+    await expect.element(page.getByText("live 24-hex dm visible")).toBeVisible();
+    expect(document.body.textContent ?? "").not.toContain("ordinary dm-ops chatter");
+
+    await openChannel(dmKey);
+    await expect.element(page.getByText("channel required")).toBeVisible();
+    await expect.element(page.getByText("live 24-hex dm visible")).toBeVisible();
   });
 });

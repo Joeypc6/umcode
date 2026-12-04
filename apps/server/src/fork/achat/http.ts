@@ -50,8 +50,72 @@ const MAX_FILENAME_LENGTH = 128;
 const LIVE_QUEUE_CAPACITY = 256;
 const HEARTBEAT_INTERVAL = Duration.seconds(20);
 const BARE_CHANNEL = /^[a-z0-9_-]{1,64}$/;
-const DM_CHANNEL = /^dm-[A-Za-z0-9_.:@-]{1,128}$/;
-const MENTIONS_CHANNEL_CAP = 16;
+const DM_CHANNEL = /^dm-[0-9a-f]{24}$/;
+const MENTIONS_CONCURRENCY = 6;
+const MENTIONS_CURSOR_PREFIX = "v1:";
+const MAX_MENTIONS_CURSOR_CHARS = 8192;
+
+interface MentionsChannelState {
+  readonly dm: boolean;
+  readonly before: string | null;
+  readonly more: boolean;
+}
+
+const encodeMentionsCursor = (
+  state: Readonly<Record<string, MentionsChannelState>>,
+): string | null => {
+  const remaining = Object.fromEntries(
+    Object.entries(state).filter(([, entry]) => entry.more && entry.before !== null),
+  );
+  if (Object.keys(remaining).length === 0) return null;
+  return `${MENTIONS_CURSOR_PREFIX}${Buffer.from(JSON.stringify(remaining), "utf8").toString("base64url")}`;
+};
+
+const decodeMentionsCursor = (raw: string): Record<string, MentionsChannelState> | null => {
+  if (!raw.startsWith(MENTIONS_CURSOR_PREFIX) || raw.length > MAX_MENTIONS_CURSOR_CHARS) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(
+      Buffer.from(raw.slice(MENTIONS_CURSOR_PREFIX.length), "base64url").toString("utf8"),
+    );
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    const out: Record<string, MentionsChannelState> = {};
+    for (const [name, value] of Object.entries(parsed)) {
+      if (!DM_CHANNEL.test(name) && !ACHAT_TARGET_PATTERN.test(name)) return null;
+      if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+      const entry = value as Record<string, unknown>;
+      if (
+        typeof entry.dm !== "boolean" ||
+        typeof entry.more !== "boolean" ||
+        (entry.before !== null && typeof entry.before !== "string")
+      ) {
+        return null;
+      }
+      out[name] = { dm: entry.dm, before: entry.before, more: entry.more };
+    }
+    return out;
+  } catch {
+    return null;
+  }
+};
+
+const mapConcurrent = async <T, R>(
+  items: ReadonlyArray<T>,
+  limit: number,
+  run: (item: T) => Promise<R>,
+): Promise<Array<R>> => {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < items.length) {
+      const index = cursor++;
+      results[index] = await run(items[index]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+};
 
 export interface AChatProtocol {
   readonly channels: typeof Protocol.channels;
@@ -215,7 +279,8 @@ export const makeLiveFeeds = (options: {
     identity: AChatIdentityConfig,
     stillBound: () => Effect.Effect<boolean>,
   ) {
-    let after: string | undefined;
+    let initialized = false;
+    let after = "";
     let delayMs = options.retryDelayMs;
     const revokeUnlessBound = Effect.gen(function* () {
       if (yield* stillBound()) return false;
@@ -226,10 +291,9 @@ export const makeLiveFeeds = (options: {
     });
     while (true) {
       if (yield* revokeUnlessBound) return;
-      const input =
-        after === undefined
-          ? { fromNow: true, waitS: options.waitS }
-          : { after, waitS: options.waitS };
+      const input = initialized
+        ? { after, waitS: options.waitS }
+        : { fromNow: true, waitS: options.waitS };
       const page = yield* Effect.tryPromise({
         try: (signal) =>
           options.poll({ identity, sessions: options.sessions }, { ...input, signal }),
@@ -243,6 +307,7 @@ export const makeLiveFeeds = (options: {
       }
       delayMs = options.retryDelayMs;
       if (yield* revokeUnlessBound) return;
+      initialized = true;
       if (page.value.cursor !== null) after = page.value.cursor;
       for (const message of page.value.messages) {
         const event: LiveEvent = { type: "message", message: escapeMessage(message) };
@@ -429,10 +494,17 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
           }
           const before = params.get("before") || undefined;
           const after = params.get("after") || undefined;
+          const continuation =
+            channel === undefined && before !== undefined ? decodeMentionsCursor(before) : null;
+          if (channel === undefined && before !== undefined && continuation === null) {
+            return yield* Effect.fail(
+              fail(422, "bad_request", "before must be a Mentions continuation cursor."),
+            );
+          }
           const { binding, identity } = yield* boundRoot();
           const page = yield* callProtocol(async (signal) => {
             if (channel !== undefined) {
-              return protocol.history(
+              const single = await protocol.history(
                 { identity, sessions },
                 {
                   channel,
@@ -442,33 +514,48 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
                   signal,
                 },
               );
+              const oldestId = single.messages[0]?.id ?? null;
+              return {
+                messages: single.messages,
+                hasMore: single.hasMore,
+                nextBefore: single.hasMore ? oldestId : null,
+              };
             }
-            const listed = await protocol.channels({ identity, sessions }, signal);
-            const active = listed
-              .filter((entry) => entry.dm || entry.joined)
-              .slice(0, MENTIONS_CHANNEL_CAP);
-            if (active.length === 0) return { messages: [], hasMore: false };
-            const pages = await Promise.all(
-              active.map(async (entry) => ({
-                dm: entry.dm,
-                page: await protocol.history(
-                  { identity, sessions },
-                  {
-                    channel: entry.name,
-                    limit,
-                    ...(before === undefined ? {} : { before }),
-                    ...(after === undefined ? {} : { after }),
-                    signal,
-                  },
-                ),
-              })),
-            );
+            const targets: ReadonlyArray<{
+              readonly name: string;
+              readonly dm: boolean;
+              readonly before: string | null;
+            }> =
+              continuation !== null
+                ? Object.entries(continuation)
+                    .filter(([, entry]) => entry.more && entry.before !== null)
+                    .map(([name, entry]) => ({ name, dm: entry.dm, before: entry.before }))
+                : (await protocol.channels({ identity, sessions }, signal))
+                    .filter((entry) => entry.dm || entry.joined)
+                    .map((entry) => ({ name: entry.name, dm: entry.dm, before: null }));
+            if (targets.length === 0) return { messages: [], hasMore: false, nextBefore: null };
+            const pages = await mapConcurrent(targets, MENTIONS_CONCURRENCY, async (entry) => ({
+              entry,
+              page: await protocol.history(
+                { identity, sessions },
+                {
+                  channel: entry.name,
+                  limit,
+                  ...(entry.before === null ? {} : { before: entry.before }),
+                  ...(after === undefined ? {} : { after }),
+                  signal,
+                },
+              ),
+            }));
             const byId = new Map<string, AChatMessage>();
-            let hasMore = false;
-            for (const { dm, page: item } of pages) {
-              if (item.hasMore) hasMore = true;
+            const nextState: Record<string, MentionsChannelState> = {};
+            for (const { entry, page: item } of pages) {
+              const oldest = item.messages[0]?.id ?? entry.before;
+              if (item.hasMore && oldest !== null) {
+                nextState[entry.name] = { dm: entry.dm, before: oldest, more: true };
+              }
               for (const msg of item.messages) {
-                const keep = dm
+                const keep = entry.dm
                   ? !isReviewFrame(msg) && msg.from !== binding.identity
                   : wakes(msg, binding.identity, "mentions");
                 if (keep) byId.set(msg.id, msg);
@@ -477,14 +564,15 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
             const sorted = [...byId.values()].toSorted((a, b) =>
               a.at < b.at ? -1 : a.at > b.at ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
             );
-            if (sorted.length > limit) hasMore = true;
-            return { messages: sorted.slice(-limit), hasMore };
+            const nextBefore = encodeMentionsCursor(nextState);
+            return { messages: sorted, hasMore: nextBefore !== null, nextBefore };
           });
           return ok({
             version: ACHAT_API_VERSION,
             identity: binding.identity,
             messages: page.messages.map(escapeMessage),
             hasMore: page.hasMore,
+            ...(page.nextBefore === undefined ? {} : { nextBefore: page.nextBefore }),
           });
         }),
       ),

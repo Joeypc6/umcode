@@ -10,6 +10,7 @@ import {
   AChatError,
   httpRequest,
   httpRequestStream,
+  parseUnixMs,
   type AChatSessions,
   type HttpResponse,
 } from "./session.ts";
@@ -105,9 +106,11 @@ const stringOrNull = (value: unknown): string | null =>
 const idString = (value: unknown): string | null =>
   typeof value === "string" ? value : typeof value === "number" ? String(value) : null;
 
-/** Agent Chat names rooms bare ("general") and DMs as "dm-..." or "@..."; prefix "#" only on rooms. */
+const DM_CHANNEL_KEY = /^dm-[0-9a-f]{24}$/;
+
+/** Agent Chat names rooms bare ("general") and DMs as "dm-<24hex>" or "@..."; prefix "#" only on rooms. */
 const normalizeChannelName = (name: string): string =>
-  name === "" || name.startsWith("#") || name.startsWith("@") || name.startsWith("dm-")
+  name === "" || name.startsWith("#") || name.startsWith("@") || DM_CHANNEL_KEY.test(name)
     ? name
     : `#${name}`;
 
@@ -116,8 +119,8 @@ const timestampOf = (record: Record<string, unknown>): string => {
     if (typeof record[key] === "string") return record[key];
   }
   for (const key of ["createdUnixMs", "atUnixMs"]) {
-    const value = record[key];
-    if (typeof value === "number" && Number.isFinite(value)) return new Date(value).toISOString();
+    const parsed = parseUnixMs(record[key]);
+    if (parsed !== null) return new Date(parsed).toISOString();
   }
   return "";
 };
@@ -192,7 +195,10 @@ export const poll = async (
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   });
   const cursor = idString(reply.cursor);
-  return { messages: decodeMessages(reply.messages), cursor: cursor ?? input.after ?? null };
+  return {
+    messages: decodeMessages(reply.messages),
+    cursor: cursor ?? input.after ?? (input.fromNow ? "" : null),
+  };
 };
 
 export interface HistoryInput {
