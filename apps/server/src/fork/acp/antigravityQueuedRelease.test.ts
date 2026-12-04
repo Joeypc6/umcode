@@ -25,8 +25,12 @@ import {
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Queue from "effect/Queue";
+import * as Schedule from "effect/Schedule";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -42,6 +46,7 @@ import {
   makeAntigravityQueuedRelease,
   type AntigravityQueuedReleaseTestHooks,
   type QueuedReleaseDecisionInput,
+  type QueuedReleasePassInfo,
   type QueuedReleaseSettings,
 } from "./antigravityQueuedRelease.ts";
 
@@ -669,6 +674,7 @@ describe("antigravityQueuedRelease", () => {
     }) {
       const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
       const passes = yield* Queue.unbounded<ThreadId>();
+      const subscribed = yield* Deferred.make<void>();
       const lock = yield* KeyedLock.make<ThreadId>();
       const fixtures = options?.fixtures ?? new Map([[THREAD_ID, makeFixture()]]);
       const calls: Array<{
@@ -700,14 +706,19 @@ describe("antigravityQueuedRelease", () => {
         getSettings: Effect.succeed(EMPTY_SETTINGS),
         testHooks: {
           ...options?.testHooks,
-          onPassComplete: (threadId) =>
+          onSubscribed: () =>
             Effect.andThen(
-              options?.testHooks?.onPassComplete?.(threadId) ?? Effect.void,
-              Queue.offer(passes, threadId).pipe(Effect.asVoid),
+              options?.testHooks?.onSubscribed?.() ?? Effect.void,
+              Deferred.succeed(subscribed, undefined).pipe(Effect.asVoid),
+            ),
+          onPassComplete: (info) =>
+            Effect.andThen(
+              options?.testHooks?.onPassComplete?.(info) ?? Effect.void,
+              Queue.offer(passes, info.threadId).pipe(Effect.asVoid),
             ),
         },
       });
-      yield* Effect.yieldNow;
+      yield* Deferred.await(subscribed);
       return {
         events,
         passes,
@@ -1286,6 +1297,168 @@ describe("antigravityQueuedRelease", () => {
             { threadId: THREAD_ID, taskIds: ["call_cmd_1"], awaited: false },
           ]);
         }),
+    );
+
+    it.effect(
+      "retries transient domain-event stream failures with backoff and processes subsequent events",
+      () =>
+        Effect.gen(function* () {
+          const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+          const subscribed = yield* Queue.unbounded<number>();
+          const passes = yield* Queue.unbounded<QueuedReleasePassInfo>();
+          const lock = yield* KeyedLock.make<ThreadId>();
+          const fixture = makeFixture();
+          const calls: Array<{
+            readonly threadId: ThreadId;
+            readonly taskIds: ReadonlyArray<string>;
+            readonly awaited: boolean;
+          }> = [];
+          let subscriptions = 0;
+
+          const streamDomainEvents = Stream.unwrap(
+            Effect.sync(() => {
+              subscriptions += 1;
+              if (subscriptions === 1) {
+                return Stream.fail(new Error("transient stream failure"));
+              }
+              return Stream.fromQueue(events);
+            }),
+          );
+
+          const worker = yield* makeAntigravityQueuedRelease({
+            streamDomainEvents,
+            getThreadRecords: (_threadId, fields, filter) =>
+              Effect.sync(() => filterRecords(fixture, fields, filter)),
+            awaitBackgroundTasks: (input) => {
+              calls.push(input);
+              return Effect.succeed({ matched: input.taskIds, unmatched: [] });
+            },
+            withThreadLock: (threadId, effect) => lock.withLock(threadId, effect),
+            getSettings: Effect.succeed(EMPTY_SETTINGS),
+            testHooks: {
+              onSubscribed: () => Queue.offer(subscribed, subscriptions + 1).pipe(Effect.asVoid),
+              onPassComplete: (info) => Queue.offer(passes, info).pipe(Effect.asVoid),
+            },
+          });
+
+          assert.equal(yield* Queue.take(subscribed), 1);
+          yield* TestClock.adjust("500 millis");
+          assert.equal(subscriptions, 1);
+
+          yield* TestClock.adjust("500 millis");
+          assert.equal(yield* Queue.take(subscribed), 2);
+          assert.equal(subscriptions, 2);
+
+          yield* Queue.offer(events, makeEvent("run.created", THREAD_ID, makeQueuedRun()));
+          const pass = yield* Queue.take(passes);
+          assert.deepEqual(pass, {
+            threadId: THREAD_ID,
+            observedHeadRunId: RUN_B,
+            released: true,
+          });
+          assert.deepEqual(calls, [
+            { threadId: THREAD_ID, taskIds: ["call_cmd_1"], awaited: false },
+          ]);
+          yield* worker.awaitIdle;
+          assert.equal(yield* worker.activeWorkerCount, 0);
+        }),
+    );
+
+    it.effect("interrupts stream retry backoff cleanly on scope close", () =>
+      Effect.gen(function* () {
+        const innerScope = yield* Scope.make();
+        const subscribed = yield* Queue.unbounded<number>();
+        const lock = yield* KeyedLock.make<ThreadId>();
+        const fixture = makeFixture();
+        let subscriptions = 0;
+
+        const streamDomainEvents = Stream.unwrap(
+          Effect.sync(() => {
+            subscriptions += 1;
+            return Stream.fail(new Error("stream offline"));
+          }),
+        );
+
+        yield* makeAntigravityQueuedRelease({
+          streamDomainEvents,
+          streamRetrySchedule: Schedule.spaced(Duration.seconds(30)),
+          getThreadRecords: (_threadId, fields, filter) =>
+            Effect.sync(() => filterRecords(fixture, fields, filter)),
+          awaitBackgroundTasks: (input) =>
+            Effect.succeed({ matched: input.taskIds, unmatched: [] }),
+          withThreadLock: (threadId, effect) => lock.withLock(threadId, effect),
+          getSettings: Effect.succeed(EMPTY_SETTINGS),
+          testHooks: {
+            onSubscribed: () => Queue.offer(subscribed, subscriptions + 1).pipe(Effect.asVoid),
+          },
+        }).pipe(Scope.provide(innerScope));
+
+        assert.equal(yield* Queue.take(subscribed), 1);
+        yield* Effect.yieldNow;
+        assert.equal(subscriptions, 1);
+
+        yield* Scope.close(innerScope, Exit.void);
+        yield* TestClock.adjust("2 minutes");
+        assert.equal(subscriptions, 1);
+      }),
+    );
+
+    it.effect.each([
+      {
+        name: "schedule (run.created)",
+        firstEvent: () => makeEvent("run.created", THREAD_ID, makeQueuedRun()),
+      },
+      {
+        name: "reopen (thread.unarchived)",
+        firstEvent: () => makeEvent("thread.unarchived", THREAD_ID, makeThread()),
+      },
+    ])("defers worker execution off the event-handler stack for $name", ({ firstEvent }) =>
+      Effect.gen(function* () {
+        const order: Array<string> = [];
+        const tail = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const passes = yield* Queue.unbounded<QueuedReleasePassInfo>();
+        const lock = yield* KeyedLock.make<ThreadId>();
+        const fixture = makeFixture();
+
+        const streamDomainEvents = Stream.concat(
+          Stream.make(firstEvent()),
+          Stream.concat(
+            Stream.fromEffect(
+              Effect.sync(() => {
+                order.push("handler-returned");
+                return makeEvent("thread.metadata-updated", THREAD_ID, makeThread());
+              }),
+            ),
+            Stream.fromQueue(tail),
+          ),
+        );
+
+        const worker = yield* makeAntigravityQueuedRelease({
+          streamDomainEvents,
+          getThreadRecords: (_threadId, fields, filter) =>
+            Effect.sync(() => {
+              order.push("getThreadRecords");
+              return filterRecords(fixture, fields, filter);
+            }),
+          awaitBackgroundTasks: (input) =>
+            Effect.succeed({ matched: input.taskIds, unmatched: [] }),
+          withThreadLock: (threadId, effect) => lock.withLock(threadId, effect),
+          getSettings: Effect.succeed(EMPTY_SETTINGS),
+          testHooks: {
+            onPassComplete: (info) => Queue.offer(passes, info).pipe(Effect.asVoid),
+          },
+        });
+
+        const pass = yield* Queue.take(passes);
+        assert.deepEqual(pass, {
+          threadId: THREAD_ID,
+          observedHeadRunId: RUN_B,
+          released: true,
+        });
+        yield* worker.awaitIdle;
+        assert.equal(order[0], "handler-returned");
+        assert.equal(order[1], "getThreadRecords");
+      }),
     );
   });
 });

@@ -24,10 +24,6 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import {
-  latestUnheldRun,
-  usageLimitRunPresentedAsLatest,
-} from "@t3tools/shared/orchestrationV2ThreadError";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -61,6 +57,7 @@ import {
   makeAntigravityQueuedRelease,
   type AntigravityQueuedReleaseTestHooks,
   type QueuedReleaseOutcome,
+  type QueuedReleasePassInfo,
 } from "./antigravityQueuedRelease.ts";
 
 const INSTANCE_ID = ProviderInstanceId.make("antigravity-wedge-test");
@@ -72,46 +69,8 @@ const MODEL_OTHER_INSTANCE: ModelSelection = {
   model: "gemini-test-low",
 };
 const PROJECT_ID = ProjectId.make("project-ag-queued-release");
-const LIVE_RUN_STATUSES = new Set(["queued", "preparing", "starting", "running"]);
 
 type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
-
-// Mirrors ChatView.logic.ts deriveThreadPendingBackgroundTasks without importing apps/web.
-function deriveWebPendingBackgroundTasks(projection: OrchestrationV2ThreadProjection) {
-  const sessionError =
-    projection.providerSessions.findLast(
-      (session) => session.providerInstanceId === projection.thread.providerInstanceId,
-    )?.lastError ?? null;
-  const liveRunIds = new Set(
-    projection.runs.filter((run) => LIVE_RUN_STATUSES.has(run.status)).map((run) => run.id),
-  );
-  const foregroundTaskIds = new Set<string>();
-  for (const item of projection.turnItems) {
-    if (item.runId === null || !liveRunIds.has(item.runId)) continue;
-    if (item.nativeItemRef?.nativeId) foregroundTaskIds.add(item.nativeItemRef.nativeId);
-  }
-  const latestRun =
-    usageLimitRunPresentedAsLatest(projection.runs, projection.turnItems, sessionError) ??
-    latestUnheldRun(projection.runs.filter((run) => !liveRunIds.has(run.id)));
-  return [
-    ...derivePendingBackgroundWork({
-      latestRun,
-      providerThreads: projection.providerThreads.map((thread) => ({
-        ...thread,
-        pendingBackgroundTasks: thread.pendingBackgroundTasks?.filter(
-          (task) => !foregroundTaskIds.has(task.taskId),
-        ),
-      })),
-      turnItems: projection.turnItems.filter(
-        (item) => item.runId === null || !liveRunIds.has(item.runId),
-      ),
-      activeProviderThreadId: projection.thread.activeProviderThreadId,
-      hasActiveRun: false,
-      runs: projection.runs,
-      pullRequests: projection.thread.pullRequests,
-    }),
-  ];
-}
 
 function readWire(logPath: string): {
   readonly labels: ReadonlyArray<string>;
@@ -194,7 +153,7 @@ const withScenario = <A, E>(
     readonly scheduledMs: ReadonlyArray<number>;
     readonly settledWithBackgroundWork: { count: number };
     readonly releaseOutcomes: ReadonlyArray<QueuedReleaseOutcome>;
-    readonly passCompletions: ReadonlyArray<ThreadId>;
+    readonly passCompletions: ReadonlyArray<QueuedReleasePassInfo>;
     readonly domainEvents: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly wire: () => ReturnType<typeof readWire>;
     readonly waitFor: (done: () => boolean) => Effect.Effect<void>;
@@ -251,7 +210,7 @@ const withScenario = <A, E>(
     const scheduledMs: Array<number> = [];
     const settledWithBackgroundWork = { count: 0 };
     const releaseOutcomes: Array<QueuedReleaseOutcome> = [];
-    const passCompletions: Array<ThreadId> = [];
+    const passCompletions: Array<QueuedReleasePassInfo> = [];
     const domainEvents: Array<OrchestrationV2DomainEvent> = [];
 
     const makeAdapterFor = (instanceId: ProviderInstanceId) =>
@@ -329,7 +288,9 @@ const withScenario = <A, E>(
       const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
       const serverSettings = yield* ServerSettings.ServerSettingsService;
 
+      const domainEventsSubscribed = yield* Deferred.make<void>();
       yield* orchestrator.streamDomainEvents.pipe(
+        Stream.onStart(Deferred.succeed(domainEventsSubscribed, undefined).pipe(Effect.asVoid)),
         Stream.runForEach((event) =>
           Effect.sync(() => {
             domainEvents.push(event);
@@ -338,6 +299,7 @@ const withScenario = <A, E>(
         Effect.forkScoped,
       );
 
+      const reactorSubscribed = yield* Deferred.make<void>();
       yield* makeAntigravityQueuedRelease({
         streamDomainEvents: threadManagement.streamDomainEvents,
         getThreadRecords: (threadId, fields, filter) =>
@@ -348,6 +310,11 @@ const withScenario = <A, E>(
         runtimeModeCeiling: serverSettings.managedPolicy?.limits?.maxRuntimeMode,
         testHooks: {
           ...options.reactorHooks,
+          onSubscribed: () =>
+            Effect.andThen(
+              options.reactorHooks?.onSubscribed?.() ?? Effect.void,
+              Deferred.succeed(reactorSubscribed, undefined).pipe(Effect.asVoid),
+            ),
           onReleaseOutcome: (outcome) =>
             Effect.andThen(
               options.reactorHooks?.onReleaseOutcome?.(outcome) ?? Effect.void,
@@ -355,21 +322,19 @@ const withScenario = <A, E>(
                 releaseOutcomes.push(outcome);
               }).pipe(Effect.andThen(signal)),
             ),
-          onPassComplete: (threadId) =>
+          onPassComplete: (info) =>
             Effect.andThen(
-              options.reactorHooks?.onPassComplete?.(threadId) ?? Effect.void,
+              options.reactorHooks?.onPassComplete?.(info) ?? Effect.void,
               Effect.sync(() => {
-                passCompletions.push(threadId);
+                passCompletions.push(info);
               }).pipe(Effect.andThen(signal)),
             ),
         },
       });
 
-      const settle = Effect.forEach(Array.from({ length: 10 }), () => Effect.yieldNow, {
-        discard: true,
-      });
-      // Let domain event streams resolve latestSequence() before any command commits.
-      yield* settle;
+      yield* Deferred.await(domainEventsSubscribed);
+      yield* Deferred.await(reactorSubscribed);
+      const settle = Effect.yieldNow;
 
       let commandSeq = 0;
       const nextCommandId = (prefix: string) => {
@@ -546,9 +511,22 @@ describe("antigravity queued release integration", () => {
           assert.equal(cmd1MidB?.status, "running");
           assert.isFalse(ctx.wire().labels.includes("cancel"));
 
-          const webMidB = deriveWebPendingBackgroundTasks(midB);
+          const webMidB = derivePendingBackgroundWork({
+            latestRun: runA,
+            providerThreads: midB.providerThreads,
+            turnItems: midB.turnItems.filter((item) => item.runId !== runB.id),
+            activeProviderThreadId: midB.thread.activeProviderThreadId,
+            hasActiveRun: false,
+            runs: midB.runs,
+            pullRequests: midB.thread.pullRequests,
+          });
           assert.isTrue(
-            webMidB.some((task) => task.kind === "command" && task.awaited === undefined),
+            webMidB.some(
+              (task) =>
+                task.taskId === "call_wedge_command_1" &&
+                task.kind === "command" &&
+                task.awaited === undefined,
+            ),
           );
           const shellMidB = yield* ctx.orchestrator.getThreadShell(threadId);
           assert.lengthOf(shellMidB?.pendingBackgroundTasks ?? [], 0);
@@ -557,14 +535,30 @@ describe("antigravity queued release integration", () => {
           yield* ctx.waitFor(() => hasRunStatus(ctx.domainEvents, threadId, 2, "completed"));
 
           const idleProj = yield* ctx.orchestrator.getThreadProjection(threadId);
-          const webIdle = deriveWebPendingBackgroundTasks(idleProj);
+          const idleRunB = idleProj.runs.find((run) => run.ordinal === 2)!;
+          const webIdle = derivePendingBackgroundWork({
+            latestRun: idleRunB,
+            providerThreads: idleProj.providerThreads,
+            turnItems: idleProj.turnItems,
+            activeProviderThreadId: idleProj.thread.activeProviderThreadId,
+            runs: idleProj.runs,
+            pullRequests: idleProj.thread.pullRequests,
+          });
           assert.isTrue(
-            webIdle.some((task) => task.kind === "command" && task.awaited === undefined),
+            webIdle.some(
+              (task) =>
+                task.taskId === "call_wedge_command_1" &&
+                task.kind === "command" &&
+                task.awaited === undefined,
+            ),
           );
           const shellIdle = yield* ctx.orchestrator.getThreadShell(threadId);
           assert.isTrue(
             (shellIdle?.pendingBackgroundTasks ?? []).some(
-              (task) => task.kind === "command" && task.awaited === undefined,
+              (task) =>
+                task.taskId === "call_wedge_command_1" &&
+                task.kind === "command" &&
+                task.awaited === undefined,
             ),
           );
 
@@ -574,12 +568,23 @@ describe("antigravity queued release integration", () => {
           );
 
           const doneProj = yield* ctx.orchestrator.getThreadProjection(threadId);
+          const doneRunB = doneProj.runs.find((run) => run.ordinal === 2)!;
           const cmd1Done = doneProj.turnItems.find(
             (item) =>
               item.runId === runA.id && item.nativeItemRef?.nativeId === "call_wedge_command_1",
           );
           assert.equal(cmd1Done?.status, "completed");
-          assert.lengthOf(deriveWebPendingBackgroundTasks(doneProj), 0);
+          assert.lengthOf(
+            derivePendingBackgroundWork({
+              latestRun: doneRunB,
+              providerThreads: doneProj.providerThreads,
+              turnItems: doneProj.turnItems,
+              activeProviderThreadId: doneProj.thread.activeProviderThreadId,
+              runs: doneProj.runs,
+              pullRequests: doneProj.thread.pullRequests,
+            }),
+            0,
+          );
           const shellDone = yield* ctx.orchestrator.getThreadShell(threadId);
           assert.lengthOf(shellDone?.pendingBackgroundTasks ?? [], 0);
         }),
@@ -642,9 +647,18 @@ describe("antigravity queued release integration", () => {
               hasCommandStatus(ctx.domainEvents, threadId, "call_wedge_command_1", "pending"),
             );
 
-            const passesBefore = ctx.passCompletions.length;
             yield* ctx.dispatchMessage({ threadId, text: "follow up", mode: "queue" });
-            yield* ctx.waitFor(() => ctx.passCompletions.length > passesBefore);
+            const queuedRunId = (yield* ctx.orchestrator.getThreadProjection(threadId)).runs.find(
+              (run) => run.ordinal === 2,
+            )!.id;
+            yield* ctx.waitFor(() =>
+              ctx.passCompletions.some(
+                (pass) =>
+                  pass.threadId === threadId &&
+                  pass.observedHeadRunId === queuedRunId &&
+                  !pass.released,
+              ),
+            );
             assert.lengthOf(ctx.releaseOutcomes, 0);
             assert.equal(
               (yield* ctx.orchestrator.getThreadProjection(threadId)).runs[0]?.status,
@@ -704,7 +718,6 @@ describe("antigravity queued release integration", () => {
           yield* ctx.dispatchMessage({ threadId, text: "run cmd 1", mode: "start" });
           yield* ctx.waitFor(() => ctx.settledWithBackgroundWork.count >= 1);
 
-          const passesBefore = ctx.passCompletions.length;
           yield* ctx.dispatchMessage({
             threadId,
             text: "session replacing",
@@ -712,7 +725,17 @@ describe("antigravity queued release integration", () => {
             ...(freshContext === undefined ? {} : { freshContext }),
             ...(modelSelection === undefined ? {} : { modelSelection }),
           });
-          yield* ctx.waitFor(() => ctx.passCompletions.length > passesBefore);
+          const queuedRunId = (yield* ctx.orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.ordinal === 2,
+          )!.id;
+          yield* ctx.waitFor(() =>
+            ctx.passCompletions.some(
+              (pass) =>
+                pass.threadId === threadId &&
+                pass.observedHeadRunId === queuedRunId &&
+                !pass.released,
+            ),
+          );
           yield* ctx.settle;
           yield* TestClock.adjust("1 minute");
           yield* ctx.settle;
@@ -758,9 +781,18 @@ describe("antigravity queued release integration", () => {
         yield* ctx.dispatchMessage({ threadId, text: "schedule only", mode: "start" });
         yield* ctx.waitFor(() => ctx.settledWithBackgroundWork.count >= 1);
 
-        const passesBefore = ctx.passCompletions.length;
         yield* ctx.dispatchMessage({ threadId, text: "follow up", mode: "queue" });
-        yield* ctx.waitFor(() => ctx.passCompletions.length > passesBefore);
+        const queuedRunId = (yield* ctx.orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.ordinal === 2,
+        )!.id;
+        yield* ctx.waitFor(() =>
+          ctx.passCompletions.some(
+            (pass) =>
+              pass.threadId === threadId &&
+              pass.observedHeadRunId === queuedRunId &&
+              !pass.released,
+          ),
+        );
         yield* ctx.settle;
         yield* TestClock.adjust("1 minute");
         yield* ctx.settle;
@@ -804,10 +836,17 @@ describe("antigravity queued release integration", () => {
         yield* ctx.waitFor(() =>
           hasCommandStatus(ctx.domainEvents, childThreadId, "call_wedge_command_1", "running"),
         );
-        const passesBefore = ctx.passCompletions.filter((id) => id === childThreadId).length;
         yield* ctx.dispatchMessage({ threadId: childThreadId, text: "child queue", mode: "queue" });
-        yield* ctx.waitFor(
-          () => ctx.passCompletions.filter((id) => id === childThreadId).length > passesBefore,
+        const childQueuedRunId = (yield* ctx.orchestrator.getThreadProjection(
+          childThreadId,
+        )).runs.find((run) => run.ordinal === 2)!.id;
+        yield* ctx.waitFor(() =>
+          ctx.passCompletions.some(
+            (pass) =>
+              pass.threadId === childThreadId &&
+              pass.observedHeadRunId === childQueuedRunId &&
+              !pass.released,
+          ),
         );
         yield* ctx.settle;
         yield* TestClock.adjust("1 minute");
@@ -837,9 +876,18 @@ describe("antigravity queued release integration", () => {
         yield* ctx.dispatchMessage({ threadId, text: "run cmd 1", mode: "start" });
         yield* ctx.waitFor(() => ctx.settledWithBackgroundWork.count >= 1);
 
-        const passesBefore = ctx.passCompletions.length;
         yield* ctx.dispatchMessage({ threadId, text: "follow up", mode: "queue" });
-        yield* ctx.waitFor(() => ctx.passCompletions.length > passesBefore);
+        const queuedRunId = (yield* ctx.orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.ordinal === 2,
+        )!.id;
+        yield* ctx.waitFor(() =>
+          ctx.passCompletions.some(
+            (pass) =>
+              pass.threadId === threadId &&
+              pass.observedHeadRunId === queuedRunId &&
+              !pass.released,
+          ),
+        );
         yield* ctx.settle;
         yield* TestClock.adjust("1 minute");
         yield* ctx.settle;
@@ -968,6 +1016,8 @@ describe("antigravity queued release integration", () => {
               const passesBefore = ctx.passCompletions.length;
               yield* Deferred.succeed(releaseBeforeLock, undefined);
               yield* ctx.waitFor(() => ctx.passCompletions.length > passesBefore);
+              assert.equal(ctx.passCompletions[passesBefore]?.observedHeadRunId, null);
+              assert.equal(ctx.passCompletions[passesBefore]?.released, false);
 
               assert.lengthOf(ctx.releaseOutcomes, 0);
               yield* ctx.settle;
@@ -1030,7 +1080,9 @@ describe("antigravity queued release integration", () => {
                 };
               const subscription = yield* exposedRuntime.subscribeEvents;
               const adapterTerminalSeen = yield* Deferred.make<void>();
+              const adapterSubscribed = yield* Deferred.make<void>();
               yield* subscription.events.pipe(
+                Stream.onStart(Deferred.succeed(adapterSubscribed, undefined).pipe(Effect.asVoid)),
                 Stream.runForEach((event) =>
                   event.type === "turn.terminal"
                     ? Deferred.succeed(adapterTerminalSeen, undefined).pipe(Effect.asVoid)
@@ -1039,7 +1091,7 @@ describe("antigravity queued release integration", () => {
                 Effect.ignore,
                 Effect.forkScoped,
               );
-              yield* ctx.settle;
+              yield* Deferred.await(adapterSubscribed);
 
               yield* ctx.dispatchMessage({ threadId, text: "run cmd 2", mode: "queue" });
               yield* Deferred.await(reachedBeforeRelease);

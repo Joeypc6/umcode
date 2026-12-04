@@ -22,7 +22,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
-import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 
 import { isActiveRun } from "../../orchestration-v2/CommandPolicy.ts";
@@ -49,6 +49,11 @@ const PRE_READ_RUN_STATUSES: ReadonlyArray<OrchestrationV2Run["status"]> = [
 ];
 const MAX_RETRIES = 2;
 const RETRY_DELAY = Duration.seconds(5);
+const STREAM_RETRY_BASE = Duration.seconds(1);
+const STREAM_RETRY_CAP = Duration.seconds(30);
+const DEFAULT_STREAM_RETRY_SCHEDULE = Schedule.exponential(STREAM_RETRY_BASE).pipe(
+  Schedule.modifyDelay(({ duration }) => Effect.succeed(Duration.min(duration, STREAM_RETRY_CAP))),
+);
 const ALLOWED_CREATION_SOURCES = new Set(["web", "mobile", "mcp"]);
 
 export type QueuedReleaseSettings = Pick<
@@ -94,7 +99,14 @@ export type QueuedReleaseOutcome =
       readonly error: ThreadManagementBackgroundWaitError;
     };
 
+export interface QueuedReleasePassInfo {
+  readonly threadId: ThreadId;
+  readonly observedHeadRunId: RunId | null;
+  readonly released: boolean;
+}
+
 export interface AntigravityQueuedReleaseTestHooks {
+  readonly onSubscribed?: () => Effect.Effect<void>;
   readonly beforeLock?: (threadId: ThreadId) => Effect.Effect<void>;
   readonly beforeRelease?: (input: {
     readonly threadId: ThreadId;
@@ -103,11 +115,12 @@ export interface AntigravityQueuedReleaseTestHooks {
     readonly taskIds: ReadonlyArray<string>;
   }) => Effect.Effect<void>;
   readonly onReleaseOutcome?: (outcome: QueuedReleaseOutcome) => Effect.Effect<void>;
-  readonly onPassComplete?: (threadId: ThreadId) => Effect.Effect<void>;
+  readonly onPassComplete?: (info: QueuedReleasePassInfo) => Effect.Effect<void>;
 }
 
 export interface AntigravityQueuedReleaseDeps {
   readonly streamDomainEvents: Stream.Stream<OrchestrationV2DomainEvent, Error>;
+  readonly streamRetrySchedule?: Schedule.Schedule<unknown, Error>;
   readonly getThreadRecords: <K extends ProjectionRecordField>(
     threadId: ThreadId,
     fields: ReadonlyArray<K>,
@@ -131,9 +144,9 @@ export interface AntigravityQueuedReleaseDeps {
 }
 
 interface WorkerEntry {
-  readonly dirty: boolean;
-  readonly closed: boolean;
-  readonly generation: number;
+  dirty: boolean;
+  closed: boolean;
+  generation: number;
 }
 
 const skip = (reason: string): QueuedReleaseDecision => ({ action: "skip", reason });
@@ -283,16 +296,14 @@ function classifyEvent(event: OrchestrationV2DomainEvent): EventAction {
 export const makeAntigravityQueuedRelease = Effect.fn("AntigravityQueuedRelease.make")(function* (
   deps: AntigravityQueuedReleaseDeps,
 ) {
-  const workers = yield* Ref.make<ReadonlyMap<ThreadId, WorkerEntry>>(new Map());
+  const workers = new Map<ThreadId, WorkerEntry>();
   const workerFibers = yield* FiberSet.make<void>();
 
   const isPassClosedOrStale = (threadId: ThreadId, gen: number): Effect.Effect<boolean> =>
-    Ref.get(workers).pipe(
-      Effect.map((map) => {
-        const entry = map.get(threadId);
-        return entry === undefined || entry.closed || entry.generation !== gen;
-      }),
-    );
+    Effect.sync(() => {
+      const entry = workers.get(threadId);
+      return entry === undefined || entry.closed || entry.generation !== gen;
+    });
 
   const evaluate = Effect.fn("AntigravityQueuedRelease.evaluate")(function* (threadId: ThreadId) {
     const preRead = yield* deps
@@ -303,12 +314,20 @@ export const makeAntigravityQueuedRelease = Effect.fn("AntigravityQueuedRelease.
         threadId,
         error: preRead.failure,
       });
-      return "retry" as const;
+      return {
+        status: "retry" as const,
+        observedHeadRunId: null as RunId | null,
+        released: false,
+      };
     }
     const preActiveRuns = preRead.success.runs.filter(isActiveRun);
     const preQueuedRuns = preRead.success.runs.filter((run) => run.status === "queued");
     if (preActiveRuns.length !== 1 || preQueuedRuns.length === 0) {
-      return "done" as const;
+      return {
+        status: "done" as const,
+        observedHeadRunId: null as RunId | null,
+        released: false,
+      };
     }
 
     if (deps.testHooks?.beforeLock !== undefined) {
@@ -330,13 +349,21 @@ export const makeAntigravityQueuedRelease = Effect.fn("AntigravityQueuedRelease.
             threadId,
             error: lockedRead.failure,
           });
-          return "retry" as const;
+          return {
+            status: "retry" as const,
+            observedHeadRunId: null as RunId | null,
+            released: false,
+          };
         }
         const records = lockedRead.success;
         const activeRuns = records.runs.filter(isActiveRun);
         const queuedRuns = records.runs.filter((run) => run.status === "queued");
         if (activeRuns.length !== 1 || queuedRuns.length === 0) {
-          return "done" as const;
+          return {
+            status: "done" as const,
+            observedHeadRunId: null as RunId | null,
+            released: false,
+          };
         }
         const activeRun = activeRuns[0]!;
         const knownMessageIds = new Set(initialMessageIds);
@@ -365,7 +392,11 @@ export const makeAntigravityQueuedRelease = Effect.fn("AntigravityQueuedRelease.
               threadId,
               error: extraRead.failure,
             });
-            return "retry" as const;
+            return {
+              status: "retry" as const,
+              observedHeadRunId: null as RunId | null,
+              released: false,
+            };
           }
           turnItems = extraRead.success.turnItems;
           messages = [...records.messages, ...extraRead.success.messages];
@@ -378,7 +409,11 @@ export const makeAntigravityQueuedRelease = Effect.fn("AntigravityQueuedRelease.
               threadId,
               error: turnItemRead.failure,
             });
-            return "retry" as const;
+            return {
+              status: "retry" as const,
+              observedHeadRunId: null as RunId | null,
+              released: false,
+            };
           }
           turnItems = turnItemRead.success.turnItems;
           messages = records.messages;
@@ -390,8 +425,17 @@ export const makeAntigravityQueuedRelease = Effect.fn("AntigravityQueuedRelease.
             threadId,
             error: settingsResult.failure,
           });
-          return "retry" as const;
+          return {
+            status: "retry" as const,
+            observedHeadRunId: null as RunId | null,
+            released: false,
+          };
         }
+
+        const observedHeadRunId =
+          queuedRunsInDeliveryOrder({ runs: records.runs, messages }).find(
+            (run) => run.queueHeld !== true,
+          )?.id ?? null;
 
         const decision = decideQueuedRelease({
           thread: records.thread,
@@ -407,7 +451,11 @@ export const makeAntigravityQueuedRelease = Effect.fn("AntigravityQueuedRelease.
             threadId,
             reason: decision.reason,
           });
-          return "done" as const;
+          return {
+            status: "done" as const,
+            observedHeadRunId,
+            released: false,
+          };
         }
 
         if (deps.testHooks?.beforeRelease !== undefined) {
@@ -446,7 +494,11 @@ export const makeAntigravityQueuedRelease = Effect.fn("AntigravityQueuedRelease.
               unmatched,
             });
           }
-          return "done" as const;
+          return {
+            status: "done" as const,
+            observedHeadRunId,
+            released: matched.length > 0,
+          };
         }
 
         const error = released.failure;
@@ -462,13 +514,21 @@ export const makeAntigravityQueuedRelease = Effect.fn("AntigravityQueuedRelease.
             threadId,
             error,
           });
-          return "retry" as const;
+          return {
+            status: "retry" as const,
+            observedHeadRunId,
+            released: false,
+          };
         }
         yield* Effect.logDebug("antigravity queued release not retried", {
           threadId,
           reason: error.reason,
         });
-        return "done" as const;
+        return {
+          status: "done" as const,
+          observedHeadRunId,
+          released: false,
+        };
       }),
     );
   });
@@ -477,6 +537,10 @@ export const makeAntigravityQueuedRelease = Effect.fn("AntigravityQueuedRelease.
     threadId: ThreadId,
     gen: number,
   ) {
+    let lastResult: { readonly observedHeadRunId: RunId | null; readonly released: boolean } = {
+      observedHeadRunId: null,
+      released: false,
+    };
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
       if (attempt > 0) {
         if (yield* isPassClosedOrStale(threadId, gen)) break;
@@ -484,52 +548,57 @@ export const makeAntigravityQueuedRelease = Effect.fn("AntigravityQueuedRelease.
         if (yield* isPassClosedOrStale(threadId, gen)) break;
       }
       const outcome = yield* evaluate(threadId);
-      if (outcome !== "retry") return;
+      lastResult = {
+        observedHeadRunId: outcome.observedHeadRunId,
+        released: outcome.released,
+      };
+      if (outcome.status !== "retry") return lastResult;
       if (attempt === MAX_RETRIES) {
         yield* Effect.logWarning("antigravity queued release failed after retries", { threadId });
       }
     }
+    return lastResult;
   });
 
   const loop = Effect.fn("AntigravityQueuedRelease.loop")(
     function* (threadId: ThreadId) {
-      const startGen = yield* Ref.modify(workers, (current) => {
-        const entry = current.get(threadId);
+      const startGen = yield* Effect.sync(() => {
+        const entry = workers.get(threadId);
         if (entry === undefined || entry.closed) {
-          const next = new Map(current);
-          next.delete(threadId);
-          return [null, next] as const;
+          workers.delete(threadId);
+          return null;
         }
-        const next = new Map(current);
-        next.set(threadId, { ...entry, dirty: false });
-        return [entry.generation, next] as const;
+        entry.dirty = false;
+        return entry.generation;
       });
       if (startGen === null) return;
       let passGen = startGen;
       while (true) {
-        yield* runEvaluationWithRetries(threadId, passGen).pipe(
+        const passResult = yield* runEvaluationWithRetries(threadId, passGen).pipe(
           Effect.catchCause((cause) =>
             Cause.hasInterruptsOnly(cause)
               ? Effect.interrupt
               : Effect.logWarning("antigravity queued release pass failed", {
                   threadId,
                   cause,
-                }),
+                }).pipe(Effect.as({ observedHeadRunId: null as RunId | null, released: false })),
           ),
         );
         if (deps.testHooks?.onPassComplete !== undefined) {
-          yield* deps.testHooks.onPassComplete(threadId);
+          yield* deps.testHooks.onPassComplete({
+            threadId,
+            observedHeadRunId: passResult.observedHeadRunId,
+            released: passResult.released,
+          });
         }
-        const nextGen = yield* Ref.modify(workers, (current) => {
-          const entry = current.get(threadId);
+        const nextGen = yield* Effect.sync(() => {
+          const entry = workers.get(threadId);
           if (entry !== undefined && entry.dirty && !entry.closed) {
-            const next = new Map(current);
-            next.set(threadId, { ...entry, dirty: false });
-            return [entry.generation, next] as const;
+            entry.dirty = false;
+            return entry.generation;
           }
-          const next = new Map(current);
-          next.delete(threadId);
-          return [null, next] as const;
+          workers.delete(threadId);
+          return null;
         });
         if (nextGen === null) return;
         passGen = nextGen;
@@ -537,63 +606,61 @@ export const makeAntigravityQueuedRelease = Effect.fn("AntigravityQueuedRelease.
     },
     (effect, threadId) =>
       Effect.onInterrupt(effect, () =>
-        Ref.update(workers, (current) => {
-          if (!current.has(threadId)) return current;
-          const next = new Map(current);
-          next.delete(threadId);
-          return next;
+        Effect.sync(() => {
+          workers.delete(threadId);
         }),
       ),
   );
 
   const schedule = (threadId: ThreadId): Effect.Effect<void> =>
-    Ref.modify(workers, (current) => {
-      const next = new Map(current);
-      const existing = next.get(threadId);
+    Effect.sync(() => {
+      const existing = workers.get(threadId);
       if (existing !== undefined) {
-        next.set(threadId, { ...existing, dirty: true });
-        return [false, next] as const;
+        existing.dirty = true;
+        return false;
       }
-      next.set(threadId, { dirty: false, closed: false, generation: 0 });
-      return [true, next] as const;
+      workers.set(threadId, { dirty: false, closed: false, generation: 0 });
+      return true;
     }).pipe(
       Effect.flatMap((shouldStart) =>
-        shouldStart ? loop(threadId).pipe(FiberSet.run(workerFibers), Effect.asVoid) : Effect.void,
+        shouldStart
+          ? loop(threadId).pipe(
+              FiberSet.run(workerFibers, { startImmediately: false }),
+              Effect.asVoid,
+            )
+          : Effect.void,
       ),
     );
 
   const reopen = (threadId: ThreadId): Effect.Effect<void> =>
-    Ref.modify(workers, (current) => {
-      const next = new Map(current);
-      const existing = next.get(threadId);
+    Effect.sync(() => {
+      const existing = workers.get(threadId);
       if (existing !== undefined) {
-        next.set(threadId, {
-          dirty: true,
-          closed: false,
-          generation: existing.generation + 1,
-        });
-        return [false, next] as const;
+        existing.dirty = true;
+        existing.closed = false;
+        existing.generation += 1;
+        return false;
       }
-      next.set(threadId, { dirty: false, closed: false, generation: 0 });
-      return [true, next] as const;
+      workers.set(threadId, { dirty: false, closed: false, generation: 0 });
+      return true;
     }).pipe(
       Effect.flatMap((shouldStart) =>
-        shouldStart ? loop(threadId).pipe(FiberSet.run(workerFibers), Effect.asVoid) : Effect.void,
+        shouldStart
+          ? loop(threadId).pipe(
+              FiberSet.run(workerFibers, { startImmediately: false }),
+              Effect.asVoid,
+            )
+          : Effect.void,
       ),
     );
 
   // Never interrupt an admitted awaitBackgroundTasks call; interrupting mid-release can skip rearmDeferredFinalize.
   const close = (threadId: ThreadId): Effect.Effect<void> =>
-    Ref.update(workers, (current) => {
-      const existing = current.get(threadId);
-      if (existing === undefined) return current;
-      const next = new Map(current);
-      next.set(threadId, {
-        ...existing,
-        closed: true,
-        generation: existing.generation + 1,
-      });
-      return next;
+    Effect.sync(() => {
+      const existing = workers.get(threadId);
+      if (existing === undefined) return;
+      existing.closed = true;
+      existing.generation += 1;
     });
 
   const onEvent = (event: OrchestrationV2DomainEvent): Effect.Effect<void> => {
@@ -609,18 +676,28 @@ export const makeAntigravityQueuedRelease = Effect.fn("AntigravityQueuedRelease.
     }
   };
 
+  const eventStream = deps.streamDomainEvents.pipe(
+    Stream.onStart(Effect.suspend(() => deps.testHooks?.onSubscribed?.() ?? Effect.void)),
+    Stream.tapCause((cause) =>
+      Cause.hasInterruptsOnly(cause)
+        ? Effect.void
+        : Effect.logWarning("antigravity queued release stream failed", { cause }),
+    ),
+    Stream.retry(deps.streamRetrySchedule ?? DEFAULT_STREAM_RETRY_SCHEDULE),
+  );
+
   yield* forkParked(
-    Stream.runForEach(deps.streamDomainEvents, onEvent).pipe(
+    Stream.runForEach(eventStream, onEvent).pipe(
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
           ? Effect.interrupt
-          : Effect.logWarning("antigravity queued release stream failed", { cause }),
+          : Effect.logWarning("antigravity queued release stream stopped", { cause }),
       ),
     ),
   );
 
   return {
-    activeWorkerCount: Ref.get(workers).pipe(Effect.map((map) => map.size)),
+    activeWorkerCount: Effect.sync(() => workers.size),
     awaitIdle: FiberSet.awaitEmpty(workerFibers),
   };
 });
