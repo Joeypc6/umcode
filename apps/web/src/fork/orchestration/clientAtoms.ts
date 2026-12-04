@@ -3,6 +3,7 @@ import { parseThreadKey } from "@t3tools/client-runtime/state/entities";
 import type { ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { AsyncResult, Atom } from "effect/reactivity";
 
@@ -18,6 +19,8 @@ import {
   type ModesState,
   type OpsState,
 } from "./client";
+import { frontsAtomFamily } from "../fronts/clientAtoms";
+import type { FrontItem } from "../fronts/wire";
 import type { ModeRequest, RoleView, RootEntry } from "./wire";
 
 const API = "/api/fork/orchestration";
@@ -89,10 +92,7 @@ export const NO_MEMBER_ATOM = Atom.make<MemberRole | undefined>(undefined).pipe(
   Atom.withLabel("fork-orchestration:no-member"),
 );
 
-/**
- * The snapshot answers first; a thread outside a truncated one is asked once per stamp, so a
- * cached miss ends when a root is switched on and a cached member ends when a `members` event names it.
- */
+// A snapshot answers first; a truncated one asks once per stamp, so a root switched on or a `members` event ends a cached answer.
 export const memberRoleAtomFamily = Atom.family((key: string) => {
   const { threadId } = parseThreadKey(key);
   return Atom.make((get): MemberRole | undefined => {
@@ -129,6 +129,26 @@ export const opsAtomFamily = Atom.family((key: string) => {
     Stream.unwrap,
   );
   return orchestrationRuntime.atom(stream).pipe(Atom.withLabel(`fork-orchestration:ops:${key}`));
+});
+
+const decodeKeys = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+
+export interface SideChatFronts {
+  readonly threadId: string;
+  readonly items: ReadonlyArray<FrontItem>;
+}
+
+/** Open fronts of the side chats named by `JSON.stringify(threadKeys)`; side chats with none are left out. */
+export const sideChatFrontsAtomFamily = Atom.family((key: string) => {
+  const threadKeys = decodeKeys(key);
+  return Atom.make((get): ReadonlyArray<SideChatFronts> =>
+    threadKeys.flatMap((sideChatKey) => {
+      const data = Option.getOrUndefined(AsyncResult.value(get(frontsAtomFamily(sideChatKey))));
+      return data === undefined || data.items.length === 0
+        ? []
+        : [{ threadId: parseThreadKey(sideChatKey).threadId, items: data.items }];
+    }),
+  ).pipe(Atom.withLabel(`fork-orchestration:side-chat-fronts:${key}`));
 });
 
 export interface SetModeInput {

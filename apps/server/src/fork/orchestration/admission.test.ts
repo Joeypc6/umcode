@@ -4,6 +4,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -15,12 +16,17 @@ import {
   reconcile,
   reserveSlot,
   scriptRequestKey,
+  sweep,
+  admissionLayer,
 } from "./admission.ts";
+import * as Bus from "./bus.ts";
 import { putMember } from "./membershipCache.ts";
 import { layerFile, OrchStore } from "./store.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
+import { Workflows } from "../../workflows/Workflows.ts";
+import { layerMemory as workflowsLayer, WorkflowsJobStore } from "../workflows/store.ts";
+import { publishJobChange } from "../workflows/changes.ts";
 import { installScriptHooks, scriptHooks } from "../workflows/scriptHooks.ts";
-import { admissionLayer } from "./admission.ts";
 
 const request = (key: string) => ({
   rootThreadId: "root",
@@ -173,7 +179,7 @@ it.effect("admits script attempts of a member against the same ledger and releas
       scriptRunId: "run",
       attemptKey: name,
     });
-    expect(yield* scriptHooks.admit(attempt("a"))).toEqual({ ok: true });
+    expect(yield* scriptHooks.admit(attempt("a"))).toMatchObject({ ok: true });
     const refused = yield* scriptHooks.admit(attempt("b"));
     expect(refused.ok).toBe(false);
     yield* scriptHooks.bind(attempt("a"), "child-run");
@@ -181,7 +187,7 @@ it.effect("admits script attempts of a member against the same ledger and releas
       "child-run",
     );
     yield* scriptHooks.release(attempt("a"), "terminal");
-    expect(yield* scriptHooks.admit(attempt("b"))).toEqual({ ok: true });
+    expect(yield* scriptHooks.admit(attempt("b"))).toMatchObject({ ok: true });
     expect(
       yield* scriptHooks.admit({ callerThreadId: "stranger", scriptRunId: "run", attemptKey: "z" }),
     ).toEqual({ ok: true });
@@ -200,6 +206,197 @@ it.effect("refuses a script attempt while its subtree is being cancelled", () =>
     });
     lowerBarrier(["root"], "t");
     expect(verdict).toMatchObject({ ok: false });
+    installScriptHooks(undefined);
+  }).pipe(Effect.scoped, Effect.provide(env())),
+);
+
+const attemptOf = (name: string) => ({
+  callerThreadId: "root",
+  scriptRunId: "run",
+  attemptKey: name,
+});
+
+const workerRow = (name: string, runId: string) => ({
+  threadId: `worker-${name}`,
+  rootThreadId: "root",
+  parentThreadId: "root",
+  depth: 1,
+  kind: "script_worker" as const,
+  scriptRunId: "run",
+  callName: name,
+  attempt: 0,
+  childRunId: runId,
+  source: "follower" as const,
+});
+
+it.effect("frees the slot of a settled script worker for the next attempt at the limit", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const { applyMode } = yield* Effect.promise(() => import("./membership.ts"));
+    applyMode(yield* store.putMode("root", { enabled: true, maxActive: 1, source: "owner" }, 1));
+    yield* Layer.build(admissionLayer);
+    expect(yield* scriptHooks.admit(attemptOf("a"))).toMatchObject({ ok: true });
+    yield* scriptHooks.bind(attemptOf("a"), "child-a");
+    yield* store.upsertMember(workerRow("a", "child-a"));
+    expect(yield* store.activeCount("root")).toBe(1);
+    expect((yield* scriptHooks.admit(attemptOf("b"))).ok).toBe(false);
+    yield* scriptHooks.release(attemptOf("a"), "terminal");
+    expect((yield* store.getMember("worker-a"))?.endedAt).not.toBeNull();
+    expect(yield* store.activeCount("root")).toBe(0);
+    expect(yield* scriptHooks.admit(attemptOf("b"))).toMatchObject({ ok: true });
+    installScriptHooks(undefined);
+  }).pipe(Effect.scoped, Effect.provide(env())),
+);
+
+it.effect("releases a reservation at the fence when the barrier rose after admission", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* Layer.build(admissionLayer);
+    expect(yield* scriptHooks.admit(attemptOf("a"))).toMatchObject({ ok: true });
+    expect(yield* scriptHooks.fence(attemptOf("a"))).toEqual({ ok: true });
+    raiseBarrier(["root"], "t");
+    const fenced = yield* scriptHooks.fence(attemptOf("a"));
+    lowerBarrier(["root"], "t");
+    expect(fenced).toMatchObject({ ok: false });
+    expect((yield* store.reservationByKey("script_attempt", "run/a"))?.releaseReason).toBe(
+      "cancelling",
+    );
+    expect(yield* store.activeCount("root")).toBe(0);
+    installScriptHooks(undefined);
+  }).pipe(Effect.scoped, Effect.provide(env())),
+);
+
+it.effect("releases the reservation it just took when the barrier is already up", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* Layer.build(admissionLayer);
+    raiseBarrier(["root"], "t");
+    const verdict = yield* scriptHooks.admit(attemptOf("a"));
+    lowerBarrier(["root"], "t");
+    expect(verdict.ok).toBe(false);
+    expect(yield* store.activeCount("root")).toBe(0);
+    installScriptHooks(undefined);
+  }).pipe(Effect.scoped, Effect.provide(env())),
+);
+
+it.live("abandons a receipt-less local reservation on a later sweep, not only at boot", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "fork-orch-sweep-" });
+    const filename = path.join(directory, "orchestration.sqlite");
+    const state = (kind: "local_delegate", key: string) =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        return (yield* store.reservationByKey(kind, key))?.releaseReason ?? null;
+      }).pipe(Effect.provide(Layer.mergeAll(layerFile(filename), fake.layer)));
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* reserveSlot(request("command:mcp:ns:delegate-task:young"));
+      yield* reconcile();
+      yield* sweep();
+    }).pipe(Effect.provide(Layer.mergeAll(layerFile(filename), fake.layer)));
+    expect(yield* state("local_delegate", "command:mcp:ns:delegate-task:young")).toBeNull();
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql.unsafe(
+        "UPDATE fork_orch_reservations SET created_at = '2020-01-01T00:00:00.000Z'",
+      );
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
+    yield* sweep().pipe(Effect.provide(Layer.mergeAll(layerFile(filename), fake.layer)));
+    expect(yield* state("local_delegate", "command:mcp:ns:delegate-task:young")).toBe("abandoned");
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
+});
+
+const scriptEnv = (ended: ReadonlySet<string> = new Set()) =>
+  Layer.mergeAll(
+    env(),
+    workflowsLayer,
+    Layer.mock(Workflows)({
+      get: (runId: string) =>
+        Effect.succeed({
+          run: { endedAt: ended.has(runId) ? "2026-01-01T00:00:00.000Z" : null },
+        } as never),
+    }),
+  );
+
+const reserveAttempt = (name: string) =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.reserve(
+      {
+        id: `res-${name}`,
+        rootThreadId: "root",
+        parentThreadId: "root",
+        kind: "script_attempt",
+        requestKey: scriptRequestKey("run", name),
+      },
+      5,
+    );
+    return store;
+  });
+
+it.effect("reconciles a script attempt from its journal and its child run", () =>
+  Effect.gen(function* () {
+    const store = yield* reserveAttempt("settled");
+    yield* reserveAttempt("ended");
+    yield* reserveAttempt("live");
+    yield* reserveAttempt("never");
+    yield* reserveAttempt("pending");
+    const jobs = yield* WorkflowsJobStore;
+    yield* jobs.admit({
+      startKey: "key",
+      hostVersion: 1,
+      callerThreadId: "root",
+      projectId: "p",
+      payloadJson: "{}",
+    });
+    yield* jobs.started("key", "run");
+    for (const name of ["settled", "ended", "live", "pending"]) {
+      yield* jobs.appendCall("run", name, { callHash: name, call: {} });
+    }
+    const journal = (name: string, child: string | null) =>
+      jobs
+        .journalAttempt({
+          runId: "run",
+          callName: name,
+          payloadJson: "{}",
+          payloadHash: name,
+          reservationId: `res-${name}`,
+        })
+        .pipe(
+          Effect.andThen(child === null ? Effect.void : jobs.bindAttemptChild("run", name, child)),
+        );
+    yield* journal("settled", "child-settled");
+    yield* jobs.closeAttempt("run", "settled", "settled");
+    yield* journal("ended", "child-ended");
+    yield* journal("live", "child-live");
+    yield* journal("pending", null);
+    yield* reconcile();
+    const read = (name: string) => store.reservationByKey("script_attempt", `run/${name}`);
+    expect(yield* read("settled")).toMatchObject({ state: "released", releaseReason: "terminal" });
+    expect(yield* read("ended")).toMatchObject({ state: "released", releaseReason: "terminal" });
+    expect(yield* read("live")).toMatchObject({ state: "bound", childRunId: "child-live" });
+    expect(yield* read("never")).toMatchObject({ state: "released", releaseReason: "interrupted" });
+    expect(yield* read("pending")).toMatchObject({ state: "reserved" });
+  }).pipe(Effect.provide(scriptEnv(new Set(["child-ended"])))),
+);
+
+it.effect("bridges a script job change to summary and tree events for the caller's root", () =>
+  Effect.gen(function* () {
+    yield* Layer.build(admissionLayer);
+    putMember("lead", { rootThreadId: "root", depth: 1, kind: "subagent", parentThreadId: "root" });
+    const feed = yield* Bus.subscribe;
+    publishJobChange("stranger");
+    publishJobChange("lead");
+    const events = yield* Stream.runCollect(feed.pipe(Stream.take(3)));
+    expect([...events]).toEqual([
+      { type: "summary", rootThreadId: "root" },
+      { type: "ops", rootThreadId: "root", sections: ["summary"] },
+      { type: "ops", rootThreadId: "root", sections: ["tree"] },
+    ]);
     installScriptHooks(undefined);
   }).pipe(Effect.scoped, Effect.provide(env())),
 );

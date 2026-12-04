@@ -45,6 +45,13 @@ const REFUSED_CODES: ReadonlySet<string> = new Set([
   "target_required",
 ]);
 
+const TERMINAL_TASK: ReadonlySet<string> = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+  "interrupted",
+]);
+
 const isRemote = (
   scope: McpInvocationContext.McpInvocationScope,
   input: OrchestratorMcpDelegateTaskInput,
@@ -65,6 +72,10 @@ const afterRun = Effect.fn("OrchDelegate.afterRun")(function* (input: {
   const { exit, row } = input;
   if (Exit.isSuccess(exit)) {
     const result = exit.value;
+    if (input.remote && TERMINAL_TASK.has(result.status)) {
+      yield* releaseSlot(row, "terminal");
+      return;
+    }
     yield* bindSlot(row, { taskId: result.taskId, childThreadId: result.childThreadId });
     if (result.childThreadId !== null) {
       const childThreadId = result.childThreadId;

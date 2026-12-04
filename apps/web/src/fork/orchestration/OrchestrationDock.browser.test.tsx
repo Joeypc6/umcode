@@ -22,6 +22,7 @@ const state = vi.hoisted(() => ({
   primary: "environment-orch" as string | null,
   operate: true,
   shell: null as { title: string } | null,
+  shells: [] as ReadonlyArray<object>,
 }));
 
 vi.mock("~/state/environments", async (importOriginal) => ({
@@ -37,6 +38,7 @@ vi.mock("~/state/session", async (importOriginal) => ({
 vi.mock("~/state/entities", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/state/entities")>()),
   useQuietThreadShell: () => state.shell,
+  useThreadRelationshipShells: () => state.shells,
 }));
 
 const ref = (threadId: string) => scopeThreadRef(ENVIRONMENT, threadId as ThreadId);
@@ -116,6 +118,7 @@ interface Stub {
   modesFetches: number;
   memberFetches: Array<string>;
   puts: Array<{ threadId: string; body: Record<string, unknown> }>;
+  fronts: Map<string, ReadonlyArray<object>>;
   putResponse: { status: number; body: unknown };
   publish: (event: object) => Promise<void>;
 }
@@ -139,6 +142,7 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
     modesFetches: 0,
     memberFetches: [],
     puts: [],
+    fronts: new Map(),
     putResponse: { status: 200, body: null },
     publish: async (event) => {
       modesController?.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
@@ -149,6 +153,7 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
   state.primary = ENVIRONMENT;
   state.operate = true;
   state.shell = null;
+  state.shells = [];
   useRightPanelStore.setState({ byThreadKey: {}, threadPanelVisibilityByThreadKey: {} });
   current = stub;
   const disposable = Object.assign(stub, {
@@ -167,6 +172,29 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
     if (active === undefined) return originalFetch(input, init);
     const request = new Request(input, init);
     const url = new URL(request.url);
+    if (url.pathname === "/api/fork/fronts/events") {
+      const threadId = url.searchParams.get("threadId") ?? "";
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(started) {
+            started.enqueue(
+              encoder.encode(`data: ${JSON.stringify({ threadId, revision: 1 })}\n\n`),
+            );
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    if (url.pathname === "/api/fork/fronts") {
+      const threadId = url.searchParams.get("threadId") ?? "";
+      return json(200, {
+        version: 1,
+        threadId,
+        revision: 1,
+        items: active.fronts.get(threadId) ?? [],
+        undelivered: [],
+      });
+    }
     if (!url.pathname.startsWith(API)) return new Response("not found", { status: 404 });
     const path = url.pathname.slice(API.length);
     if (path === "/modes/events") {
@@ -511,6 +539,55 @@ describe("accent edge", () => {
     expect(edge(inset).content).toBe("none");
   });
 
+  it("paints above an opaque chat surface on a root, without taking pointer events, and not on a member", async () => {
+    using stub = installStub({
+      roots: [root("root-1")],
+      members: [{ threadId: "member-1", rootThreadId: "root-1", roleSlug: null }],
+    });
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    const surfaces = (
+      <>
+        <header data-test-header className="absolute inset-x-0 top-0 z-0 h-10 bg-background" />
+        <div data-test-body className="relative min-h-40 bg-background" />
+      </>
+    );
+    await using screen = await render(harness("root-1", surfaces));
+    await expect.poll(() => dock()?.getAttribute("data-umcode-orch-dock")).toBe("root");
+    const inset = screen.container.querySelector<HTMLElement>('[data-slot="sidebar-inset"]')!;
+    const header = inset.querySelector<HTMLElement>("[data-test-header]")!;
+    expect(getComputedStyle(header).backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+    expect(edge(inset).pointerEvents).toBe("none");
+    const box = inset.getBoundingClientRect();
+    expect(document.elementFromPoint(box.left + box.width / 2, box.top + 1)).toBe(header);
+
+    const rows = async () => {
+      const shot = await page.screenshot({ element: inset, save: false });
+      const bytes = Uint8Array.from(atob(shot), (char) => char.charCodeAt(0));
+      const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+      const canvas = document.createElement("canvas");
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const context = canvas.getContext("2d", { willReadFrequently: true })!;
+      context.drawImage(bitmap, 0, 0);
+      const scale = bitmap.width / box.width;
+      const x = Math.floor(bitmap.width / 2);
+      const at = (y: number) =>
+        Array.from(context.getImageData(x, Math.floor(y * scale), 1, 1).data.slice(0, 3));
+      return { top: at(1), below: at(8) };
+    };
+    const distance = (a: ReadonlyArray<number>, b: ReadonlyArray<number>) =>
+      Math.max(...a.map((value, index) => Math.abs(value - b[index]!)));
+
+    const onRoot = await rows();
+    expect(distance(onRoot.top, onRoot.below)).toBeGreaterThan(40);
+
+    await screen.rerender(harness("member-1", surfaces));
+    await expect.poll(() => dock()?.getAttribute("data-umcode-orch-dock")).toBe("member");
+    const onMember = await rows();
+    expect(distance(onMember.top, onMember.below)).toBe(0);
+  });
+
   it("follows the theme", async () => {
     using stub = installStub({ roots: [root("root-1")] });
     await publishModes(stub);
@@ -807,6 +884,71 @@ describe("tree tab", () => {
   });
 });
 
+describe("side chat fronts", () => {
+  const front = (id: string, title: string, frontState: "parked" | "needs_owner") => ({
+    id,
+    title,
+    state: frontState,
+    why: "because",
+    unparkCondition: "when ready",
+    revision: 1,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const sideChat = (id: string, title: string, parent: string) => ({
+    id,
+    title,
+    forkedFrom: null,
+    lineage: {
+      parentThreadId: parent,
+      relationshipToParent: "fork",
+      rootThreadId: parent,
+      sideChat: true,
+    },
+  });
+
+  it("keeps a side chat's open fronts visible in the root's Todos tab, with a link to it", async () => {
+    using stub = installStub({ roots: [root("root-1")] });
+    stub.fronts.set("side-a", [
+      front("ship-it", "Ship the migration", "needs_owner"),
+      front("later", "Revisit caching", "parked"),
+    ]);
+    stub.fronts.set("side-elsewhere", [front("other", "Not ours", "parked")]);
+    state.shells = [
+      sideChat("side-a", "Spike on caching", "root-1"),
+      sideChat("side-elsewhere", "Someone else's", "root-9"),
+    ];
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    await using _screen = await render(harness("root-1"));
+    await expect.element(tab(/^Todos/)).toBeVisible();
+    await act(() => (tab(/^Todos/).element() as HTMLElement).click());
+    const section = page.getByRole("region", { name: "From side chats" });
+    await expect.element(section).toBeVisible();
+    await expect.element(page.getByText("Ship the migration")).toBeVisible();
+    await expect.element(page.getByText("Revisit caching")).toBeVisible();
+    expect(page.getByText("Not ours").elements()).toHaveLength(0);
+    const link = page.getByRole("link", { name: "Open side chat Spike on caching" });
+    await expect.element(link).toBeVisible();
+    expect(link.element().getAttribute("href")).toBe(`/${ENVIRONMENT}/side-a`);
+  });
+
+  it("renders nothing for side chats without open fronts, or without side chats", async () => {
+    using stub = installStub({ roots: [root("root-1")] });
+    state.shells = [sideChat("side-empty", "Quiet chat", "root-1")];
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    await using screen = await render(harness("root-1"));
+    await expect.element(tab(/^Todos/)).toBeVisible();
+    await act(() => (tab(/^Todos/).element() as HTMLElement).click());
+    await expect.element(page.getByText("Nothing is parked or waiting on you.")).toBeVisible();
+    expect(page.getByRole("region", { name: "From side chats" }).elements()).toHaveLength(0);
+    state.shells = [];
+    await screen.rerender(harness("root-1"));
+    expect(page.getByRole("region", { name: "From side chats" }).elements()).toHaveLength(0);
+  });
+});
+
 describe("settings", () => {
   const open = async (operate = true) => {
     const stub = installStub({ roots: [root("root-1")] });
@@ -842,8 +984,26 @@ describe("settings", () => {
         maxDepth: 2,
         maxActive: 24,
         quietAfterMs: 540_000,
+        scriptsForLeads: true,
       },
     });
+  });
+
+  it("toggles whether leads may run workflow scripts and sends it with the save", async () => {
+    const { stub, screen } = await open();
+    using _stub = stub;
+    await using _screen = screen;
+    stub.putResponse = { status: 200, body: { version: 1, mode: mode("root-1") } };
+    await expect.element(page.getByText("max depth 3")).toBeVisible();
+    await press("Orchestration settings");
+    const toggle = page.getByRole("switch", { name: "Allow leads to run workflow scripts" });
+    await expect.element(toggle).toBeVisible();
+    expect(toggle.element().getAttribute("aria-checked")).toBe("true");
+    await act(() => (toggle.element() as HTMLElement).click());
+    expect(toggle.element().getAttribute("aria-checked")).toBe("false");
+    await press("Save");
+    await expect.poll(() => stub.puts).toHaveLength(1);
+    expect(stub.puts[0]?.body).toMatchObject({ enabled: true, scriptsForLeads: false });
   });
 
   it("is disabled without the operate scope", async () => {

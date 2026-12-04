@@ -38,7 +38,7 @@ export interface FakeTask {
 export interface FakeThread {
   readonly id: string;
   readonly parent: string | null;
-  readonly relationship: "subagent" | null;
+  relationship: "subagent" | null;
   runtimeMode: RuntimeMode;
   interactionMode: ProviderInteractionMode;
   deleted: boolean;

@@ -282,16 +282,18 @@ const NO_RETRY = { read: Schedule.recurs(0), reconnect: Schedule.recurs(1) };
 
 interface Served {
   readonly snapshots: { count: number };
+  readonly snapshotUrls: Array<string>;
   readonly connections: { count: number };
   readonly client: HttpClient.HttpClient;
 }
 
 // Each events connection plays its body and closes; later ones are absent routes, so the stream ends.
 const serve = (options: {
-  readonly snapshot: (call: number) => { status: number; body: string; type?: string };
+  readonly snapshot: (call: number, url: string) => { status: number; body: string; type?: string };
   readonly streams: ReadonlyArray<string>;
 }): Served => {
   const snapshots = { count: 0 };
+  const snapshotUrls: Array<string> = [];
   const connections = { count: 0 };
   const client = HttpClient.make((request) => {
     const path = new URL(request.url).pathname;
@@ -306,7 +308,8 @@ const serve = (options: {
         ),
       );
     }
-    const reply = options.snapshot(snapshots.count++);
+    snapshotUrls.push(request.url);
+    const reply = options.snapshot(snapshots.count++, request.url);
     return Effect.succeed(
       HttpClientResponse.fromWeb(
         request,
@@ -317,7 +320,7 @@ const serve = (options: {
       ),
     );
   });
-  return { snapshots, connections, client };
+  return { snapshots, snapshotUrls, connections, client };
 };
 
 const collect = <A>(
@@ -418,6 +421,96 @@ describe("opsStreamAt", () => {
       );
       // The first read, one per event, then the reconnect's.
       expect(actives).toEqual([0, 1, 2, 3]);
+    }),
+  );
+
+  const partialBody = (url: string, active: number) => {
+    const sections = new URL(url).searchParams.get("sections")?.split(",") ?? [];
+    return JSON.stringify({
+      version: 1,
+      ...(sections.includes("mode") ? { mode: { ...MODE, revision: 9 } } : {}),
+      ...(sections.includes("summary") ? { summary: { active, activeScripts: 0 } } : {}),
+      ...(sections.includes("tree") ? { tree: [{ ...NODE, title: "Renamed" }] } : {}),
+    });
+  };
+
+  it.effect("reads only the announced sections and lays them over the snapshot it holds", () =>
+    Effect.gen(function* () {
+      const served = serve({
+        snapshot: (call, url) => ({
+          status: 200,
+          body: url.includes("sections=") ? partialBody(url, 7) : opsBody(call),
+        }),
+        streams: [sse({ type: "ready" }, { type: "changed", sections: ["summary"] })],
+      });
+      const seen: Array<OpsState> = yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client);
+      expect(served.snapshotUrls.slice(0, 3)).toEqual([
+        "http://x/ops",
+        "http://x/ops",
+        "http://x/ops?sections=summary",
+      ]);
+      const partial = seen[2];
+      if (partial?._tag !== "Ok") throw new Error("expected an Ok state");
+      expect(partial.data.summary.active).toBe(7);
+      expect(partial.data.mode).toEqual(MODE);
+      expect(partial.data.tree[0]?.title).toBe("Coordinator");
+    }),
+  );
+
+  it.effect("merges several sections, and ignores sections the snapshot does not carry", () =>
+    Effect.gen(function* () {
+      const served = serve({
+        snapshot: (call, url) => ({
+          status: 200,
+          body: url.includes("sections=") ? partialBody(url, 5) : opsBody(call),
+        }),
+        streams: [
+          sse(
+            { type: "changed", sections: ["burn", "todos"] },
+            { type: "changed", sections: ["tree", "burn", "mode"] },
+          ),
+        ],
+      });
+      const seen: Array<OpsState> = yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client);
+      expect(served.snapshotUrls.slice(0, 2)).toEqual([
+        "http://x/ops",
+        "http://x/ops?sections=mode,tree",
+      ]);
+      const merged = seen[1];
+      if (merged?._tag !== "Ok") throw new Error("expected an Ok state");
+      expect(merged.data.mode.revision).toBe(9);
+      expect(merged.data.tree[0]?.title).toBe("Renamed");
+      expect(merged.data.summary.active).toBe(0);
+    }),
+  );
+
+  it.effect("reads the whole snapshot on ready, and again after a reconnect", () =>
+    Effect.gen(function* () {
+      const served = serve({
+        snapshot: (call) => ({ status: 200, body: opsBody(call) }),
+        streams: [sse({ type: "ready" }), sse({ type: "ready" })],
+      });
+      yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client);
+      expect(served.snapshotUrls.every((url) => !url.includes("sections="))).toBe(true);
+      expect(served.snapshotUrls.length).toBeGreaterThanOrEqual(3);
+    }),
+  );
+
+  it.effect("keeps the held snapshot when a partial read fails", () =>
+    Effect.gen(function* () {
+      const served = serve({
+        snapshot: (call, url) =>
+          url.includes("sections=")
+            ? { status: 400, body: JSON.stringify({ error: "bad_request", message: "no" }) }
+            : { status: 200, body: opsBody(call) },
+        streams: [sse({ type: "changed", sections: ["summary"] })],
+      });
+      const seen: Array<OpsState> = yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client);
+      const actives = seen.flatMap((state) =>
+        state._tag === "Ok" ? [state.data.summary.active] : [],
+      );
+      expect(actives[0]).toBe(0);
+      expect(actives[1]).toBe(0);
     }),
   );
 

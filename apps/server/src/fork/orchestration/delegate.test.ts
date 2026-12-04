@@ -268,3 +268,26 @@ it.effect("stops a launch at the fence when an ancestor is being cancelled", () 
     expect(yield* store.activeCount("root")).toBe(0);
   }).pipe(Effect.provide(env(fake)));
 });
+
+it.effect("frees the slot of a remote delegation whose replayed result is already terminal", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const terminal = { ...resultOf("task-r", null), status: "completed" };
+    yield* forkDelegate(
+      scopeOf("root"),
+      input({
+        clientRequestId: "remote-done" as never,
+        target: { environmentId: "environment:peer" } as never,
+      }),
+      () => Effect.succeed(terminal as OrchestratorMcpDelegateTaskResult),
+    );
+    expect(yield* store.activeCount("root")).toBe(0);
+    expect(
+      (yield* store.reservationByKey(
+        "remote_delegate",
+        "command:mcp:ns:remote-delegate:remote-done",
+      ))?.releaseReason,
+    ).toBe("terminal");
+  }).pipe(Effect.provide(env(fake)));
+});

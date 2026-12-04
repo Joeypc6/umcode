@@ -16,7 +16,9 @@ import {
   ModesEvent,
   ModesResponse,
   OpsEvent,
+  OpsPartialResponse,
   OpsResponse,
+  type OpsSection,
   OrchestrationErrorResponse,
   type RootEntry,
   type RoleView,
@@ -291,7 +293,20 @@ export const modesStreamAt = (
 
 export type OpsState = Exclude<Fetched<OpsResponse>, { readonly _tag: "Failed" }>;
 
-/** One shown thread's ops snapshot, read again on each announced change. */
+const SNAPSHOT_SECTIONS: ReadonlyArray<OpsSection> = ["mode", "summary", "tree"];
+
+const sectionsUrl = (url: string, sections: ReadonlyArray<OpsSection>) =>
+  `${url}${url.includes("?") ? "&" : "?"}sections=${sections.join(",")}`;
+
+/** The sections a partial read named, laid over the snapshot already held. */
+const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): OpsResponse => ({
+  version: current.version,
+  mode: partial.mode ?? current.mode,
+  summary: partial.summary ?? current.summary,
+  tree: partial.tree ?? current.tree,
+});
+
+/** One shown thread's ops snapshot; an announced change reads only the sections it names. */
 export const opsStreamAt = (
   urls: { readonly snapshot: string; readonly events: string },
   timing: Timing = DEFAULT_TIMING,
@@ -304,8 +319,25 @@ export const opsStreamAt = (
         if (result._tag === "Failed") return last;
         return (last = result);
       });
+      const loadSections = Effect.fn("orchestration.ops.loadSections")(function* (
+        sections: ReadonlyArray<OpsSection>,
+      ) {
+        const held = last;
+        if (held?._tag !== "Ok") return yield* load();
+        const result = yield* readWithRetry(
+          fetchJsonAt(sectionsUrl(urls.snapshot, sections), OpsPartialResponse),
+          timing.read,
+        );
+        if (result._tag === "Failed") return last;
+        if (result._tag !== "Ok") return (last = result);
+        return (last = { _tag: "Ok", data: mergeOps(held.data, result.data) });
+      });
       const events = eventsAt(urls.events, OpsEvent).pipe(
-        Stream.mapEffect(() => load()),
+        Stream.mapEffect((event) => {
+          if (event.type === "ready") return load();
+          const named = SNAPSHOT_SECTIONS.filter((section) => event.sections.includes(section));
+          return named.length === 0 ? Effect.succeed(null) : loadSections(named);
+        }),
         Stream.filterMap((state) => (state === null ? Result.failVoid : Result.succeed(state))),
       );
       return Stream.unwrap(

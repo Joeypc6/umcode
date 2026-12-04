@@ -326,3 +326,41 @@ it.live("streams ops changes for the root a member belongs to", () => {
     }),
   );
 });
+
+it.live("narrows the ops reply to the requested sections and refuses unknown names", () => {
+  const fake = world();
+  return run(fake, (client) =>
+    Effect.gen(function* () {
+      const url = `/api/fork/orchestration/threads/${ROOT}/ops`;
+      const partial = (yield* (yield* client.get(`${url}?sections=mode,tree`)).json) as any;
+      expect(Object.keys(partial).sort()).toEqual(["mode", "tree", "version"]);
+      const summaryOnly = (yield* (yield* client.get(`${url}?sections=summary`)).json) as any;
+      expect(Object.keys(summaryOnly).sort()).toEqual(["summary", "version"]);
+      const full = (yield* (yield* client.get(url)).json) as any;
+      expect(Object.keys(full).sort()).toEqual(["mode", "summary", "tree", "version"]);
+      expect((yield* client.get(`${url}?sections=tree,bogus`)).status).toBe(400);
+      expect((yield* client.get(`${url}?sections=`)).status).toBe(400);
+    }),
+  );
+});
+
+it.live("answers 404 for a root deleted in the projection and for its members", () => {
+  const fake = new FakeWorld();
+  fake.add(ROOT, { deleted: true });
+  fake.child(ROOT, "thread-kid", "task-kid");
+  return run(fake, (client) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "thread-kid",
+        rootThreadId: ROOT,
+        parentThreadId: ROOT,
+        depth: 1,
+        kind: "subagent",
+        source: "delegate",
+      });
+      expect((yield* client.get(`/api/fork/orchestration/members/${ROOT}`)).status).toBe(404);
+      expect((yield* client.get("/api/fork/orchestration/members/thread-kid")).status).toBe(404);
+    }),
+  );
+});

@@ -2,12 +2,15 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as ServerConfig from "../../config.ts";
+import { onJobChange } from "./changes.ts";
 import * as Store from "./store.ts";
 
 const job = (key: string, over: Partial<Store.JobInput> = {}): Store.JobInput => ({
@@ -574,5 +577,107 @@ it.effect("never drops an older open script behind newer ended scripts", () =>
       expect(listed.map((row) => row.runId)).toContain("run-open");
       expect(listed).toHaveLength(3);
     }),
+  ),
+);
+
+const attemptInput = (over: Partial<Store.AttemptInput> = {}): Store.AttemptInput => ({
+  runId: "run-1",
+  callName: "call~a",
+  payloadJson: "{}",
+  payloadHash: "hash-a",
+  reservationId: "res-a",
+  ...over,
+});
+
+it.effect("journals an attempt as admitted with a reservation and journaled without one", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      expect(yield* store.journalAttempt(attemptInput())).toMatchObject({
+        status: "admitted",
+        reservationId: "res-a",
+        childRunId: null,
+      });
+      expect(
+        yield* store.journalAttempt(
+          attemptInput({ callName: "call~b", reservationId: null, payloadHash: "hash-b" }),
+        ),
+      ).toMatchObject({ status: "journaled", reservationId: null });
+      const again = yield* store.journalAttempt(
+        attemptInput({ callName: "call~b", reservationId: "res-b" }),
+      );
+      expect(again).toMatchObject({ status: "admitted", reservationId: "res-b" });
+      expect(yield* store.attempt("run-1", "missing")).toBeNull();
+    }),
+  ),
+);
+
+it.effect("binds an attempt child once and closes an attempt only while it is open", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* store.journalAttempt(attemptInput());
+      expect(yield* store.bindAttemptChild("run-1", "call~a", "child-1")).toBe(true);
+      expect(yield* store.bindAttemptChild("run-1", "call~a", "child-1")).toBe(true);
+      expect(yield* store.bindAttemptChild("run-1", "call~a", "child-2")).toBe(false);
+      yield* store.closeAttempt("run-1", "call~a", "settled");
+      yield* store.closeAttempt("run-1", "call~a", "stopped");
+      expect((yield* store.attempt("run-1", "call~a"))?.status).toBe("settled");
+      expect(yield* store.bindAttemptChild("run-1", "call~a", "child-1")).toBe(false);
+    }),
+  ),
+);
+
+it.effect("lists only the live workers of a script, never settled or closed ones", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* running(store, "key", "run-1");
+      for (const name of ["a", "b", "c"]) {
+        yield* store.appendCall("run-1", name, { callHash: name, call: {} });
+        yield* store.setChild("run-1", name, `child-${name}`);
+      }
+      yield* store.appendSettle("run-1", "a", { outcome: { ok: true, value: 1 } });
+      yield* store.journalAttempt(attemptInput({ callName: "b" }));
+      yield* store.journalAttempt(attemptInput({ callName: "c", payloadHash: "c" }));
+      yield* store.closeAttempt("run-1", "c", "stopped");
+      const live = yield* store.liveWorkersOfRun("run-1");
+      expect(live.map((worker) => worker.childRunId)).toEqual(["child-b"]);
+      expect(live[0]).toMatchObject({ callerThreadId: "thread-a", scriptRunId: "run-1" });
+      expect(yield* store.liveWorkersOfRun("no-such-run")).toEqual([]);
+    }),
+  ),
+);
+
+it.effect("announces job changes when a script is admitted, started, refused and ended", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      const seen: Array<string> = [];
+      const stop = onJobChange((thread) => void seen.push(thread));
+      yield* store.admit(job("k1"));
+      yield* store.started("k1", "run-1");
+      yield* store.admit(job("k2", { callerThreadId: "thread-b" }));
+      yield* store.refused("k2");
+      yield* store.ended("run-1", "completed", null, wake("run-1"));
+      stop();
+      expect(seen).toEqual(["thread-a", "thread-a", "thread-b", "thread-b", "thread-a"]);
+    }),
+  ),
+);
+
+it.effect("hands every layer graph one shared handle on the production file", () =>
+  Effect.gen(function* () {
+    const first = yield* Layer.build(Store.storeLayer);
+    const second = yield* Layer.build(Store.storeLayer);
+    expect(Context.get(first, Store.WorkflowsJobStore)).toBe(
+      Context.get(second, Store.WorkflowsJobStore),
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        ServerConfig.layerTest(process.cwd(), { prefix: "fork-wf-shared-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
+        NodeServices.layer,
+      ),
+    ),
   ),
 );

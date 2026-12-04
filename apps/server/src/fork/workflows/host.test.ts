@@ -17,6 +17,7 @@ import * as Workflows from "../../workflows/Workflows.ts";
 import { kickDrivers, needsPerson, realmHooks, turnsUsage, whileAdmitting } from "./driver.ts";
 import { reservedNotes } from "./host.ts";
 import { doneWait, hashOf, jsonText } from "./names.ts";
+import { installScriptHooks, type ScriptHooks } from "./scriptHooks.ts";
 import * as Schemas from "./schema.ts";
 import * as Store from "./store.ts";
 import { fakeThreads, type FakeThreads, makeKit, type Kit, type SendMode } from "./testkit.ts";
@@ -1795,4 +1796,121 @@ it.effect("retries a pause notice whose outbox write failed, on the next tick", 
       }),
     );
   }).pipe(ok, Effect.scoped),
+);
+
+const recordingHooks = (
+  over: Partial<ScriptHooks> = {},
+): { readonly hooks: ScriptHooks; readonly log: Array<string> } => {
+  const log: Array<string> = [];
+  const hooks: ScriptHooks = {
+    admit: (attempt) => {
+      log.push(`admit:${attempt.attemptKey}`);
+      return Effect.succeed({ ok: true, reservationId: "res-1" });
+    },
+    fence: () => Effect.succeed({ ok: true }),
+    bind: (attempt, childRunId) => {
+      log.push(`bind:${childRunId}`);
+      return Effect.void;
+    },
+    release: (attempt, reason) => {
+      log.push(`release:${reason}`);
+      return Effect.void;
+    },
+    ...over,
+  };
+  return { hooks, log };
+};
+
+const callOf = (kit: Kit, runId: string) =>
+  kit
+    .inspect((store) => store.calls(runId))
+    .pipe(
+      Effect.orDie,
+      Effect.map((calls) => calls[0]!),
+    );
+
+it.effect("journals an admitted attempt with its reservation before the agent starts", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    const seen = recordingHooks({
+      bind: (_attempt, childRunId) =>
+        Effect.sync(
+          () => void seen.log.push(`bind:${childRunId}:starts=${kit.agents.starts.length}`),
+        ),
+    });
+    installScriptHooks(seen.hooks);
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId } = yield* kit.submit(`return await agent("say PONG", { label: "ping" });`);
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: "PONG" });
+        const call = yield* callOf(kit, runId);
+        const child = (yield* workflows.list({ tag: `script:${runId}` }))[0]!.runId;
+        for (let polls = 0; polls < 1500; polls++) {
+          const row = yield* kit
+            .inspect((store) => store.attempt(runId, call.callName!))
+            .pipe(Effect.orDie);
+          if (row?.status === "settled") break;
+          yield* real(20);
+        }
+        const attempt = yield* kit
+          .inspect((store) => store.attempt(runId, call.callName!))
+          .pipe(Effect.orDie);
+        expect(attempt).toMatchObject({
+          childRunId: child,
+          reservationId: "res-1",
+          payloadHash: (call.body as { readonly callHash: string }).callHash,
+        });
+        expect(seen.log[0]).toMatch(/^admit:/);
+        expect(seen.log.find((line) => line.startsWith("bind:"))).toBe(`bind:${child}:starts=0`);
+        expect(seen.log).toContain("release:terminal");
+      }),
+    );
+  }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect("journals without a reservation when no admission hook is installed", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(`return await agent("say PONG");`);
+        yield* finished(runId);
+        const call = yield* callOf(kit, runId);
+        const attempt = yield* kit
+          .inspect((store) => store.attempt(runId, call.callName!))
+          .pipe(Effect.orDie);
+        expect(attempt?.reservationId).toBeNull();
+        expect(attempt?.childRunId).not.toBeNull();
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("starts no agent when the cancel fence trips after admission", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    const seen = recordingHooks({
+      fence: () => Effect.succeed({ ok: false, reason: "this subtree is being cancelled" }),
+    });
+    installScriptHooks(seen.hooks);
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(
+          `return (await agent("x")) === null ? "null" : "value";`,
+        );
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: "null" });
+        expect(kit.agents.starts).toHaveLength(0);
+        const call = yield* callOf(kit, runId);
+        const attempt = yield* kit
+          .inspect((store) => store.attempt(runId, call.callName!))
+          .pipe(Effect.orDie);
+        expect(attempt?.status).toBe("refused");
+        expect(seen.log).toContain("release:refused");
+      }),
+    );
+  }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
 );

@@ -37,6 +37,7 @@ import {
   type ModeResponse,
   type ModesResponse,
   type ModeView,
+  type OpsPartialResponse,
   type OpsResponse,
   type OrchErrorResponse,
   type Summary,
@@ -58,8 +59,9 @@ const fail = (
     { status, headers: NO_STORE },
   );
 
-const ok = (body: ModesResponse | MemberResponse | ModeResponse | OpsResponse) =>
-  HttpServerResponse.jsonUnsafe(body, { headers: NO_STORE });
+const ok = (
+  body: ModesResponse | MemberResponse | ModeResponse | OpsResponse | OpsPartialResponse,
+) => HttpServerResponse.jsonUnsafe(body, { headers: NO_STORE });
 
 const internal = (message: string) => () => fail(500, "internal", message);
 
@@ -216,10 +218,19 @@ const memberRoute = (services: Services) =>
         yield* authorize(AuthOrchestrationReadScope);
         const threadId = yield* pathThreadId();
         const store = yield* OrchStore;
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const rootIsLive = (id: string) =>
+          threads.getThreadShell(ThreadId.make(id)).pipe(
+            Effect.map((shell) => shell !== null && shell.deletedAt === null),
+            Effect.mapError(internal("Could not read the member.")),
+          );
         const mode = yield* store
           .getMode(threadId)
           .pipe(Effect.mapError(internal("Could not read the member.")));
         if (mode !== null && mode.enabled && mode.deletedAt === null) {
+          if (!(yield* rootIsLive(threadId))) {
+            return yield* Effect.fail(fail(404, "member_not_found", "That member does not exist."));
+          }
           return ok({
             version: ORCH_API_VERSION,
             threadId,
@@ -238,7 +249,14 @@ const memberRoute = (services: Services) =>
             : yield* store
                 .getMode(row.rootThreadId)
                 .pipe(Effect.mapError(internal("Could not read the member.")));
-        if (row === null || row.deletedAt !== null || rootMode === null || !rootMode.enabled) {
+        if (
+          row === null ||
+          row.deletedAt !== null ||
+          rootMode === null ||
+          !rootMode.enabled ||
+          rootMode.deletedAt !== null ||
+          !(yield* rootIsLive(row.rootThreadId))
+        ) {
           return yield* Effect.fail(fail(404, "member_not_found", "That member does not exist."));
         }
         return ok({
@@ -326,6 +344,24 @@ const modeRoute = (services: Services) =>
     ),
   );
 
+const OPS_SECTIONS: ReadonlyArray<"mode" | "summary" | "tree"> = ["mode", "summary", "tree"];
+
+const requestedSections = Effect.fn("orchestration.http.sections")(function* () {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const raw = new URL(request.url, "http://localhost").searchParams.get("sections");
+  if (raw === null) return undefined;
+  const names = raw.split(",").map((name) => name.trim());
+  const valid = names.filter((name): name is (typeof OPS_SECTIONS)[number] =>
+    (OPS_SECTIONS as ReadonlyArray<string>).includes(name),
+  );
+  if (names.length === 0 || valid.length !== names.length) {
+    return yield* Effect.fail(
+      fail(400, "bad_request", `sections must be a list of ${OPS_SECTIONS.join(", ")}.`),
+    );
+  }
+  return new Set(valid);
+});
+
 const opsRoute = (services: Services) =>
   HttpRouter.add(
     "GET",
@@ -334,6 +370,7 @@ const opsRoute = (services: Services) =>
       Effect.gen(function* () {
         yield* authorize(AuthOrchestrationReadScope);
         const threadId = yield* pathThreadId();
+        const sections = yield* requestedSections();
         const membership = yield* rootOf(threadId);
         const store = yield* OrchStore;
         const mode = yield* store
@@ -344,20 +381,26 @@ const opsRoute = (services: Services) =>
             fail(404, "member_not_found", "That thread is not in an orchestration."),
           );
         }
-        const tree = yield* buildTree({
-          rootThreadId: membership.rootThreadId,
-          scopeThreadId: membership.rootThreadId,
-          focus: "all",
-        }).pipe(Effect.mapError(internal("Could not read the tree.")));
-        const summary = yield* summaryOf(membership.rootThreadId).pipe(
-          Effect.mapError(internal("Could not read the summary.")),
-        );
+        const wants = (name: (typeof OPS_SECTIONS)[number]) =>
+          sections === undefined || sections.has(name);
+        const tree = wants("tree")
+          ? yield* buildTree({
+              rootThreadId: membership.rootThreadId,
+              scopeThreadId: membership.rootThreadId,
+              focus: "all",
+            }).pipe(Effect.mapError(internal("Could not read the tree.")))
+          : undefined;
+        const summary = wants("summary")
+          ? yield* summaryOf(membership.rootThreadId).pipe(
+              Effect.mapError(internal("Could not read the summary.")),
+            )
+          : undefined;
         return ok({
           version: ORCH_API_VERSION,
-          mode: toModeView(mode),
-          summary,
-          tree: tree.nodes,
-        });
+          ...(wants("mode") ? { mode: toModeView(mode) } : {}),
+          ...(summary === undefined ? {} : { summary }),
+          ...(tree === undefined ? {} : { tree: tree.nodes }),
+        } as OpsPartialResponse);
       }),
     ),
   );

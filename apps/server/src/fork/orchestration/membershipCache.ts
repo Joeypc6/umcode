@@ -333,8 +333,9 @@ export const walkToRoot = (
     visited.add(current);
     const known = members.get(current);
     if (known !== undefined && chain.length > 0) {
-      if (known.kind !== "root") return { chain, base: known };
-      const live = facts(current);
+      const rootId = known.kind === "root" ? current : known.rootThreadId;
+      if (!roots.has(rootId)) return undefined;
+      const live = facts(rootId);
       return live === undefined || live.deleted ? undefined : { chain, base: known };
     }
     const found = facts(current);

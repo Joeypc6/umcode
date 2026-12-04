@@ -7,8 +7,14 @@ import * as Option from "effect/Option";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../../serverActivation.ts";
+import * as Workflows from "../../workflows/Workflows.ts";
+import { onJobChange } from "../workflows/changes.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
-import { installScriptHooks, type ScriptHooks } from "../workflows/scriptHooks.ts";
+import {
+  expectScriptHooks,
+  installScriptHooks,
+  type ScriptHooks,
+} from "../workflows/scriptHooks.ts";
 import * as Bus from "./bus.ts";
 import { cachedMembership, registerAdmittedWorker, rootModeOf } from "./membershipCache.ts";
 import { OrchStore, type ReservationKind, type ReservationRow } from "./store.ts";
@@ -133,28 +139,70 @@ export const releaseSlot = Effect.fn("OrchAdmission.release")(function* (
 
 const ageMs = (iso: string, now: number) => now - Date.parse(iso);
 
+/** Stamps the worker thread of a finished script attempt as ended, so it stops counting against the tree. */
+const endWorkerOf = Effect.fn("OrchAdmission.endWorker")(function* (childRunId: string | null) {
+  if (childRunId === null) return;
+  const store = yield* OrchStore;
+  const member = yield* store.memberByChildRun(childRunId);
+  if (member === null || member.endedAt !== null) return;
+  const at = DateTime.formatIso(yield* DateTime.now);
+  if (yield* store.markEnded(member.threadId, at)) {
+    publishSummary(member.rootThreadId);
+    Bus.publish({ type: "ops", rootThreadId: member.rootThreadId, sections: ["tree"] });
+  }
+});
+
+const releaseScriptRow = Effect.fn("OrchAdmission.releaseScriptRow")(function* (
+  row: ReservationRow,
+  childRunId: string | null,
+  reason: Parameters<OrchStore["Service"]["releaseReservation"]>[1],
+) {
+  const store = yield* OrchStore;
+  if (yield* store.releaseReservation(row.id, reason)) publishSummary(row.rootThreadId);
+  yield* endWorkerOf(childRunId ?? row.childRunId);
+});
+
+const reconcileScriptAttempt = Effect.fn("OrchAdmission.reconcileScript")(function* (
+  row: ReservationRow,
+) {
+  const store = yield* OrchStore;
+  const jobs = yield* Effect.serviceOption(WorkflowsJobStore);
+  const separator = row.requestKey.indexOf("/");
+  if (Option.isNone(jobs) || separator < 0) return;
+  const runId = row.requestKey.slice(0, separator);
+  const name = row.requestKey.slice(separator + 1);
+  const events = yield* jobs.value.events(runId);
+  const attempt = yield* jobs.value.attempt(runId, name);
+  const mine = events.filter((event) => event.callName === name);
+  const child =
+    attempt?.childRunId ?? mine.find((event) => event.childRunId !== null)?.childRunId ?? null;
+  const closed =
+    attempt !== null &&
+    (attempt.status === "settled" || attempt.status === "refused" || attempt.status === "stopped");
+  if (closed || mine.some((event) => event.kind === "settle")) {
+    return yield* releaseScriptRow(row, child, "terminal");
+  }
+  if (child !== null) {
+    const workflows = yield* Effect.serviceOption(Workflows.Workflows);
+    const detail = Option.isNone(workflows)
+      ? undefined
+      : yield* workflows.value.get(child).pipe(Effect.option);
+    if (detail !== undefined && Option.isSome(detail) && detail.value.run.endedAt !== null) {
+      return yield* releaseScriptRow(row, child, "terminal");
+    }
+    yield* store.bindReservation(row.id, { childRunId: child });
+    return;
+  }
+  if (attempt === null && !mine.some((event) => event.kind === "call")) {
+    yield* store.releaseReservation(row.id, "interrupted");
+  }
+});
+
 const reconcileOne = Effect.fn("OrchAdmission.reconcileOne")(function* (row: ReservationRow) {
   const store = yield* OrchStore;
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const now = (yield* DateTime.now).epochMilliseconds;
-  if (row.kind === "script_attempt") {
-    const workflows = yield* Effect.serviceOption(WorkflowsJobStore);
-    const separator = row.requestKey.indexOf("/");
-    if (Option.isNone(workflows) || separator < 0) return;
-    const runId = row.requestKey.slice(0, separator);
-    const name = row.requestKey.slice(separator + 1);
-    const events = yield* workflows.value.events(runId);
-    const mine = events.filter((event) => event.callName === name);
-    const child = mine.find((event) => event.childRunId !== null)?.childRunId ?? null;
-    if (mine.some((event) => event.kind === "settle")) {
-      yield* store.releaseReservation(row.id, "terminal");
-    } else if (child !== null) {
-      yield* store.bindReservation(row.id, { childRunId: child });
-    } else if (!mine.some((event) => event.kind === "call")) {
-      yield* store.releaseReservation(row.id, "interrupted");
-    }
-    return;
-  }
+  if (row.kind === "script_attempt") return yield* reconcileScriptAttempt(row);
   const receipt = yield* threads.hasReceipt(CommandId.make(row.requestKey));
   if (row.state !== "reserved") return;
   if (receipt) {
@@ -179,10 +227,27 @@ export const reconcile = Effect.fn("OrchAdmission.reconcile")(function* () {
   }
 });
 
-const sweep = Effect.fn("OrchAdmission.sweep")(function* () {
+/** A local reservation younger than two minutes at boot is judged on a later pass, not never. */
+const abandonStaleLocal = Effect.fn("OrchAdmission.abandonStale")(function* () {
+  const store = yield* OrchStore;
+  for (const row of yield* store.liveReservations()) {
+    if (row.kind !== "local_delegate" || row.state !== "reserved") continue;
+    yield* reconcileOne(row).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Could not judge a local orchestration reservation.", {
+          requestKey: row.requestKey,
+          message: String(error),
+        }),
+      ),
+    );
+  }
+});
+
+export const sweep = Effect.fn("OrchAdmission.sweep")(function* () {
   const store = yield* OrchStore;
   const at = yield* DateTime.now;
   yield* store.expireLeases(DateTime.formatIso(at));
+  yield* abandonStaleLocal();
   yield* store.pruneReleased(
     DateTime.formatIso(DateTime.subtract(at, { milliseconds: PRUNE_AFTER_MS })),
   );
@@ -193,17 +258,17 @@ const rootOfCaller = (callerThreadId: string) => {
   return membership === undefined ? undefined : membership.rootThreadId;
 };
 
+const CANCELLING_REASON = "this subtree is being cancelled; the agent was not started.";
+
 const makeScriptHooks = Effect.gen(function* () {
   const store = yield* OrchStore;
+  const jobs = Option.getOrUndefined(yield* Effect.serviceOption(WorkflowsJobStore));
   const admit = Effect.fn("OrchAdmission.admit")(
     function* (attempt: Parameters<ScriptHooks["admit"]>[0]) {
       const root = rootOfCaller(attempt.callerThreadId);
       if (root === undefined) return { ok: true } as const;
       if (barrierOver(attempt.callerThreadId) !== undefined) {
-        return {
-          ok: false,
-          reason: "this subtree is being cancelled; the agent was not started.",
-        } as const;
+        return { ok: false, reason: CANCELLING_REASON } as const;
       }
       const slot = yield* reserveSlot({
         rootThreadId: root,
@@ -217,7 +282,11 @@ const makeScriptHooks = Effect.gen(function* () {
           reason: `This orchestration tree already runs ${slot.active} agents (limit ${slot.limit}); wait for one to finish or cancel one.`,
         } as const;
       }
-      return { ok: true } as const;
+      if (barrierOver(attempt.callerThreadId) !== undefined) {
+        if (yield* store.releaseReservation(slot.row.id, "cancelling")) publishSummary(root);
+        return { ok: false, reason: CANCELLING_REASON } as const;
+      }
+      return { ok: true, reservationId: slot.row.id } as const;
     },
     Effect.catch((error) =>
       Effect.logWarning("Script admission failed open.", { message: String(error) }).pipe(
@@ -225,6 +294,20 @@ const makeScriptHooks = Effect.gen(function* () {
       ),
     ),
     Effect.provideService(OrchStore, store),
+  );
+  const fence: ScriptHooks["fence"] = Effect.fn("OrchAdmission.fence")(
+    function* (attempt: Parameters<ScriptHooks["fence"]>[0]) {
+      if (barrierOver(attempt.callerThreadId) === undefined) return { ok: true } as const;
+      const row = yield* store.reservationByKey(
+        "script_attempt",
+        scriptRequestKey(attempt.scriptRunId, attempt.attemptKey),
+      );
+      if (row !== null && (yield* store.releaseReservation(row.id, "cancelling"))) {
+        publishSummary(row.rootThreadId);
+      }
+      return { ok: false, reason: CANCELLING_REASON } as const;
+    },
+    Effect.orElseSucceed(() => ({ ok: false, reason: CANCELLING_REASON }) as const),
   );
   const bind: ScriptHooks["bind"] = (attempt, childRunId) =>
     Effect.sync(() =>
@@ -251,31 +334,51 @@ const makeScriptHooks = Effect.gen(function* () {
           ),
       ),
     );
-  const release: ScriptHooks["release"] = (attempt, reason) =>
-    store
-      .reservationByKey("script_attempt", scriptRequestKey(attempt.scriptRunId, attempt.attemptKey))
-      .pipe(
-        Effect.flatMap((row) =>
-          row === null
-            ? Effect.void
-            : store.releaseReservation(row.id, reason).pipe(
-                Effect.tap((released) =>
-                  released ? Effect.sync(() => publishSummary(row.rootThreadId)) : Effect.void,
-                ),
-                Effect.asVoid,
-              ),
-        ),
-        Effect.ignore,
+  const release: ScriptHooks["release"] = Effect.fn("OrchAdmission.releaseHook")(
+    function* (
+      attempt: Parameters<ScriptHooks["release"]>[0],
+      reason: Parameters<ScriptHooks["release"]>[1],
+    ) {
+      const row = yield* store.reservationByKey(
+        "script_attempt",
+        scriptRequestKey(attempt.scriptRunId, attempt.attemptKey),
       );
-  return { admit, bind, release } satisfies ScriptHooks;
+      const recorded =
+        jobs === undefined
+          ? null
+          : ((yield* jobs.attempt(attempt.scriptRunId, attempt.attemptKey))?.childRunId ??
+            (yield* jobs.call(attempt.scriptRunId, attempt.attemptKey))?.childRunId ??
+            null);
+      if (row === null) return yield* endWorkerOf(recorded);
+      yield* releaseScriptRow(row, row.childRunId ?? recorded, reason);
+    },
+    Effect.provideService(OrchStore, store),
+    Effect.orElseSucceed(() => undefined),
+  );
+  return { admit, fence, bind, release } satisfies ScriptHooks;
 });
+
+const onJobChanged = (callerThreadId: string) => {
+  const root = cachedMembership(callerThreadId)?.rootThreadId;
+  if (root === undefined) return;
+  publishSummary(root);
+  Bus.publish({ type: "ops", rootThreadId: root, sections: ["tree"] });
+};
+
+expectScriptHooks();
 
 /** Installs script admission for the driver and runs the reconciler and the lease sweep. */
 export const admissionLayer = Layer.effectDiscard(
   Effect.gen(function* () {
     const hooks = yield* makeScriptHooks;
     installScriptHooks(hooks);
-    yield* Effect.addFinalizer(() => Effect.sync(() => installScriptHooks(undefined)));
+    const stopListening = onJobChange(onJobChanged);
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        stopListening();
+        installScriptHooks(undefined);
+      }),
+    );
     yield* forkParked(
       reconcile().pipe(
         Effect.andThen(

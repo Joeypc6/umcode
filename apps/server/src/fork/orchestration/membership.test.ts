@@ -2,11 +2,26 @@ import * as NodeSqlite from "node:sqlite";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
-import { grandfather, handleStoredEvent, resolveMembership } from "./membership.ts";
+import { Workflows } from "../../workflows/Workflows.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import { layerMemory as workflowsLayer, WorkflowsJobStore } from "../workflows/store.ts";
+import * as Bus from "./bus.ts";
+import {
+  applyMode,
+  bootScan,
+  flushTreePings,
+  follow,
+  grandfather,
+  handleStoredEvent,
+  resolveMembership,
+} from "./membership.ts";
 import {
   MAX_WALK_HOPS,
   membershipOf,
@@ -17,7 +32,7 @@ import {
   type ThreadFacts,
 } from "./membershipCache.ts";
 import { FakeWorld, layerWithRoots, withProjection } from "./testkit.ts";
-import { OrchStore } from "./store.ts";
+import { OrchStore, OrchStoreError } from "./store.ts";
 
 const rootMode = {
   enabledAt: "2026-01-01T00:00:00.000Z",
@@ -298,3 +313,305 @@ it.effect("grandfathers threads that use fronts or scripts once", () =>
       }).pipe(Effect.provide(layerWithRoots([]))),
   ),
 );
+
+const stored = (sequence: number, type: string, threadId: string, payload: object = {}) =>
+  ({
+    sequence,
+    commandId: null,
+    event: {
+      type,
+      threadId,
+      occurredAt: DateTime.makeUnsafe("2026-01-04T00:00:00.000Z"),
+      payload,
+    },
+  }) as never;
+
+const deletedAt = "2026-01-04T00:00:00.000Z";
+
+const openJob = (jobs: WorkflowsJobStore["Service"], key: string, runId: string, caller: string) =>
+  jobs
+    .admit({
+      startKey: key,
+      hostVersion: 1,
+      callerThreadId: caller,
+      projectId: "p",
+      payloadJson: "{}",
+    })
+    .pipe(Effect.andThen(jobs.started(key, runId)));
+
+const workerThread = (fake: FakeWorld, id: string, parent: string, runId: string) => {
+  fake.add(id, { parent, workflowRunId: runId });
+  fake.threads.get(id)!.relationship = null;
+};
+
+it.effect("counts neither terminal delegates nor settled script workers after a boot scan", () => {
+  const fake = new FakeWorld();
+  fake.add("root");
+  fake.child("root", "kid-done", "task-done");
+  fake.child("root", "kid-live", "task-live");
+  fake.threads.get("root")!.tasks.find((task) => task.id === "task-done")!.status = "completed";
+  workerThread(fake, "sw-done", "root", "run-done");
+  workerThread(fake, "sw-live", "root", "run-live");
+  return withProjection(
+    [
+      { id: "sw-done", payload: { workflowRun: { runId: "run-done" } } },
+      { id: "sw-live", payload: { workflowRun: { runId: "run-live" } } },
+    ],
+    () =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const jobs = yield* WorkflowsJobStore;
+        applyMode(
+          yield* store.putMode("root", { enabled: true, maxActive: 2, source: "owner" }, 1),
+        );
+        yield* openJob(jobs, "key", "script-root", "root");
+        for (const [name, child] of [
+          ["a", "run-done"],
+          ["b", "run-live"],
+        ] as const) {
+          yield* jobs.appendCall("script-root", name, { callHash: name, call: {} });
+          yield* jobs.setChild("script-root", name, child);
+        }
+        yield* jobs.appendSettle("script-root", "a", { outcome: { ok: true, value: 1 } });
+        yield* bootScan("boot");
+        const ended = (id: string) =>
+          store.getMember(id).pipe(Effect.map((row) => row?.endedAt !== null));
+        expect(yield* ended("kid-done")).toBe(true);
+        expect(yield* ended("sw-done")).toBe(true);
+        expect(yield* ended("kid-live")).toBe(false);
+        expect(yield* ended("sw-live")).toBe(false);
+        expect(yield* store.activeCount("root")).toBe(2);
+      }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), fake.layer, workflowsLayer))),
+  );
+});
+
+it.effect(
+  "switches off an enabled root that is gone from the projection and skips its tree",
+  () => {
+    const fake = new FakeWorld();
+    fake.add("root", { deleted: true });
+    fake.child("root", "kid", "task-kid");
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* bootScan("boot");
+      expect(yield* store.getMode("root")).toMatchObject({ enabled: false });
+      expect((yield* store.getMode("root"))?.deletedAt).not.toBeNull();
+      expect(yield* store.getMember("kid")).toBeNull();
+      expect(membershipOf("root")).toBeUndefined();
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), fake.layer)));
+  },
+);
+
+it("does not trust a cached ancestor whose root is deleted or no longer enabled", () => {
+  resetForTests();
+  putRoot("root", rootMode);
+  const lookup = (id: string) =>
+    id === "root" ? facts({ deleted: true }) : chainFacts({ c1: "root", c2: "c1" })(id);
+  expect(
+    walkToRoot("c2", chainFacts({ root: null, c1: "root", c2: "c1" }), () => undefined),
+  ).toBeDefined();
+  expect(walkToRoot("c2", lookup, () => undefined)).toBeUndefined();
+  resetForTests();
+  putRoot("other", rootMode);
+  expect(walkToRoot("c2", lookup, () => undefined)).toBeUndefined();
+});
+
+const upsertFailing = (state: { failing: boolean }) =>
+  Layer.effect(
+    OrchStore,
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      return OrchStore.of({
+        ...store,
+        upsertMember: (input) =>
+          state.failing
+            ? Effect.fail(new OrchStoreError({ message: "the store is down" }))
+            : store.upsertMember(input),
+      });
+    }),
+  ).pipe(Layer.provide(layerWithRoots(["root"])));
+
+const replay = (events: ReadonlyArray<{ readonly sequence: number }>, after: number) =>
+  Stream.fromIterable(events.filter((event) => event.sequence > after)) as never;
+
+const streaming = (events: ReadonlyArray<{ readonly sequence: number }>) =>
+  Layer.mock(ThreadManagementService.ThreadManagementService)({
+    streamStoredEventsFrom: (input) => replay(events, input?.afterSequence ?? 0),
+  });
+
+it.effect(
+  "keeps the watermark behind an event it could not handle and replays it on recovery",
+  () => {
+    const state = { failing: true };
+    const events = [
+      { ...(created("c1", "root") as object), sequence: 1 },
+      { ...(created("c2", "root") as object), sequence: 2 },
+    ];
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* Effect.forkScoped(follow(0));
+      yield* TestClock.adjust("30 seconds");
+      expect(yield* store.getMeta("follower_seq")).toBeNull();
+      expect(yield* store.getMember("c1")).toBeNull();
+      state.failing = false;
+      yield* TestClock.adjust("2 minutes");
+      expect(yield* store.getMeta("follower_seq")).toBe("2");
+      expect(yield* store.getMember("c1")).toMatchObject({ taskId: "task-c1" });
+      expect(yield* store.getMember("c2")).toMatchObject({ taskId: "task-c2" });
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(upsertFailing(state), streaming(events))));
+  },
+);
+
+it.effect("reconnects from the watermark when the event stream drops", () => {
+  let opened = 0;
+  const events = [{ ...(created("c1", "root") as object), sequence: 1 }];
+  const flaky = Layer.mock(ThreadManagementService.ThreadManagementService)({
+    streamStoredEventsFrom: (input) => {
+      opened += 1;
+      return opened === 1
+        ? (Stream.fail({ _tag: "Dropped", message: "socket closed" }) as never)
+        : replay(events, input?.afterSequence ?? 0);
+    },
+  });
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* Effect.forkScoped(follow(0));
+    yield* TestClock.adjust("2 minutes");
+    expect(opened).toBeGreaterThanOrEqual(2);
+    expect(yield* store.getMember("c1")).not.toBeNull();
+    expect(yield* store.getMeta("follower_seq")).toBe("1");
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), flaky)));
+});
+
+it.effect("still ends a child and frees its reservation after its root was switched off", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* handleStoredEvent(created("c1", "root"));
+    yield* store.reserve(
+      {
+        id: "res",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        kind: "local_delegate",
+        requestKey: "k",
+        requestNamespace: "ns",
+        clientRequestId: "k",
+      },
+      5,
+    );
+    yield* store.bindReservation("res", { childThreadId: "c1", taskId: "task-c1" });
+    applyMode(yield* store.putMode("root", { enabled: false, source: "owner" }, null));
+    expect(membershipOf("root")).toBeUndefined();
+    const handled = yield* handleStoredEvent(
+      stored(5, "subagent.updated", "root", {
+        id: "task-c1",
+        threadId: "root",
+        childThreadId: "c1",
+        origin: "app_owned",
+        status: "completed",
+      }),
+    );
+    expect(handled).toBe(true);
+    expect((yield* store.getMember("c1"))?.endedAt).toBe(deletedAt);
+    expect(yield* store.getReservation("res")).toMatchObject({
+      state: "released",
+      releaseReason: "terminal",
+    });
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+it.effect("ignores a non-terminal task update once its root is switched off", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* handleStoredEvent(created("c1", "root"));
+    applyMode(yield* store.putMode("root", { enabled: false, source: "owner" }, null));
+    const handled = yield* handleStoredEvent(
+      stored(6, "subagent.updated", "root", {
+        id: "task-c1",
+        threadId: "root",
+        childThreadId: "c1",
+        origin: "app_owned",
+        status: "running",
+      }),
+    );
+    expect(handled).toBe(false);
+    expect((yield* store.getMember("c1"))?.endedAt).toBeNull();
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+const cancelSpy = (stopped: Array<string>) =>
+  Layer.mock(Workflows)({ cancel: (runId: string) => Effect.sync(() => void stopped.push(runId)) });
+
+it.effect(
+  "stops the scripts of a task cancelled upstream, within the lower of owner and child",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.child("root", "lead", "task-lead");
+    world.threads.get("lead")!.runtimeMode = "auto-accept-edits";
+    const stopped: Array<string> = [];
+    const cancelled = (status: string) =>
+      stored(7, "subagent.updated", "root", {
+        id: "task-lead",
+        threadId: "root",
+        childThreadId: "lead",
+        origin: "app_owned",
+        status,
+      });
+    return Effect.gen(function* () {
+      const jobs = yield* WorkflowsJobStore;
+      for (const [key, runId, runtimeMode] of [
+        ["k-low", "run-low", "auto-accept-edits"],
+        ["k-high", "run-high", "full-access"],
+      ] as const) {
+        yield* jobs.admit({
+          startKey: key,
+          hostVersion: 1,
+          callerThreadId: "lead",
+          projectId: "p",
+          payloadJson: JSON.stringify({ runtimeMode, interactionMode: "default" }),
+        });
+        yield* jobs.started(key, runId);
+      }
+      yield* handleStoredEvent(cancelled("completed"));
+      expect(stopped).toEqual([]);
+      yield* handleStoredEvent(cancelled("cancelled"));
+      expect(stopped).toEqual(["run-low"]);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(layerWithRoots(["root"]), world.layer, workflowsLayer, cancelSpy(stopped)),
+      ),
+    );
+  },
+);
+
+const collectBus = (count: number) =>
+  Bus.subscribe.pipe(
+    Effect.flatMap((feed) => feed.pipe(Stream.take(count), Stream.runCollect)),
+    Effect.scoped,
+    Effect.forkChild({ startImmediately: true }),
+  );
+
+it.effect("pings the tree of a member thread whose run, turn or question changed", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  return Effect.gen(function* () {
+    yield* handleStoredEvent(created("c1", "root"));
+    const feed = yield* collectBus(2);
+    expect(yield* handleStoredEvent(stored(8, "run.updated", "c1"))).toBe(false);
+    expect(yield* handleStoredEvent(stored(9, "node.updated", "c1"))).toBe(false);
+    yield* handleStoredEvent(stored(10, "turn-item.updated", "c1", { type: "assistant_message" }));
+    yield* handleStoredEvent(stored(11, "turn-item.updated", "c1", { type: "user_input_request" }));
+    yield* handleStoredEvent(stored(12, "node.updated", "stranger"));
+    yield* flushTreePings;
+    const events = yield* Fiber.join(feed);
+    expect([...events]).toEqual([
+      { type: "summary", rootThreadId: "root" },
+      { type: "ops", rootThreadId: "root", sections: ["tree", "summary"] },
+    ]);
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});

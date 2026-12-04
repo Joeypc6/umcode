@@ -138,12 +138,22 @@ export const OpsResponse = Schema.Struct({
 });
 export type OpsResponse = typeof OpsResponse.Type;
 
+export const OpsPartialResponse = Schema.Struct({
+  version: Schema.Literal(ORCHESTRATION_API_VERSION),
+  mode: Schema.optionalKey(Mode),
+  summary: Schema.optionalKey(Summary),
+  tree: Schema.optionalKey(Schema.Array(TreeNode)),
+});
+export type OpsPartialResponse = typeof OpsPartialResponse.Type;
+
 export const ModeRequest = Schema.Struct({
   enabled: Schema.Boolean,
   expectedRevision: Schema.Int,
-  maxDepth: Schema.optionalKey(Schema.Int),
-  maxActive: Schema.optionalKey(Schema.Int),
-  quietAfterMs: Schema.optionalKey(Schema.Int),
+  maxDepth: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 4 }))),
+  maxActive: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 64 }))),
+  quietAfterMs: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 300_000, maximum: 1_800_000 })),
+  ),
   scriptsForLeads: Schema.optionalKey(Schema.Boolean),
 });
 export type ModeRequest = typeof ModeRequest.Type;
@@ -154,8 +164,21 @@ export const ModeResponse = Schema.Struct({
 });
 export type ModeResponse = typeof ModeResponse.Type;
 
+export const OrchErrorCode = Schema.Literals([
+  "unauthorized",
+  "forbidden",
+  "thread_not_found",
+  "member_not_found",
+  "not_top_level",
+  "stale",
+  "bad_request",
+  "too_large",
+  "unsupported_media_type",
+  "internal",
+]);
+
 export const OrchestrationErrorResponse = Schema.Struct({
-  error: Schema.String,
+  error: OrchErrorCode,
   message: Schema.String,
   currentRevision: Schema.optionalKey(Schema.Int),
 });
@@ -185,6 +208,7 @@ export const OpsSection = Schema.Literals([
   "flags",
   "achat",
 ]);
+export type OpsSection = typeof OpsSection.Type;
 
 export const OpsEvent = Schema.Union([
   Schema.Struct({ type: Schema.Literal("ready") }),

@@ -17,6 +17,7 @@ import { agent } from "../../workflows/workflowAgent.ts";
 import type { AgentLaunch } from "../../workflows/WorkflowAgents.ts";
 import { doneWait, hashOf, parseJson } from "./names.ts";
 import { compileOrNull, type JsonObject } from "./schema.ts";
+import { scriptHooks } from "./scriptHooks.ts";
 import type { WorkflowsJobStore } from "./store.ts";
 import {
   Admission,
@@ -127,6 +128,7 @@ export const makeDefinitions = (store: WorkflowsJobStore["Service"]) => {
           Effect.gen(function* () {
             const job = yield* store.jobByRun(call.scriptRunId);
             const event = yield* store.call(call.scriptRunId, call.name);
+            const attempt = yield* store.attempt(call.scriptRunId, call.name);
             if (job === null || event === null) return refuse("no recorded call");
             const body = event.body as {
               readonly refused?: unknown;
@@ -143,13 +145,40 @@ export const makeDefinitions = (store: WorkflowsJobStore["Service"]) => {
             if (own.parent_run_id !== call.scriptRunId)
               return refuse("the parent is not the script");
             if (hashOf(input) !== body.callHash) return refuse("the call is not the one recorded");
-            if (job.state !== "running" && event.childRunId !== run.runId) {
+            if (attempt !== null) {
+              if (attempt.payloadHash !== hashOf(input)) {
+                return refuse("the call is not the attempt journaled");
+              }
+              if (attempt.status === "settled" || attempt.status === "refused") {
+                return refuse("the attempt is closed");
+              }
+              if (attempt.childRunId !== null && attempt.childRunId !== run.runId) {
+                return refuse("the attempt belongs to another run");
+              }
+            }
+            const ownChild = event.childRunId === run.runId || attempt?.childRunId === run.runId;
+            if (job.state !== "running" && !ownChild) {
               return refuse("the script is no longer running");
             }
+            if (
+              attempt !== null &&
+              !(yield* store.bindAttemptChild(call.scriptRunId, call.name, run.runId))
+            ) {
+              if (attempt.childRunId !== run.runId) return refuse("the attempt is no longer open");
+            }
+            yield* store.setChild(call.scriptRunId, call.name, run.runId);
             return OK;
           }),
         );
         if (!admitted.ok) return yield* stop(`${DIRECT}: ${admitted.reason}`);
+        yield* scriptHooks.bind(
+          {
+            callerThreadId: call.callerThreadId,
+            scriptRunId: call.scriptRunId,
+            attemptKey: call.name,
+          },
+          run.runId,
+        );
         yield* subject({ threadId: call.callerThreadId });
         yield* title(call.label ?? call.brief.slice(0, 60));
         yield* tags([

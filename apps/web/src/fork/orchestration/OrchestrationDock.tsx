@@ -23,6 +23,7 @@ import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
 import { Sheet, SheetHeader, SheetPopup, SheetTitle } from "~/components/ui/sheet";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { useSidebarMobile } from "~/components/ui/sidebar";
+import { Switch } from "~/components/ui/switch";
 import { isEditableFocused } from "~/lib/editableFocus";
 import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
@@ -50,6 +51,7 @@ import {
   PREVIEW_PANEL_WIDTH_STORAGE_KEY,
 } from "./layout";
 import { OrchestrationAccent } from "./OrchestrationAccent";
+import { SideChatFronts } from "./SideChatFronts";
 import { buildForest, type TreeFocus, TREE_FOCUSES } from "./tree";
 import { TreeTab } from "./TreeTab";
 import type { Mode } from "./wire";
@@ -393,7 +395,10 @@ function DockPanel({
             onOpenScripts={() => onTab("scripts")}
           />
         ) : tab === "todos" ? (
-          <FrontsList threadRef={shown} live={live} />
+          <div className="flex min-h-0 flex-col gap-4">
+            <FrontsList threadRef={shown} live={live} />
+            <SideChatFronts root={root} {...(onNavigate ? { onNavigate } : {})} />
+          </div>
         ) : (
           <ScriptRunsList
             threadRef={shown}
@@ -531,6 +536,7 @@ function ModeSettings({
   const [depth, setDepth] = useState(String(maxDepth));
   const [active, setActive] = useState(String(maxActive));
   const [quiet, setQuiet] = useState(String(minutesOf(mode)));
+  const [scripts, setScripts] = useState(mode?.scriptsForLeads ?? true);
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -545,6 +551,7 @@ function ModeSettings({
         maxDepth: Number(depth),
         maxActive: Number(active),
         quietAfterMs: Number(quiet) * 60_000,
+        scriptsForLeads: scripts,
       },
     });
     setBusy(false);
@@ -562,6 +569,7 @@ function ModeSettings({
           setDepth(String(maxDepth));
           setActive(String(maxActive));
           setQuiet(String(minutesOf(mode)));
+          setScripts(mode?.scriptsForLeads ?? true);
           setMessage(null);
         }
         setOpen(next);
@@ -620,6 +628,15 @@ function ModeSettings({
               onChange={(event) => setQuiet(event.target.value)}
             />
           </label>
+          <div className="flex items-center justify-between gap-2">
+            Allow leads to run workflow scripts
+            <Switch
+              size="sm"
+              aria-label="Allow leads to run workflow scripts"
+              checked={scripts}
+              onCheckedChange={setScripts}
+            />
+          </div>
           {message === null ? null : (
             <p role="status" className="text-destructive-foreground">
               {message}

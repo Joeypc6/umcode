@@ -16,9 +16,10 @@ import type * as Workflows from "../../workflows/Workflows.ts";
 import type { WorkflowRun } from "../../workflows/WorkflowStore.ts";
 import { callName, canonicalJson, doneWait, hashOf, jsonText, parseJson } from "./names.ts";
 import { runWorkflowScript } from "./realm.ts";
-import { scriptHooks } from "./scriptHooks.ts";
+import { awaitScriptHooks, scriptHooks } from "./scriptHooks.ts";
 import { type JsonObject, schemaHooks } from "./schema.ts";
 import type {
+  AttemptRow,
   BudgetCharge,
   DrainReason,
   EventRow,
@@ -227,6 +228,9 @@ const openCalls = (events: ReadonlyArray<EventRow>) => {
 
 const ended = (run: WorkflowRun) => run.endedAt !== null;
 
+const closedAttempt = (attempt: AttemptRow) =>
+  attempt.status === "settled" || attempt.status === "refused" || attempt.status === "stopped";
+
 const pauseText = (
   scriptName: string,
   scriptRunId: string,
@@ -395,6 +399,7 @@ export const makeDriver = (env: DriverEnv) => {
       yield* scriptHooks.release({ scriptRunId: runId, attemptKey: entry.name }, "terminal");
       if (entry.child === undefined || known !== undefined) {
         yield* db(store.appendSettle(runId, entry.name, body));
+        yield* db(store.closeAttempt(runId, entry.name, "settled"));
         if (known !== undefined) state.spent = Math.max(state.spent, known.spent);
         return body;
       }
@@ -402,6 +407,7 @@ export const makeDriver = (env: DriverEnv) => {
       const recorded: SettleBody =
         "outcome" in body && usage.model !== undefined ? { ...body, model: usage.model } : body;
       const saved = yield* db(store.settleCharged(runId, entry.name, recorded, chargeOf(usage)));
+      yield* db(store.closeAttempt(runId, entry.name, "settled"));
       const budget = saved.budget.body as BudgetBody;
       budgetOf.set(entry.name, budget);
       state.spent = Math.max(state.spent, budget.spent);
@@ -579,15 +585,44 @@ export const makeDriver = (env: DriverEnv) => {
       yield* wakeInbox;
     });
 
+    const attemptOf = (name: string, call: AgentCall) => ({
+      callerThreadId: call.callerThreadId,
+      scriptRunId: runId,
+      attemptKey: name,
+    });
+
+    const fencedStart = Effect.fn("forkWorkflows.fencedStart")(function* (
+      name: string,
+      call: AgentCall,
+    ) {
+      const fenced = yield* scriptHooks.fence(attemptOf(name, call));
+      return fenced.ok ? yield* startAgent(call) : Result.fail({ message: fenced.reason });
+    });
+
+    const admitAndStart = Effect.fn("forkWorkflows.admitAndStart")(function* (
+      name: string,
+      call: AgentCall,
+    ) {
+      const verdict = yield* scriptHooks.admit(attemptOf(name, call));
+      if (!verdict.ok) return Result.fail({ message: verdict.reason });
+      yield* db(
+        store.journalAttempt({
+          runId,
+          callName: name,
+          payloadJson: jsonText(call),
+          payloadHash: hashOf(call),
+          reservationId: verdict.reservationId ?? null,
+        }),
+      );
+      return yield* fencedStart(name, call);
+    });
+
     const startChild = Effect.fn("forkWorkflows.startChild")(function* (
       name: string,
       call: AgentCall,
     ) {
-      const attempt = { callerThreadId: call.callerThreadId, scriptRunId: runId, attemptKey: name };
-      const verdict = yield* scriptHooks.admit(attempt);
-      const started = verdict.ok
-        ? yield* startAgent(call)
-        : Result.fail({ message: verdict.reason });
+      const attempt = attemptOf(name, call);
+      const started = yield* admitAndStart(name, call);
       if (Result.isFailure(started)) {
         yield* Effect.logWarning("A workflow agent run was refused.", {
           call: name,
@@ -596,6 +631,7 @@ export const makeDriver = (env: DriverEnv) => {
         yield* db(
           store.patchCall(runId, name, { startRefused: { reason: started.failure.message } }),
         );
+        yield* db(store.closeAttempt(runId, name, "refused"));
         yield* scriptHooks.release(attempt, "refused");
         settleQ.push({ name, body: { outcome: { ok: false, reason: started.failure.message } } });
         yield* wakeInbox;
@@ -689,14 +725,30 @@ export const makeDriver = (env: DriverEnv) => {
     const repair = Effect.fn("forkWorkflows.repair")(function* (event: EventRow, body: CallBody) {
       const name = event.callName!;
       if (event.childRunId !== null) childOf.set(name, event.childRunId);
-      const started = yield* startAgent(body.call);
+      const prior = yield* db(store.attempt(runId, name));
+      if (prior !== null && closedAttempt(prior)) return;
+      if (prior === null) {
+        yield* db(
+          store.journalAttempt({
+            runId,
+            callName: name,
+            payloadJson: jsonText(body.call),
+            payloadHash: hashOf(body.call),
+            reservationId: null,
+          }),
+        );
+      }
+      const started = yield* fencedStart(name, body.call);
       if (Result.isFailure(started)) {
         yield* db(
           store.patchCall(runId, name, { startRefused: { reason: started.failure.message } }),
         );
+        yield* db(store.closeAttempt(runId, name, "refused"));
+        yield* scriptHooks.release(attemptOf(name, body.call), "refused");
         settleQ.push({ name, body: { outcome: { ok: false, reason: started.failure.message } } });
         return;
       }
+      yield* scriptHooks.bind(attemptOf(name, body.call), started.success.runId);
       childOf.set(name, started.success.runId);
       if (event.childRunId !== started.success.runId) {
         yield* db(store.setChild(runId, name, started.success.runId));
@@ -851,6 +903,8 @@ export const makeDriver = (env: DriverEnv) => {
     yield* Effect.forEach(
       lost,
       Effect.fn("forkWorkflows.reconcile")(function* (event: EventRow) {
+        const prior = yield* db(store.attempt(runId, event.callName!));
+        if (prior !== null && closedAttempt(prior)) return;
         const started = yield* startAgent((event.body as CallBody).call);
         if (Result.isFailure(started)) {
           yield* Effect.logWarning("A workflow agent run could not be reconciled.", {
@@ -896,6 +950,7 @@ export const makeDriver = (env: DriverEnv) => {
     );
     for (const event of openCalls(yield* db(store.events(runId)))) {
       yield* scriptHooks.release({ scriptRunId: runId, attemptKey: event.callName! }, "stopped");
+      yield* db(store.closeAttempt(runId, event.callName!, "stopped"));
     }
     const charged = new Set(
       (yield* db(store.budgets(runId))).flatMap((event) =>
@@ -1002,7 +1057,8 @@ export const makeDriver = (env: DriverEnv) => {
   });
 
   const driveSafely = (startKey: string) =>
-    drive(startKey).pipe(
+    awaitScriptHooks.pipe(
+      Effect.andThen(drive(startKey)),
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
           ? Effect.failCause(cause as Cause.Cause<never>)

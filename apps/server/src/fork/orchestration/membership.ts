@@ -1,21 +1,25 @@
 import * as NodeSqlite from "node:sqlite";
 import { ThreadId, type OrchestrationV2StoredEvent } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../../config.ts";
 import { ServerEnvironmentIdentity } from "../../environment/ServerEnvironment.ts";
 import { forkParked } from "../../serverActivation.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as Workflows from "../../workflows/Workflows.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import * as Bus from "./bus.ts";
+import { cascadeCancelledChild } from "./cancel.ts";
 import {
   adoptChain,
   admittedWorkerOf,
@@ -25,6 +29,7 @@ import {
   evictTree,
   isTopLevel,
   MAX_WALK_HOPS,
+  cachedMembership,
   membershipOf,
   openFallback,
   putMember,
@@ -53,6 +58,10 @@ export { membershipOf, type Membership } from "./membershipCache.ts";
 const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted"]);
 const WATERMARK_KEY = "follower_seq";
 const FLUSH_EVERY_MS = 2000;
+const EVENT_RETRIES = 5;
+const RETRY_BASE_MS = 250;
+const BACKOFF_CAP_MS = 30_000;
+const TREE_PING_MS = 300;
 
 type Shell = NonNullable<
   Effect.Success<
@@ -346,6 +355,60 @@ const bindReservationFor = Effect.fn("OrchMembership.bindReservation")(function*
   }
 });
 
+const workerSettled = Effect.fn("OrchMembership.workerSettled")(function* (origin: WorkerOrigin) {
+  const workflows = yield* Effect.serviceOption(WorkflowsJobStore);
+  if (Option.isNone(workflows)) return false;
+  const settled = yield* workflows.value
+    .settleOf(origin.scriptRunId, origin.callName)
+    .pipe(Effect.orElseSucceed(() => null));
+  return settled !== null;
+});
+
+/** A historical script worker is over when its call settled, its script ended or its child run ended. */
+const workerTerminal = Effect.fn("OrchMembership.workerTerminal")(function* (
+  worker: WorkerOrigin & { readonly childRunId: string },
+) {
+  if (yield* workerSettled(worker)) return true;
+  const workflows = yield* Effect.serviceOption(WorkflowsJobStore);
+  if (Option.isSome(workflows)) {
+    const job = yield* workflows.value
+      .jobByRun(worker.scriptRunId)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (job?.state === "ended") return true;
+  }
+  const engine = yield* Effect.serviceOption(Workflows.Workflows);
+  if (Option.isNone(engine)) return false;
+  const detail = yield* engine.value.get(worker.childRunId).pipe(Effect.option);
+  return Option.isSome(detail) && detail.value.run.endedAt !== null;
+});
+
+/** The root a thread belonged to, read from the durable rows, so a switched-off root still resolves. */
+const durableRootOf = Effect.fn("OrchMembership.durableRoot")(function* (threadId: string) {
+  const store = yield* OrchStore;
+  const mode = yield* store.getMode(threadId);
+  if (mode !== null) return threadId;
+  return (yield* store.getMember(threadId))?.rootThreadId;
+});
+
+const treePings = new Map<string, boolean>();
+
+const pingTree = (rootThreadId: string, withSummary: boolean) => {
+  treePings.set(rootThreadId, (treePings.get(rootThreadId) ?? false) || withSummary);
+};
+
+/** Turns the pings of busy threads into one ops event per root; the follower calls it on a short timer. */
+export const flushTreePings = Effect.sync(() => {
+  for (const [rootThreadId, withSummary] of treePings) {
+    if (withSummary) Bus.publish({ type: "summary", rootThreadId });
+    Bus.publish({
+      type: "ops",
+      rootThreadId,
+      sections: withSummary ? ["tree", "summary"] : ["tree"],
+    });
+  }
+  treePings.clear();
+});
+
 export const handleStoredEvent = Effect.fn("OrchMembership.handleEvent")(function* (
   stored: OrchestrationV2StoredEvent,
 ) {
@@ -397,6 +460,7 @@ export const handleStoredEvent = Effect.fn("OrchMembership.handleEvent")(functio
         origin,
         source: "follower",
       });
+      if (yield* workerSettled(origin)) yield* store.markEnded(thread.id, at);
       Bus.publish({ type: "members", rootThreadId: parent.rootThreadId, threadIds: [thread.id] });
       Bus.publish({ type: "summary", rootThreadId: parent.rootThreadId });
       return true;
@@ -405,17 +469,22 @@ export const handleStoredEvent = Effect.fn("OrchMembership.handleEvent")(functio
   }
   if (event.type === "subagent.updated") {
     const task = event.payload;
-    const owner = membershipOf(task.threadId);
-    if (owner === undefined) return false;
-    const remote = task.remoteChild !== undefined;
     if (task.origin !== "app_owned") return false;
-    yield* bindReservationFor({
-      commandId: stored.commandId,
-      taskId: task.id,
-      childThreadId: task.childThreadId,
-      remote,
-    });
-    if (TERMINAL.has(task.status)) {
+    const owner = membershipOf(task.threadId);
+    const terminal = TERMINAL.has(task.status);
+    const rootThreadId =
+      owner?.rootThreadId ?? (terminal ? yield* durableRootOf(task.threadId) : undefined);
+    if (rootThreadId === undefined) return false;
+    const remote = task.remoteChild !== undefined;
+    if (owner !== undefined) {
+      yield* bindReservationFor({
+        commandId: stored.commandId,
+        taskId: task.id,
+        childThreadId: task.childThreadId,
+        remote,
+      });
+    }
+    if (terminal) {
       if (task.childThreadId !== null) yield* store.markEnded(task.childThreadId, at);
       yield* store.releaseByChild(
         {
@@ -424,10 +493,33 @@ export const handleStoredEvent = Effect.fn("OrchMembership.handleEvent")(functio
         },
         "terminal",
       );
+      if (task.status === "cancelled" && task.childThreadId !== null && owner !== undefined) {
+        yield* cascadeCancelledChild({
+          ownerThreadId: task.threadId,
+          childThreadId: task.childThreadId,
+        }).pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("Could not stop the scripts of a cancelled task.", {
+              message: String(error),
+            }),
+          ),
+        );
+      }
     }
-    Bus.publish({ type: "summary", rootThreadId: owner.rootThreadId });
-    Bus.publish({ type: "ops", rootThreadId: owner.rootThreadId, sections: ["tree", "summary"] });
+    Bus.publish({ type: "summary", rootThreadId });
+    Bus.publish({ type: "ops", rootThreadId, sections: ["tree", "summary"] });
     return true;
+  }
+  if (
+    event.type === "run.updated" ||
+    event.type === "provider-turn.updated" ||
+    event.type === "node.updated" ||
+    (event.type === "turn-item.updated" &&
+      (event.payload.type === "user_input_request" || event.payload.type === "approval_request"))
+  ) {
+    const member = cachedMembership(event.threadId);
+    if (member !== undefined) pingTree(member.rootThreadId, event.type === "run.updated");
+    return false;
   }
   if (event.type === "thread.deleted") {
     const id = event.threadId;
@@ -459,6 +551,7 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
   const store = yield* OrchStore;
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const workflows = yield* Effect.serviceOption(WorkflowsJobStore);
+  const at = DateTime.formatIso(yield* DateTime.now);
   const queue: Array<{ readonly id: string; readonly depth: number }> = [
     { id: rootThreadId, depth: 0 },
   ];
@@ -469,6 +562,17 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
     const children = yield* threads
       .listAppOwnedChildThreadIds(ThreadId.make(next.id))
       .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ThreadId>));
+    const records = yield* threads
+      .getThreadRecords(ThreadId.make(next.id), ["subagents"])
+      .pipe(Effect.option);
+    const statusOf = new Map<string, string>();
+    if (Option.isSome(records)) {
+      for (const task of records.value.subagents) {
+        if (task.origin === "app_owned" && task.childThreadId !== null) {
+          statusOf.set(task.childThreadId, task.status);
+        }
+      }
+    }
     for (const child of children) {
       if (seen.has(child)) continue;
       seen.add(child);
@@ -491,6 +595,7 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
           source,
         ),
       );
+      if (TERMINAL.has(statusOf.get(child) ?? "")) yield* store.markEnded(child, at);
       queue.push({ id: child, depth: next.depth + 1 });
     }
     if (Option.isNone(workflows)) continue;
@@ -516,9 +621,28 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
           source,
         ),
       );
+      if (yield* workerTerminal(worker).pipe(Effect.orElseSucceed(() => false))) {
+        yield* store.markEnded(threadId, at);
+      }
       queue.push({ id: threadId, depth: next.depth + 1 });
     }
   }
+});
+
+/** A root whose thread is gone from the projection is switched off before anything walks its tree. */
+const rootIsLive = Effect.fn("OrchMembership.rootIsLive")(function* (rootThreadId: string) {
+  const store = yield* OrchStore;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const shell = yield* threads.getThreadShell(ThreadId.make(rootThreadId)).pipe(Effect.result);
+  if (Result.isFailure(shell)) return true;
+  if (shell.success !== null && shell.success.deletedAt === null) return true;
+  const at = DateTime.formatIso(yield* DateTime.now);
+  if (yield* store.deleteRoot(rootThreadId, at)) {
+    const evicted = evictTree(rootThreadId);
+    Bus.publish({ type: "mode", threadId: rootThreadId, enabled: false });
+    Bus.publish({ type: "members", rootThreadId, threadIds: evicted });
+  }
+  return false;
 });
 
 export const bootScan = Effect.fn("OrchMembership.bootScan")(function* (
@@ -533,7 +657,9 @@ export const bootScan = Effect.fn("OrchMembership.bootScan")(function* (
       (only === undefined || only.includes(mode.threadId)),
   );
   const runThreads = readRunThreadMap();
-  for (const mode of modes) yield* scanRoot(mode.threadId, source, runThreads);
+  for (const mode of modes) {
+    if (yield* rootIsLive(mode.threadId)) yield* scanRoot(mode.threadId, source, runThreads);
+  }
   yield* refreshCache();
 });
 
@@ -622,9 +748,14 @@ export const grandfather = Effect.fn("OrchMembership.grandfather")(function* (
   return created;
 });
 
-const latestOrZero = Effect.fn("OrchMembership.latest")(function* () {
-  return readLatestSequence() ?? 0;
-});
+const latestOrZero = Effect.sync(() => readLatestSequence() ?? 0);
+
+/** Retry pacing for the follower; tests shorten it. */
+export const followTuning = {
+  retries: EVENT_RETRIES,
+  retryBaseMs: RETRY_BASE_MS,
+  backoffCapMs: BACKOFF_CAP_MS,
+};
 
 /** Follows stored events from the durable watermark; every write is an idempotent upsert. */
 export const follow = Effect.fn("OrchMembership.follow")(function* (afterSequence: number) {
@@ -644,31 +775,52 @@ export const follow = Effect.fn("OrchMembership.follow")(function* (afterSequenc
       }),
     ),
   );
-  const flusher = yield* Effect.forkScoped(
+  yield* Effect.forkScoped(
     Effect.forever(Effect.sleep(Duration.millis(FLUSH_EVERY_MS)).pipe(Effect.andThen(flush))),
   );
-  yield* threads.streamStoredEventsFrom({ afterSequence }).pipe(
-    Stream.runForEach((stored) =>
-      Effect.gen(function* () {
-        const relevant = yield* handleStoredEvent(stored).pipe(
-          Effect.catch((error) =>
-            Effect.logWarning("The orchestration follower skipped an event.", {
-              sequence: stored.sequence,
-              message: String(error),
-            }).pipe(Effect.as(false)),
-          ),
-        );
-        highest = Math.max(highest, stored.sequence);
-        if (relevant) yield* flush;
-        yield* flushFallbackUpserts().pipe(Effect.ignore);
-      }),
-    ),
-    Effect.catch((error) =>
-      Effect.logWarning("The orchestration follower stopped.", { message: String(error) }),
+  yield* Effect.forkScoped(
+    Effect.forever(
+      Effect.sleep(Duration.millis(TREE_PING_MS)).pipe(Effect.andThen(flushTreePings)),
     ),
   );
-  yield* flush;
-  yield* Fiber.interrupt(flusher);
+  const handle = (stored: OrchestrationV2StoredEvent) =>
+    handleStoredEvent(stored).pipe(
+      Effect.retry({
+        times: followTuning.retries,
+        schedule: Schedule.exponential(Duration.millis(followTuning.retryBaseMs)),
+      }),
+    );
+  let failures = 0;
+  for (;;) {
+    const ended = yield* threads.streamStoredEventsFrom({ afterSequence: highest }).pipe(
+      Stream.runForEach((stored) =>
+        Effect.gen(function* () {
+          const relevant = yield* handle(stored);
+          highest = Math.max(highest, stored.sequence);
+          failures = 0;
+          if (relevant) yield* flush;
+          yield* flushFallbackUpserts().pipe(Effect.ignore);
+        }),
+      ),
+      Effect.exit,
+    );
+    if (ended._tag === "Failure" && Cause.hasInterruptsOnly(ended.cause)) {
+      yield* flush;
+      return;
+    }
+    failures += 1;
+    const wait = Math.min(
+      followTuning.backoffCapMs,
+      followTuning.retryBaseMs * 2 ** Math.min(failures, 16),
+    );
+    yield* Effect.logWarning("The orchestration follower lost its event stream; reconnecting.", {
+      afterSequence: highest,
+      retryInMs: wait,
+      cause: ended._tag === "Failure" ? Cause.pretty(ended.cause) : "the stream ended",
+    });
+    yield* flush;
+    yield* Effect.sleep(Duration.millis(wait));
+  }
 });
 
 export const logWarnings = Effect.gen(function* () {
@@ -694,7 +846,7 @@ export const membershipDaemon = Effect.fn("OrchMembership.daemon")(function* () 
   if (Option.isSome(identity)) setEnvironmentId(yield* identity.value.getEnvironmentId);
   yield* refreshCache();
   const stored = yield* store.getMeta(WATERMARK_KEY);
-  const afterSequence = stored === null ? yield* latestOrZero() : Number(stored);
+  const afterSequence = stored === null ? yield* latestOrZero : Number(stored);
   if (stored === null) yield* store.setMeta(WATERMARK_KEY, String(afterSequence));
   yield* Effect.forkScoped(
     Effect.forever(Effect.sleep(Duration.seconds(30)).pipe(Effect.andThen(logWarnings))),

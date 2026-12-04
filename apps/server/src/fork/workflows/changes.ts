@@ -19,6 +19,24 @@ export const publishThreadRun = (callerThreadId: string, runId: string): void =>
   }
 };
 
+const jobListeners = new Set<(callerThreadId: string) => void>();
+
+/** Fires after a script job is admitted, refused, started or ended; orchestration listens through this. */
+export const onJobChange = (listener: (callerThreadId: string) => void): (() => void) => {
+  jobListeners.add(listener);
+  return () => void jobListeners.delete(listener);
+};
+
+export const publishJobChange = (callerThreadId: string): void => {
+  for (const listener of jobListeners) {
+    try {
+      listener(callerThreadId);
+    } catch {
+      // a listener must never break a store write
+    }
+  }
+};
+
 export const threadSubscriberCount = (callerThreadId: string): number =>
   subscribers.get(callerThreadId)?.size ?? 0;
 

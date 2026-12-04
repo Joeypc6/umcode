@@ -155,6 +155,14 @@ export const OpsResponse = Schema.Struct({
 });
 export type OpsResponse = typeof OpsResponse.Type;
 
+export const OpsPartialResponse = Schema.Struct({
+  version: Schema.Literal(ORCH_API_VERSION),
+  mode: Schema.optionalKey(ModeView),
+  summary: Schema.optionalKey(Summary),
+  tree: Schema.optionalKey(Schema.Array(TreeNode)),
+});
+export type OpsPartialResponse = typeof OpsPartialResponse.Type;
+
 export const OpsSection = Schema.Literals([
   "mode",
   "summary",

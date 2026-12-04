@@ -2,15 +2,18 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import { SqlError } from "effect/sql/SqlError";
 
 import * as ServerConfig from "../../config.ts";
-import { publishThreadRun } from "./changes.ts";
+import { publishJobChange, publishThreadRun } from "./changes.ts";
 import { jsonText, newToken, parseJson } from "./names.ts";
 
 export class WorkflowsStoreError extends Schema.TaggedError<WorkflowsStoreError>()(
@@ -66,6 +69,25 @@ export interface ChildRunOrigin {
   readonly scriptRunId: string;
   readonly callName: string;
   readonly attempt: number;
+}
+
+export type AttemptStatus = "journaled" | "held" | "admitted" | "settled" | "refused" | "stopped";
+
+export interface AttemptInput {
+  readonly runId: string;
+  readonly callName: string;
+  readonly payloadJson: string;
+  readonly payloadHash: string;
+  readonly reservationId: string | null;
+}
+
+export interface AttemptRow {
+  readonly runId: string;
+  readonly callName: string;
+  readonly childRunId: string | null;
+  readonly payloadHash: string;
+  readonly status: AttemptStatus;
+  readonly reservationId: string | null;
 }
 
 export interface EventRow {
@@ -162,6 +184,24 @@ export class WorkflowsJobStore extends Context.Service<
     readonly callerOfChildRun: (
       childRunId: string,
     ) => Effect.Effect<ChildRunOrigin | null, Failure>;
+    /** Agent child runs of a script that are not settled yet; ended workers are never listed. */
+    readonly liveWorkersOfRun: (
+      runId: string,
+    ) => Effect.Effect<ReadonlyArray<ChildRunOrigin & { readonly childRunId: string }>, Failure>;
+    /** Writes the attempt before its agent starts; a reservation id makes it `admitted`, none leaves it `journaled`. */
+    readonly journalAttempt: (input: AttemptInput) => Effect.Effect<AttemptRow, Failure>;
+    readonly attempt: (runId: string, name: string) => Effect.Effect<AttemptRow | null, Failure>;
+    /** Binds the child run once; false when the attempt is missing, closed or bound to another run. */
+    readonly bindAttemptChild: (
+      runId: string,
+      name: string,
+      childRunId: string,
+    ) => Effect.Effect<boolean, Failure>;
+    readonly closeAttempt: (
+      runId: string,
+      name: string,
+      status: "settled" | "refused" | "stopped",
+    ) => Effect.Effect<void, Failure>;
     readonly events: (runId: string) => Effect.Effect<ReadonlyArray<EventRow>, Failure>;
     readonly call: (runId: string, name: string) => Effect.Effect<EventRow | null, Failure>;
     readonly appendCall: (
@@ -402,6 +442,15 @@ interface JobDbRow {
   readonly done_token: string | null;
 }
 
+interface AttemptDbRow {
+  readonly run_id: string;
+  readonly call_name: string;
+  readonly child_run_id: string | null;
+  readonly payload_hash: string;
+  readonly status: AttemptStatus;
+  readonly reservation_id: string | null;
+}
+
 interface EventDbRow {
   readonly run_id: string;
   readonly seq: number;
@@ -578,6 +627,7 @@ const make = Effect.gen(function* () {
         project_id, payload_json, state, done_token, created_at, updated_at)
         VALUES (${job.startKey}, NULL, ${job.hostVersion}, ${job.callerThreadId}, ${job.projectId},
         ${job.payloadJson}, 'admitted', ${newToken()}, ${at}, ${at})`;
+      publishJobChange(job.callerThreadId);
     },
     Effect.mapError(storeError("Could not record the workflow script.")),
   );
@@ -585,8 +635,14 @@ const make = Effect.gen(function* () {
   const refused: WorkflowsJobStore["Service"]["refused"] = (startKey) =>
     sql<{
       readonly start_key: string;
+      readonly caller_thread_id: string;
     }>`DELETE FROM fork_wf_jobs WHERE start_key = ${startKey} AND state = 'admitted'
-      AND run_id IS NULL RETURNING start_key`.pipe(
+      AND run_id IS NULL RETURNING start_key, caller_thread_id`.pipe(
+      Effect.tap((rows) =>
+        Effect.sync(() => {
+          for (const row of rows) publishJobChange(row.caller_thread_id);
+        }),
+      ),
       Effect.map((rows) => rows.length > 0),
       Effect.mapError(storeError("Could not remove a refused workflow script.")),
     );
@@ -603,6 +659,7 @@ const make = Effect.gen(function* () {
       if (bound !== null) {
         callers.set(runId, bound.callerThreadId);
         publishThreadRun(bound.callerThreadId, runId);
+        publishJobChange(bound.callerThreadId);
       }
     },
     Effect.mapError(storeError("Could not record a started workflow script.")),
@@ -640,11 +697,80 @@ const make = Effect.gen(function* () {
     );
 
   const setChild: WorkflowsJobStore["Service"]["setChild"] = (runId, name, childRunId) =>
-    sql`UPDATE fork_wf_events SET child_run_id = ${childRunId}
-      WHERE run_id = ${runId} AND call_name = ${name} AND kind = 'call'`.pipe(
-      Effect.asVoid,
-      Effect.mapError(storeError("Could not record a workflow child.")),
+    tx(
+      "Could not record a workflow child.",
+      Effect.gen(function* () {
+        yield* sql`UPDATE fork_wf_events SET child_run_id = ${childRunId}
+          WHERE run_id = ${runId} AND call_name = ${name} AND kind = 'call'`;
+        yield* sql`UPDATE fork_wf_attempts SET child_run_id = ${childRunId}, updated_at = ${yield* now}
+          WHERE run_id = ${runId} AND attempt_key = ${name} AND child_run_id IS NULL`;
+      }),
     );
+
+  const toAttempt = (row: AttemptDbRow): AttemptRow => ({
+    runId: row.run_id,
+    callName: row.call_name,
+    childRunId: row.child_run_id,
+    payloadHash: row.payload_hash,
+    status: row.status,
+    reservationId: row.reservation_id,
+  });
+
+  const attemptRow = (runId: string, name: string) =>
+    sql<AttemptDbRow>`SELECT run_id, call_name, child_run_id, payload_hash, status, reservation_id
+      FROM fork_wf_attempts WHERE run_id = ${runId} AND attempt_key = ${name}`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toAttempt(rows[0]))),
+    );
+
+  const attempt = read("Could not read a workflow attempt.", attemptRow);
+
+  const journalAttempt: WorkflowsJobStore["Service"]["journalAttempt"] = (input) =>
+    tx(
+      "Could not record a workflow attempt.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const status = input.reservationId === null ? "journaled" : "admitted";
+        yield* sql`INSERT INTO fork_wf_attempts (run_id, call_name, attempt_index, attempt_key,
+            payload_json, payload_hash, status, reservation_id, created_at, updated_at)
+          VALUES (${input.runId}, ${input.callName}, 0, ${input.callName}, ${input.payloadJson},
+            ${input.payloadHash}, ${status}, ${input.reservationId}, ${at}, ${at})
+          ON CONFLICT (run_id, attempt_key) DO UPDATE SET
+            reservation_id = COALESCE(fork_wf_attempts.reservation_id, excluded.reservation_id),
+            status = CASE
+              WHEN fork_wf_attempts.status = 'journaled' AND excluded.reservation_id IS NOT NULL
+                THEN 'admitted'
+              ELSE fork_wf_attempts.status END,
+            updated_at = excluded.updated_at`;
+        return (yield* attemptRow(input.runId, input.callName))!;
+      }),
+    );
+
+  const bindAttemptChild: WorkflowsJobStore["Service"]["bindAttemptChild"] = (
+    runId,
+    name,
+    childRunId,
+  ) =>
+    tx(
+      "Could not bind a workflow attempt.",
+      Effect.gen(function* () {
+        const rows = yield* sql<{
+          readonly run_id: string;
+        }>`UPDATE fork_wf_attempts SET child_run_id = ${childRunId}, updated_at = ${yield* now}
+          WHERE run_id = ${runId} AND attempt_key = ${name} AND status IN ('journaled', 'admitted')
+            AND (child_run_id IS NULL OR child_run_id = ${childRunId}) RETURNING run_id`;
+        return rows.length > 0;
+      }),
+    );
+
+  const closeAttempt: WorkflowsJobStore["Service"]["closeAttempt"] = Effect.fn(
+    "forkWorkflows.closeAttempt",
+  )(
+    function* (runId: string, name: string, status: "settled" | "refused" | "stopped") {
+      yield* sql`UPDATE fork_wf_attempts SET status = ${status}, updated_at = ${yield* now}
+      WHERE run_id = ${runId} AND attempt_key = ${name} AND status IN ('journaled', 'admitted')`;
+    },
+    Effect.mapError(storeError("Could not close a workflow attempt.")),
+  );
 
   const patchCall: WorkflowsJobStore["Service"]["patchCall"] = (runId, name, fields) =>
     sql`UPDATE fork_wf_events SET body_json = json_patch(body_json, ${jsonText(fields)})
@@ -997,6 +1123,39 @@ const make = Effect.gen(function* () {
     }).pipe(Effect.mapError(storeError("Could not list workflow children.")));
   });
 
+  const liveWorkersOfRun = Effect.fn("forkWorkflows.liveWorkersOfRun")(function* (runId: string) {
+    return yield* Effect.gen(function* () {
+      const caller = (yield* jobByRunId(runId))?.callerThreadId;
+      if (caller === undefined) return [];
+      const rows = yield* sql<{
+        readonly child_run_id: string;
+        readonly call_name: string;
+        readonly attempt: number;
+      }>`SELECT e.child_run_id AS child_run_id, e.call_name AS call_name, 0 AS attempt
+          FROM fork_wf_events e
+          WHERE e.run_id = ${runId} AND e.kind = 'call' AND e.child_run_id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM fork_wf_events s
+              WHERE s.run_id = e.run_id AND s.kind = 'settle' AND s.call_name = e.call_name)
+            AND NOT EXISTS (SELECT 1 FROM fork_wf_attempts a
+              WHERE a.run_id = e.run_id AND a.attempt_key = e.call_name
+                AND a.status IN ('settled', 'refused', 'stopped'))
+        UNION
+        SELECT a.child_run_id, a.call_name, a.attempt_index
+          FROM fork_wf_attempts a
+          WHERE a.run_id = ${runId} AND a.child_run_id IS NOT NULL
+            AND a.status IN ('journaled', 'held', 'admitted')
+            AND NOT EXISTS (SELECT 1 FROM fork_wf_events s
+              WHERE s.run_id = a.run_id AND s.kind = 'settle' AND s.call_name = a.call_name)`;
+      return rows.map((row) => ({
+        childRunId: row.child_run_id,
+        callerThreadId: caller,
+        scriptRunId: runId,
+        callName: row.call_name,
+        attempt: row.attempt,
+      }));
+    }).pipe(Effect.mapError(storeError("Could not list live workflow children.")));
+  });
+
   const callerOf = Effect.fn("forkWorkflows.callerOf")(function* (runId: string) {
     const known = callers.get(runId);
     if (known !== undefined) return known;
@@ -1037,6 +1196,11 @@ const make = Effect.gen(function* () {
     openJobs,
     callerOfChildRun,
     workersByCaller,
+    liveWorkersOfRun,
+    journalAttempt,
+    attempt,
+    bindAttemptChild,
+    closeAttempt,
     events,
     call,
     appendCall: announcing(appendCall),
@@ -1055,7 +1219,17 @@ const make = Effect.gen(function* () {
     transition: announcing(transition),
     stopping: announcing(stopping),
     finish: announcing(finish),
-    ended: announcing(ended),
+    ended: Effect.fn("forkWorkflows.endedAnnounced")(function* (
+      runId: string,
+      outcome: JobOutcome,
+      detail: string | null,
+      wake: WakeInput,
+    ) {
+      const written = yield* announcing(ended)(runId, outcome, detail, wake);
+      const thread = yield* callerOf(runId).pipe(Effect.orElseSucceed(() => undefined));
+      if (thread !== undefined) publishJobChange(thread);
+      return written;
+    }),
     wake,
     pendingWakes,
     markWake,
@@ -1067,6 +1241,52 @@ export const layerFile = (filename: string) =>
 
 export const layerMemory = layerFile(":memory:");
 
+interface SharedStore {
+  users: number;
+  readonly scope: Scope.Closeable;
+  readonly store: WorkflowsJobStore["Service"];
+}
+
+const shared = new Map<string, SharedStore>();
+const sharing = Semaphore.makeUnsafe(1);
+
+// Every layer graph (the engine host, the routes, the MCP tools) lands on one handle per file.
+const sharedFile = (filename: string) =>
+  Layer.effect(
+    WorkflowsJobStore,
+    Effect.acquireRelease(
+      sharing.withPermits(1)(
+        Effect.gen(function* () {
+          const known = shared.get(filename);
+          if (known !== undefined) {
+            known.users += 1;
+            return known;
+          }
+          const scope = yield* Scope.make();
+          const context = yield* Layer.buildWithScope(layerFile(filename), scope).pipe(
+            Effect.onError(() => Scope.close(scope, Exit.void)),
+          );
+          const entry: SharedStore = {
+            users: 1,
+            scope,
+            store: Context.get(context, WorkflowsJobStore),
+          };
+          shared.set(filename, entry);
+          return entry;
+        }),
+      ),
+      (entry) =>
+        sharing.withPermits(1)(
+          Effect.suspend(() => {
+            entry.users -= 1;
+            if (entry.users > 0) return Effect.void;
+            if (shared.get(filename) === entry) shared.delete(filename);
+            return Scope.close(entry.scope, Exit.void);
+          }),
+        ),
+    ).pipe(Effect.map((entry) => entry.store)),
+  );
+
 export const storeLayer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
@@ -1074,6 +1294,6 @@ export const storeLayer = Layer.unwrap(
     const path = yield* Path.Path;
     const directory = path.join(config.stateDir, "fork");
     yield* fileSystem.makeDirectory(directory, { recursive: true });
-    return layerFile(path.join(directory, "workflows.sqlite"));
+    return sharedFile(path.join(directory, "workflows.sqlite"));
   }),
 ).pipe(Layer.orDie);
