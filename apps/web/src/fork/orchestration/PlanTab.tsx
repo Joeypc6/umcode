@@ -171,6 +171,7 @@ function formatConflictMessage(
 }
 
 function formatBaseStatus(node: PlanNodeView): string | null {
+  if (node.ownedFiles.length === 0) return null;
   if (node.baseSource === "unknown") return "Base unknown: supply an explicit baseRef";
   if (
     (node.baseSource === "prepared" || node.baseSource === "manual") &&

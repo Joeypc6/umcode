@@ -1521,7 +1521,7 @@ it.effect(
 );
 
 it.effect(
-  "preserves verbatim ~212-311-char IdAllocator thread/task IDs while compacting >64-char actor attribution in PlanView",
+  "preserves verbatim ~705-char Unicode delegated thread IDs while compacting >64-char task and actor IDs in PlanView",
   () =>
     Effect.gen(function* () {
       const store = yield* OrchStore;
@@ -1529,16 +1529,12 @@ it.effect(
       const nodeId = "n".repeat(48);
       const attemptId = `la_${"b".repeat(37)}`;
       const commandId = CommandId.make(
-        delegateRequestKey(
-          planDelegateNamespace(planId, nodeId),
-          `plan:${planId}:${nodeId}:${attemptId}`,
-          false,
-        ),
+        delegateRequestKey("thread:019a0000-eb4d-75a5-5784-4d1f9cb59b408", "あ".repeat(40), false),
       );
       const longThreadId = derive.delegatedTaskThread({ commandId });
       const longTaskId = derive.delegatedTaskNode({ commandId });
-      expect(longThreadId.length).toBeGreaterThan(300);
-      expect(longTaskId.length).toBeGreaterThan(300);
+      expect(longThreadId.length).toBe(705);
+      expect(longTaskId.length).toBe(703);
 
       const quotedActor = 'actor"with\\escapes';
       yield* store.putMode(longThreadId, { enabled: true, source: "owner" }, null);
@@ -1551,7 +1547,11 @@ it.effect(
       });
       yield* store.plans.claimNode(planId, nodeId, {
         launchAttemptId: attemptId,
-        dispatchCommandId: commandId,
+        dispatchCommandId: delegateRequestKey(
+          planDelegateNamespace(planId, nodeId),
+          `plan:${planId}:${nodeId}:${attemptId}`,
+          false,
+        ),
         clientRequestAlias: null,
         claimRootHead: SHA_A,
       });
@@ -1606,15 +1606,16 @@ it.effect(
       const isViewId = Schema.is(PlanViewId);
 
       expect(decoded.plan?.rootThreadId).toBe(longThreadId);
-      expect(decoded.nodes.find((n) => n.nodeId === nodeId)?.threadId).toBe(longThreadId);
-      expect(decoded.nodes.find((n) => n.nodeId === nodeId)?.taskId).toBe(longTaskId);
+      const viewNode = decoded.nodes.find((n) => n.nodeId === nodeId);
+      expect(viewNode?.threadId).toBe(longThreadId);
+      expect(viewNode?.taskId).toMatch(/^task:[0-9a-f]{16}$/);
+      expect(isViewId(viewNode?.taskId)).toBe(true);
+      expect((yield* store.plans.getNode(planId, nodeId))?.taskId).toBe(longTaskId);
 
       const expectedCompacted = decoded.plan!.createdBy;
       expect(expectedCompacted).toMatch(/^actor:[0-9a-f]{16}$/);
       expect(isViewId(expectedCompacted)).toBe(true);
-      expect(decoded.nodes.find((n) => n.nodeId === nodeId)?.stamp?.verifiedBy).toBe(
-        expectedCompacted,
-      );
+      expect(viewNode?.stamp?.verifiedBy).toBe(expectedCompacted);
       expect(decoded.findings[0]?.createdBy).toBe(expectedCompacted);
       expect(decoded.findings[0]?.closedBy).toMatch(/^actor:[0-9a-f]{16}$/);
       expect(decoded.decisions[0]?.createdBy).toBe(expectedCompacted);
@@ -1844,5 +1845,63 @@ it.effect(
         expectedEpoch: 1,
       });
       expect(reset?.status).toBe("pending");
+    }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect(
+  "round-trips schema-valid quote-heavy ownedFiles, 256-char clientRequestAlias, and 20-rule escaped Policy through SQLite CHECKs",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-checks", { enabled: true, source: "owner" }, null);
+
+      const ownedFiles = Array.from(
+        { length: PLAN_LIMITS.maxOwnedFilesPerNode },
+        (_, idx) =>
+          `src/${String(idx).padStart(2, "0")}/${'"'.repeat(PLAN_LIMITS.maxPatternLength - 7)}`,
+      );
+      expect(JSON.stringify(ownedFiles).length).toBeGreaterThan(7_500);
+
+      const policy = {
+        rules: Array.from({ length: PLAN_LIMITS.maxPolicyRules }, (_, idx) => ({
+          id: `rule-${String(idx).padStart(2, "0")}-${"a".repeat(PLAN_LIMITS.maxPolicyRuleId - 8)}`,
+          description: "\u001f".repeat(PLAN_LIMITS.maxPolicyRuleDescription),
+          pattern: "\u001f".repeat(PLAN_LIMITS.maxPolicyRulePattern),
+          flags: "i" as const,
+          pathGlob: "\u001f".repeat(PLAN_LIMITS.maxPolicyRulePathGlob),
+          scope: "added_lines" as const,
+        })),
+        builtins: ["no_multiline_comments" as const],
+      };
+      expect(JSON.stringify(policy).length).toBeGreaterThan(50_000);
+
+      yield* store.plans.init({
+        planId: "plan_checks",
+        rootThreadId: "root-checks",
+        title: "SQLite Check Bounds",
+        createdBy: "root-checks",
+        policy,
+        nodes: [{ nodeId: "lane-big", title: "Big Lane", kind: "lane", ownedFiles }],
+      });
+
+      const alias256 = "c".repeat(256);
+      const claimed = yield* store.plans.claimNode("plan_checks", "lane-big", {
+        launchAttemptId: "la_chk1",
+        dispatchCommandId: "cmd-chk1",
+        clientRequestAlias: alias256,
+        claimRootHead: SHA_A,
+      });
+      expect(claimed?.clientRequestAlias).toBe(alias256);
+
+      const storedPlan = yield* store.plans.get("plan_checks");
+      expect(storedPlan?.policy).toEqual(policy);
+      const storedNode = yield* store.plans.getNode("plan_checks", "lane-big");
+      expect(storedNode?.ownedFiles).toEqual(ownedFiles);
+      expect(storedNode?.clientRequestAlias).toBe(alias256);
+
+      const view = yield* store.plans.getPlanView("root-checks");
+      const decoded = yield* decodePlanView(view);
+      expect(decoded.plan?.policy).toEqual(policy);
+      expect(decoded.nodes[0]?.ownedFiles).toEqual(ownedFiles);
     }).pipe(Effect.provide(layerMemory)),
 );

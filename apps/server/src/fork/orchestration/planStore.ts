@@ -1,4 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- deterministic SHA-256 compaction for >64-byte actor attribution IDs.
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- deterministic SHA-256 compaction for >64-byte actor and task IDs.
 import * as NodeCrypto from "node:crypto";
 
 import * as Effect from "effect/Effect";
@@ -80,7 +80,7 @@ export const PLAN_MIGRATION: ReadonlyArray<string> = [
     title           TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 80),
     state           TEXT NOT NULL CHECK (state IN ('active','archived')),
     archive_reason  TEXT CHECK (archive_reason IN ('agent_replace','owner_archive','root_deleted')),
-    policy_json     TEXT NOT NULL DEFAULT '{"rules":[],"builtins":[]}' CHECK (length(policy_json) <= 16000),
+    policy_json     TEXT NOT NULL DEFAULT '{"rules":[],"builtins":[]}' CHECK (length(policy_json) <= 60000),
     policy_revision INTEGER NOT NULL DEFAULT 1,
     next_finding    INTEGER NOT NULL DEFAULT 1,
     next_decision   INTEGER NOT NULL DEFAULT 1,
@@ -118,13 +118,13 @@ export const PLAN_MIGRATION: ReadonlyArray<string> = [
     kind                 TEXT NOT NULL CHECK (kind IN ('seam','lane','build','review','decision')),
     status               TEXT NOT NULL CHECK (status IN ('pending','running','done','failed','blocked')),
     allow_empty          INTEGER NOT NULL DEFAULT 0 CHECK (allow_empty IN (0,1)),
-    owned_json           TEXT NOT NULL DEFAULT '[]' CHECK (length(owned_json) <= 4000),
+    owned_json           TEXT NOT NULL DEFAULT '[]' CHECK (length(owned_json) <= 24000),
     produces_json        TEXT NOT NULL DEFAULT '[]' CHECK (length(produces_json) <= 1400),
     consumes_json        TEXT NOT NULL DEFAULT '[]' CHECK (length(consumes_json) <= 1400),
     launch_attempt_id    TEXT CHECK (launch_attempt_id IS NULL OR (launch_attempt_id GLOB 'la_*' AND length(launch_attempt_id) <= 40)),
     launch_count         INTEGER NOT NULL DEFAULT 0 CHECK (launch_count BETWEEN 0 AND 20),
     dispatch_command_id  TEXT CHECK (dispatch_command_id IS NULL OR length(dispatch_command_id) <= 400),
-    client_request_alias TEXT CHECK (client_request_alias IS NULL OR length(client_request_alias) <= 200),
+    client_request_alias TEXT CHECK (client_request_alias IS NULL OR length(client_request_alias) <= 256),
     dispatch_epoch       INTEGER NOT NULL DEFAULT 0,
     claimed_at           TEXT,
     claim_root_head      TEXT CHECK (claim_root_head IS NULL OR (length(claim_root_head) IN (40,64) AND claim_root_head NOT GLOB '*[^0-9a-f]*')),
@@ -1197,12 +1197,17 @@ const truncateCodeUnits = (
   return { value: text.slice(0, cut), truncated: true };
 };
 
-const PLAN_VIEW_ACTOR_ID_PATTERN = /^[\x21\x23-\x5b\x5d-\x7e]{1,64}$/;
+const PLAN_VIEW_ID_PATTERN = /^[\x21\x23-\x5b\x5d-\x7e]{1,64}$/;
 
 const formatPlanViewActorId = (raw: string): string =>
-  PLAN_VIEW_ACTOR_ID_PATTERN.test(raw)
+  PLAN_VIEW_ID_PATTERN.test(raw)
     ? raw
     : `actor:${NodeCrypto.createHash("sha256").update(raw).digest("hex").slice(0, 16)}`;
+
+const formatPlanViewTaskId = (raw: string): string =>
+  PLAN_VIEW_ID_PATTERN.test(raw)
+    ? raw
+    : `task:${NodeCrypto.createHash("sha256").update(raw).digest("hex").slice(0, 16)}`;
 
 const numericSuffix = (id: string): number => Number(id.slice(1));
 
@@ -1288,7 +1293,7 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
       launchAttemptId: node.launchAttemptId,
       launchCount: node.launchCount,
       threadId: node.threadId,
-      taskId: node.taskId,
+      taskId: node.taskId === null ? null : formatPlanViewTaskId(node.taskId),
       threadEnded: node.threadId !== null && endedThreadIds.has(node.threadId),
       worktreeBound: node.worktreePath !== null,
       baseCommitSha: node.baseCommitSha,

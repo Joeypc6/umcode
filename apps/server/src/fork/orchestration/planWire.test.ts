@@ -19,7 +19,7 @@ import {
   PlanId,
   PlanInterfaceName,
   PlanNodeId,
-  PlanRuntimeId,
+  PlanThreadId,
   PlanToolInput,
   PlanView,
   PlanViewId,
@@ -47,7 +47,8 @@ const decodePlanInterfaceName = Schema.decodeUnknownExit(PlanInterfaceName);
 const decodePlanCommitSha = Schema.decodeUnknownExit(PlanCommitSha);
 const decodePlanDiffHash = Schema.decodeUnknownExit(PlanDiffHash);
 const decodePlanViewId = Schema.decodeUnknownExit(PlanViewId);
-const decodePlanRuntimeId = Schema.decodeUnknownExit(PlanRuntimeId);
+const decodePlanThreadId = Schema.decodeUnknownExit(PlanThreadId);
+const decodePlanViewExit = Schema.decodeUnknownExit(PlanView);
 const decodePlanToolInput = Schema.decodeUnknownExit(PlanToolInput);
 const decodeResolveDecisionRequest = Schema.decodeUnknownExit(ResolveDecisionRequest);
 const decodeResolveDecisionResponse = Schema.decodeUnknownExit(ResolveDecisionResponse);
@@ -75,11 +76,20 @@ const fillToUnits = (pattern: string, units: number) => {
   return out;
 };
 
-const buildWorstCasePlanView = (freeTextUnit: string): PlanView => {
+const buildWorstCasePlanView = (
+  freeTextUnit: string,
+  distribution: "concentrated" | "spread" = "concentrated",
+): PlanView => {
   const ts = "2026-12-04T23:59:59.999999+00:00";
   const sha64 = "f".repeat(64);
   const id64 = "u".repeat(PLAN_LIMITS.maxViewIdBytes);
-  const runtimeId = "r".repeat(PLAN_LIMITS.maxRuntimeIdBytes);
+  const rootThreadId = "r".repeat(PLAN_LIMITS.maxThreadIdBytes);
+  const fullChunks = Math.floor(
+    PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal / PLAN_LIMITS.maxThreadIdBytes,
+  );
+  const remainderChunk =
+    PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal - fullChunks * PLAN_LIMITS.maxThreadIdBytes;
+  const spreadChunk = Math.floor(PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal / PLAN_LIMITS.maxNodes);
   const attempt40 = `la_${"a".repeat(37)}`;
   const iface80 = `I${"a".repeat(79)}`;
 
@@ -88,6 +98,14 @@ const buildWorstCasePlanView = (freeTextUnit: string): PlanView => {
     const producesCount = idx < 6 ? PLAN_LIMITS.maxInterfacesPerList : idx === 6 ? 4 : 0;
     const consumesCount =
       idx >= 7 && idx < 13 ? PLAN_LIMITS.maxInterfacesPerList : idx === 13 ? 4 : 0;
+    const threadId =
+      distribution === "spread"
+        ? "r".repeat(spreadChunk)
+        : idx < fullChunks
+          ? "r".repeat(PLAN_LIMITS.maxThreadIdBytes)
+          : idx === fullChunks && remainderChunk > 0
+            ? "r".repeat(remainderChunk)
+            : null;
     return {
       nodeId: padId("n", idx, 48),
       title: fillToUnits(freeTextUnit, PLAN_LIMITS.maxNodeTitle),
@@ -101,8 +119,8 @@ const buildWorstCasePlanView = (freeTextUnit: string): PlanView => {
       consumes: Array.from({ length: consumesCount }, () => iface80),
       launchAttemptId: attempt40,
       launchCount: PLAN_LIMITS.maxLaunchesPerNode,
-      threadId: runtimeId,
-      taskId: runtimeId,
+      threadId,
+      taskId: id64,
       threadEnded: false,
       worktreeBound: true,
       baseCommitSha: sha64,
@@ -201,7 +219,7 @@ const buildWorstCasePlanView = (freeTextUnit: string): PlanView => {
   return {
     plan: {
       planId: `plan_${"a".repeat(35)}`,
-      rootThreadId: runtimeId,
+      rootThreadId,
       title: fillToUnits(freeTextUnit, PLAN_LIMITS.maxPlanTitle),
       state: "active",
       policy: {
@@ -265,25 +283,39 @@ describe("planWire parity and §2.6 bounds", () => {
     const bound = computePlanViewMaxBytes(PLAN_LIMITS);
     expect(bound.freeTextUnits).toBe(101_120);
     expect(bound.freeTextBytes).toBe(606_720);
-    expect(bound.asciiStructureBytes).toBe(440_952);
-    expect(bound.totalBytes).toBe(1_047_672);
+    expect(bound.asciiStructureBytes).toBe(441_128);
+    expect(bound.totalBytes).toBe(1_047_848);
     expect(bound.totalBytes).toBeLessThanOrEqual(PLAN_VIEW_MAX_BYTES);
 
     const overflow = computePlanViewMaxBytes({ ...PLAN_LIMITS, maxNodes: 150 });
     expect(overflow.totalBytes).toBeGreaterThan(PLAN_VIEW_MAX_BYTES);
   });
 
-  it("keeps worst-case JSON-escaped and multibyte PlanView strictly under 1 MiB and within formula bound", () => {
+  it("keeps worst-case JSON-escaped and multibyte PlanView strictly under 1 MiB across concentrated and spread threadId budgets", () => {
     const bound = computePlanViewMaxBytes(PLAN_LIMITS);
-    const worstControl = decodePlanView(buildWorstCasePlanView("\u001f"));
-    const controlBytes = Buffer.byteLength(JSON.stringify(worstControl), "utf8");
-    expect(controlBytes).toBeLessThanOrEqual(bound.totalBytes);
-    expect(controlBytes).toBeLessThan(PLAN_VIEW_MAX_BYTES);
+    for (const distribution of ["concentrated", "spread"] as const) {
+      const worstControl = decodePlanView(buildWorstCasePlanView("\u001f", distribution));
+      const totalThreadBytes = worstControl.nodes.reduce(
+        (sum, node) => sum + (node.threadId?.length ?? 0),
+        0,
+      );
+      expect(totalThreadBytes).toBe(PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal);
+      const controlBytes = Buffer.byteLength(JSON.stringify(worstControl), "utf8");
+      expect(controlBytes).toBeLessThanOrEqual(bound.totalBytes);
+      expect(controlBytes).toBeLessThan(PLAN_VIEW_MAX_BYTES);
 
-    const worstMixed = decodePlanView(buildWorstCasePlanView('\u001f"\\\u0800😀'));
-    const mixedBytes = Buffer.byteLength(JSON.stringify(worstMixed), "utf8");
-    expect(mixedBytes).toBeLessThanOrEqual(bound.totalBytes);
-    expect(mixedBytes).toBeLessThan(PLAN_VIEW_MAX_BYTES);
+      const worstMixed = decodePlanView(buildWorstCasePlanView('\u001f"\\\u0800😀', distribution));
+      const mixedBytes = Buffer.byteLength(JSON.stringify(worstMixed), "utf8");
+      expect(mixedBytes).toBeLessThanOrEqual(bound.totalBytes);
+      expect(mixedBytes).toBeLessThan(PLAN_VIEW_MAX_BYTES);
+    }
+
+    const overBudget = buildWorstCasePlanView("x", "concentrated");
+    const lastNullIdx = overBudget.nodes.findIndex((node) => node.threadId === null);
+    const overBudgetNodes = overBudget.nodes.map((node, idx) =>
+      idx === lastNullIdx ? { ...node, threadId: "z" } : node,
+    );
+    expect(decodePlanViewExit({ ...overBudget, nodes: overBudgetNodes })._tag).toBe("Failure");
   });
 });
 
@@ -328,62 +360,70 @@ describe("planWire schemas and shared wire extensions", () => {
     expect(ok(decodePlanViewId, "bad\\slash")).toBe(false);
     expect(ok(decodePlanViewId, "bad space")).toBe(false);
 
-    expect(ok(decodePlanRuntimeId, "r".repeat(PLAN_LIMITS.maxRuntimeIdBytes))).toBe(true);
-    expect(ok(decodePlanRuntimeId, "r".repeat(PLAN_LIMITS.maxRuntimeIdBytes + 1))).toBe(false);
-    expect(ok(decodePlanRuntimeId, 'bad"quote')).toBe(false);
-    expect(ok(decodePlanRuntimeId, "bad\\slash")).toBe(false);
+    expect(ok(decodePlanThreadId, "r".repeat(PLAN_LIMITS.maxThreadIdBytes))).toBe(true);
+    expect(ok(decodePlanThreadId, "r".repeat(PLAN_LIMITS.maxThreadIdBytes + 1))).toBe(false);
+    expect(ok(decodePlanThreadId, 'bad"quote')).toBe(false);
+    expect(ok(decodePlanThreadId, "bad\\slash")).toBe(false);
   });
 
-  it("decodes real IdAllocator delegated thread and task IDs across PlanView, PlanToolInput, and ResolveDecisionResponse", () => {
+  it("decodes real IdAllocator delegated thread IDs up to 256-char 3-byte UTF-8 across PlanView, PlanToolInput, and ResolveDecisionResponse", () => {
+    const planId = `plan_${"a".repeat(35)}`;
+    const nodeId = "n".repeat(48);
+    const attemptId = `la_${"b".repeat(37)}`;
     const cases = [
       {
-        label: "typical",
-        planId: "plan_9f3c2a1b4d5e6f7a8b9c0",
-        nodeId: "lane-auth-service",
-        attemptId: "la_1a2b3c4d5e6f7a8b9c0d1",
-        remote: false,
+        label: "max-plan-local",
+        commandId: CommandId.make(
+          delegateRequestKey(
+            planDelegateNamespace(planId, nodeId),
+            `plan:${planId}:${nodeId}:${attemptId}`,
+            false,
+          ),
+        ),
+        minLen: 300,
       },
       {
-        label: "max-local",
-        planId: `plan_${"a".repeat(35)}`,
-        nodeId: "n".repeat(48),
-        attemptId: `la_${"b".repeat(37)}`,
-        remote: false,
+        label: "max-plan-remote",
+        commandId: CommandId.make(
+          delegateRequestKey(
+            planDelegateNamespace(planId, nodeId),
+            `plan:${planId}:${nodeId}:${attemptId}`,
+            true,
+          ),
+        ),
+        minLen: 300,
       },
       {
-        label: "max-remote",
-        planId: `plan_${"a".repeat(35)}`,
-        nodeId: "n".repeat(48),
-        attemptId: `la_${"b".repeat(37)}`,
-        remote: true,
+        label: "unicode-40-char-clientRequestId",
+        commandId: CommandId.make(delegateRequestKey("thread-parent-01", "あ".repeat(40), false)),
+        minLen: 650,
+      },
+      {
+        label: "unicode-256-char-clientRequestId",
+        commandId: CommandId.make(delegateRequestKey("thread-parent-01", "あ".repeat(256), false)),
+        minLen: 3900,
       },
     ] as const;
 
     for (const c of cases) {
-      const ns = planDelegateNamespace(c.planId, c.nodeId);
-      const req = `plan:${c.planId}:${c.nodeId}:${c.attemptId}`;
-      const commandId = CommandId.make(delegateRequestKey(ns, req, c.remote));
-      const threadId = derive.delegatedTaskThread({ commandId });
-      const taskId = derive.delegatedTaskNode({ commandId });
-
-      expect(threadId.length).toBeGreaterThan(200);
-      expect(threadId.length).toBeLessThanOrEqual(PLAN_LIMITS.maxRuntimeIdBytes);
-      expect(taskId.length).toBeLessThanOrEqual(PLAN_LIMITS.maxRuntimeIdBytes);
+      const threadId = derive.delegatedTaskThread({ commandId: c.commandId });
+      expect(threadId.length).toBeGreaterThan(c.minLen);
+      expect(threadId.length).toBeLessThanOrEqual(PLAN_LIMITS.maxThreadIdBytes);
 
       const base = buildWorstCasePlanView("x");
       const view = decodePlanView({
         ...base,
         plan: { ...base.plan!, rootThreadId: threadId },
-        nodes: [{ ...base.nodes[0]!, threadId, taskId }],
+        nodes: [{ ...base.nodes[0]!, threadId, taskId: "task:0123456789abcdef" }],
       });
       expect(view.plan?.rootThreadId).toBe(threadId);
       expect(view.nodes[0]?.threadId).toBe(threadId);
-      expect(view.nodes[0]?.taskId).toBe(taskId);
+      expect(view.nodes[0]?.taskId).toBe("task:0123456789abcdef");
 
       const manualBind = decodePlanToolInput({
         action: "plan_update_node",
-        planId: c.planId,
-        nodeId: c.nodeId,
+        planId,
+        nodeId,
         status: "running",
         threadId,
         baseRef: "HEAD",

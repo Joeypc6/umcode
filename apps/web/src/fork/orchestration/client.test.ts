@@ -1714,17 +1714,16 @@ describe("plan owner mutations", () => {
   );
 
   it.effect(
-    "decodes real ~311-char delegated threadId and taskId verbatim through fetchPlanAt and resolvePlanDecisionAt",
+    "decodes ~705-char Unicode delegated threadId verbatim through fetchPlanAt and resolvePlanDecisionAt",
     () =>
       Effect.gen(function* () {
         const planId = `plan_${"a".repeat(35)}`;
         const nodeId = "n".repeat(48);
         const attemptId = `la_${"b".repeat(37)}`;
-        const longCmd = `command:mcp:${encodeURIComponent(`fork-plan:${planId}:${nodeId}`)}:delegate-task:${encodeURIComponent(`plan:${planId}:${nodeId}:${attemptId}`)}`;
+        const longCmd = `command:mcp:${encodeURIComponent("thread:019a0000-eb4d-75a5-5784-4d1f9cb59b408")}:delegate-task:${encodeURIComponent("あ".repeat(40))}`;
         const longThreadId = `thread:delegated-task:${encodeURIComponent(longCmd)}`;
-        const longTaskId = `node:delegated-task:${encodeURIComponent(longCmd)}`;
-        expect(longThreadId.length).toBeGreaterThan(300);
-        expect(longTaskId.length).toBeGreaterThan(300);
+        const compactTaskId = "task:0123456789abcdef";
+        expect(longThreadId.length).toBe(705);
 
         const planWithLongIds: PlanView = {
           ...ACTIVE_PLAN,
@@ -1742,7 +1741,7 @@ describe("plan owner mutations", () => {
               launchAttemptId: attemptId,
               launchCount: 1,
               threadId: longThreadId,
-              taskId: longTaskId,
+              taskId: compactTaskId,
               threadEnded: false,
               worktreeBound: true,
               baseCommitSha: "a".repeat(40),
@@ -1772,7 +1771,7 @@ describe("plan owner mutations", () => {
         if (fetched._tag !== "Ok") return;
         expect(fetched.data.plan?.rootThreadId).toBe(longThreadId);
         expect(fetched.data.nodes[0]?.threadId).toBe(longThreadId);
-        expect(fetched.data.nodes[0]?.taskId).toBe(longTaskId);
+        expect(fetched.data.nodes[0]?.taskId).toBe(compactTaskId);
 
         const resolvedClient = request(200, {
           version: 1,

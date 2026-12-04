@@ -21,6 +21,7 @@ import * as Path from "effect/Path";
 
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import { delegateRequestKey, reserveSlot, whileDispatching } from "./admission.ts";
@@ -980,6 +981,311 @@ describe("plan claim recovery and server-owned dispatch", () => {
           expect(String(staleRunning.cause)).toContain("PlanStale");
         }
       }).pipe(Effect.provide(env(world, receipts)));
+    },
+  );
+
+  it.effect(
+    "pins preflight planId across launchPlanNode when planId is omitted and active plan is replaced before claim",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD1);
+      const receipts = new FakeReceiptStore();
+      return Effect.gen(function* () {
+        const { repoDir, wt1Dir } = yield* makeTempGitWorktree;
+        world.idle(ROOT, { worktreePath: repoDir } as never);
+        world.idle(CHILD1, { worktreePath: wt1Dir } as never);
+
+        yield* Effect.gen(function* () {
+          const realStore = yield* OrchStore;
+          const initial = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Original Launch Plan",
+            nodes: [{ nodeId: "lane-a", title: "Lane A", kind: "lane", ownedFiles: ["src/a.ts"] }],
+          });
+          const firstPlanId = initial.plan!.planId;
+          const firstRevision = initial.nodes[0]!.revision;
+
+          const pausedBeforeClaim = yield* Deferred.make<void>();
+          const allowClaim = yield* Deferred.make<void>();
+          let lockCount = 0;
+          const pausingStore: OrchStore["Service"] = {
+            ...realStore,
+            withPlanLock: (rootThreadId, eff) => {
+              lockCount += 1;
+              const call = lockCount;
+              if (call === 2) {
+                return Deferred.succeed(pausedBeforeClaim, undefined).pipe(
+                  Effect.andThen(Deferred.await(allowClaim)),
+                  Effect.andThen(realStore.withPlanLock(rootThreadId, eff)),
+                );
+              }
+              return realStore.withPlanLock(rootThreadId, eff);
+            },
+          };
+
+          let dispatchCalls = 0;
+          const launchFiber = yield* launchPlanNode({
+            scope: makeScope("session-pin"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "lane-a",
+            expectedRevision: firstRevision,
+            task: "Build A",
+            dispatch: () =>
+              Effect.sync(() => {
+                dispatchCalls += 1;
+                return { childThreadId: CHILD1, taskId: "task-a", raw: "ok" };
+              }),
+          }).pipe(
+            Effect.provideService(OrchStore, pausingStore),
+            Effect.exit,
+            Effect.forkChild({ startImmediately: true }),
+          );
+
+          yield* Deferred.await(pausedBeforeClaim);
+          const replacement = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Replacement Launch Plan",
+            replace: true,
+            nodes: [
+              {
+                nodeId: "lane-a",
+                title: "Lane A Replacement",
+                kind: "lane",
+                ownedFiles: ["src/a.ts"],
+              },
+            ],
+          });
+          expect(replacement.plan!.planId).not.toBe(firstPlanId);
+          expect(replacement.nodes[0]!.revision).toBe(firstRevision);
+
+          yield* Deferred.succeed(allowClaim, undefined);
+          const launchExit = yield* Fiber.join(launchFiber);
+          expect(Exit.isFailure(launchExit)).toBe(true);
+          if (Exit.isFailure(launchExit)) {
+            expect(String(launchExit.cause)).toContain("PlanStale");
+          }
+          expect(dispatchCalls).toBe(0);
+          expect((yield* realStore.plans.getNode(replacement.plan!.planId, "lane-a"))?.status).toBe(
+            "pending",
+          );
+        }).pipe(Effect.provide(env(world, receipts)));
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, vcsLayer)));
+    },
+  );
+
+  it.effect(
+    "keeps inFlightLaunches held across successful settlement shell read until binding commits",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD1);
+      const receipts = new FakeReceiptStore();
+      return Effect.gen(function* () {
+        const pausedInSettle = yield* Deferred.make<void>();
+        const releaseSettle = yield* Deferred.make<void>();
+        let pauseChildShell = true;
+        const pausingThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadShell: (id) => {
+            if (pauseChildShell && id === CHILD1) {
+              pauseChildShell = false;
+              return Deferred.succeed(pausedInSettle, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseSettle)),
+                Effect.as(world.shellOf(id)),
+              );
+            }
+            return Effect.succeed(world.shellOf(id));
+          },
+          getThreadRecords: () =>
+            Effect.succeed({ subagents: [], runs: [], messages: [] } as never),
+        });
+
+        yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Settle InFlight Plan",
+            nodes: [{ nodeId: "rev-a", title: "Review A", kind: "review" }],
+          });
+          const planId = view.plan!.planId;
+
+          let dispatchCalls = 0;
+          const firstFiber = yield* launchPlanNode({
+            scope: makeScope("session-settle-1"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "rev-a",
+            task: "Review A",
+            clientRequestId: "same-key-settle",
+            dispatch: () =>
+              Effect.sync(() => {
+                dispatchCalls += 1;
+                return { childThreadId: CHILD1, taskId: "task-a", raw: "ok-1" };
+              }),
+          }).pipe(Effect.forkChild({ startImmediately: true }));
+
+          yield* Deferred.await(pausedInSettle);
+          const attemptId = (yield* store.plans.getNode(planId, "rev-a"))!.launchAttemptId!;
+
+          // Same-key replay while settlement is paused MUST fail with in-flight error without re-dispatching.
+          const replayExit = yield* Effect.exit(
+            launchPlanNode({
+              scope: makeScope("session-settle-2"),
+              rootThreadId: ROOT,
+              callerKind: "root",
+              planNodeId: "rev-a",
+              task: "Review A",
+              clientRequestId: "same-key-settle",
+              dispatch: () =>
+                Effect.sync(() => {
+                  dispatchCalls += 1;
+                  return { childThreadId: CHILD1, taskId: "task-a", raw: "ok-2" };
+                }),
+            }),
+          );
+          expect(Exit.isFailure(replayExit)).toBe(true);
+          if (Exit.isFailure(replayExit)) {
+            expect(String(replayExit.cause)).toContain(`launch ${attemptId} is still in flight`);
+          }
+          expect(dispatchCalls).toBe(1);
+          expect((yield* store.plans.getNode(planId, "rev-a"))?.dispatchEpoch).toBe(1);
+
+          yield* Deferred.succeed(releaseSettle, undefined);
+          expect(yield* Fiber.join(firstFiber)).toBe("ok-1");
+
+          const bound = (yield* store.plans.getNode(planId, "rev-a"))!;
+          expect(bound.threadId).toBe(CHILD1);
+          expect(bound.dispatchEpoch).toBe(1);
+          // inFlightLaunches is empty afterwards so recoverPlanClaim sees already_bound (not live).
+          const rec = yield* recoverPlanClaim(ROOT, planId, "rev-a", attemptId);
+          expect(rec).toEqual({ outcome: "already_bound", threadId: CHILD1 });
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              layerWithRoots([ROOT]),
+              pausingThreads,
+              receipts.layer,
+              NodeServices.layer,
+              vcsLayer,
+            ),
+          ),
+        );
+      });
+    },
+  );
+
+  it.effect(
+    "does not record worktree_path on settlement, recover, or metadata pin when root shell read fails",
+    () => {
+      resetPlanRuntimeForTests();
+      const PROJECT_ID = ProjectId.make("project:fail-root-rec");
+      const world = new Phase3World().idle(ROOT).idle(CHILD1).idle(CHILD2);
+      const receipts = new FakeReceiptStore();
+      return Effect.gen(function* () {
+        const { repoDir, wt1Dir } = yield* makeTempGitWorktree;
+        world.idle(ROOT, { projectId: PROJECT_ID, worktreePath: repoDir } as never);
+        world.idle(CHILD1, { projectId: PROJECT_ID, worktreePath: wt1Dir } as never);
+        world.idle(CHILD2, { projectId: PROJECT_ID, worktreePath: wt1Dir } as never);
+
+        let failRootShell = false;
+        const flakeyThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadShell: (id) =>
+            failRootShell && id === ROOT
+              ? Effect.fail(new Error("root shell unreadable") as never)
+              : Effect.succeed(world.shellOf(id)),
+          getThreadRecords: () =>
+            Effect.succeed({ subagents: [], runs: [], messages: [] } as never),
+        });
+        const projectLayer = Layer.mock(ProjectService.ProjectService)({
+          getById: () => Effect.succeedSome({ id: PROJECT_ID, workspaceRoot: repoDir } as never),
+        });
+
+        yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Root Failure Plan",
+            nodes: [
+              { nodeId: "lane-settle", title: "Settle", kind: "lane", ownedFiles: ["a.ts"] },
+              { nodeId: "lane-recover", title: "Recover", kind: "lane", ownedFiles: ["b.ts"] },
+              { nodeId: "lane-meta", title: "Meta", kind: "lane", ownedFiles: ["c.ts"] },
+            ],
+          });
+          const planId = view.plan!.planId;
+
+          // 1. Settlement bind: fail root shell right after resolveRootHead succeeds (during dispatch).
+          yield* launchPlanNode({
+            scope: makeScope("session-rf"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "lane-settle",
+            task: "Do settle",
+            dispatch: () =>
+              Effect.sync(() => {
+                failRootShell = true;
+                return { childThreadId: CHILD1, taskId: "task-s", raw: "ok" };
+              }),
+          });
+          const settled = (yield* store.plans.getNode(planId, "lane-settle"))!;
+          expect(settled.threadId).toBe(CHILD1);
+          expect(settled.worktreePath).toBeNull();
+          expect(settled.baseSource).toBeNull();
+
+          // 2. Recover bind while root shell fails -> binds threadId, leaves worktreePath null.
+          const recCmd = delegateRequestKey(
+            planDelegateNamespace(planId, "lane-recover"),
+            "req-rf",
+            false,
+          );
+          const recTask = derive.delegatedTaskNode({ commandId: CommandId.make(recCmd) });
+          yield* store.plans.claimNode(planId, "lane-recover", {
+            launchAttemptId: "la_rf_rec",
+            dispatchCommandId: recCmd,
+            clientRequestAlias: null,
+            claimRootHead: null,
+          });
+          receipts.put(recCmd, "accepted");
+          yield* member(CHILD2, ROOT, ROOT, { taskId: recTask });
+          const recOut = yield* recoverPlanClaim(ROOT, planId, "lane-recover", "la_rf_rec");
+          expect(recOut.outcome).toBe("bound");
+          const recovered = (yield* store.plans.getNode(planId, "lane-recover"))!;
+          expect(recovered.threadId).toBe(CHILD2);
+          expect(recovered.worktreePath).toBeNull();
+
+          // 3. handlePlanMetadataUpdate while root shell fails -> does NOT record worktreePath.
+          yield* store.plans.claimNode(planId, "lane-meta", {
+            launchAttemptId: "la_rf_meta",
+            dispatchCommandId: "cmd-rf-meta",
+            clientRequestAlias: null,
+            claimRootHead: null,
+            threadId: CHILD1,
+            taskId: "task-meta",
+          });
+          yield* handlePlanMetadataUpdate({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane-meta",
+            threadId: CHILD1,
+            worktreePath: wt1Dir,
+          });
+          expect((yield* store.plans.getNode(planId, "lane-meta"))?.worktreePath).toBeNull();
+          failRootShell = false;
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              layerWithRoots([ROOT]),
+              flakeyThreads,
+              projectLayer,
+              receipts.layer,
+              NodeServices.layer,
+              vcsLayer,
+            ),
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, vcsLayer)));
     },
   );
 });

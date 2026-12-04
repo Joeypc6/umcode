@@ -588,6 +588,7 @@ describe("PlanTab Gate-1, findings, Tree/DAG, drawer and child threads", () => {
           title: "Preparing Lane",
           kind: "lane",
           status: "running",
+          ownedFiles: ["src/prep/**"],
           launchAttemptId: "la_3",
           worktreeBound: false,
           baseSource: null,
@@ -718,14 +719,14 @@ describe("PlanTab Gate-1, findings, Tree/DAG, drawer and child threads", () => {
     expect(localStorage.getItem("umcode:orch:plan-view")).toContain("dag");
   });
 
-  it("renders real ~311-char IdAllocator threadId and taskId and navigates with the exact verbatim threadId", async () => {
+  it("renders real ~705-char Unicode delegated threadId and navigates with the exact verbatim threadId", async () => {
     const planId = `plan_${"a".repeat(35)}`;
     const nodeId = "n".repeat(48);
     const attemptId = `la_${"b".repeat(37)}`;
-    const longCmd = `command:mcp:${encodeURIComponent(`fork-plan:${planId}:${nodeId}`)}:delegate-task:${encodeURIComponent(`plan:${planId}:${nodeId}:${attemptId}`)}`;
+    const longCmd = `command:mcp:${encodeURIComponent("thread:019a0000-eb4d-75a5-5784-4d1f9cb59b408")}:delegate-task:${encodeURIComponent("あ".repeat(40))}`;
     const longThreadId = `thread:delegated-task:${encodeURIComponent(longCmd)}`;
-    const longTaskId = `node:delegated-task:${encodeURIComponent(longCmd)}`;
-    expect(longThreadId.length).toBeGreaterThan(300);
+    const compactTaskId = "task:0123456789abcdef";
+    expect(longThreadId.length).toBe(705);
 
     const plan = activePlan(
       {
@@ -737,7 +738,7 @@ describe("PlanTab Gate-1, findings, Tree/DAG, drawer and child threads", () => {
             launchAttemptId: attemptId,
             launchCount: 1,
             threadId: longThreadId,
-            taskId: longTaskId,
+            taskId: compactTaskId,
             worktreeBound: true,
           }),
         ],
@@ -777,5 +778,70 @@ describe("PlanTab Gate-1, findings, Tree/DAG, drawer and child threads", () => {
         .poll(() => decodeURIComponent(screen.router?.state.location.pathname ?? ""))
         .toContain(longThreadId);
     }
+  });
+
+  it("hides worktree base preparation status for fileless review nodes while keeping it for file-owning lanes", async () => {
+    const plan = activePlan({
+      nodes: [
+        node("review-run", {
+          title: "Running Review",
+          kind: "review",
+          status: "running",
+          ownedFiles: [],
+          launchAttemptId: "la_rev1",
+          worktreeBound: false,
+          baseSource: null,
+          sortKey: 1,
+        }),
+        node("review-done", {
+          title: "Done Review",
+          kind: "review",
+          status: "done",
+          ownedFiles: [],
+          launchAttemptId: "la_rev2",
+          worktreeBound: false,
+          baseSource: null,
+          sortKey: 2,
+        }),
+        node("lane-prep", {
+          title: "File-Owning Lane",
+          kind: "lane",
+          status: "running",
+          ownedFiles: ["src/feature/**"],
+          launchAttemptId: "la_lane1",
+          worktreeBound: false,
+          baseSource: null,
+          sortKey: 3,
+        }),
+      ],
+    });
+    using _stub = installStub(plan);
+    const threadId = nextThread("fileless-review-base");
+    await using _screen = await mountPlan(threadId);
+
+    const clickRow = async (nodeId: string) => {
+      const btn = document.querySelector<HTMLButtonElement>(
+        `[data-umcode-plan-tree-row="${nodeId}"] button[aria-pressed]`,
+      )!;
+      await act(() => btn.click());
+    };
+
+    await clickRow("review-run");
+    const runDrawer = document.querySelector('[data-umcode-plan-drawer="review-run"]')!;
+    expect(runDrawer.querySelector("[data-umcode-drawer-base]")).toBeNull();
+    expect(runDrawer.textContent).not.toContain("Base pending");
+    expect(runDrawer.textContent).not.toContain("worktree still being prepared");
+
+    await clickRow("review-done");
+    const doneDrawer = document.querySelector('[data-umcode-plan-drawer="review-done"]')!;
+    expect(doneDrawer.querySelector("[data-umcode-drawer-base]")).toBeNull();
+    expect(doneDrawer.textContent).not.toContain("Base pending");
+    expect(doneDrawer.textContent).not.toContain("worktree still being prepared");
+
+    await clickRow("lane-prep");
+    const laneDrawer = document.querySelector('[data-umcode-plan-drawer="lane-prep"]')!;
+    expect(laneDrawer.querySelector("[data-umcode-drawer-base]")?.textContent).toBe(
+      "Base pending: worktree still being prepared",
+    );
   });
 });

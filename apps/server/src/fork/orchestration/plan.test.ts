@@ -7,12 +7,14 @@ import {
   ProjectId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { HttpBody, HttpClient, HttpRouter } from "effect/http";
@@ -37,7 +39,7 @@ import {
 import { planRoutes } from "./planHttp.ts";
 import { buildPlanView } from "./planStore.ts";
 import { runRawGit } from "./planVerify.ts";
-import { PLAN_LIMITS, PLAN_VIEW_MAX_BYTES, type Policy } from "./planWire.ts";
+import { PLAN_LIMITS, PLAN_VIEW_MAX_BYTES, PlanView, type Policy } from "./planWire.ts";
 import { Phase3World, member } from "./phase3.testkit.ts";
 import { OrchStore } from "./store.ts";
 import { layerWithRoots } from "./testkit.ts";
@@ -46,6 +48,7 @@ const ROOT = "thread:plan-root";
 const LEAD = "thread:plan-lead";
 const CHILD = "thread:plan-child";
 const CHILD2 = "thread:plan-child-2";
+const decodePlanView = Schema.decodeEffect(PlanView);
 
 const ownerAuthLayer = Layer.mock(EnvironmentAuth.EnvironmentAuth)({
   authenticateHttpRequest: () =>
@@ -1219,6 +1222,537 @@ describe("plan engine", () => {
           (e) => e.nodeId === "target",
         );
         expect(edgesAfter).toHaveLength(PLAN_LIMITS.maxDependsOnPerNode);
+      }).pipe(Effect.provide(env(world)));
+    },
+  );
+
+  it.effect(
+    "pins preflight planId across manual bind when planId is omitted and active plan is replaced",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD);
+      return Effect.gen(function* () {
+        const realStore = yield* OrchStore;
+        yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+        const initial = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Plan One",
+          nodes: [{ nodeId: "a", title: "Review A", kind: "review" }],
+        });
+        const firstPlanId = initial.plan!.planId;
+        const firstRevision = initial.nodes[0]!.revision;
+
+        const preflightPaused = yield* Deferred.make<void>();
+        const allowCommit = yield* Deferred.make<void>();
+        let lockCount = 0;
+        const pausingStore: OrchStore["Service"] = {
+          ...realStore,
+          withPlanLock: (rootThreadId, eff) => {
+            lockCount += 1;
+            const call = lockCount;
+            if (call === 2) {
+              return Deferred.succeed(preflightPaused, undefined).pipe(
+                Effect.andThen(Deferred.await(allowCommit)),
+                Effect.andThen(realStore.withPlanLock(rootThreadId, eff)),
+              );
+            }
+            return realStore.withPlanLock(rootThreadId, eff);
+          },
+        };
+
+        const bindFiber = yield* updatePlanNode({
+          rootThreadId: ROOT,
+          expectedRevision: firstRevision,
+          nodeId: "a",
+          status: "running",
+          threadId: CHILD,
+        }).pipe(
+          Effect.provideService(OrchStore, pausingStore),
+          Effect.exit,
+          Effect.forkChild({ startImmediately: true }),
+        );
+
+        yield* Deferred.await(preflightPaused);
+        const replacement = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Plan Two",
+          replace: true,
+          nodes: [{ nodeId: "a", title: "Review A Replacement", kind: "review" }],
+        });
+        expect(replacement.plan!.planId).not.toBe(firstPlanId);
+        expect(replacement.nodes[0]!.revision).toBe(firstRevision);
+
+        yield* Deferred.succeed(allowCommit, undefined);
+        const bindExit = yield* Fiber.join(bindFiber);
+        expect(Exit.isFailure(bindExit)).toBe(true);
+        if (Exit.isFailure(bindExit)) {
+          expect(String(bindExit.cause)).toContain("PlanStale");
+        }
+        expect((yield* realStore.plans.getNode(replacement.plan!.planId, "a"))?.status).toBe(
+          "pending",
+        );
+      }).pipe(Effect.provide(env(world)));
+    },
+  );
+
+  it.effect(
+    "re-checks quiescence under shared child thread lock before leaving running in updatePlanNode and verifyPlanLane",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD);
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { repoDir, wtDir, baseSha } = yield* makeTempGitWorktree;
+        world.idle(ROOT, { worktreePath: repoDir } as never);
+        world.idle(CHILD, { worktreePath: wtDir } as never);
+
+        yield* Effect.gen(function* () {
+          const realStore = yield* OrchStore;
+          yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Fence Plan",
+            nodes: [
+              { nodeId: "rev", title: "Review", kind: "review" },
+              { nodeId: "lane", title: "Lane", kind: "lane", ownedFiles: ["src/**"] },
+            ],
+          });
+          const planId = view.plan!.planId;
+
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "rev",
+            status: "running",
+            threadId: CHILD,
+          });
+
+          // 1. Child resumes between preflight idle check and commit lock -> updatePlanNode refuses done.
+          let updateLockCalls = 0;
+          const resumeOnUpdateStore: OrchStore["Service"] = {
+            ...realStore,
+            withPlanLock: (rootThreadId, eff) => {
+              updateLockCalls += 1;
+              if (updateLockCalls === 2) {
+                world.working(CHILD, { worktreePath: wtDir } as never);
+              }
+              return realStore.withPlanLock(rootThreadId, eff);
+            },
+          };
+          const doneWhileResumed = yield* Effect.exit(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "rev",
+              status: "done",
+            }).pipe(Effect.provideService(OrchStore, resumeOnUpdateStore)),
+          );
+          expect(Exit.isFailure(doneWhileResumed)).toBe(true);
+          if (Exit.isFailure(doneWhileResumed)) {
+            expect(String(doneWhileResumed.cause)).toContain("is still running");
+          }
+          expect((yield* realStore.plans.getNode(planId, "rev"))?.status).toBe("running");
+
+          // 2. Serialization with outbox-style withThreadLock(CHILD): updatePlanNode waits for child lock and sees activation.
+          world.idle(CHILD, { worktreePath: wtDir } as never);
+          const childLockHeld = yield* Deferred.make<void>();
+          const releaseChildLock = yield* Deferred.make<void>();
+          let commitEntered = false;
+          const observeCommitStore: OrchStore["Service"] = {
+            ...realStore,
+            withPlanLock: (rootThreadId, eff) =>
+              realStore.withPlanLock(
+                rootThreadId,
+                Effect.gen(function* () {
+                  commitEntered = true;
+                  return yield* eff;
+                }),
+              ),
+          };
+          const outboxHolder = yield* realStore
+            .withThreadLock(
+              CHILD,
+              Deferred.succeed(childLockHeld, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseChildLock)),
+                Effect.andThen(
+                  Effect.sync(() => {
+                    world.working(CHILD, { worktreePath: wtDir } as never);
+                  }),
+                ),
+              ),
+            )
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.await(childLockHeld);
+
+          const serializedFiber = yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "rev",
+            status: "done",
+          }).pipe(
+            Effect.provideService(OrchStore, observeCommitStore),
+            Effect.exit,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          // Preflight acquires plan lock once; reset flag after preflight so we verify commit waits on child lock.
+          yield* Effect.yieldNow;
+          commitEntered = false;
+          yield* Effect.yieldNow;
+          expect(commitEntered).toBe(false);
+
+          yield* Deferred.succeed(releaseChildLock, undefined);
+          yield* Fiber.join(outboxHolder);
+          const serializedExit = yield* Fiber.join(serializedFiber);
+          expect(Exit.isFailure(serializedExit)).toBe(true);
+          if (Exit.isFailure(serializedExit)) {
+            expect(String(serializedExit.cause)).toContain("is still running");
+          }
+          expect((yield* realStore.plans.getNode(planId, "rev"))?.status).toBe("running");
+
+          // 3. verifyPlanLane({ markDone: true }) when child resumes after verifyCheckoutDiff and before commit lock.
+          world.idle(CHILD, { worktreePath: wtDir } as never);
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "rev",
+            status: "done",
+          });
+          yield* fs.makeDirectory(path.join(wtDir, "src"), { recursive: true });
+          yield* fs.writeFileString(path.join(wtDir, "src/f.ts"), "export const f = 1;\n");
+          yield* git(wtDir, ["add", "src/f.ts"]);
+          yield* git(wtDir, ["commit", "-m", "add f"]);
+          yield* realStore.plans.claimNode(planId, "lane", {
+            launchAttemptId: "la_fence_v",
+            dispatchCommandId: "cmd-fence-v",
+            clientRequestAlias: null,
+            claimRootHead: baseSha,
+            threadId: CHILD,
+            taskId: "task-child",
+            worktreePath: wtDir,
+            baseCommitSha: baseSha,
+            baseSource: "manual",
+          });
+          let verifyLockCalls = 0;
+          const resumeOnVerifyStore: OrchStore["Service"] = {
+            ...realStore,
+            withPlanLock: (rootThreadId, eff) => {
+              verifyLockCalls += 1;
+              if (verifyLockCalls === 2) {
+                world.working(CHILD, { worktreePath: wtDir } as never);
+              }
+              return realStore.withPlanLock(rootThreadId, eff);
+            },
+          };
+          const verifyRes = yield* verifyPlanLane({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            planId,
+            nodeId: "lane",
+            markDone: true,
+          }).pipe(Effect.provideService(OrchStore, resumeOnVerifyStore));
+          expect(verifyRes.verify.ok).toBe(false);
+          expect(verifyRes.verify.stamped).toBe(false);
+          expect(verifyRes.verify.done).toBe(false);
+          expect(verifyRes.verify.policyErrors.some((e) => e.code === "lane_active")).toBe(true);
+          expect((yield* realStore.plans.getNode(planId, "lane"))?.status).toBe("running");
+          expect(yield* realStore.plans.countStamps(planId, "lane")).toBe(0);
+        }).pipe(Effect.provide(env(world)));
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+          ),
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "fails closed in collectExcludedCheckouts when root shell or project lookup fails on manual bind and verifyPlanLane",
+    () => {
+      resetPlanRuntimeForTests();
+      const PROJECT_ID = ProjectId.make("project:fail-closed");
+      const world = new Phase3World().idle(ROOT).idle(CHILD);
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { repoDir, wtDir, baseSha } = yield* makeTempGitWorktree;
+        world.idle(ROOT, { projectId: PROJECT_ID, worktreePath: repoDir } as never);
+        world.idle(CHILD, { projectId: PROJECT_ID, worktreePath: repoDir } as never);
+
+        let failRootShell = false;
+        let failProjectLookup = false;
+        const flakeyThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadShell: (id) =>
+            failRootShell && id === ROOT
+              ? Effect.fail(new Error("root shell read failed") as never)
+              : Effect.succeed(world.shellOf(id)),
+        });
+        const flakeyProjects = Layer.mock(ProjectService.ProjectService)({
+          getById: () =>
+            failProjectLookup
+              ? Effect.fail(new Error("project lookup failed") as never)
+              : Effect.succeedSome({ id: PROJECT_ID, workspaceRoot: repoDir } as never),
+        });
+
+        yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Fail Closed Checkout Plan",
+            nodes: [
+              { nodeId: "lane-bind", title: "Bind Lane", kind: "lane", ownedFiles: ["src/a.ts"] },
+              {
+                nodeId: "lane-verify",
+                title: "Verify Lane",
+                kind: "lane",
+                ownedFiles: ["src/b.ts"],
+              },
+            ],
+          });
+          const planId = view.plan!.planId;
+
+          // 1. Failed root shell read refuses manual bind of a file-owning node to the root checkout.
+          failRootShell = true;
+          const badBind = yield* Effect.exit(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "lane-bind",
+              status: "running",
+              threadId: CHILD,
+              baseRef: baseSha,
+            }),
+          );
+          failRootShell = false;
+          expect(Exit.isFailure(badBind)).toBe(true);
+          if (Exit.isFailure(badBind)) {
+            expect(String(badBind.cause)).toContain("checkout identity is unavailable");
+          }
+          expect((yield* store.plans.getNode(planId, "lane-bind"))?.status).toBe("pending");
+
+          // 2. Prepare a valid isolated worktree change for lane-verify.
+          world.idle(CHILD, { projectId: PROJECT_ID, worktreePath: wtDir } as never);
+          yield* fs.makeDirectory(path.join(wtDir, "src"), { recursive: true });
+          yield* fs.writeFileString(path.join(wtDir, "src/b.ts"), "export const b = 1;\n");
+          yield* git(wtDir, ["add", "src/b.ts"]);
+          yield* git(wtDir, ["commit", "-m", "add b"]);
+          yield* store.plans.claimNode(planId, "lane-verify", {
+            launchAttemptId: "la_fc_verify",
+            dispatchCommandId: "cmd-fc-verify",
+            clientRequestAlias: null,
+            claimRootHead: baseSha,
+            threadId: CHILD,
+            taskId: "task-child",
+            worktreePath: wtDir,
+            baseCommitSha: baseSha,
+            baseSource: "manual",
+          });
+
+          // Failed root shell read refuses verifyPlanLane({ markDone: true }) without stamping or marking done.
+          failRootShell = true;
+          const verifyRootFail = yield* Effect.exit(
+            verifyPlanLane({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              planId,
+              nodeId: "lane-verify",
+              markDone: true,
+            }),
+          );
+          failRootShell = false;
+          expect(Exit.isFailure(verifyRootFail)).toBe(true);
+          expect((yield* store.plans.getNode(planId, "lane-verify"))?.status).toBe("running");
+          expect(yield* store.plans.countStamps(planId, "lane-verify")).toBe(0);
+
+          // Failed ProjectService.getById also refuses verifyPlanLane({ markDone: true }).
+          failProjectLookup = true;
+          const verifyProjFail = yield* Effect.exit(
+            verifyPlanLane({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              planId,
+              nodeId: "lane-verify",
+              markDone: true,
+            }),
+          );
+          failProjectLookup = false;
+          expect(Exit.isFailure(verifyProjFail)).toBe(true);
+          expect((yield* store.plans.getNode(planId, "lane-verify"))?.status).toBe("running");
+          expect(yield* store.plans.countStamps(planId, "lane-verify")).toBe(0);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              layerWithRoots([ROOT]),
+              flakeyThreads,
+              flakeyProjects,
+              NodeServices.layer,
+              VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+            ),
+          ),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+          ),
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "accepts 705-byte PlanThreadId values through PlanView decode and enforces total node threadId budget on manual bind",
+    () => {
+      resetPlanRuntimeForTests();
+      const longRoot = `thread:${"r".repeat(698)}`;
+      const longChild = `thread:${"c".repeat(698)}`;
+      expect(longRoot.length).toBe(705);
+      expect(longChild.length).toBe(705);
+      const hugeChildPrefix = `thread:${"x".repeat(3993)}`;
+      expect(hugeChildPrefix.length).toBe(4000);
+      const world = new Phase3World().idle(longRoot).idle(longChild);
+      const hugeIds = Array.from({ length: 14 }, (_, i) => {
+        const id = `${hugeChildPrefix.slice(0, 3996)}-${String(i).padStart(3, "0")}`;
+        world.idle(id);
+        return id;
+      });
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        // Invalid rootThreadId (contains quote) is refused.
+        const badRoot = yield* Effect.exit(
+          initPlan({
+            rootThreadId: 'thread:bad"quote',
+            callerId: longRoot,
+            title: "Bad Root",
+          }),
+        );
+        expect(Exit.isFailure(badRoot)).toBe(true);
+
+        yield* member(longChild, longRoot, longRoot, { taskId: "task-long-child" });
+        for (let i = 0; i < hugeIds.length; i++) {
+          yield* member(hugeIds[i]!, longRoot, longRoot, { taskId: `task-huge-${i}` });
+        }
+
+        const nodes = [
+          { nodeId: "n-long", title: "Long Bind", kind: "review" as const },
+          ...hugeIds.map((_, i) => ({
+            nodeId: `n-huge-${i}`,
+            title: `Huge ${i}`,
+            kind: "review" as const,
+          })),
+        ];
+        const initView = yield* initPlan({
+          rootThreadId: longRoot,
+          callerId: longRoot,
+          title: "Long ThreadId Plan",
+          nodes,
+        });
+        const planId = initView.plan!.planId;
+        const bound = yield* updatePlanNode({
+          rootThreadId: longRoot,
+          planId,
+          nodeId: "n-long",
+          status: "running",
+          threadId: longChild,
+        });
+        expect(bound.node.threadId).toBe(longChild);
+        const snap = (yield* store.plans.getSnapshot(planId))!;
+        const decoded = yield* decodePlanView(buildPlanView(snap));
+        expect(decoded.plan?.rootThreadId).toBe(longRoot);
+        expect(decoded.nodes.find((n) => n.nodeId === "n-long")?.threadId).toBe(longChild);
+
+        // Bind 13 × 4000 B (705 + 52000 = 52705 <= 54000) succeeds; 14th (56705 > 54000) is rejected.
+        for (let i = 0; i < 13; i++) {
+          yield* updatePlanNode({
+            rootThreadId: longRoot,
+            planId,
+            nodeId: `n-huge-${i}`,
+            status: "running",
+            threadId: hugeIds[i]!,
+          });
+        }
+        const overBudget = yield* Effect.exit(
+          updatePlanNode({
+            rootThreadId: longRoot,
+            planId,
+            nodeId: "n-huge-13",
+            status: "running",
+            threadId: hugeIds[13]!,
+          }),
+        );
+        expect(Exit.isFailure(overBudget)).toBe(true);
+        if (Exit.isFailure(overBudget)) {
+          expect(String(overBudget.cause)).toContain("PlanInvalid");
+        }
+        expect((yield* store.plans.getNode(planId, "n-huge-13"))?.status).toBe("pending");
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerWithRoots([longRoot]),
+            world.layer,
+            NodeServices.layer,
+            VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+          ),
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "accepts a 20-rule JSON-escaped policy over 20,775 serialized characters through init, update, and PlanView decode",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT);
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const escapedDesc = "\u0001".repeat(PLAN_LIMITS.maxPolicyRuleDescription);
+        const escapedPattern = "a".repeat(PLAN_LIMITS.maxPolicyRulePattern);
+        const policy: Policy = {
+          builtins: ["no_multiline_comments"],
+          rules: Array.from({ length: PLAN_LIMITS.maxPolicyRules }, (_, idx) => ({
+            id: `rule-${String(idx).padStart(PLAN_LIMITS.maxPolicyRuleId - 5, "0")}`,
+            description: escapedDesc,
+            pattern: escapedPattern,
+            flags: "i" as const,
+            pathGlob: `src/pkg-${String(idx).padStart(2, "0")}/${"x".repeat(PLAN_LIMITS.maxPolicyRulePathGlob - 18)}/*.ts`,
+            scope: "added_lines" as const,
+          })),
+        };
+        const serializedLen = JSON.stringify(policy).length;
+        expect(serializedLen).toBeGreaterThan(20_775);
+
+        const initView = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Large Escaped Policy Plan",
+          policy,
+          nodes: [{ nodeId: "a", title: "Review A", kind: "review" }],
+        });
+        const planId = initView.plan!.planId;
+        const decodedInit = yield* decodePlanView(initView);
+        expect(decodedInit.plan?.policy.rules).toHaveLength(PLAN_LIMITS.maxPolicyRules);
+
+        const updated = yield* updatePlanPolicy({
+          rootThreadId: ROOT,
+          planId,
+          policy,
+        });
+        expect(updated.policy.rules).toHaveLength(PLAN_LIMITS.maxPolicyRules);
+
+        const snap = (yield* store.plans.getSnapshot(planId))!;
+        const decoded = yield* decodePlanView(buildPlanView(snap));
+        expect(decoded.plan?.policy.rules[0]?.description).toBe(escapedDesc);
       }).pipe(Effect.provide(env(world)));
     },
   );

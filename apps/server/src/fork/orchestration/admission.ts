@@ -696,10 +696,14 @@ export const admissionLayer = Layer.effectDiscard(
     holdScriptHooks("admission");
     installScriptHooks(hooks);
     const fsOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
+    const projectsOpt = yield* Effect.serviceOption(ProjectService.ProjectService);
     setPlanMetadataListener((update) =>
       handlePlanMetadataUpdate(update).pipe(
         Option.isSome(fsOpt)
           ? Effect.provideService(FileSystem.FileSystem, fsOpt.value)
+          : (effect) => effect,
+        Option.isSome(projectsOpt)
+          ? Effect.provideService(ProjectService.ProjectService, projectsOpt.value)
           : (effect) => effect,
         Effect.ignore,
       ),

@@ -58,7 +58,8 @@ export const PLAN_LIMITS = {
   maxPlanBriefChars: 8000,
   maxConflictItems: 50,
   maxViewIdBytes: 64,
-  maxRuntimeIdBytes: 320,
+  maxThreadIdBytes: 4096,
+  maxPlanNodeThreadIdBytesTotal: 54_000,
   maxTimestampLength: 32,
   maxVerifyListItems: 200,
   maxVerifyChangedFiles: 400,
@@ -85,7 +86,7 @@ export const PLAN_BASE_REF_PATTERN = /^[A-Za-z0-9._/@^~][A-Za-z0-9._/@^~-]{0,199
 export const PLAN_COMMIT_SHA_PATTERN = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
 const PLAN_DIFF_HASH_PATTERN = /^[0-9a-f]{64}$/;
 const PLAN_ASCII_ID_PATTERN = /^[\x21\x23-\x5b\x5d-\x7e]{1,64}$/;
-const PLAN_RUNTIME_ID_PATTERN = /^[\x21\x23-\x5b\x5d-\x7e]{1,320}$/;
+const PLAN_THREAD_ID_PATTERN = /^[\x21\x23-\x5b\x5d-\x7e]{1,4096}$/;
 
 export const PlanId = Schema.String.check(Schema.isPattern(PLAN_ID_PATTERN));
 export type PlanId = typeof PlanId.Type;
@@ -129,9 +130,9 @@ export const PlanViewId = Schema.String.check(Schema.isPattern(PLAN_ASCII_ID_PAT
 export type PlanViewId = typeof PlanViewId.Type;
 
 /** @public */
-export const PlanRuntimeId = Schema.String.check(Schema.isPattern(PLAN_RUNTIME_ID_PATTERN));
+export const PlanThreadId = Schema.String.check(Schema.isPattern(PLAN_THREAD_ID_PATTERN));
 /** @public */
-export type PlanRuntimeId = typeof PlanRuntimeId.Type;
+export type PlanThreadId = typeof PlanThreadId.Type;
 
 const PlanTimestamp = Schema.String.check(
   Schema.isMinLength(1),
@@ -390,8 +391,8 @@ export const PlanNodeView = Schema.Struct({
   ),
   launchAttemptId: Schema.NullOr(PlanLaunchAttemptId),
   launchCount: Schema.Int,
-  threadId: Schema.NullOr(PlanRuntimeId),
-  taskId: Schema.NullOr(PlanRuntimeId),
+  threadId: Schema.NullOr(PlanThreadId),
+  taskId: Schema.NullOr(PlanViewId),
   threadEnded: Schema.Boolean,
   worktreeBound: Schema.Boolean,
   baseCommitSha: Schema.NullOr(PlanCommitSha),
@@ -486,7 +487,7 @@ export type DecisionView = typeof DecisionView.Type;
 
 export const PlanHeader = Schema.Struct({
   planId: PlanId,
-  rootThreadId: PlanRuntimeId,
+  rootThreadId: PlanThreadId,
   title: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxPlanTitle)),
   state: PlanState,
   policy: Policy,
@@ -506,7 +507,13 @@ export const PlanView = Schema.Struct({
   decisions: Schema.Array(DecisionView).check(Schema.isMaxLength(PLAN_LIMITS.maxDecisions)),
   gate: GateView,
   counts: PlanCounts,
-});
+}).check(
+  Schema.makeFilter(
+    (view) =>
+      view.nodes.reduce((sum, node) => sum + (node.threadId?.length ?? 0), 0) <=
+      PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal,
+  ),
+);
 export type PlanView = typeof PlanView.Type;
 
 export const PlanPolicyViolation = Schema.Struct({
@@ -605,7 +612,7 @@ export const PlanToolInput = Schema.Struct({
     Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxNodeNotesStored))),
   ),
   sortKey: Schema.optionalKey(Schema.Int),
-  threadId: Schema.optionalKey(PlanRuntimeId),
+  threadId: Schema.optionalKey(PlanThreadId),
   baseRef: Schema.optionalKey(PlanBaseRef),
   markDone: Schema.optionalKey(Schema.Boolean),
   policy: Schema.optionalKey(Policy),
@@ -689,7 +696,7 @@ export const ResolveDecisionResponse = Schema.Struct({
   planRevision: Schema.Int,
   decision: DecisionView,
   newlyReady: Schema.Array(PlanNodeId),
-  notified: Schema.Array(PlanRuntimeId),
+  notified: Schema.Array(PlanThreadId),
 });
 export type ResolveDecisionResponse = typeof ResolveDecisionResponse.Type;
 
@@ -779,9 +786,10 @@ export const computePlanViewMaxBytes = (
 
   const asciiStructureBytes =
     760 +
-    limits.maxRuntimeIdBytes +
+    limits.maxThreadIdBytes +
     limits.maxViewIdBytes +
-    limits.maxNodes * (1240 + 2 * limits.maxRuntimeIdBytes + limits.maxViewIdBytes) +
+    limits.maxPlanNodeThreadIdBytesTotal +
+    limits.maxNodes * (1240 + 2 * limits.maxViewIdBytes) +
     limits.maxEdges * 126 +
     limits.maxOwnedFilesPerPlan * 4 +
     limits.maxInterfaceRefsPerPlan * 84 +
