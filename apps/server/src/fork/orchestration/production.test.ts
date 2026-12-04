@@ -321,10 +321,21 @@ it.live(
 
         const leadSession = yield* mcpSession(httpClient, "lead");
         const deepSession = yield* mcpSession(httpClient, "deep");
+        const leadDeferred = yield* mcpSession(httpClient, "lead", "deferred");
         const leadProxy = yield* mcpSession(httpClient, "lead", "deferred-proxy");
         expect(yield* leadSession.tools).toContain("t3_orch_tree");
         expect(yield* deepSession.tools).toContain("t3_orch_tree");
         expect(yield* deepSession.tools).toContain("t3_fronts");
+        expect(
+          (yield* leadDeferred.call("tool_search", {
+            query: "orchestration tree",
+          })).result.structuredContent.tools.map((tool: any) => tool.name),
+        ).toContain("t3_orch_tree");
+        expect(
+          (yield* leadProxy.call("tool_search", {
+            query: "orchestration tree",
+          })).result.structuredContent.tools.map((tool: any) => tool.name),
+        ).toContain("t3_orch_tree");
         expect(
           (yield* leadSession.call("t3_orch_tree", {})).result.structuredContent,
         ).toMatchObject({ rootThreadId: "thread-lead" });
@@ -342,6 +353,14 @@ it.live(
         ]) {
           expect(call.error !== undefined || call.result?.isError === true).toBe(true);
           expect(JSON.stringify(call)).toMatch(/not found|Orchestration Mode/i);
+        }
+        for (const search of [
+          yield* leadDeferred.call("tool_search", { query: "orchestration tree" }),
+          yield* leadProxy.call("tool_search", { query: "orchestration tree" }),
+        ]) {
+          expect(search.result.structuredContent.tools.map((tool: any) => tool.name)).not.toContain(
+            "t3_orch_tree",
+          );
         }
         for (const tools of [yield* leadSession.tools, yield* deepSession.tools]) {
           expect(tools).not.toContain("t3_orch_tree");

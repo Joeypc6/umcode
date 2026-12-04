@@ -3,8 +3,10 @@ import type {
   OrchestratorMcpTaskCancelInput,
   OrchestratorMcpTaskCancelResult,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
@@ -17,6 +19,7 @@ import {
   forkCancelTask,
   rememberCancelRunner,
 } from "./cancel.ts";
+import { drainPendingCascades, handleStoredEvent } from "./membership.ts";
 import { putMember } from "./membershipCache.ts";
 import { OrchStore } from "./store.ts";
 import { FakeWorld, layerWithRoots, withProjection } from "./testkit.ts";
@@ -604,3 +607,68 @@ it.effect("cascades only the scripts when no cancel runner is known yet", () => 
     }).pipe(Effect.provide(workerEnv(fake, stopped))),
   );
 });
+
+it.effect(
+  "recovers a worker's delegate after forkCancelTask is interrupted right after the script stops and settles",
+  () => {
+    const fake = workerWorld();
+    const stopped: Array<string> = [];
+    const { seen, run } = recorder();
+    return withSw(
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const jobs = yield* WorkflowsJobStore;
+        yield* seedWorker(stopped);
+        const interruptingWorkflows = Layer.mock(Workflows)({
+          cancel: (runId) =>
+            Effect.gen(function* () {
+              stopped.push(runId);
+              yield* jobs.appendSettle(runId, "a", {
+                outcome: { ok: false, reason: "cancelled" },
+              });
+              yield* jobs.transition(runId, ["running"], "ended");
+              return yield* Effect.interrupt;
+            }),
+        });
+        const fiber = yield* Effect.forkChild(
+          forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
+            Effect.provide(interruptingWorkflows),
+          ),
+        );
+        const exit = yield* Fiber.await(fiber);
+        expect(Exit.isFailure(exit)).toBe(true);
+        expect(stopped).toEqual(["run-leaf"]);
+        expect(seen.map((entry) => `${entry.threadId}:${entry.taskId}`)).toEqual([
+          "lead:task-worker",
+        ]);
+        expect(yield* jobs.openJobsByCallerThread("worker")).toEqual([]);
+        expect(yield* jobs.liveWorkersOfRun("run-leaf")).toEqual([]);
+        yield* handleStoredEvent({
+          sequence: 1,
+          commandId: null,
+          event: {
+            eventId: "e-1",
+            occurredAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+            type: "subagent.updated",
+            payload: {
+              id: "task-worker",
+              threadId: "lead",
+              childThreadId: "worker",
+              origin: "app_owned",
+              status: "cancelled",
+            },
+          },
+        } as never);
+        expect(yield* drainPendingCascades()).toBe(0);
+        expect(seen.map((entry) => `${entry.threadId}:${entry.taskId}`)).toEqual([
+          "lead:task-worker",
+          "sw:task-nested",
+        ]);
+        expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+      }).pipe(
+        Effect.provide(workerEnv(fake, stopped)),
+        Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),
+      ),
+    );
+  },
+);

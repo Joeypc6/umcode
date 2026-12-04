@@ -35,6 +35,7 @@ import {
   grandfather,
   handleStoredEvent,
   pumpCascades,
+  recordCascadeIntent,
   refreshCache,
   resolveMembership,
 } from "./membership.ts";
@@ -1133,6 +1134,76 @@ it.effect(
         ),
         Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),
       ),
+    );
+  },
+);
+
+it.effect(
+  "preserves a delegate action appended to the journal while a script stop is in flight",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.child("root", "lead", "task-lead");
+    world.add("sw");
+    world.child("sw", "late", "task-late");
+    const stopped: Array<string> = [];
+    const seen: Array<string> = [];
+    rememberCancelRunner((scope, input) => {
+      seen.push(`${scope.thread!.threadId}:${input.taskId}`);
+      return Effect.succeed({ taskId: input.taskId, status: "cancel_requested" } as never);
+    });
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const jobs = yield* WorkflowsJobStore;
+      yield* openJob(jobs, "k-inflight", "script-lead", "lead");
+      const cancelling = Layer.mock(Workflows)({
+        cancel: (runId) =>
+          Effect.gen(function* () {
+            stopped.push(runId);
+            yield* recordCascadeIntent(store, {
+              ownerThreadId: "root",
+              childThreadId: "lead",
+              taskId: "task-lead",
+              plan: {
+                effectiveCeiling: { runtimeMode: "full-access", interactionMode: "default" },
+                actions: [
+                  {
+                    _tag: "Task",
+                    taskId: "task-late",
+                    ownerThreadId: "sw",
+                    childThreadId: "late",
+                  },
+                ],
+              },
+            });
+          }),
+      });
+      yield* handleStoredEvent(
+        stored(9, "subagent.updated", "root", {
+          id: "task-lead",
+          threadId: "root",
+          childThreadId: "lead",
+          origin: "app_owned",
+          status: "cancelled",
+        }),
+      ).pipe(Effect.provide(cancelling));
+      expect(stopped).toEqual(["script-lead"]);
+      expect(seen).toEqual([]);
+      const rows = yield* store.metaWithPrefix("cascade:");
+      expect(rows.map((row) => row.key)).toEqual(["cascade:lead:task-lead"]);
+      const persisted = JSON.parse(rows[0]!.value) as {
+        plan?: { actions: Array<{ _tag: string; taskId?: string }> };
+      };
+      expect(persisted.plan?.actions).toEqual([
+        { _tag: "Task", taskId: "task-late", ownerThreadId: "sw", childThreadId: "late" },
+      ]);
+      yield* jobs.transition("script-lead", ["running"], "ended");
+      expect(yield* drainPendingCascades().pipe(Effect.provide(cancelSpy(stopped)))).toBe(0);
+      expect(seen).toEqual(["sw:task-late"]);
+      expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer, workflowsLayer)),
+      Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),
     );
   },
 );

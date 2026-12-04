@@ -26,6 +26,7 @@ import { WorkflowsJobStore } from "../workflows/store.ts";
 import { holdScriptHooks, openScriptHooksAfter } from "../workflows/scriptHooks.ts";
 import * as Bus from "./bus.ts";
 import {
+  actionKey,
   awaitCancelRunner,
   cascadeCancelledChild,
   mergePlanActions,
@@ -433,27 +434,70 @@ const encodeIntent = Schema.encodeEffect(Schema.fromJsonString(CascadeIntent));
 const cascadeKey = (intent: Pick<CascadeIntent, "childThreadId" | "taskId">) =>
   `${CASCADE_PREFIX}${intent.childThreadId}:${intent.taskId}`;
 
-/** Merges a cascade intent into fork_orch_meta without dropping previously persisted unresolved actions. */
+/** Atomically merges a cascade intent into fork_orch_meta without dropping previously persisted unresolved actions. */
 export const recordCascadeIntent = Effect.fn("OrchMembership.recordCascade")(function* (
   store: OrchStore["Service"],
   intent: CascadeIntent,
 ) {
   const key = cascadeKey(intent);
-  const raw = yield* store.getMeta(key);
-  const prior = raw === null ? Option.none() : yield* decodeIntent(raw).pipe(Effect.option);
-  const priorPlan = Option.isSome(prior) ? prior.value.plan : undefined;
-  const plan =
-    priorPlan === undefined
-      ? intent.plan
-      : intent.plan === undefined
-        ? priorPlan
-        : {
-            effectiveCeiling: priorPlan.effectiveCeiling,
-            actions: mergePlanActions(priorPlan.actions, intent.plan.actions),
-          };
-  const merged: CascadeIntent = plan === undefined ? intent : { ...intent, plan };
-  yield* store.setMeta(key, yield* encodeIntent(merged).pipe(Effect.mapError(storeFailure)));
+  const merged = yield* store.transaction(
+    Effect.gen(function* () {
+      const raw = yield* store.getMeta(key);
+      const prior = raw === null ? Option.none() : yield* decodeIntent(raw).pipe(Effect.option);
+      const priorPlan = Option.isSome(prior) ? prior.value.plan : undefined;
+      const plan =
+        priorPlan === undefined
+          ? intent.plan
+          : intent.plan === undefined
+            ? priorPlan
+            : {
+                effectiveCeiling: priorPlan.effectiveCeiling,
+                actions: mergePlanActions(priorPlan.actions, intent.plan.actions),
+              };
+      const next: CascadeIntent = plan === undefined ? intent : { ...intent, plan };
+      yield* store.setMeta(key, yield* encodeIntent(next).pipe(Effect.mapError(storeFailure)));
+      return next;
+    }),
+  );
   return { key, intent: merged };
+});
+
+/** Atomically acknowledges only the resolved actions and deletes the intent only when nothing else remains. */
+export const acknowledgeCascadeActions = Effect.fn("OrchMembership.acknowledgeCascade")(function* (
+  store: OrchStore["Service"],
+  key: string,
+  resolvedKeys: ReadonlySet<string>,
+  deleteIfEmpty: boolean,
+) {
+  return yield* store.transaction(
+    Effect.gen(function* () {
+      const raw = yield* store.getMeta(key);
+      if (raw === null) return 0;
+      const decoded = yield* decodeIntent(raw).pipe(Effect.option);
+      if (Option.isNone(decoded)) {
+        yield* store.deleteMeta(key);
+        return 0;
+      }
+      const current = decoded.value;
+      if (current.plan === undefined) {
+        if (deleteIfEmpty) yield* store.deleteMeta(key);
+        return 0;
+      }
+      const remaining = current.plan.actions.filter(
+        (action) => !resolvedKeys.has(actionKey(action)),
+      );
+      if (remaining.length === 0 && deleteIfEmpty) {
+        yield* store.deleteMeta(key);
+        return 0;
+      }
+      const updated: CascadeIntent = {
+        ...current,
+        plan: { effectiveCeiling: current.plan.effectiveCeiling, actions: remaining },
+      };
+      yield* store.setMeta(key, yield* encodeIntent(updated).pipe(Effect.mapError(storeFailure)));
+      return remaining.length;
+    }),
+  );
 });
 
 /** Retry pacing for cascades left unresolved; tests shorten it. */
@@ -463,7 +507,7 @@ const cascadesPending = Latch.makeUnsafe(false);
 
 export const wakeCascades: Effect.Effect<void> = cascadesPending.open;
 
-/** Runs one persisted cascade and forgets it only once every step resolved; otherwise the pump retries it. */
+/** Runs one persisted cascade using atomic action acknowledgments; leaves the row if any action failed or arrived mid-flight. */
 const runCascade = Effect.fn("OrchMembership.runCascade")(
   function* (key: string, fallback: CascadeIntent) {
     const store = yield* OrchStore;
@@ -471,19 +515,22 @@ const runCascade = Effect.fn("OrchMembership.runCascade")(
     if (raw === null) return true;
     const decoded = yield* decodeIntent(raw).pipe(Effect.option);
     const intent = Option.isSome(decoded) ? decoded.value : fallback;
-    const persist = (plan: PersistedCascadePlan) =>
-      encodeIntent({ ...intent, plan }).pipe(
-        Effect.mapError(storeFailure),
-        Effect.flatMap((encoded) => store.setMeta(key, encoded)),
-      );
-    const done = yield* cascadeCancelledChild({
+    const recordPlan = (plan: PersistedCascadePlan) =>
+      recordCascadeIntent(store, {
+        ownerThreadId: intent.ownerThreadId,
+        childThreadId: intent.childThreadId,
+        taskId: intent.taskId,
+        plan,
+      }).pipe(Effect.map((recorded) => recorded.intent.plan ?? plan));
+    const acknowledge = (resolvedKeys: ReadonlySet<string>, deleteIfEmpty: boolean) =>
+      acknowledgeCascadeActions(store, key, resolvedKeys, deleteIfEmpty);
+    return yield* cascadeCancelledChild({
       ownerThreadId: intent.ownerThreadId,
       childThreadId: intent.childThreadId,
       persisted: intent.plan,
-      persist,
+      recordPlan,
+      acknowledge,
     });
-    if (done) yield* store.deleteMeta(key);
-    return done;
   },
   (effect, key) =>
     effect.pipe(
