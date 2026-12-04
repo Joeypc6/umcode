@@ -7,9 +7,10 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
-import { lowerBarrier, raiseBarrier } from "./admission.ts";
+import { lowerBarrier, raiseBarrier, sweep } from "./admission.ts";
 import { forkDelegate } from "./delegate.ts";
 import { MEMBER_TASK_LIMIT } from "./instructions.ts";
 import { applyMode } from "./membership.ts";
@@ -289,5 +290,59 @@ it.effect("frees the slot of a remote delegation whose replayed result is alread
         "command:mcp:ns:remote-delegate:remote-done",
       ))?.releaseReason,
     ).toBe("terminal");
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("keeps a revived reservation whose launch is still in flight through a sweep", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    applyMode(yield* store.putMode("root", { enabled: true, maxActive: 1, source: "owner" }, 1));
+    const request = input({ clientRequestId: "slow" as never });
+    yield* forkDelegate(scopeOf("root"), request, () =>
+      Effect.fail(new Error("launch failed") as never),
+    ).pipe(Effect.ignore);
+    expect(yield* store.activeCount("root")).toBe(0);
+    yield* TestClock.adjust("3 minutes");
+    const gate = yield* Deferred.make<void>();
+    const revived = yield* forkDelegate(scopeOf("root"), request, () =>
+      Deferred.await(gate).pipe(Effect.as(resultOf("t-slow", "c-slow"))),
+    ).pipe(Effect.forkChild({ startImmediately: true }));
+    yield* Effect.yieldNow;
+    yield* TestClock.adjust("3 minutes");
+    yield* sweep();
+    const row = yield* store.reservationByKey(
+      "local_delegate",
+      "command:mcp:ns:delegate-task:slow",
+    );
+    expect(row?.state).toBe("reserved");
+    const second = yield* forkDelegate(scopeOf("root"), input(), () =>
+      Effect.succeed(resultOf("t2", "c2")),
+    ).pipe(Effect.flip);
+    expect(second.message).toContain("already runs 1 agents (limit 1)");
+    yield* Deferred.succeed(gate, undefined);
+    expect((yield* Fiber.join(revived)).taskId).toBe("t-slow");
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("dates a revived reservation from its revival, so a sweep judges the new launch", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const request = {
+      id: "r",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      kind: "local_delegate" as const,
+      requestKey: "command:mcp:ns:delegate-task:old",
+      requestNamespace: "ns",
+      clientRequestId: "old",
+    };
+    yield* store.reserve(request, 1);
+    yield* store.releaseReservation("r", "failed");
+    yield* TestClock.adjust("3 minutes");
+    yield* store.reserve(request, 1);
+    yield* sweep();
+    expect(yield* store.getReservation("r")).toMatchObject({ state: "reserved" });
   }).pipe(Effect.provide(env(fake)));
 });

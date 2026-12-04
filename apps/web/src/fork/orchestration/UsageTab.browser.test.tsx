@@ -738,9 +738,9 @@ describe("roles view", () => {
     expect(lastCall(stub)?.body).toMatchObject({
       chain: [entry("cursor")],
       maxConcurrent: 4,
-      poolName: null,
       expectedRevision: 7,
     });
+    expect(lastCall(stub)?.body).not.toHaveProperty("poolName");
   });
 
   const STALE = { status: 409, body: { error: "stale", message: "Stale.", currentRevision: 9 } };
@@ -791,7 +791,52 @@ describe("roles view", () => {
     expect(stub.calls[1]?.body).toEqual({
       chain: [entry("cursor"), entry("claude")],
       maxConcurrent: 4,
-      poolName: null,
+      expectedRevision: 9,
+    });
+    await expect.element(page.getByText(CHANGED)).toBeVisible();
+  });
+
+  it("keeps another editor's pool name when a stale cap edit is retried", async () => {
+    const mine = reviewerWith({ chain: [entry("cursor")], maxConcurrent: 3, poolName: "pool-a" });
+    const { stub, screen } = await openRoles({ roles: [IMPLEMENTER, SPECCER, mine] });
+    using _s = stub;
+    await using _m = screen;
+    changedElsewhere(
+      stub,
+      reviewerWith({ chain: [entry("cursor")], maxConcurrent: 3, poolName: "pool-b", revision: 9 }),
+    );
+    stub.responses.push(STALE);
+    const reviewer = page.getByRole("article", { name: "Reviewer" });
+    await userEvent.fill(reviewer.getByLabelText("Max concurrent"), "4");
+    await userEvent.tab();
+    await expect.poll(() => stub.calls.length).toBe(2);
+    expect(stub.calls[0]?.body).not.toHaveProperty("poolName");
+    expect(stub.calls[1]?.body).toEqual({
+      chain: [entry("cursor")],
+      maxConcurrent: 4,
+      expectedRevision: 9,
+    });
+    await expect.element(page.getByText(CHANGED)).toBeVisible();
+  });
+
+  it("keeps another editor's cap when a stale pool name edit is retried", async () => {
+    const mine = reviewerWith({ chain: [entry("cursor")], maxConcurrent: 3, poolName: "pool-a" });
+    const { stub, screen } = await openRoles({ roles: [IMPLEMENTER, SPECCER, mine] });
+    using _s = stub;
+    await using _m = screen;
+    changedElsewhere(
+      stub,
+      reviewerWith({ chain: [entry("cursor")], maxConcurrent: 5, poolName: "pool-a", revision: 9 }),
+    );
+    stub.responses.push(STALE);
+    const reviewer = page.getByRole("article", { name: "Reviewer" });
+    await userEvent.fill(reviewer.getByLabelText("Pool name"), "pool-c");
+    await userEvent.tab();
+    await expect.poll(() => stub.calls.length).toBe(2);
+    expect(stub.calls[0]?.body).not.toHaveProperty("maxConcurrent");
+    expect(stub.calls[1]?.body).toEqual({
+      chain: [entry("cursor")],
+      poolName: "pool-c",
       expectedRevision: 9,
     });
     await expect.element(page.getByText(CHANGED)).toBeVisible();

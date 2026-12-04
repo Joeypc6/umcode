@@ -338,12 +338,14 @@ export class OrchStore extends Context.Service<
     readonly getRoute: (originCommandId: string) => StoreResult<RequestRoute | null>;
     /** Takes attempt 0 of a new request, or attempt n+1 strictly after attempt n was refused; false when another call moved first. */
     readonly claimRoute: (claim: RouteClaim, refusedAttempt: number | null) => StoreResult<boolean>;
-    /** Marks the dispatching attempt refused with the cumulative failed targets; false when it is not the dispatching attempt. */
+    /** Marks the dispatching attempt refused with the cumulative failed targets and releases its slot in one write; false when it is not the dispatching attempt. */
     readonly refuseRoute: (
       originCommandId: string,
       attempt: number,
       failedJson: string,
     ) => StoreResult<boolean>;
+    /** Releases the slot a refused route's attempt still holds; the root whose count changed, or null. */
+    readonly releaseRefusedReservation: (originCommandId: string) => StoreResult<string | null>;
     /** Serializes the calls of one origin request in this process. */
     readonly withRequestLock: <A, E, R>(
       originCommandId: string,
@@ -1172,7 +1174,7 @@ const make = Effect.gen(function* () {
           if (existing !== undefined) {
             yield* sql`UPDATE fork_orch_reservations SET state = 'reserved', release_reason = NULL,
                 task_id = NULL, child_thread_id = NULL, child_run_id = NULL,
-                lease_until = ${input.leaseUntil ?? null}, updated_at = ${at}
+                lease_until = ${input.leaseUntil ?? null}, created_at = ${at}, updated_at = ${at}
               WHERE id = ${existing.id} AND state = 'released'`;
             return { row: (yield* readReservation(existing.id))!, created: true } as const;
           }
@@ -1336,18 +1338,38 @@ const make = Effect.gen(function* () {
       }),
     );
 
+  const releaseRefused = (originCommandId: string, at: string) =>
+    sql<{
+      readonly root_thread_id: string;
+    }>`UPDATE fork_orch_reservations SET state = 'released', release_reason = 'refused', updated_at = ${at}
+      WHERE state <> 'released' AND id = (SELECT active_reservation_id FROM fork_orch_request_routes
+        WHERE origin_command_id = ${originCommandId} AND state = 'refused')
+      RETURNING root_thread_id`.pipe(Effect.map((rows) => rows[0]?.root_thread_id ?? null));
+
   const refuseRoute: OrchStore["Service"]["refuseRoute"] = (originCommandId, attempt, failedJson) =>
     query(
       "Could not record the refused attempt.",
-      Effect.gen(function* () {
-        const at = yield* now;
-        const rows = yield* sql<{
-          readonly origin_command_id: string;
-        }>`UPDATE fork_orch_request_routes SET state = 'refused', failed_json = ${failedJson}, updated_at = ${at}
-          WHERE origin_command_id = ${originCommandId} AND active_attempt = ${attempt} AND state = 'dispatching'
-          RETURNING origin_command_id`;
-        return rows.length > 0;
-      }),
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const at = yield* now;
+          const rows = yield* sql<{
+            readonly origin_command_id: string;
+          }>`UPDATE fork_orch_request_routes SET state = 'refused', failed_json = ${failedJson}, updated_at = ${at}
+            WHERE origin_command_id = ${originCommandId} AND active_attempt = ${attempt} AND state = 'dispatching'
+            RETURNING origin_command_id`;
+          if (rows.length === 0) return false;
+          yield* releaseRefused(originCommandId, at);
+          return true;
+        }),
+      ),
+    );
+
+  const releaseRefusedReservation: OrchStore["Service"]["releaseRefusedReservation"] = (
+    originCommandId,
+  ) =>
+    query(
+      "Could not release the refused attempt.",
+      Effect.flatMap(now, (at) => releaseRefused(originCommandId, at)),
     );
 
   const withRequestLock: OrchStore["Service"]["withRequestLock"] = (originCommandId, effect) =>
@@ -1610,6 +1632,7 @@ const make = Effect.gen(function* () {
     getRoute,
     claimRoute,
     refuseRoute,
+    releaseRefusedReservation,
     withRequestLock,
     enqueueOutbox,
     getOutbox,

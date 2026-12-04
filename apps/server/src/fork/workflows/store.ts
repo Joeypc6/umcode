@@ -244,6 +244,13 @@ export class WorkflowsJobStore extends Context.Service<
     readonly appendAttempt: (next: NextAttempt) => Effect.Effect<AttemptRow, Failure>;
     /** Records an attempt that found no slot; a later decision admits it. */
     readonly holdAttempt: (input: AttemptInput) => Effect.Effect<AttemptRow, Failure>;
+    /** Closes an attempt refused before admission as terminal, so a repair after a crash settles it instead of admitting it again. */
+    readonly refuseAttempt: (
+      input: AttemptInput,
+      refusal: AttemptRefusal,
+    ) => Effect.Effect<AttemptRow, Failure>;
+    /** How many retries the run journaled; each counts as an agent() call. */
+    readonly retryCount: (runId: string) => Effect.Effect<number, Failure>;
     /** What `budget.spent()` is after every charge so far: budget events plus charged attempts not yet in one. */
     readonly spentTotal: (runId: string) => Effect.Effect<number, Failure>;
     /** Binds the child run once; false when the attempt is missing, closed or bound to another run. */
@@ -860,6 +867,34 @@ const make = Effect.gen(function* () {
       writeAttempt({ ...input, reservationId: null }, "held"),
     );
 
+  const refuseAttempt: WorkflowsJobStore["Service"]["refuseAttempt"] = (input, refusal) =>
+    tx(
+      "Could not record a refused workflow attempt.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const key = input.attemptKey ?? input.callName;
+        yield* sql`INSERT INTO fork_wf_attempts (run_id, call_name, attempt_index, attempt_key,
+              payload_json, payload_hash, model_json, route_json, status, outcome_json,
+              created_at, updated_at)
+            VALUES (${input.runId}, ${input.callName}, ${input.attemptIndex ?? 0}, ${key},
+              ${input.payloadJson}, ${input.payloadHash}, ${input.modelJson ?? null},
+              ${input.routeJson ?? null}, 'refused', ${jsonText(refusal)}, ${at}, ${at})
+            ON CONFLICT (run_id, attempt_key) DO UPDATE SET status = 'refused', hold_reason = NULL,
+              outcome_json = excluded.outcome_json, updated_at = excluded.updated_at
+            WHERE fork_wf_attempts.status IN ('journaled', 'held') AND fork_wf_attempts.child_run_id IS NULL`;
+        return (yield* attemptRow(input.runId, key))!;
+      }),
+    );
+
+  const retryCount: WorkflowsJobStore["Service"]["retryCount"] = (runId) =>
+    tx(
+      "Could not count workflow retries.",
+      sql<{ readonly retries: number }>`SELECT count(*) AS retries FROM fork_wf_attempts
+        WHERE run_id = ${runId} AND attempt_index > 0`.pipe(
+        Effect.map((rows) => rows[0]?.retries ?? 0),
+      ),
+    );
+
   const appendAttempt: WorkflowsJobStore["Service"]["appendAttempt"] = (next) =>
     tx(
       "Could not record a workflow retry.",
@@ -1391,6 +1426,8 @@ const make = Effect.gen(function* () {
     attemptsOf,
     appendAttempt,
     holdAttempt,
+    refuseAttempt,
+    retryCount,
     spentTotal,
     bindAttemptChild,
     closeAttempt,

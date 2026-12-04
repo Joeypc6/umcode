@@ -81,7 +81,7 @@ export interface ScriptHooks {
     reason: "terminal" | "refused" | "stopped" | "cancelling" | "held",
   ) => Effect.Effect<void>;
   readonly route?: (request: ScriptRouteRequest) => Effect.Effect<ScriptRoute>;
-  readonly classify?: (workerThreadId: string | null) => Effect.Effect<ScriptFailureClass>;
+  readonly classify?: (workerThreadId: string) => Effect.Effect<ScriptFailureClass>;
 }
 
 const open: ScriptAdmission = { ok: true };
@@ -185,6 +185,6 @@ export const scriptHooks: Required<ScriptHooks> = {
       : installed.route(request),
   classify: (workerThreadId) =>
     installed?.classify === undefined
-      ? Effect.succeed({ preExecution: workerThreadId === null })
+      ? Effect.succeed({ preExecution: false })
       : installed.classify(workerThreadId),
 };

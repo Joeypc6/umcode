@@ -29,3 +29,7 @@ export const canonicalModel = (provider: ServerProvider, model: string): string 
   antigravitySuffixedModel(provider, model)?.model ??
   advertisedModel(provider, model)?.slug ??
   model;
+
+/** Failed targets and cooldowns match a candidate by catalog slug, however either was spelled. */
+export const sameModel = (provider: ServerProvider, recorded: string, canonical: string): boolean =>
+  recorded === canonical || canonicalModel(provider, recorded) === canonical;

@@ -11,6 +11,7 @@ import { resetLiveRolesForTests, setProviders } from "../roles/cache.ts";
 import { layerMemory, OrchStore } from "../store.ts";
 import { fakeProvider } from "../testkit.ts";
 import {
+  burnRetainedForTests,
   invalidateThreadBurn,
   resetBurnForTests,
   threadBurn,
@@ -262,6 +263,13 @@ it.effect("never caches a read that an invalidation overtook", () =>
       expect((yield* Fiber.join(stale)).tokens).toBe(10);
       expect((yield* threadBurn("thread")).tokens).toBe(20);
       expect((yield* threadBurn("thread")).tokens).toBe(20);
+      expect(burnRetainedForTests()).toEqual({ cache: 1, inFlight: 0 });
     }).pipe(Effect.provide(slow));
   }),
 );
+
+it("retains nothing for threads that never read burn", () => {
+  resetBurnForTests();
+  for (let index = 0; index < 1000; index++) invalidateThreadBurn(`standard-${index}`, undefined);
+  expect(burnRetainedForTests()).toEqual({ cache: 0, inFlight: 0 });
+});

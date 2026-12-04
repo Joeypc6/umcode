@@ -10,8 +10,10 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 
 import type * as McpInvocationContext from "../../../mcp/McpInvocationContext.ts";
+import { delegateRequestKey } from "../admission.ts";
 import { delegateRouted, failoverClientRequestId, forkDelegate } from "../delegate.ts";
-import { OrchStore } from "../store.ts";
+import { applyMode } from "../membership.ts";
+import { layerMemory, OrchStore, OrchStoreError } from "../store.ts";
 import { FakeRouting, FakeWorld, fakeProvider, layerWithRoots } from "../testkit.ts";
 import { resetLiveRolesForTests } from "./cache.ts";
 import { resetRolesSnapshotForTests, saveRole } from "./store.ts";
@@ -74,6 +76,7 @@ const gpt = { providerInstanceId: "codex", model: "gpt-5" };
 const harness = (
   providers: ReadonlyArray<ReturnType<typeof fakeProvider>>,
   rootMode: "full-access" | "approval-required" = "full-access",
+  base: typeof layerMemory = layerMemory,
 ) => {
   const world = new FakeWorld();
   world.add("root", { runtimeMode: rootMode });
@@ -81,7 +84,7 @@ const harness = (
   return {
     world,
     routing,
-    layer: Layer.mergeAll(layerWithRoots(["root"]), world.layer, routing.layer()),
+    layer: Layer.mergeAll(layerWithRoots(["root"], base), world.layer, routing.layer()),
   };
 };
 
@@ -369,5 +372,159 @@ it.effect("refuses with every skip reason when no entry is usable", () => {
     expect(failure.message).toContain("codex/gpt-5 → instance_missing");
     const store = yield* OrchStore;
     expect(yield* store.activeCount("root")).toBe(0);
+  }).pipe(Effect.provide(layer));
+});
+
+const ORIGIN = delegateRequestKey("ns", "req-1", false);
+
+const singleSlot = Effect.gen(function* () {
+  const store = yield* OrchStore;
+  applyMode(yield* store.putMode("root", { enabled: true, maxActive: 1, source: "owner" }, null));
+});
+
+/** Upstream's receipt: one child per client request id, and a refused start leaves none. */
+const upstream = (refuse: (next: OrchestratorMcpDelegateTaskInput) => boolean) => {
+  const children = new Map<string, string>();
+  const dispatched: Array<string> = [];
+  const run = (next: OrchestratorMcpDelegateTaskInput) =>
+    Effect.gen(function* () {
+      const id = next.clientRequestId!;
+      dispatched.push(`${next.target?.providerInstanceId}:${id}`);
+      const known = children.get(id);
+      if (known !== undefined) return resultOf(`task-${known}`, known);
+      if (refuse(next)) return yield* busy;
+      const child = `child-${children.size}`;
+      children.set(id, child);
+      return resultOf(`task-${child}`, child);
+    });
+  return { children, dispatched, run };
+};
+
+it.effect(
+  "replays a failed-over request on its recorded attempt after Orchestration Mode is turned off",
+  () => {
+    const { layer } = harness([freshClaude, codex]);
+    return Effect.gen(function* () {
+      yield* setup([opus, gpt]);
+      const store = yield* OrchStore;
+      const fake = upstream((next) => next.target?.providerInstanceId === "claudeAgent");
+      const request = { task: "Review it", clientRequestId: "req-1" } as never;
+      const first = yield* delegateRouted(scope, request, fake.run, { roleSlug: "reviewer" });
+      expect(first.result.childThreadId).toBe("child-0");
+      applyMode(
+        yield* store.putMode(
+          "root",
+          { enabled: false, source: "owner" },
+          (yield* store.getMode("root"))!.revision,
+        ),
+      );
+      const replay = yield* delegateRouted(scope, request, fake.run, { roleSlug: "reviewer" });
+      expect(replay.result.childThreadId).toBe("child-0");
+      expect(fake.children.size).toBe(1);
+      expect(fake.dispatched.at(-1)).toBe(`codex:${failoverClientRequestId(ORIGIN, 1)}`);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+const failingRelease = Layer.effect(
+  OrchStore,
+  Effect.map(Effect.service(OrchStore), (store) =>
+    OrchStore.of({
+      ...store,
+      releaseReservation: () => Effect.fail(new OrchStoreError({ message: "crashed" })),
+    }),
+  ),
+).pipe(Layer.provide(layerMemory));
+
+it.effect(
+  "frees a start-refused attempt's slot with its refusal, so the fallback runs at a limit of one",
+  () => {
+    const { layer } = harness([freshClaude, codex], "full-access", failingRelease);
+    return Effect.gen(function* () {
+      yield* setup([opus, gpt]);
+      yield* singleSlot;
+      const fake = upstream((next) => next.target?.providerInstanceId === "claudeAgent");
+      const request = { task: "Review it", clientRequestId: "req-1" } as never;
+      const done = yield* delegateRouted(scope, request, fake.run, { roleSlug: "reviewer" });
+      expect(done.result.childThreadId).toBe("child-0");
+      expect(fake.dispatched).toEqual([
+        "claudeAgent:req-1",
+        `codex:${failoverClientRequestId(ORIGIN, 1)}`,
+      ]);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect("releases a slot a refused attempt still holds before the next attempt reserves", () => {
+  const { layer } = harness([freshClaude, codex]);
+  return Effect.gen(function* () {
+    yield* setup([opus, gpt]);
+    const store = yield* OrchStore;
+    const reservation = {
+      id: "stale",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      kind: "local_delegate" as const,
+      requestKey: ORIGIN,
+      requestNamespace: "ns",
+      clientRequestId: "req-1",
+    };
+    yield* store.reserve(reservation, 24);
+    yield* store.claimRoute(
+      {
+        originCommandId: ORIGIN,
+        rootThreadId: "root",
+        activeAttempt: 0,
+        activeClientRequestId: "req-1",
+        activeCommandId: ORIGIN,
+        activeReservationId: "stale",
+        targetJson: JSON.stringify(opus),
+        routeJson: JSON.stringify({
+          roleSlug: "reviewer",
+          via: "reviewer",
+          entryIndex: 0,
+          target: opus,
+          skipped: [],
+        }),
+      },
+      null,
+    );
+    yield* store.refuseRoute(
+      ORIGIN,
+      0,
+      JSON.stringify([{ ...opus, reason: "start_refused", detail: "busy" }]),
+    );
+    yield* store.reserve(reservation, 24);
+    expect((yield* store.getReservation("stale"))?.state).toBe("reserved");
+    yield* singleSlot;
+    const fake = upstream(() => false);
+    const request = { task: "Review it", clientRequestId: "req-1" } as never;
+    const done = yield* delegateRouted(scope, request, fake.run, { roleSlug: "reviewer" });
+    expect(done.result.childThreadId).toBe("child-0");
+    expect(fake.dispatched).toEqual([`codex:${failoverClientRequestId(ORIGIN, 1)}`]);
+    expect(yield* store.getReservation("stale")).toMatchObject({
+      state: "released",
+      releaseReason: "refused",
+    });
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("matches a refused target by catalog slug, so an alias of it is skipped too", () => {
+  const aliased = {
+    ...freshClaude,
+    models: freshClaude.models.map((model) => ({ ...model, aliases: ["opus"] })),
+  } as typeof freshClaude;
+  const { layer } = harness([aliased, codex]);
+  return Effect.gen(function* () {
+    yield* setup([{ providerInstanceId: "claudeAgent", model: "Opus" }, opus, gpt]);
+    const fake = upstream((next) => next.target?.providerInstanceId === "claudeAgent");
+    const request = { task: "Review it", clientRequestId: "req-1" } as never;
+    const done = yield* delegateRouted(scope, request, fake.run, { roleSlug: "reviewer" });
+    expect(done.result.childThreadId).toBe("child-0");
+    expect(fake.dispatched).toEqual([
+      "claudeAgent:req-1",
+      `codex:${failoverClientRequestId(ORIGIN, 1)}`,
+    ]);
+    expect(done.route).toMatchObject({ entryIndex: 2 });
   }).pipe(Effect.provide(layer));
 });

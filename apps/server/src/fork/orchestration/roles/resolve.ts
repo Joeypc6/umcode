@@ -26,6 +26,7 @@ import {
 } from "../../../mcp/OrchestratorMcpService.ts";
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
+import * as ProviderInstanceRegistry from "../../../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ServerSettingsService from "../../../serverSettings.ts";
 import { OrchStore, type CooldownRow } from "../store.ts";
@@ -37,7 +38,12 @@ import type {
   RoleTarget,
   SkipReason,
 } from "../wire.ts";
-import { advertisedModel, antigravitySuffixedModel, canonicalModel } from "./modelMatch.ts";
+import {
+  advertisedModel,
+  antigravitySuffixedModel,
+  canonicalModel,
+  sameModel,
+} from "./modelMatch.ts";
 import { effectiveChain } from "./store.ts";
 
 export interface FailedTarget {
@@ -238,7 +244,7 @@ export const pickTarget = (
     const failed = input.failed?.find(
       (candidate) =>
         candidate.providerInstanceId === provider.instanceId &&
-        (candidate.model === canonical || candidate.model === entry.model),
+        sameModel(provider, candidate.model, canonical),
     );
     if (failed !== undefined) {
       skip(failed.reason, {
@@ -256,7 +262,7 @@ export const pickTarget = (
       .filter(
         (row) =>
           row.providerInstanceId === provider.instanceId &&
-          (row.model === canonical || row.model === "*") &&
+          (row.model === "*" || sameModel(provider, row.model, canonical)) &&
           Date.parse(row.untilAt) > input.now,
       )
       .map((row) => Date.parse(row.untilAt));
@@ -306,6 +312,18 @@ export interface RouteLaunch {
 
 const REFRESHED_REASONS: ReadonlySet<SkipReason> = new Set(["model_missing", "not_ready"]);
 
+const capableInstances = Effect.fn("OrchRoles.capable")(function* () {
+  const adapters = yield* Effect.serviceOption(ProviderAdapterRegistry.ProviderAdapterRegistryV2);
+  if (Option.isSome(adapters)) return new Set<string>(yield* adapters.value.list());
+  const instances = yield* Effect.serviceOption(ProviderInstanceRegistry.ProviderInstanceRegistry);
+  if (Option.isSome(instances)) {
+    return new Set<string>(
+      (yield* instances.value.listInstances).map((instance) => instance.instanceId),
+    );
+  }
+  return new Set<string>();
+});
+
 /** Resolves a role for a launch in `launch.projectId`, refreshing each skipped instance once before its skip is final. */
 export const resolveRoleTarget = Effect.fn("OrchRoles.resolve")(function* (
   rootThreadId: string | null,
@@ -313,13 +331,12 @@ export const resolveRoleTarget = Effect.fn("OrchRoles.resolve")(function* (
   launch: RouteLaunch,
 ) {
   const registry = yield* ProviderRegistry.ProviderRegistry;
-  const adapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const projects = yield* ProjectService.ProjectService;
   const settingsService = yield* ServerSettingsService.ServerSettingsService;
   const store = yield* OrchStore;
   const chain = yield* effectiveChain(rootThreadId, roleSlug);
   const cwd = launch.cwd ?? undefined;
-  const capable = new Set<string>(yield* adapters.list());
+  const capable = yield* capableInstances();
   const settings = yield* settingsService.getSettings.pipe(Effect.orDie);
   const now = (yield* DateTime.now).epochMilliseconds;
   const cooldowns = yield* store.listCooldowns(isoOf(now));

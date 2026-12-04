@@ -195,6 +195,48 @@ export const releaseSlot = Effect.fn("OrchAdmission.release")(function* (
   if (yield* store.releaseReservation(row.id, reason)) publishSummary(row.rootThreadId);
 });
 
+/** Records a routed attempt's start refusal and frees its slot in one write. */
+export const refuseRouteSlot = Effect.fn("OrchAdmission.refuseRoute")(function* (
+  row: ReservationRow,
+  originCommandId: string,
+  attempt: number,
+  failedJson: string,
+) {
+  const store = yield* OrchStore;
+  if (yield* store.refuseRoute(originCommandId, attempt, failedJson)) {
+    publishSummary(row.rootThreadId);
+  }
+});
+
+/** Frees a slot a refused attempt still holds, so the next attempt never waits on it. */
+export const releaseRefusedSlot = Effect.fn("OrchAdmission.releaseRefused")(function* (
+  originCommandId: string,
+) {
+  const store = yield* OrchStore;
+  const root = yield* store.releaseRefusedReservation(originCommandId);
+  if (root !== null) publishSummary(root);
+});
+
+const dispatching = new Map<string, number>();
+
+/** Marks a reservation whose launch runs in this process, so a sweep never abandons it mid-dispatch. */
+export const whileDispatching = <A, E, R>(
+  reservationId: string,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  Effect.acquireUseRelease(
+    Effect.sync(
+      () => void dispatching.set(reservationId, (dispatching.get(reservationId) ?? 0) + 1),
+    ),
+    () => effect,
+    () =>
+      Effect.sync(() => {
+        const left = (dispatching.get(reservationId) ?? 1) - 1;
+        if (left > 0) dispatching.set(reservationId, left);
+        else dispatching.delete(reservationId);
+      }),
+  );
+
 const ageMs = (iso: string, now: number) => now - Date.parse(iso);
 
 /** Stamps the worker thread of a finished script attempt as ended, so it stops counting against the tree. */
@@ -257,6 +299,7 @@ const reconcileOne = Effect.fn("OrchAdmission.reconcileOne")(function* (row: Res
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const now = (yield* DateTime.now).epochMilliseconds;
   if (row.kind === "script_attempt") return yield* reconcileScriptAttempt(row);
+  if (dispatching.has(row.id)) return;
   const receipt = yield* threads.hasReceipt(CommandId.make(row.requestKey));
   if (row.state !== "reserved") return;
   if (receipt) {
@@ -535,8 +578,7 @@ const makeScriptHooks = Effect.gen(function* () {
     threads === undefined
       ? undefined
       : Effect.fn("OrchAdmission.classify")(
-          function* (workerThreadId: string | null) {
-            if (workerThreadId === null) return { preExecution: true };
+          function* (workerThreadId: string) {
             const id = ThreadId.make(workerThreadId);
             const records = yield* threads.getThreadRecords(id, ["turnItems", "providerTurns"]);
             const last = records.turnItems?.findLast((item) => item.type === "error");

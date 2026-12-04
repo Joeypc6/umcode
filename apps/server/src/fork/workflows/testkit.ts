@@ -232,6 +232,7 @@ export interface Faults {
   failCallReads: number;
   failNotice: number;
   failAgentReads: number;
+  dropStepThreads: boolean;
 }
 
 export interface KitOptions {
@@ -290,6 +291,7 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
     failCallReads: 0,
     failNotice: 0,
     failAgentReads: 0,
+    dropStepThreads: false,
   };
   const defaults = { model: { instanceId: "codex", model: "gpt-5" } as ModelRef | undefined };
   const faulty = Layer.effect(
@@ -307,6 +309,12 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
         get: (runId) =>
           service.get(runId).pipe(
             Effect.flatMap((detail) => {
+              if (detail.run.workflow === HOST_AGENT && faults.dropStepThreads) {
+                return Effect.succeed({
+                  ...detail,
+                  steps: detail.steps.map((step) => ({ ...step, threadId: null })),
+                });
+              }
               if (detail.run.workflow !== HOST_AGENT || faults.failAgentReads <= 0) {
                 return Effect.succeed(detail);
               }

@@ -100,37 +100,52 @@ export const threadBurnOf = (
 // Per-thread aggregates, dropped on that thread's provider-turn.updated; the tree reads the same entries.
 const cache = new Map<string, ThreadBurn>();
 const dirtyRoots = new Set<string>();
-// Bumped on every invalidation, so a read that started before one never stores what it read.
-const generations = new Map<string, number>();
-let invalidations = 0;
+// Only reads in flight are tracked, so an invalidation marks them stale and idle threads retain nothing.
+const inFlight = new Map<string, Set<{ invalidated: boolean }>>();
 
 /** The follower's hook for `provider-turn.updated`: the thread recounts, its root's burn republishes within 5 s. */
 export const invalidateThreadBurn = (threadId: string, rootThreadId: string | undefined): void => {
   cache.delete(threadId);
-  generations.set(threadId, ++invalidations);
+  for (const read of inFlight.get(threadId) ?? []) read.invalidated = true;
   if (rootThreadId !== undefined) dirtyRoots.add(rootThreadId);
 };
 
 export const resetBurnForTests = (): void => {
   cache.clear();
   dirtyRoots.clear();
-  generations.clear();
+  inFlight.clear();
 };
+
+export const burnRetainedForTests = () => ({ cache: cache.size, inFlight: inFlight.size });
 
 const UNREADABLE: ThreadBurn = { tokens: 0, unknown: true, byModel: [] };
 
-export const threadBurn = Effect.fn("OrchBurn.thread")(function* (threadId: string) {
-  const cached = cache.get(threadId);
-  if (cached !== undefined) return cached;
-  const generation = generations.get(threadId);
+const beginRead = (threadId: string) =>
+  Effect.sync(() => {
+    const read = { invalidated: false };
+    const reads = inFlight.get(threadId) ?? new Set();
+    reads.add(read);
+    inFlight.set(threadId, reads);
+    return read;
+  });
+
+const endRead = (threadId: string, read: { invalidated: boolean }) =>
+  Effect.sync(() => {
+    const reads = inFlight.get(threadId);
+    if (reads === undefined) return;
+    reads.delete(read);
+    if (reads.size === 0) inFlight.delete(threadId);
+  });
+
+const readThreadBurn = Effect.fn("OrchBurn.read")(function* (threadId: string) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const id = ThreadId.make(threadId);
   const shell = yield* threads.getThreadShell(id).pipe(Effect.orElseSucceed(() => null));
   const records = yield* threads
     .getThreadRecords(id, ["providerTurns", "attempts", "runs"])
     .pipe(Effect.orElseSucceed(() => undefined));
-  if (records === undefined) return UNREADABLE;
-  const burn = threadBurnOf(
+  if (records === undefined) return undefined;
+  return threadBurnOf(
     {
       providerTurns: records.providerTurns ?? [],
       attempts: records.attempts ?? [],
@@ -140,8 +155,23 @@ export const threadBurn = Effect.fn("OrchBurn.thread")(function* (threadId: stri
       ? null
       : { instanceId: shell.modelSelection.instanceId, model: shell.modelSelection.model },
   );
-  if (generations.get(threadId) === generation) cache.set(threadId, burn);
-  return burn;
+});
+
+export const threadBurn = Effect.fn("OrchBurn.thread")(function* (threadId: string) {
+  const cached = cache.get(threadId);
+  if (cached !== undefined) return cached;
+  return yield* Effect.acquireUseRelease(
+    beginRead(threadId),
+    (read) =>
+      readThreadBurn(threadId).pipe(
+        Effect.map((burn) => {
+          if (burn === undefined) return UNREADABLE;
+          if (!read.invalidated) cache.set(threadId, burn);
+          return burn;
+        }),
+      ),
+    (read) => endRead(threadId, read),
+  );
 });
 
 interface RoleShare {

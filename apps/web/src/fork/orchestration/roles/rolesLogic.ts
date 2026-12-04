@@ -86,9 +86,10 @@ export function chainView(role: RoleConfigView, scope: ChainScope): ChainView {
   return { editable, inherited: scope === "root" && !role.overridden ? [] : inherited, shown };
 }
 
+/** Only the limits the user changed; an omitted key keeps whatever the server holds. */
 export interface RoleLimits {
-  readonly maxConcurrent: number | null;
-  readonly poolName: string | null;
+  readonly maxConcurrent?: number | null;
+  readonly poolName?: string | null;
 }
 
 /** One user edit, kept as an operation so a stale save can re-apply it to fresher state. */

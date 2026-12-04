@@ -423,11 +423,11 @@ export const makeDriver = (env: DriverEnv) => {
   const { store, workflows, wakes, threads, defaultModel, scope } = env;
   const driving = new Set<string>();
 
-  // `undefined` when the run cannot be read: an unknown worker never proves the prompt stayed home.
+  // The worker launches before its step records the thread, so an unreadable run or a missing link proves nothing.
   const workerThreadOf = Effect.fn("forkWorkflows.workerThreadOf")(function* (childRunId: string) {
     const detail = yield* workflows.get(childRunId).pipe(Effect.result);
     if (Result.isFailure(detail)) return undefined;
-    return detail.success.steps.find((step) => step.threadId !== null)?.threadId ?? null;
+    return detail.success.steps.find((step) => step.threadId !== null)?.threadId ?? undefined;
   });
 
   const usageOf = Effect.fn("forkWorkflows.usageOf")(function* (
@@ -538,6 +538,7 @@ export const makeDriver = (env: DriverEnv) => {
         yield* db(store.holdAttempt(input));
         return Result.fail({ message: verdict.reason, held: true });
       }
+      yield* db(store.refuseAttempt(input, { kind: "refused", reason: verdict.reason }));
       return Result.fail({ message: verdict.reason });
     }
     return Result.succeed(yield* db(store.journalAttempt(input)));
@@ -630,6 +631,9 @@ export const makeDriver = (env: DriverEnv) => {
     );
     const recordedLogs = everything.filter((event) => event.kind === "log").length;
     const total = effectiveBudget(payload);
+    // Every charge and retry already journaled counts before the first live call, replayed or not.
+    const durableSpent = yield* db(store.spentTotal(runId));
+    const priorRetries = yield* db(store.retryCount(runId));
     const reusable = yield* reusableOf(job, payload);
     const settledNames = new Set(
       recorded.filter((event) => event.kind === "settle").map((event) => event.callName),
@@ -685,7 +689,7 @@ export const makeDriver = (env: DriverEnv) => {
       idle: false,
       live: false,
       closed: false,
-      calls: 0,
+      calls: priorRetries,
       logs: 0,
       spent: 0,
     };
@@ -885,10 +889,8 @@ export const makeDriver = (env: DriverEnv) => {
         ...(excludeModels === undefined ? {} : { excludeModels }),
         routeJson: routed.routeJson,
       };
-      return {
-        call: routed.target === null ? call : { ...call, model: routed.target },
-        routing,
-      } as const;
+      const model = routed.target ?? inherited ?? undefined;
+      return { call: model === undefined ? call : { ...call, model }, routing } as const;
     });
 
     const refuse = Effect.fn("forkWorkflows.refuse")(function* (
@@ -1134,12 +1136,13 @@ export const makeDriver = (env: DriverEnv) => {
             settleQ.push({ name, body: { outcome: prior.outcome, model: prior.model } });
             return yield* wakeInbox;
           }
-          if (total !== undefined && state.spent >= total) {
+          const spent = Math.max(state.spent, durableSpent);
+          if (total !== undefined && spent >= total) {
             return yield* refuse(
               name,
               body,
               "LimitError",
-              `BudgetExceeded: the token budget of ${total} is spent (${state.spent} used).`,
+              `BudgetExceeded: the token budget of ${total} is spent (${spent} used).`,
             );
           }
           const routed = yield* routeOf(admitted, opts);
@@ -1158,7 +1161,6 @@ export const makeDriver = (env: DriverEnv) => {
       const name = event.callName!;
       const rows = yield* db(store.attemptsOf(runId, name));
       const latest = rows.at(-1) ?? null;
-      state.calls += Math.max(0, rows.length - 1);
       if (body.routing !== undefined) {
         routingOf.set(
           name,

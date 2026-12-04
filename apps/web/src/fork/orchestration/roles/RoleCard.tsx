@@ -204,8 +204,13 @@ function LimitFields({
   const commit = () => {
     if (!parsedCap.ok || !poolValid) return;
     const nextPool = pool === "" ? null : pool;
-    if (parsedCap.value === role.maxConcurrent && nextPool === role.poolName) return;
-    void onSave({ maxConcurrent: parsedCap.value, poolName: nextPool });
+    const capChanged = parsedCap.value !== role.maxConcurrent;
+    const poolChanged = nextPool !== role.poolName;
+    if (!capChanged && !poolChanged) return;
+    void onSave({
+      ...(capChanged ? { maxConcurrent: parsedCap.value } : {}),
+      ...(poolChanged ? { poolName: nextPool } : {}),
+    });
   };
   return (
     <div className="flex flex-wrap items-end gap-2 text-xs">

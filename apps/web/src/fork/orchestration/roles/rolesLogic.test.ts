@@ -123,6 +123,34 @@ describe("applyRoleEdit", () => {
     expect(applyRoleEdit(fresh, "root", { kind: "setLimits", limits }, true)).toBeNull();
   });
 
+  it("rebases a cap-only edit without the old pool name", () => {
+    const fresh = role({ chain: [a], revision: 9, maxConcurrent: 3, poolName: "pool-b" });
+    const write = applyRoleEdit(
+      fresh,
+      "global",
+      { kind: "setLimits", limits: { maxConcurrent: 4 } },
+      true,
+    );
+    expect(write).toEqual({
+      scope: "global",
+      revision: 9,
+      request: { chain: [a], maxConcurrent: 4 },
+    });
+    expect(write?.request).not.toHaveProperty("poolName");
+  });
+
+  it("rebases a pool-only edit without the old cap", () => {
+    const fresh = role({ chain: [a], revision: 9, maxConcurrent: 5, poolName: "pool-a" });
+    const limits = { poolName: "pool-c" };
+    const write = applyRoleEdit(fresh, "global", { kind: "setLimits", limits }, true);
+    expect(write).toEqual({
+      scope: "global",
+      revision: 9,
+      request: { chain: [a], poolName: "pool-c" },
+    });
+    expect(write?.request).not.toHaveProperty("maxConcurrent");
+  });
+
   it("appends to the fresh chain so both editors' fallbacks stay, unless it is already there", () => {
     const fresh = role({ chain: [a, b, c], revision: 9 });
     const d = entry("d");

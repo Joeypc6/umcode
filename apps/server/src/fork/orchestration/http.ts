@@ -22,6 +22,7 @@ import { eventStreamResponse } from "../../eventStreamResponse.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
+import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as ServerSettingsService from "../../serverSettings.ts";
 import { WorkflowsJobStore, storeLayer as workflowsStoreLayer } from "../workflows/store.ts";
@@ -255,7 +256,6 @@ type RouteServices =
   | OrchStore
   | ThreadManagementService.ThreadManagementService
   | ProviderRegistry.ProviderRegistry
-  | ProviderAdapterRegistry.ProviderAdapterRegistryV2
   | ProjectService.ProjectService
   | ServerSettingsService.ServerSettingsService;
 
@@ -739,7 +739,25 @@ const cooldownClearRoute = (services: Services) =>
 
 export const routesLayer = Layer.unwrap(
   Effect.gen(function* () {
-    const services = yield* Effect.context<RouteServices>();
+    let services = yield* Effect.context<RouteServices>();
+    const adapters = yield* Effect.serviceOption(ProviderAdapterRegistry.ProviderAdapterRegistryV2);
+    if (Option.isSome(adapters)) {
+      services = Context.add(
+        services,
+        ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+        adapters.value,
+      ) as Services;
+    }
+    const instances = yield* Effect.serviceOption(
+      ProviderInstanceRegistry.ProviderInstanceRegistry,
+    );
+    if (Option.isSome(instances)) {
+      services = Context.add(
+        services,
+        ProviderInstanceRegistry.ProviderInstanceRegistry,
+        instances.value,
+      ) as Services;
+    }
     return Layer.mergeAll(
       modesRoute(services),
       memberRoute(services),

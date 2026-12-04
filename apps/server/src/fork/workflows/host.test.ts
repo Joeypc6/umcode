@@ -2505,3 +2505,160 @@ it.effect(
       expect(kit.agents.starts).toHaveLength(0);
     }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
 );
+
+it.effect("never retries a failed worker whose step has no thread link yet", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.agents.answer("x", { ending: "failed", detail: "usage limit reached" });
+    kit.usage.set("x", [usageTurn(4, 3)]);
+    kit.faults.dropStepThreads = true;
+    const seen = routedHooks(kit, () => kit.agents.answer("x", {}));
+    installScriptHooks({
+      ...seen.hooks,
+      classify: () => Effect.succeed({ preExecution: true }),
+    });
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(
+          `return await agent("x", { label: "x", role: "reviewer" });`,
+        );
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: null });
+        const name = (yield* callOf(kit, runId)).callName!;
+        expect(yield* attemptsOf(kit, runId, name)).toHaveLength(1);
+      }),
+    );
+    expect([...new Set(kit.agents.starts.map((start) => start.model?.model))]).toEqual([
+      "claude-opus",
+    ]);
+  }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect(
+  "settles a routed call refused before admission after a crash before the settle, never admitting it",
+  () =>
+    Effect.gen(function* () {
+      const { kit } = yield* setup();
+      kit.faults.dieAppendSettle = true;
+      let admitted = 0;
+      const seen = routedHooks(kit);
+      installScriptHooks({
+        ...seen.hooks,
+        admit: (attempt) =>
+          Effect.sync(() =>
+            ++admitted === 1
+              ? { ok: false, reason: "this subtree is being cancelled." }
+              : { ok: true, reservationId: `res:${attempt.attemptKey}` },
+          ),
+      });
+      yield* serve(
+        kit,
+        Effect.gen(function* () {
+          const { runId } = yield* kit.submit(
+            `return await agent("x", { label: "x", role: "reviewer" });`,
+          );
+          expect(yield* finished(runId)).toMatchObject({ status: "completed", result: null });
+          expect(kit.faults.dieAppendSettle).toBe(false);
+          const name = (yield* callOf(kit, runId)).callName!;
+          const rows = yield* attemptsOf(kit, runId, name);
+          expect(rows.map((row) => [row.attemptKey, row.status, row.refusal?.kind])).toEqual([
+            [name, "refused", "refused"],
+          ]);
+          expect(admitted).toBe(1);
+        }),
+      );
+      expect(kit.agents.starts).toHaveLength(0);
+    }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+const seedAttempts = (kit: Kit, runId: string, retries: number, delta: number) =>
+  kit.sql(
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      for (let index = 0; index < retries; index++) {
+        const call = `sibling-${Math.floor(index / 3)}`;
+        const attempt = (index % 3) + 1;
+        yield* sql`INSERT INTO fork_wf_attempts (run_id, call_name, attempt_index, attempt_key,
+            payload_json, payload_hash, status, token_delta, charged, created_at, updated_at)
+          VALUES (${runId}, ${call}, ${attempt}, ${`${call}~a${attempt}`}, '{}', 'h', 'settled',
+            ${index === 0 ? delta : 0}, 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`;
+      }
+    }),
+  );
+
+it.effect.each([
+  ["refuses a live call against a sibling's journaled retry charge", 1, 110, "BudgetExceeded"],
+  ["counts journaled retries toward the agent() call limit", 999, 0, "at most 1000 times"],
+] as const)("%s on a replay", ([, retries, delta, message]) =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    const parked = yield* Deferred.make<void>();
+    let routed = 0;
+    installScriptHooks(
+      recordingHooks({
+        route: () =>
+          ++routed === 1
+            ? Deferred.succeed(parked, undefined).pipe(Effect.andThen(Effect.never))
+            : Effect.succeed({
+                kind: "routed",
+                routeJson: jsonText({ entryIndex: 0 }),
+                chainLength: 1,
+                target: PRIMARY,
+              } as const),
+      }).hooks,
+    );
+    const script = `await agent("a", { label: "a" });
+      try { return await agent("c", { label: "c", role: "reviewer" }); } catch (error) { return error.message; }`;
+    const first = yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const submitted = yield* kit.submit(script, { tokenBudget: 100 });
+        yield* Deferred.await(parked);
+        return submitted;
+      }),
+    );
+    yield* seedAttempts(kit, first.runId, retries, delta);
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const done = yield* finished(first.runId);
+        expect(done).toMatchObject({ status: "completed" });
+        expect(String(done.result)).toContain(message);
+      }),
+    );
+    expect(kit.agents.countFor("c")).toBe(0);
+  }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect("pins the target a chainless role validated, whatever the default turns into", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    installScriptHooks(
+      recordingHooks({
+        route: (request) =>
+          Effect.sync(() => {
+            expect(request.inherited).toEqual({ instanceId: "codex", model: "gpt-5" });
+            kit.defaults.model = PRIMARY;
+            return {
+              kind: "routed",
+              routeJson: jsonText({ via: "unconfigured", target: null }),
+              chainLength: 0,
+              target: null,
+            } as const;
+          }),
+      }).hooks,
+    );
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(
+          `return await agent("x", { label: "x", role: "reviewer", excludeModels: ["claude-opus"] });`,
+        );
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: "PONG" });
+      }),
+    );
+    expect(kit.agents.starts.map((start) => start.model)).toEqual([
+      { instanceId: "codex", model: "gpt-5" },
+    ]);
+  }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
