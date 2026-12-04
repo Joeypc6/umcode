@@ -26,7 +26,7 @@ import {
   forkCancelTask,
   rememberCancelRunner,
 } from "./cancel.ts";
-import { drainPendingCascades, handleStoredEvent, pumpCascades } from "./membership.ts";
+import { applyMode, drainPendingCascades, handleStoredEvent, pumpCascades } from "./membership.ts";
 import { openFallback, putMember, readStopReceipt } from "./membershipCache.ts";
 import { OrchStore, OrchStoreError } from "./store.ts";
 import { FakeWorld, layerWithRoots, withProjection } from "./testkit.ts";
@@ -1389,6 +1389,63 @@ it.effect(
         expect(secondError.code).toBe("invalid_request");
         expect(upstreamDescendantsStopped).toEqual([]);
         expect(stopped).toEqual(["run-leaf"]);
+      }).pipe(
+        Effect.provide(workerEnv(fake, stopped)),
+        Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "still rejects a direct-child cancel reusing an earlier ancestor cancel's clientRequestId after Orchestration Mode is switched off",
+  () => {
+    const fake = workerWorld();
+    const stopped: Array<string> = [];
+    const seen: Array<string> = [];
+    return withSw(
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* seedWorker(stopped);
+        const receiptById = new Map<string, object>();
+        const receipts = Layer.mock(CommandReceiptStoreV2)({
+          getByCommandId: (id) =>
+            Effect.succeed(
+              receiptById.has(id) ? Option.some(receiptById.get(id)! as never) : Option.none(),
+            ),
+        });
+        const run = (
+          _scope: McpInvocationContext.McpInvocationScope,
+          req: OrchestratorMcpTaskCancelInput,
+        ) => {
+          seen.push(req.taskId);
+          if (req.taskId === "task-worker") {
+            const id = `command:mcp:ns:cancel-task:${encodeURIComponent(req.clientRequestId!)}`;
+            receiptById.set(id, {
+              commandId: id,
+              threadId: "worker",
+              commandType: "thread.stop",
+              acceptedAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+              resultSequence: 1,
+              status: "accepted",
+              error: null,
+            });
+          }
+          return Effect.succeed(cancelled);
+        };
+        yield* forkCancelTask(
+          scopeOf("root"),
+          { ...cancelInput("task-worker"), clientRequestId: "reused-after-off" } as never,
+          run,
+        ).pipe(Effect.provide(receipts));
+        applyMode(yield* store.putMode("root", { enabled: false, source: "owner" }, 1));
+        const error = yield* forkCancelTask(
+          scopeOf("root"),
+          { ...cancelInput("task-lead"), clientRequestId: "reused-after-off" } as never,
+          run,
+        ).pipe(Effect.provide(receipts), Effect.flip);
+        expect(error.code).toBe("invalid_request");
+        expect(seen).toEqual(["task-worker", "task-nested"]);
       }).pipe(
         Effect.provide(workerEnv(fake, stopped)),
         Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),

@@ -744,7 +744,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
   const membership = yield* provided(resolveMembership(callerId)).pipe(
     Effect.orElseSucceed(() => null),
   );
-  if (membership === null) return yield* run(scope, input);
+  if (membership === null && input.clientRequestId === undefined) return yield* run(scope, input);
   const own = yield* services.threads
     .getThreadRecords(callerId, ["subagents"], { subagentIds: [input.taskId] })
     .pipe(Effect.mapError(unexpected));
@@ -761,11 +761,12 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
           stopCommandId,
           ownTask.childThreadId,
           input.clientRequestId,
-        ).pipe(Effect.andThen(run(scope, input))),
+        ).pipe(Effect.andThen(() => run(scope, input))),
       );
     }
     return yield* run(scope, input);
   }
+  if (membership === null) return yield* run(scope, input);
   const target = yield* services.store.memberByTask(input.taskId).pipe(Effect.mapError(unexpected));
   if (target === null || target.deletedAt !== null || target.kind !== "subagent") {
     return yield* run(scope, input);
