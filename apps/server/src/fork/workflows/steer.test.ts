@@ -827,6 +827,101 @@ it.effect(
     ),
 );
 
+it.effect(
+  "keeps a queued steer in the retry map across a stale owner exit and a transient watcher read failure",
+  () =>
+    withUnitWorld((world, store) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { state } = world.threads;
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          yield* seedCall(store, "fix-auth~1", "Fix auth", "child-auth");
+          state.land = () => "queued-stale";
+          state.runs.set("queued-stale", { id: "queued-stale", status: "queued" });
+          expect((yield* steerScriptWorker(input({ seq: 1 }))).state).toBe("queued");
+          // Owner 1 pauses after reading stale `queued` (read 2) while Owner 2 sees follow-up and fails to persist it.
+          const owner1Read = yield* Deferred.make<void>();
+          const releaseOwner1 = yield* Deferred.make<void>();
+          let owner1Reads = 0;
+          const owner1Threads: ThreadManagementService.ThreadManagementService["Service"] = {
+            ...threads,
+            getThreadRecords: (threadId, fields, filter) =>
+              threads.getThreadRecords(threadId, fields, filter).pipe(
+                Effect.tap(() => {
+                  owner1Reads += 1;
+                  return owner1Reads === 2
+                    ? Deferred.succeed(owner1Read, undefined).pipe(
+                        Effect.andThen(Deferred.await(releaseOwner1)),
+                      )
+                    : Effect.void;
+                }),
+              ),
+          };
+          const owner1 = yield* steerScriptWorker(input({ seq: 1 })).pipe(
+            Effect.provideService(ThreadManagementService.ThreadManagementService, owner1Threads),
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* Deferred.await(owner1Read);
+          state.runs.set("queued-stale", { id: "queued-stale", status: "running" });
+          const failingStore: Store.WorkflowsJobStore["Service"] = {
+            ...store,
+            updateSteer: () =>
+              Effect.fail(new Store.WorkflowsStoreError({ message: "write failed" })),
+          };
+          const owner2 = yield* steerScriptWorker(input({ seq: 1 })).pipe(
+            Effect.provideService(Store.WorkflowsJobStore, failingStore),
+            Effect.flip,
+          );
+          expect(owner2.code).toBe("internal");
+          yield* Deferred.succeed(releaseOwner1, undefined);
+          expect((yield* Fiber.join(owner1)).state).toBe("queued");
+          // Now start the watcher with a transient projection read failure on retry 1; retry 2 must succeed.
+          const failedOnce = yield* Deferred.make<void>();
+          const landed = yield* Deferred.make<void>();
+          let readFailures = 1;
+          const flakyThreads: ThreadManagementService.ThreadManagementService["Service"] = {
+            ...threads,
+            getThreadRecords: (threadId, fields, filter) =>
+              readFailures > 0
+                ? Effect.sync(() => {
+                    readFailures -= 1;
+                  }).pipe(
+                    Effect.andThen(Deferred.succeed(failedOnce, undefined)),
+                    Effect.andThen(Effect.fail({ message: "transient projection error" } as never)),
+                  )
+                : threads.getThreadRecords(threadId, fields, filter),
+          };
+          const watchedStore: Store.WorkflowsJobStore["Service"] = {
+            ...store,
+            updateSteer: (runId, seq, patch) =>
+              store
+                .updateSteer(runId, seq, patch)
+                .pipe(
+                  Effect.tap((row) =>
+                    row?.state === "started_followup"
+                      ? Deferred.succeed(landed, undefined)
+                      : Effect.void,
+                  ),
+                ),
+          };
+          const watcher = yield* watchUnresolvedSteers(Duration.millis(5)).pipe(
+            Effect.provideService(Store.WorkflowsJobStore, watchedStore),
+            Effect.provideService(ThreadManagementService.ThreadManagementService, flakyThreads),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* Deferred.await(failedOnce);
+          yield* TestClock.adjust(Duration.millis(10));
+          yield* Deferred.await(landed);
+          expect(yield* store.getSteer(RUN, 1)).toMatchObject({
+            state: "started_followup",
+            landedRunId: "queued-stale",
+          });
+          yield* Fiber.interrupt(watcher);
+        }),
+      ),
+    ),
+);
+
 it.effect("a cleanup that read before another cleanup never drops a steer queued after both", () =>
   withUnitWorld((world, store) =>
     Effect.gen(function* () {

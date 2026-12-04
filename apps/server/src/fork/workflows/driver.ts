@@ -1455,17 +1455,15 @@ export const makeDriver = (env: DriverEnv) => {
       if (child !== null) continue;
       if (latest !== null && closedAttempt(latest)) {
         if (latest.refusal !== null) {
-          if (latest.reservationId !== null) {
-            const releaseReason =
-              latest.status === "stopped"
-                ? latest.refusal.reason === CANCELLING_REASON
-                  ? "cancelling"
-                  : "stopped"
-                : latest.status === "refused"
-                  ? "refused"
-                  : "terminal";
-            yield* db(scriptHooks.releaseStrict(attemptFor(runId, name, call), releaseReason));
-          }
+          const releaseReason =
+            latest.status === "stopped"
+              ? latest.refusal.reason === CANCELLING_REASON
+                ? "cancelling"
+                : "stopped"
+              : latest.status === "refused"
+                ? "refused"
+                : "terminal";
+          yield* db(scriptHooks.releaseStrict(attemptFor(runId, name, call), releaseReason));
           yield* db(
             store.appendSettle(runId, name, {
               outcome: { ok: false, reason: latest.refusal.reason },
