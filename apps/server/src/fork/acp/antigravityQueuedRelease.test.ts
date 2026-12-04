@@ -34,6 +34,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import { EventSinkStreamError } from "../../orchestration-v2/EventSink.ts";
 import { OrchestratorProjectionError } from "../../orchestration-v2/Orchestrator.ts";
 import type {
   ProjectionRecordField,
@@ -672,7 +673,11 @@ describe("antigravityQueuedRelease", () => {
       >;
       readonly testHooks?: AntigravityQueuedReleaseTestHooks;
     }) {
-      const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+      let sequence = 0;
+      const events = yield* Queue.unbounded<{
+        readonly sequence: number;
+        readonly event: OrchestrationV2DomainEvent;
+      }>();
       const passes = yield* Queue.unbounded<ThreadId>();
       const subscribed = yield* Deferred.make<void>();
       const lock = yield* KeyedLock.make<ThreadId>();
@@ -683,7 +688,8 @@ describe("antigravityQueuedRelease", () => {
         readonly awaited: boolean;
       }> = [];
       const worker = yield* makeAntigravityQueuedRelease({
-        streamDomainEvents: Stream.fromQueue(events),
+        latestSequence: () => Effect.sync(() => sequence),
+        streamStoredEventsFrom: () => Stream.fromQueue(events),
         getThreadRecords: (threadId, fields, filter) =>
           options?.getThreadRecords !== undefined
             ? (options.getThreadRecords(threadId, fields, filter) as Effect.Effect<
@@ -725,7 +731,11 @@ describe("antigravityQueuedRelease", () => {
         fixtures,
         calls,
         worker,
-        push: (event: OrchestrationV2DomainEvent) => Queue.offer(events, event).pipe(Effect.asVoid),
+        push: (event: OrchestrationV2DomainEvent) =>
+          Effect.suspend(() => {
+            sequence += 1;
+            return Queue.offer(events, { sequence, event }).pipe(Effect.asVoid);
+          }),
         awaitPass: Queue.take(passes),
       };
     });
@@ -1300,10 +1310,17 @@ describe("antigravityQueuedRelease", () => {
     );
 
     it.effect(
-      "retries transient domain-event stream failures with backoff and processes subsequent events",
+      "preserves sequence cursor across stream failures and catches up queued events committed during backoff",
       () =>
         Effect.gen(function* () {
-          const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+          const liveEvents = yield* Queue.unbounded<{
+            readonly sequence: number;
+            readonly event: OrchestrationV2DomainEvent;
+          }>();
+          const storedLog: Array<{
+            readonly sequence: number;
+            readonly event: OrchestrationV2DomainEvent;
+          }> = [];
           const subscribed = yield* Queue.unbounded<number>();
           const passes = yield* Queue.unbounded<QueuedReleasePassInfo>();
           const lock = yield* KeyedLock.make<ThreadId>();
@@ -1313,20 +1330,33 @@ describe("antigravityQueuedRelease", () => {
             readonly taskIds: ReadonlyArray<string>;
             readonly awaited: boolean;
           }> = [];
+          const observedAfterSequences: Array<number> = [];
+          let latestSequenceCalls = 0;
           let subscriptions = 0;
 
-          const streamDomainEvents = Stream.unwrap(
-            Effect.sync(() => {
-              subscriptions += 1;
-              if (subscriptions === 1) {
-                return Stream.fail(new Error("transient stream failure"));
-              }
-              return Stream.fromQueue(events);
-            }),
-          );
-
           const worker = yield* makeAntigravityQueuedRelease({
-            streamDomainEvents,
+            latestSequence: () =>
+              Effect.sync(() => {
+                latestSequenceCalls += 1;
+                return storedLog.at(-1)?.sequence ?? 9;
+              }),
+            streamStoredEventsFrom: (afterSequence) => {
+              subscriptions += 1;
+              observedAfterSequences.push(afterSequence);
+              if (subscriptions === 1) {
+                return Stream.concat(
+                  Stream.make({
+                    sequence: 10,
+                    event: makeEvent("run.created", THREAD_ID, makeRun()),
+                  }),
+                  Stream.fail(new EventSinkStreamError({ cause: "transient stream failure" })),
+                );
+              }
+              return Stream.concat(
+                Stream.fromIterable(storedLog.filter((item) => item.sequence > afterSequence)),
+                Stream.fromQueue(liveEvents),
+              );
+            },
             getThreadRecords: (_threadId, fields, filter) =>
               Effect.sync(() => filterRecords(fixture, fields, filter)),
             awaitBackgroundTasks: (input) => {
@@ -1336,7 +1366,7 @@ describe("antigravityQueuedRelease", () => {
             withThreadLock: (threadId, effect) => lock.withLock(threadId, effect),
             getSettings: Effect.succeed(EMPTY_SETTINGS),
             testHooks: {
-              onSubscribed: () => Queue.offer(subscribed, subscriptions + 1).pipe(Effect.asVoid),
+              onSubscribed: () => Queue.offer(subscribed, subscriptions).pipe(Effect.asVoid),
               onPassComplete: (info) => Queue.offer(passes, info).pipe(Effect.asVoid),
             },
           });
@@ -1344,12 +1374,96 @@ describe("antigravityQueuedRelease", () => {
           assert.equal(yield* Queue.take(subscribed), 1);
           yield* TestClock.adjust("500 millis");
           assert.equal(subscriptions, 1);
+          assert.deepEqual(observedAfterSequences, [9]);
+
+          storedLog.push({
+            sequence: 11,
+            event: makeEvent("run.created", THREAD_ID, makeQueuedRun()),
+          });
 
           yield* TestClock.adjust("500 millis");
           assert.equal(yield* Queue.take(subscribed), 2);
-          assert.equal(subscriptions, 2);
+          assert.equal(latestSequenceCalls, 1);
+          assert.deepEqual(observedAfterSequences, [9, 10]);
 
-          yield* Queue.offer(events, makeEvent("run.created", THREAD_ID, makeQueuedRun()));
+          const pass = yield* Queue.take(passes);
+          assert.deepEqual(pass, {
+            threadId: THREAD_ID,
+            observedHeadRunId: RUN_B,
+            released: true,
+          });
+          assert.deepEqual(calls, [
+            { threadId: THREAD_ID, taskIds: ["call_cmd_1"], awaited: false },
+          ]);
+          yield* worker.awaitIdle;
+          assert.equal(yield* worker.activeWorkerCount, 0);
+        }),
+    );
+
+    it.effect(
+      "retries initial latestSequence failure with backoff before establishing cursor",
+      () =>
+        Effect.gen(function* () {
+          const liveEvents = yield* Queue.unbounded<{
+            readonly sequence: number;
+            readonly event: OrchestrationV2DomainEvent;
+          }>();
+          const subscribed = yield* Queue.unbounded<number>();
+          const passes = yield* Queue.unbounded<QueuedReleasePassInfo>();
+          const lock = yield* KeyedLock.make<ThreadId>();
+          const fixture = makeFixture();
+          const calls: Array<{
+            readonly threadId: ThreadId;
+            readonly taskIds: ReadonlyArray<string>;
+            readonly awaited: boolean;
+          }> = [];
+          const observedAfterSequences: Array<number> = [];
+          let latestSequenceAttempts = 0;
+
+          const worker = yield* makeAntigravityQueuedRelease({
+            latestSequence: () =>
+              Effect.suspend(() => {
+                latestSequenceAttempts += 1;
+                if (latestSequenceAttempts === 1) {
+                  return Effect.fail(
+                    new EventSinkStreamError({ cause: "transient latestSequence failure" }),
+                  );
+                }
+                return Effect.succeed(5);
+              }),
+            streamStoredEventsFrom: (afterSequence) => {
+              observedAfterSequences.push(afterSequence);
+              return Stream.fromQueue(liveEvents);
+            },
+            getThreadRecords: (_threadId, fields, filter) =>
+              Effect.sync(() => filterRecords(fixture, fields, filter)),
+            awaitBackgroundTasks: (input) => {
+              calls.push(input);
+              return Effect.succeed({ matched: input.taskIds, unmatched: [] });
+            },
+            withThreadLock: (threadId, effect) => lock.withLock(threadId, effect),
+            getSettings: Effect.succeed(EMPTY_SETTINGS),
+            testHooks: {
+              onSubscribed: () =>
+                Queue.offer(subscribed, observedAfterSequences.length).pipe(Effect.asVoid),
+              onPassComplete: (info) => Queue.offer(passes, info).pipe(Effect.asVoid),
+            },
+          });
+
+          yield* TestClock.adjust("500 millis");
+          assert.equal(latestSequenceAttempts, 1);
+          assert.deepEqual(observedAfterSequences, []);
+          assert.equal(yield* Queue.size(subscribed), 0);
+
+          yield* TestClock.adjust("500 millis");
+          assert.equal(yield* Queue.take(subscribed), 1);
+          assert.equal(latestSequenceAttempts, 2);
+          assert.deepEqual(observedAfterSequences, [5]);
+
+          yield* Queue.offer(liveEvents, {
+            sequence: 6,
+            event: makeEvent("run.created", THREAD_ID, makeQueuedRun()),
+          });
           const pass = yield* Queue.take(passes);
           assert.deepEqual(pass, {
             threadId: THREAD_ID,
@@ -1372,15 +1486,12 @@ describe("antigravityQueuedRelease", () => {
         const fixture = makeFixture();
         let subscriptions = 0;
 
-        const streamDomainEvents = Stream.unwrap(
-          Effect.sync(() => {
-            subscriptions += 1;
-            return Stream.fail(new Error("stream offline"));
-          }),
-        );
-
         yield* makeAntigravityQueuedRelease({
-          streamDomainEvents,
+          latestSequence: () => Effect.succeed(0),
+          streamStoredEventsFrom: () => {
+            subscriptions += 1;
+            return Stream.fail(new EventSinkStreamError({ cause: "stream offline" }));
+          },
           streamRetrySchedule: Schedule.spaced(Duration.seconds(30)),
           getThreadRecords: (_threadId, fields, filter) =>
             Effect.sync(() => filterRecords(fixture, fields, filter)),
@@ -1389,7 +1500,7 @@ describe("antigravityQueuedRelease", () => {
           withThreadLock: (threadId, effect) => lock.withLock(threadId, effect),
           getSettings: Effect.succeed(EMPTY_SETTINGS),
           testHooks: {
-            onSubscribed: () => Queue.offer(subscribed, subscriptions + 1).pipe(Effect.asVoid),
+            onSubscribed: () => Queue.offer(subscribed, subscriptions).pipe(Effect.asVoid),
           },
         }).pipe(Scope.provide(innerScope));
 
@@ -1415,26 +1526,32 @@ describe("antigravityQueuedRelease", () => {
     ])("defers worker execution off the event-handler stack for $name", ({ firstEvent }) =>
       Effect.gen(function* () {
         const order: Array<string> = [];
-        const tail = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const tail = yield* Queue.unbounded<{
+          readonly sequence: number;
+          readonly event: OrchestrationV2DomainEvent;
+        }>();
         const passes = yield* Queue.unbounded<QueuedReleasePassInfo>();
         const lock = yield* KeyedLock.make<ThreadId>();
         const fixture = makeFixture();
 
-        const streamDomainEvents = Stream.concat(
-          Stream.make(firstEvent()),
-          Stream.concat(
-            Stream.fromEffect(
-              Effect.sync(() => {
-                order.push("handler-returned");
-                return makeEvent("thread.metadata-updated", THREAD_ID, makeThread());
-              }),
-            ),
-            Stream.fromQueue(tail),
-          ),
-        );
-
         const worker = yield* makeAntigravityQueuedRelease({
-          streamDomainEvents,
+          latestSequence: () => Effect.succeed(0),
+          streamStoredEventsFrom: () =>
+            Stream.concat(
+              Stream.make({ sequence: 1, event: firstEvent() }),
+              Stream.concat(
+                Stream.fromEffect(
+                  Effect.sync(() => {
+                    order.push("handler-returned");
+                    return {
+                      sequence: 2,
+                      event: makeEvent("thread.metadata-updated", THREAD_ID, makeThread()),
+                    };
+                  }),
+                ),
+                Stream.fromQueue(tail),
+              ),
+            ),
           getThreadRecords: (_threadId, fields, filter) =>
             Effect.sync(() => {
               order.push("getThreadRecords");

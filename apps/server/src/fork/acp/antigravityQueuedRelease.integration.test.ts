@@ -19,7 +19,6 @@ import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRunti
 import { makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
@@ -43,6 +42,7 @@ import {
   type AntigravityAdapterV2Options,
 } from "../../orchestration-v2/Adapters/AntigravityAdapterV2.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
+import * as EventSink from "../../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
@@ -283,17 +283,17 @@ const withScenario = <A, E>(
 
     return yield* Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
       const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
       const serverSettings = yield* ServerSettings.ServerSettingsService;
 
-      const domainEventsSubscribed = yield* Deferred.make<void>();
-      yield* orchestrator.streamDomainEvents.pipe(
-        Stream.onStart(Deferred.succeed(domainEventsSubscribed, undefined).pipe(Effect.asVoid)),
-        Stream.runForEach((event) =>
+      const initialSequence = yield* eventSink.latestSequence();
+      yield* eventSink.stream({ afterSequence: initialSequence }).pipe(
+        Stream.runForEach((stored) =>
           Effect.sync(() => {
-            domainEvents.push(event);
+            domainEvents.push(stored.event);
           }).pipe(Effect.andThen(signal)),
         ),
         Effect.forkScoped,
@@ -301,7 +301,8 @@ const withScenario = <A, E>(
 
       const reactorSubscribed = yield* Deferred.make<void>();
       yield* makeAntigravityQueuedRelease({
-        streamDomainEvents: threadManagement.streamDomainEvents,
+        latestSequence: () => eventSink.latestSequence(),
+        streamStoredEventsFrom: (afterSequence) => eventSink.stream({ afterSequence }),
         getThreadRecords: (threadId, fields, filter) =>
           orchestrator.getThreadRecords(threadId, fields, filter),
         awaitBackgroundTasks: (input) => threadManagement.awaitBackgroundTasks(input),
@@ -332,7 +333,6 @@ const withScenario = <A, E>(
         },
       });
 
-      yield* Deferred.await(domainEventsSubscribed);
       yield* Deferred.await(reactorSubscribed);
       const settle = Effect.yieldNow;
 
@@ -1062,27 +1062,13 @@ describe("antigravity queued release integration", () => {
               const projA = yield* ctx.orchestrator.getThreadProjection(threadId);
               const providerSessionId = projA.providerThreads[0]!.providerSessionId!;
               const runtimeOpt = yield* ctx.sessions.get(providerSessionId);
-              if (Option.isNone(runtimeOpt)) {
-                assert.fail("expected live provider session");
+              if (Option.isNone(runtimeOpt) || runtimeOpt.value.subscribeEvents === undefined) {
+                assert.fail("expected live provider session with subscribeEvents");
               }
-              const exposedRuntime =
-                runtimeOpt.value as ProviderAdapter.ProviderAdapterV2SessionRuntime & {
-                  readonly subscribeEvents: Effect.Effect<
-                    {
-                      readonly events: Stream.Stream<
-                        ProviderAdapter.ProviderAdapterV2Event,
-                        ProviderAdapter.ProviderAdapterEventStreamError
-                      >;
-                    },
-                    never,
-                    Scope.Scope
-                  >;
-                };
-              const subscription = yield* exposedRuntime.subscribeEvents;
+              const subscription = yield* runtimeOpt.value.subscribeEvents;
+              yield* Effect.addFinalizer(() => subscription.close);
               const adapterTerminalSeen = yield* Deferred.make<void>();
-              const adapterSubscribed = yield* Deferred.make<void>();
               yield* subscription.events.pipe(
-                Stream.onStart(Deferred.succeed(adapterSubscribed, undefined).pipe(Effect.asVoid)),
                 Stream.runForEach((event) =>
                   event.type === "turn.terminal"
                     ? Deferred.succeed(adapterTerminalSeen, undefined).pipe(Effect.asVoid)
@@ -1091,7 +1077,6 @@ describe("antigravity queued release integration", () => {
                 Effect.ignore,
                 Effect.forkScoped,
               );
-              yield* Deferred.await(adapterSubscribed);
 
               yield* ctx.dispatchMessage({ threadId, text: "run cmd 2", mode: "queue" });
               yield* Deferred.await(reachedBeforeRelease);

@@ -18,14 +18,17 @@ import {
 } from "@t3tools/contracts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Cause from "effect/Cause";
+import type * as Digest from "effect/crypto/Digest";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
+import type * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
 import { isActiveRun } from "../../orchestration-v2/CommandPolicy.ts";
+import { EventSinkV2 } from "../../orchestration-v2/EventSink.ts";
 import { isBufferedProviderNotification } from "../../orchestration-v2/NotificationMailbox.ts";
 import { OrchestratorV2 } from "../../orchestration-v2/Orchestrator.ts";
 import type {
@@ -34,6 +37,7 @@ import type {
   ProjectionRecords,
 } from "../../orchestration-v2/ProjectionStore.ts";
 import { queuedRunsInDeliveryOrder } from "../../orchestration-v2/QueuedRunOrder.ts";
+import * as RuntimeLayer from "../../orchestration-v2/runtimeLayer.ts";
 import * as ThreadCommandExecutor from "../../orchestration-v2/ThreadCommandExecutor.ts";
 import {
   ACTIVE_RUN_STATUSES,
@@ -119,7 +123,13 @@ export interface AntigravityQueuedReleaseTestHooks {
 }
 
 export interface AntigravityQueuedReleaseDeps {
-  readonly streamDomainEvents: Stream.Stream<OrchestrationV2DomainEvent, Error>;
+  readonly latestSequence: () => Effect.Effect<number, Error>;
+  readonly streamStoredEventsFrom: (
+    afterSequence: number,
+  ) => Stream.Stream<
+    { readonly sequence: number; readonly event: OrchestrationV2DomainEvent },
+    Error
+  >;
   readonly streamRetrySchedule?: Schedule.Schedule<unknown, Error>;
   readonly getThreadRecords: <K extends ProjectionRecordField>(
     threadId: ThreadId,
@@ -676,8 +686,30 @@ export const makeAntigravityQueuedRelease = Effect.fn("AntigravityQueuedRelease.
     }
   };
 
-  const eventStream = deps.streamDomainEvents.pipe(
-    Stream.onStart(Effect.suspend(() => deps.testHooks?.onSubscribed?.() ?? Effect.void)),
+  let cursor: number | null = null;
+  const onStoredEvent = (stored: {
+    readonly sequence: number;
+    readonly event: OrchestrationV2DomainEvent;
+  }): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      if (cursor === null || stored.sequence > cursor) {
+        cursor = stored.sequence;
+      }
+      return onEvent(stored.event);
+    });
+
+  const eventStream = Stream.unwrap(
+    Effect.gen(function* () {
+      if (cursor === null) {
+        cursor = yield* deps.latestSequence();
+      }
+      const stream = deps.streamStoredEventsFrom(cursor);
+      if (deps.testHooks?.onSubscribed !== undefined) {
+        yield* deps.testHooks.onSubscribed();
+      }
+      return stream;
+    }),
+  ).pipe(
     Stream.tapCause((cause) =>
       Cause.hasInterruptsOnly(cause)
         ? Effect.void
@@ -687,7 +719,7 @@ export const makeAntigravityQueuedRelease = Effect.fn("AntigravityQueuedRelease.
   );
 
   yield* forkParked(
-    Stream.runForEach(eventStream, onEvent).pipe(
+    Stream.runForEach(eventStream, onStoredEvent).pipe(
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
           ? Effect.interrupt
@@ -705,15 +737,21 @@ export const makeAntigravityQueuedRelease = Effect.fn("AntigravityQueuedRelease.
 export const antigravityQueuedReleaseLayer: Layer.Layer<
   never,
   never,
-  OrchestratorV2 | ThreadManagementService | ServerSettingsService
+  | OrchestratorV2
+  | ThreadManagementService
+  | ServerSettingsService
+  | SqlClient.SqlClient
+  | Digest.Digest
 > = Layer.effectDiscard(
   Effect.gen(function* () {
     const orchestrator = yield* OrchestratorV2;
+    const eventSink = yield* EventSinkV2;
     const threadManagement = yield* ThreadManagementService;
     const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
     const serverSettings = yield* ServerSettingsService;
     yield* makeAntigravityQueuedRelease({
-      streamDomainEvents: threadManagement.streamDomainEvents,
+      latestSequence: () => eventSink.latestSequence(),
+      streamStoredEventsFrom: (afterSequence) => eventSink.stream({ afterSequence }),
       getThreadRecords: (threadId, fields, filter) =>
         orchestrator.getThreadRecords(threadId, fields, filter),
       awaitBackgroundTasks: (input) => threadManagement.awaitBackgroundTasks(input),
@@ -722,4 +760,4 @@ export const antigravityQueuedReleaseLayer: Layer.Layer<
       runtimeModeCeiling: serverSettings.managedPolicy?.limits?.maxRuntimeMode,
     });
   }),
-).pipe(Layer.provide(ThreadCommandExecutor.layer));
+).pipe(Layer.provide(ThreadCommandExecutor.layer), Layer.provide(RuntimeLayer.layerEventSink));
