@@ -1,12 +1,15 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
-import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { useAtomRefresh, useAtomSet, useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
-import { DownloadIcon, ImageIcon } from "lucide-react";
+import { DownloadIcon, EllipsisIcon, ImageIcon } from "lucide-react";
 import { type CSSProperties, type MouseEvent, useEffect, useState } from "react";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { Input } from "~/components/ui/input";
+import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
+import { Switch } from "~/components/ui/switch";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { cn } from "~/lib/utils";
 import type { AChatBindingInfo } from "../orchestration/wire";
@@ -17,8 +20,11 @@ import {
   channelsKey,
   fetchAChatFileBlob,
   historyKey,
+  joinAChatChannel,
+  leaveAChatChannel,
   loadAChatHistory,
   openAChatEvents,
+  putAChatBindingAtom,
 } from "./clientAtoms";
 import { escapeBidiAndControls, formatFileBytes, isImageFile, isMentionMessage } from "./safeText";
 import type { AChatChannel, AChatFileRef, AChatMessage, AChatStreamEvent } from "./wire";
@@ -52,13 +58,21 @@ interface TabProps {
   readonly threadId: string;
   readonly binding: AChatBindingInfo;
   readonly onBindingRevoked: () => void;
+  readonly canConfigure?: boolean;
+  readonly onBindingChanged?: () => void;
 }
 
 export function AChatTab(props: TabProps) {
   return <AChatTabInner key={`${props.threadId}:${props.binding.revision}`} {...props} />;
 }
 
-function AChatTabInner({ threadId, binding, onBindingRevoked }: TabProps) {
+function AChatTabInner({
+  threadId,
+  binding,
+  onBindingRevoked,
+  canConfigure = false,
+  onBindingChanged,
+}: TabProps) {
   const identity = binding.identity;
   const [selected, setSelected] = useState(MENTIONS);
   const [older, setOlder] = useState<
@@ -76,24 +90,20 @@ function AChatTabInner({ threadId, binding, onBindingRevoked }: TabProps) {
   const [revoked, setRevoked] = useState<string | null>(null);
   const [paging, setPaging] = useState(false);
   const [pageError, setPageError] = useState<string | null>(null);
-  const [seenReady, setSeenReady] = useState(false);
 
   const query = selected === MENTIONS ? { limit: PAGE } : { channel: selected, limit: PAGE };
   const historyAtom = achatHistoryAtomFamily(historyKey(threadId, query, binding.revision));
   const history = Option.getOrUndefined(AsyncResult.value(useAtomValue(historyAtom)));
   const refreshHistory = useAtomRefresh(historyAtom);
-  const channelsResult = Option.getOrUndefined(
-    AsyncResult.value(
-      useAtomValue(achatChannelsAtomFamily(channelsKey(threadId, binding.revision))),
-    ),
-  );
+  const channelsAtom = achatChannelsAtomFamily(channelsKey(threadId, binding.revision));
+  const channelsResult = Option.getOrUndefined(AsyncResult.value(useAtomValue(channelsAtom)));
+  const refreshChannels = useAtomRefresh(channelsAtom);
   const channels: ReadonlyArray<AChatChannel> =
     channelsResult?._tag === "Ok" ? channelsResult.data.channels : [];
 
   const onEvent = useStableCallback((event: AChatStreamEvent) => {
     if (event.type === "ready") {
-      if (seenReady) refreshHistory();
-      setSeenReady(true);
+      refreshHistory();
       return;
     }
     if (event.type === "revoked") {
@@ -163,10 +173,25 @@ function AChatTabInner({ threadId, binding, onBindingRevoked }: TabProps) {
 
   const joined = channels.filter((channel) => !channel.dm && channel.joined);
   const dms = channels.filter((channel) => channel.dm);
+  const selectedJoined = joined.some((channel) => channel.name === selected) ? selected : null;
 
   return (
     <section aria-label="Agent Chat" className="flex min-h-0 flex-col gap-3 text-sm">
-      <StatusLine binding={binding} />
+      <StatusLine
+        threadId={threadId}
+        binding={binding}
+        canConfigure={canConfigure}
+        selectedChannel={selectedJoined}
+        onJoined={(channelName) => {
+          refreshChannels();
+          choose(channelName);
+        }}
+        onLeft={() => {
+          refreshChannels();
+          choose(MENTIONS);
+        }}
+        onBindingChanged={onBindingChanged ?? onBindingRevoked}
+      />
       {revoked === null ? null : (
         <p role="alert" className="rounded-md bg-warning/8 px-2 py-1 text-warning-foreground">
           This binding changed: {escapeBidiAndControls(revoked)}. Refreshing.
@@ -233,7 +258,23 @@ function AChatTabInner({ threadId, binding, onBindingRevoked }: TabProps) {
   );
 }
 
-function StatusLine({ binding }: { readonly binding: AChatBindingInfo }) {
+function StatusLine({
+  threadId,
+  binding,
+  canConfigure,
+  selectedChannel,
+  onJoined,
+  onLeft,
+  onBindingChanged,
+}: {
+  readonly threadId: string;
+  readonly binding: AChatBindingInfo;
+  readonly canConfigure: boolean;
+  readonly selectedChannel: string | null;
+  readonly onJoined: (channel: string) => void;
+  readonly onLeft: () => void;
+  readonly onBindingChanged: () => void;
+}) {
   return (
     <div
       role="status"
@@ -254,6 +295,170 @@ function StatusLine({ binding }: { readonly binding: AChatBindingInfo }) {
           {escapeBidiAndControls(binding.blockedDetail)}
         </span>
       ) : null}
+      {canConfigure ? (
+        <ChatActionsMenu
+          threadId={threadId}
+          binding={binding}
+          selectedChannel={selectedChannel}
+          onJoined={onJoined}
+          onLeft={onLeft}
+          onBindingChanged={onBindingChanged}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function ChatActionsMenu({
+  threadId,
+  binding,
+  selectedChannel,
+  onJoined,
+  onLeft,
+  onBindingChanged,
+}: {
+  readonly threadId: string;
+  readonly binding: AChatBindingInfo;
+  readonly selectedChannel: string | null;
+  readonly onJoined: (channel: string) => void;
+  readonly onLeft: () => void;
+  readonly onBindingChanged: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [channelInput, setChannelInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const saveBinding = useAtomSet(putAChatBindingAtom, { mode: "promiseExit" });
+
+  const toggleListener = async (enabled: boolean) => {
+    setBusy(true);
+    setError(null);
+    const exit = await saveBinding({
+      threadId,
+      request: {
+        identity: binding.identity,
+        listenerEnabled: enabled,
+        storageHosts: [...binding.storageHosts],
+        expectedRevision: binding.revision,
+      },
+    });
+    setBusy(false);
+    if (exit._tag !== "Success") return setError("Could not reach the server.");
+    const result = exit.value;
+    if (result._tag === "Done") {
+      setOpen(false);
+      onBindingChanged();
+      return;
+    }
+    if (result._tag === "Stale") {
+      onBindingChanged();
+      return setError("The binding changed. Try again.");
+    }
+    setError(result.message);
+  };
+
+  const submitJoin = async () => {
+    const trimmed = channelInput.trim();
+    if (trimmed === "" || busy) return;
+    setBusy(true);
+    setError(null);
+    const result = await joinAChatChannel(threadId, { channel: trimmed });
+    setBusy(false);
+    if (result._tag === "Ok") {
+      setChannelInput("");
+      setOpen(false);
+      onJoined(result.data.channel);
+      return;
+    }
+    setError(
+      result._tag === "Failed" || result._tag === "Forbidden"
+        ? result.message
+        : "Could not join channel.",
+    );
+  };
+
+  const leaveSelected = async () => {
+    if (selectedChannel === null || busy) return;
+    setBusy(true);
+    setError(null);
+    const result = await leaveAChatChannel(threadId, { channel: selectedChannel });
+    setBusy(false);
+    if (result._tag === "Ok") {
+      setOpen(false);
+      onLeft();
+      return;
+    }
+    setError(
+      result._tag === "Failed" || result._tag === "Forbidden"
+        ? result.message
+        : "Could not leave channel.",
+    );
+  };
+
+  return (
+    <div className="ml-auto">
+      <Popover
+        open={open}
+        onOpenChange={(next) => {
+          setError(null);
+          setOpen(next);
+        }}
+      >
+        <PopoverTrigger
+          render={<Button variant="ghost" size="icon-xs" aria-label="Chat actions" />}
+        >
+          <EllipsisIcon aria-hidden />
+        </PopoverTrigger>
+        <PopoverPopup align="end" width="sm">
+          <div className="flex flex-col gap-2 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span>Listen for mentions</span>
+              <Switch
+                size="sm"
+                aria-label="Listen for mentions"
+                disabled={busy}
+                checked={binding.listenerEnabled}
+                onCheckedChange={(checked) => void toggleListener(checked)}
+              />
+            </div>
+            <form
+              className="flex items-center gap-1.5"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void submitJoin();
+              }}
+            >
+              <Input
+                size="sm"
+                aria-label="Channel to join"
+                placeholder="#channel"
+                value={channelInput}
+                disabled={busy}
+                onChange={(event) => setChannelInput(event.target.value)}
+              />
+              <Button type="submit" size="xs" disabled={busy || channelInput.trim() === ""}>
+                Join
+              </Button>
+            </form>
+            {selectedChannel === null ? null : (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={busy}
+                onClick={() => void leaveSelected()}
+              >
+                Leave {escapeBidiAndControls(selectedChannel)}
+              </Button>
+            )}
+            {error === null ? null : (
+              <p role="status" className="text-destructive-foreground">
+                {escapeBidiAndControls(error)}
+              </p>
+            )}
+          </div>
+        </PopoverPopup>
+      </Popover>
     </div>
   );
 }

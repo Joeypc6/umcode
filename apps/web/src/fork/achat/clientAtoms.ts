@@ -17,10 +17,12 @@ import {
   fetchAChatIdentitiesAt,
   type HistoryQuery,
   historyParams,
+  joinAChatChannelAt,
+  leaveAChatChannelAt,
   openAChatStream,
   putAChatBindingAt,
 } from "./client";
-import type { AChatStreamEvent } from "./wire";
+import type { AChatJoinChannelRequest, AChatLeaveChannelRequest, AChatStreamEvent } from "./wire";
 
 const OFF = "primary environment off" as const;
 const OFF_MESSAGE = "The primary environment is off.";
@@ -88,6 +90,20 @@ export const putAChatBindingAtom = achatRuntime.fn<PutAChatBindingInput>()(
 export const loadAChatHistory = (threadId: string, query: HistoryQuery) =>
   Effect.runPromise(
     readAt(achatPath(threadId, "history"), fetchAChatHistoryAt, historyParams(query)).pipe(
+      Effect.provide(PrimaryEnvironmentHttpLayer.layer),
+    ),
+  );
+
+export const joinAChatChannel = (threadId: string, request: AChatJoinChannelRequest) =>
+  Effect.runPromise(
+    readAt(achatPath(threadId, "channels/join"), (url) => joinAChatChannelAt(url, request)).pipe(
+      Effect.provide(PrimaryEnvironmentHttpLayer.layer),
+    ),
+  );
+
+export const leaveAChatChannel = (threadId: string, request: AChatLeaveChannelRequest) =>
+  Effect.runPromise(
+    readAt(achatPath(threadId, "channels/leave"), (url) => leaveAChatChannelAt(url, request)).pipe(
       Effect.provide(PrimaryEnvironmentHttpLayer.layer),
     ),
   );

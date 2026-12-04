@@ -14,6 +14,7 @@ import {
   type PutAChatBindingRequest,
 } from "../orchestration/wire";
 import {
+  AChatChannelActionResponse,
   AChatChannelsResponse,
   AChatErrorResponse,
   AChatHistoryResponse,
@@ -21,6 +22,8 @@ import {
   AChatMessage,
   AChatStreamEvent,
   ACHAT_ROUTE,
+  type AChatJoinChannelRequest,
+  type AChatLeaveChannelRequest,
 } from "./wire";
 
 export type AChatFetched<A> =
@@ -120,6 +123,60 @@ export const fetchAChatChannelsAt = (url: string) =>
 
 export const fetchAChatHistoryAt = (url: string) =>
   fetchJsonAt(url, AChatHistoryResponse).pipe(Effect.catch((e) => Effect.succeed(FAILED_OFF(e))));
+
+const decodeChannelAction = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(AChatChannelActionResponse),
+);
+
+const postChannelActionAt = Effect.fn("achat.channel.action")(
+  function* (url: string, body: AChatJoinChannelRequest | AChatLeaveChannelRequest) {
+    const client = yield* HttpClient.HttpClient;
+    const response = yield* client.execute(
+      HttpClientRequest.post(url).pipe(HttpClientRequest.bodyJsonUnsafe(body)),
+    );
+    if (response.status >= 500) {
+      return {
+        _tag: "Failed",
+        message: `The server answered ${response.status}.`,
+      } satisfies AChatFetched<AChatChannelActionResponse>;
+    }
+    if (!isJson(response.headers["content-type"])) {
+      return { _tag: "Unsupported" } satisfies AChatFetched<AChatChannelActionResponse>;
+    }
+    const text = yield* response.text;
+    if (response.status === 200) {
+      return yield* decodeChannelAction(text).pipe(
+        Effect.map((data): AChatFetched<AChatChannelActionResponse> => ({ _tag: "Ok", data })),
+        Effect.orElseSucceed((): AChatFetched<AChatChannelActionResponse> => ({
+          _tag: "Unsupported",
+        })),
+      );
+    }
+    const error = yield* decodeAChatError(text).pipe(Effect.option);
+    if (Option.isNone(error)) {
+      return (
+        response.status === 404
+          ? { _tag: "Unsupported" }
+          : { _tag: "Failed", message: `The server answered ${response.status}.` }
+      ) satisfies AChatFetched<AChatChannelActionResponse>;
+    }
+    const { error: code, message } = error.value;
+    if (response.status === 404) {
+      return { _tag: "NotFound" } satisfies AChatFetched<AChatChannelActionResponse>;
+    }
+    if (response.status === 403 || code === "insufficient_scope" || code === "forbidden") {
+      return { _tag: "Forbidden", message } satisfies AChatFetched<AChatChannelActionResponse>;
+    }
+    return { _tag: "Failed", message } satisfies AChatFetched<AChatChannelActionResponse>;
+  },
+  Effect.catch((e) => Effect.succeed<AChatFetched<AChatChannelActionResponse>>(FAILED_OFF(e))),
+);
+
+export const joinAChatChannelAt = (url: string, body: AChatJoinChannelRequest) =>
+  postChannelActionAt(url, body);
+
+export const leaveAChatChannelAt = (url: string, body: AChatLeaveChannelRequest) =>
+  postChannelActionAt(url, body);
 
 /** Binding goes through the orchestration route only; each refusal keeps its own meaning. */
 export const putAChatBindingAt = Effect.fn("achat.binding.put")(

@@ -91,6 +91,25 @@ export const AChatHistoryResponse = Schema.Struct({
 });
 export type AChatHistoryResponse = typeof AChatHistoryResponse.Type;
 
+export const AChatJoinChannelRequest = Schema.Struct({
+  channel: Schema.String,
+  topic: Schema.optionalKey(Schema.String),
+});
+export type AChatJoinChannelRequest = typeof AChatJoinChannelRequest.Type;
+
+export const AChatLeaveChannelRequest = Schema.Struct({
+  channel: Schema.String,
+});
+export type AChatLeaveChannelRequest = typeof AChatLeaveChannelRequest.Type;
+
+export const AChatChannelActionResponse = Schema.Struct({
+  version: Schema.Literal(ACHAT_API_VERSION),
+  identity: Schema.String,
+  channel: Schema.String,
+  joined: Schema.Boolean,
+});
+export type AChatChannelActionResponse = typeof AChatChannelActionResponse.Type;
+
 export const AChatStreamEvent = Schema.Union([
   Schema.Struct({ type: Schema.Literal("ready") }),
   Schema.Struct({ type: Schema.Literal("message"), message: AChatMessage }),

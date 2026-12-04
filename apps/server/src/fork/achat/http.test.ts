@@ -18,7 +18,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import { HttpClient, HttpRouter } from "effect/http";
+import { HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
@@ -104,6 +104,8 @@ interface PollCall {
 class FakeProtocol {
   readonly polls: Array<PollCall> = [];
   readonly histories: Array<unknown> = [];
+  readonly joins: Array<{ channel: string; topic?: string }> = [];
+  readonly leaves: Array<{ channel: string }> = [];
   readonly downloads: Array<{ fileId: string; approvedHosts: ReadonlyArray<string> }> = [];
   download: () => Promise<Chunks> = async () => [PNG];
   destroyed = Promise.withResolvers<void>();
@@ -134,6 +136,15 @@ class FakeProtocol {
     downloadFileStream: async (_config, input) => {
       this.downloads.push({ fileId: input.fileId, approvedHosts: input.approvedHosts });
       return streamOf(await this.download(), this.destroyed.resolve);
+    },
+    joinChannel: async (_config, input) => {
+      this.joins.push({
+        channel: input.channel,
+        ...(input.topic === undefined ? {} : { topic: input.topic }),
+      });
+    },
+    leaveChannel: async (_config, input) => {
+      this.leaves.push({ channel: input.channel });
     },
   };
 }
@@ -231,29 +242,29 @@ const run = <A, E>(
 
 const as = (who: string) => ({ headers: { "x-test-auth": who } });
 
-const events = <E>(response: { readonly stream: Stream.Stream<Uint8Array, E> }) =>
-  response.stream.pipe(
-    Stream.decodeText,
-    Stream.splitLines,
-    Stream.filter((line) => line.startsWith("data: ")),
-    Stream.map((line) => JSON.parse(line.slice("data: ".length)) as Record<string, any>),
-  );
-
 const openStream = (client: HttpClient.HttpClient, path: string) =>
   Effect.gen(function* () {
+    const connected = yield* Deferred.make<void>();
     const ready = yield* Deferred.make<void>();
     const response = yield* client.get(path, as("standard"));
     expect(response.status).toBe(200);
     expect(response.headers["content-type"]).toContain("text/event-stream");
-    const collected = yield* events(response).pipe(
+    const collected = yield* response.stream.pipe(
+      Stream.decodeText,
+      Stream.splitLines,
+      Stream.tap((line) =>
+        line === ": connected" ? Deferred.succeed(connected, undefined) : Effect.void,
+      ),
+      Stream.filter((line) => line.startsWith("data: ")),
+      Stream.map((line) => JSON.parse(line.slice("data: ".length)) as Record<string, any>),
       Stream.tap((event) =>
         event.type === "ready" ? Deferred.succeed(ready, undefined) : Effect.void,
       ),
       Stream.runCollect,
       Effect.forkChild({ startImmediately: true }),
     );
-    yield* Deferred.await(ready);
-    return collected;
+    yield* Deferred.await(connected);
+    return { collected, ready };
   });
 
 const ROUTES = [
@@ -515,6 +526,15 @@ describe("channels and history", () => {
 
             const rawBad = yield* client.get(`${base}?before=r17-new`, as("standard"));
             expect(rawBad.status).toBe(422);
+            expect((yield* client.get(`${base}?before=`, as("standard"))).status).toBe(422);
+            expect((yield* client.get(`${base}?after=m1`, as("standard"))).status).toBe(422);
+            expect(
+              (yield* client.get(`${base}?channel=general&after=`, as("standard"))).status,
+            ).toBe(422);
+            expect(
+              (yield* client.get(`${base}?channel=general&before=a&after=b`, as("standard")))
+                .status,
+            ).toBe(422);
 
             const page2 = (yield* (yield* client.get(
               `${base}?limit=50&before=${encodeURIComponent(page1.nextBefore)}`,
@@ -527,6 +547,146 @@ describe("channels and history", () => {
         { protocol: customProtocol },
       );
     },
+  );
+
+  it.live(
+    "keeps Mentions cursors compact across 70 DMs and enforces the merged page limit without dropping buffered messages",
+    () => {
+      const dmCount = 70;
+      const dms = Array.from({ length: dmCount }, (_, i) => ({
+        name: `dm-${String(i).padStart(24, "0")}`,
+        dm: true,
+        joined: true,
+        members: 2,
+        topic: null,
+      }));
+      const customProtocol: AChatProtocol = {
+        channels: async () => dms,
+        history: async (_config, input = {}) => {
+          const idx = Number((input.channel ?? "").slice(3));
+          const newerId = `01JDM${String(idx).padStart(2, "0")}NEW00000000000000000`;
+          const olderId = `01JDM${String(idx).padStart(2, "0")}OLD00000000000000000`;
+          if (input.before === undefined) {
+            return {
+              messages: [
+                {
+                  ...message(newerId, `new-${idx}`),
+                  channel: input.channel ?? null,
+                  at: `2026-12-04T12:${String(Math.floor(idx / 60)).padStart(2, "0")}:${String(idx % 60).padStart(2, "0")}.000Z`,
+                },
+              ],
+              hasMore: true,
+            };
+          }
+          expect(input.before).toBe(newerId);
+          return {
+            messages: [
+              {
+                ...message(olderId, `old-${idx}`),
+                channel: input.channel ?? null,
+                at: `2026-12-04T10:${String(Math.floor(idx / 60)).padStart(2, "0")}:${String(idx % 60).padStart(2, "0")}.000Z`,
+              },
+            ],
+            hasMore: false,
+          };
+        },
+        poll: async () => ({ messages: [], cursor: "" }),
+        downloadFileStream: async () => {
+          throw new AChatError("unused", "not_found", 404);
+        },
+      };
+      return run(
+        (client) =>
+          Effect.gen(function* () {
+            const binding = yield* bind(ROOT);
+            const base = `/api/fork/achat/threads/${ROOT}/history`;
+            const seenIds = new Set<string>();
+            let cursor: string | null = null;
+            let pages = 0;
+            while (true) {
+              const url =
+                cursor === null
+                  ? `${base}?limit=50`
+                  : `${base}?limit=50&before=${encodeURIComponent(cursor)}`;
+              const res = yield* client.get(url, as("standard"));
+              expect(res.status).toBe(200);
+              const body = (yield* res.json) as any;
+              expect(body.messages.length).toBeLessThanOrEqual(50);
+              for (const msg of body.messages) {
+                expect(seenIds.has(msg.id)).toBe(false);
+                seenIds.add(msg.id);
+              }
+              if (body.nextBefore !== null) {
+                expect(body.nextBefore.length).toBeLessThan(64);
+              }
+              pages += 1;
+              cursor = body.nextBefore;
+              if (cursor === null) break;
+              if (pages === 1) {
+                const staleProbe = cursor;
+                expect(staleProbe.startsWith("m1_")).toBe(true);
+              }
+              expect(pages).toBeLessThan(10);
+            }
+            expect(seenIds.size).toBe(dmCount * 2);
+
+            const pageForStale = (yield* (yield* client.get(`${base}?limit=50`, as("standard")))
+              .json) as any;
+            yield* bind(ROOT, binding.revision);
+            const afterRevoke = yield* client.get(
+              `${base}?limit=50&before=${encodeURIComponent(pageForStale.nextBefore)}`,
+              as("standard"),
+            );
+            expect(afterRevoke.status).toBe(422);
+          }),
+        { protocol: customProtocol },
+      );
+    },
+  );
+
+  it.live("joins and leaves rooms only for admin sessions and refuses DM keys", () =>
+    run((client, _revoked, fake) =>
+      Effect.gen(function* () {
+        yield* bind(ROOT);
+        const joinPath = `/api/fork/achat/threads/${ROOT}/channels/join`;
+        const leavePath = `/api/fork/achat/threads/${ROOT}/channels/leave`;
+        const postJson = (path: string, who: string, body: unknown) =>
+          client.execute(
+            HttpClientRequest.post(path).pipe(
+              HttpClientRequest.setHeader("x-test-auth", who),
+              HttpClientRequest.bodyJsonUnsafe(body),
+            ),
+          );
+
+        expect((yield* postJson(joinPath, "guest", { channel: "#ops" })).status).toBe(401);
+        expect((yield* postJson(joinPath, "standard", { channel: "#ops" })).status).toBe(403);
+        expect((yield* postJson(joinPath, "relayOnly", { channel: "#ops" })).status).toBe(403);
+        expect((yield* postJson(leavePath, "standard", { channel: "#ops" })).status).toBe(403);
+
+        const dmKey = "dm-0123456789abcdef01234567";
+        expect((yield* postJson(joinPath, "admin", { channel: dmKey })).status).toBe(422);
+        expect((yield* postJson(leavePath, "admin", { channel: dmKey })).status).toBe(422);
+
+        const joined = yield* postJson(joinPath, "admin", { channel: "#ops", topic: "triage" });
+        expect(joined.status).toBe(200);
+        expect(yield* joined.json).toEqual({
+          version: 1,
+          identity: IDENTITY,
+          channel: "#ops",
+          joined: true,
+        });
+        const left = yield* postJson(leavePath, "admin", { channel: "ops" });
+        expect(left.status).toBe(200);
+        expect(yield* left.json).toEqual({
+          version: 1,
+          identity: IDENTITY,
+          channel: "#ops",
+          joined: false,
+        });
+        expect(fake.joins).toEqual([{ channel: "ops", topic: "triage" }]);
+        expect(fake.leaves).toEqual([{ channel: "ops" }]);
+      }),
+    ),
   );
 
   it.live("live feed does not repeat fromNow when the initial poll omits an empty cursor", () =>
@@ -571,7 +731,11 @@ describe("live events", () => {
         const second = yield* openStream(client, path);
         const call = yield* Effect.promise(fake.nextPoll);
         expect(call.input).toMatchObject({ fromNow: true, waitS: 1 });
+        expect(yield* Deferred.isDone(first.ready)).toBe(false);
+        expect(yield* Deferred.isDone(second.ready)).toBe(false);
         call.resolve({ messages: [message("m1")], cursor: "c1" });
+        yield* Deferred.await(first.ready);
+        yield* Deferred.await(second.ready);
         const next = yield* Effect.promise(fake.nextPoll);
         expect(next.input).toMatchObject({ after: "c1" });
         expect(fake.polls).toHaveLength(2);
@@ -595,7 +759,7 @@ describe("live events", () => {
           reason: "unbound",
         });
         for (const stream of [first, second]) {
-          const seen = yield* Fiber.join(stream);
+          const seen = yield* Fiber.join(stream.collected);
           expect(seen).toEqual([
             { type: "ready" },
             { type: "message", message: { ...message("m1"), text: "evil\\u202etxt\\u0007" } },
@@ -634,7 +798,7 @@ describe("live events", () => {
             .split("\n")
             .filter((line) => line.startsWith("data: "))
             .map((line) => JSON.parse(line.slice("data: ".length))),
-        ).toEqual([{ type: "ready" }, { type: "revoked", reason: "binding_changed" }]);
+        ).toEqual([{ type: "revoked", reason: "binding_changed" }]);
         expect(fake.polls).toHaveLength(1);
       }),
     ),
@@ -647,7 +811,7 @@ describe("live events", () => {
         const stream = yield* openStream(client, `/api/fork/achat/threads/${ROOT}/events`);
         const call = yield* Effect.promise(fake.nextPoll);
         yield* Deferred.succeed(revoked, undefined);
-        expect(yield* Fiber.join(stream)).toEqual([{ type: "ready" }]);
+        expect(yield* Fiber.join(stream.collected)).toEqual([]);
         yield* aborted(call);
         expect(fake.polls).toHaveLength(1);
       }),
@@ -681,9 +845,11 @@ describe("live events", () => {
           yield* Effect.promise(() => entered.promise);
           yield* store.deleteAChatBinding(ROOT, binding.revision);
           release.resolve();
-          expect((yield* Fiber.join(pending)).replaceAll(": ping\n\n", "")).toBe(
-            'data: {"type":"ready"}\n\nevent: revoked\ndata: {"type":"revoked","reason":"binding_changed"}\n\n',
-          );
+          expect(
+            (yield* Fiber.join(pending))
+              .replaceAll(": ping\n\n", "")
+              .replaceAll(": connected\n\n", ""),
+          ).toBe('event: revoked\ndata: {"type":"revoked","reason":"binding_changed"}\n\n');
           expect(fake.polls).toHaveLength(0);
         }),
       {
@@ -759,8 +925,8 @@ describe("live feed fiber", () => {
           live.subscribe("root:3", config, check),
           live.subscribe("root:3", config, check),
         ]).pipe(Effect.provideService(Scope.Scope, scope));
-        const collected = yield* Effect.forEach(streams, (stream) =>
-          Stream.runCollect(stream).pipe(Effect.forkChild({ startImmediately: true })),
+        const collected = yield* Effect.forEach(streams, (sub) =>
+          Stream.runCollect(sub.messages).pipe(Effect.forkChild({ startImmediately: true })),
         );
         const first = yield* Effect.promise(fake.nextPoll);
         expect(checks).toBe(1);

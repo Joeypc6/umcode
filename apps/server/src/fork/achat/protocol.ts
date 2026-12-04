@@ -107,6 +107,7 @@ const idString = (value: unknown): string | null =>
   typeof value === "string" ? value : typeof value === "number" ? String(value) : null;
 
 const DM_CHANNEL_KEY = /^dm-[0-9a-f]{24}$/;
+const MAX_DATE_MS = 8_640_000_000_000_000;
 
 /** Agent Chat names rooms bare ("general") and DMs as "dm-<24hex>" or "@..."; prefix "#" only on rooms. */
 const normalizeChannelName = (name: string): string =>
@@ -120,7 +121,9 @@ const timestampOf = (record: Record<string, unknown>): string => {
   }
   for (const key of ["createdUnixMs", "atUnixMs"]) {
     const parsed = parseUnixMs(record[key]);
-    if (parsed !== null) return new Date(parsed).toISOString();
+    if (parsed !== null && Math.abs(parsed) <= MAX_DATE_MS) {
+      return new Date(parsed).toISOString();
+    }
   }
   return "";
 };
@@ -288,15 +291,31 @@ export const who = async (
 
 export const joinChannel = async (
   config: AChatClientConfig,
-  input: { readonly channel: string; readonly topic?: string },
+  input: { readonly channel: string; readonly topic?: string; readonly signal?: AbortSignal },
 ): Promise<void> => {
   const name = input.channel.replace(/^#+/, "");
-  if (!CHANNEL_NAME.test(name))
+  if (!CHANNEL_NAME.test(name) || DM_CHANNEL_KEY.test(name))
     throw new AChatError("channel names are 1-64 of a-z 0-9 _ -", "bad_request");
   await config.sessions.call(config.identity, {
     method: "POST",
     path: `/api/v1/agent-chat/channels/${encodeURIComponent(name)}:join`,
     body: { password: "", topic: input.topic ?? "" },
+    ...(input.signal ? { signal: input.signal } : {}),
+  });
+};
+
+export const leaveChannel = async (
+  config: AChatClientConfig,
+  input: { readonly channel: string; readonly signal?: AbortSignal },
+): Promise<void> => {
+  const name = input.channel.replace(/^#+/, "");
+  if (!CHANNEL_NAME.test(name) || DM_CHANNEL_KEY.test(name))
+    throw new AChatError("channel names are 1-64 of a-z 0-9 _ -", "bad_request");
+  await config.sessions.call(config.identity, {
+    method: "POST",
+    path: `/api/v1/agent-chat/channels/${encodeURIComponent(name)}:leave`,
+    body: {},
+    ...(input.signal ? { signal: input.signal } : {}),
   });
 };
 

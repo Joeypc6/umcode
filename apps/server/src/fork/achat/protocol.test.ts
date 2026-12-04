@@ -20,6 +20,7 @@ import {
   downloadFileStream,
   history,
   joinChannel,
+  leaveChannel,
   poll,
   sendMessage,
   uploadFiles,
@@ -716,7 +717,15 @@ describe("file transfer", () => {
               from: "@bob/main",
               to: IDENTITY,
               text: "dm",
-              createdUnixMs: "1796400001000",
+              createdUnixMs: "-1",
+            },
+            {
+              id: "m3",
+              channel: dmKey,
+              from: "@bob/main",
+              to: IDENTITY,
+              text: "overflow",
+              createdUnixMs: "8640000000000001",
             },
           ],
           more: false,
@@ -727,8 +736,15 @@ describe("file transfer", () => {
     const listed = await channels(c);
     expect(listed.map((ch) => ch.name)).toEqual(["#dm-ops", dmKey]);
     const page = await history(c, { channel: dmKey });
-    expect(page.messages.map((m) => m.channel)).toEqual(["#dm-ops", dmKey]);
+    expect(page.messages.map((m) => m.channel)).toEqual(["#dm-ops", dmKey, dmKey]);
     expect(page.messages[0]?.at).toBe("2026-12-04T16:00:00.000Z");
+    expect(page.messages[1]?.at).toBe("1969-12-31T23:59:59.999Z");
+    expect(page.messages[2]?.at).toBe("");
+
+    await leaveChannel(c, { channel: "#dm-ops" });
+    expect(seen.some((req) => req.path === "/api/v1/agent-chat/channels/dm-ops:leave")).toBe(true);
+    await expect(leaveChannel(c, { channel: dmKey })).rejects.toThrow(AChatError);
+    await expect(joinChannel(c, { channel: dmKey })).rejects.toThrow(AChatError);
 
     const init = await poll(c, { fromNow: true, waitS: 0 });
     expect(init.cursor).toBe("");

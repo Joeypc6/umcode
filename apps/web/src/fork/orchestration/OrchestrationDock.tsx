@@ -474,9 +474,19 @@ function ChatHost({
   const atom = opsAtomFamily(threadKey(shown));
   const ops = Option.getOrUndefined(AsyncResult.value(useAtomValue(atom)));
   const refresh = useAtomRefresh(atom);
+  const canConfigureChat = useEnvironmentScope(root.environmentId, AuthRelayConfigureScope);
+  const canOperate = useEnvironmentScope(root.environmentId, AuthOrchestrationOperateScope);
   const binding = ops?._tag === "Ok" ? ops.data.achat : undefined;
   if (binding == null) return null;
-  return <AChatTab threadId={root.threadId} binding={binding} onBindingRevoked={refresh} />;
+  return (
+    <AChatTab
+      threadId={root.threadId}
+      binding={binding}
+      canConfigure={canConfigureChat && canOperate}
+      onBindingChanged={refresh}
+      onBindingRevoked={refresh}
+    />
+  );
 }
 
 function TodosHost({

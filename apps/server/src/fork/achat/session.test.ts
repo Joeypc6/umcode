@@ -18,6 +18,7 @@ import {
   apiJson,
   assertApiOrigin,
   MAX_JSON_BYTES,
+  parseUnixMs,
   RENEW_MS,
 } from "./session.ts";
 import type { SignNonceInput } from "./sign.ts";
@@ -301,6 +302,15 @@ describe("AChatSessions", () => {
     expect(await sessions.call(config(), { method: "GET", path: "/a" })).toEqual({ ok: true });
     expect(await sessions.call(config(), { method: "GET", path: "/b" })).toEqual({ ok: true });
     expect(logins).toBe(1);
+  });
+
+  it("parses signed and unsigned decimal int64 strings safely", () => {
+    expect(parseUnixMs("-1")).toBe(-1);
+    expect(parseUnixMs("0")).toBe(0);
+    expect(parseUnixMs("1796400000000")).toBe(1_796_400_000_000);
+    expect(parseUnixMs("8640000000000001")).toBe(8_640_000_000_000_001);
+    expect(parseUnixMs("9007199254740992")).toBeNull();
+    expect(parseUnixMs("abc")).toBeNull();
   });
 });
 

@@ -48,6 +48,10 @@ interface Stub {
     url: URL,
   ) => { messages: ReadonlyArray<object>; hasMore: boolean } | { status: number; body: unknown };
   historyRequests: Array<URL>;
+  joins: Array<unknown>;
+  leaves: Array<unknown>;
+  bindingPuts: Array<unknown>;
+  deferReady: boolean;
   publish: (event: object) => Promise<void>;
   eventsOpened: number;
 }
@@ -64,7 +68,25 @@ let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const active = current;
   if (active === undefined) return originalFetch(input, init);
-  const url = new URL(new Request(input, init).url);
+  const request = new Request(input, init);
+  const url = new URL(request.url);
+  if (
+    url.pathname === `/api/fork/orchestration/threads/${THREAD}/achat` &&
+    request.method === "PUT"
+  ) {
+    const body = (await request.json()) as Record<string, unknown>;
+    active.bindingPuts.push(body);
+    const nextRevision = Number(body.expectedRevision ?? 1) + 1;
+    return json(200, {
+      version: 1,
+      achat: binding({
+        listenerEnabled: body.listenerEnabled === true,
+        listenerState: body.listenerEnabled === true ? "on" : "off",
+        revision: nextRevision,
+      }),
+      revision: nextRevision,
+    });
+  }
   if (!url.pathname.startsWith(API)) return new Response("not found", { status: 404 });
   const path = url.pathname.slice(API.length);
   if (path === "/events") {
@@ -73,7 +95,9 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       new ReadableStream<Uint8Array>({
         start(started) {
           controller = started;
-          started.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "ready" })}\n\n`));
+          if (!active.deferReady) {
+            started.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "ready" })}\n\n`));
+          }
         },
       }),
       { headers: { "content-type": "text/event-stream" } },
@@ -81,6 +105,23 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (path === "/channels") {
     return json(200, { version: 1, identity: ME, channels: active.channels });
+  }
+  if (path === "/channels/join" && request.method === "POST") {
+    const body = (await request.json()) as { channel: string };
+    active.joins.push(body);
+    const name = body.channel.startsWith("#") ? body.channel : `#${body.channel}`;
+    active.channels = [
+      ...active.channels,
+      { name, dm: false, joined: true, members: 1, topic: null },
+    ];
+    return json(200, { version: 1, identity: ME, channel: name, joined: true });
+  }
+  if (path === "/channels/leave" && request.method === "POST") {
+    const body = (await request.json()) as { channel: string };
+    active.leaves.push(body);
+    const name = body.channel.startsWith("#") ? body.channel : `#${body.channel}`;
+    active.channels = active.channels.filter((ch) => (ch as { name: string }).name !== name);
+    return json(200, { version: 1, identity: ME, channel: name, joined: false });
   }
   if (path === "/history") {
     active.historyRequests.push(url);
@@ -103,6 +144,10 @@ function installStub(history: Stub["history"]): Stub & Disposable {
     channels: CHANNELS,
     history,
     historyRequests: [],
+    joins: [],
+    leaves: [],
+    bindingPuts: [],
+    deferReady: false,
     eventsOpened: 0,
     publish: async (event) => {
       await expect.poll(() => controller).toBeDefined();
@@ -122,13 +167,24 @@ function installStub(history: Stub["history"]): Stub & Disposable {
   });
 }
 
-const mount = (props: { binding?: AChatBindingInfo; onBindingRevoked?: () => void } = {}) =>
+const mount = (
+  props: {
+    binding?: AChatBindingInfo;
+    canConfigure?: boolean;
+    onBindingChanged?: () => void;
+    onBindingRevoked?: () => void;
+  } = {},
+) =>
   render(
     <>
       <OrchestrationAccent />
       <AChatTab
         threadId={THREAD}
         binding={props.binding ?? binding()}
+        {...(props.canConfigure === undefined ? {} : { canConfigure: props.canConfigure })}
+        {...(props.onBindingChanged === undefined
+          ? {}
+          : { onBindingChanged: props.onBindingChanged })}
         onBindingRevoked={props.onBindingRevoked ?? (() => undefined)}
       />
     </>,
@@ -440,5 +496,86 @@ describe("revoked binding", () => {
     await openChannel(dmKey);
     await expect.element(page.getByText("channel required")).toBeVisible();
     await expect.element(page.getByText("live 24-hex dm visible")).toBeVisible();
+  });
+
+  it("refreshes history when the first SSE ready arrives after the initial load", async () => {
+    let calls = 0;
+    using stub = installStub(() => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          messages: [message("m-before", { mentions: [ME], text: "initial mention" })],
+          hasMore: false,
+        };
+      }
+      return {
+        messages: [
+          message("m-before", { mentions: [ME], text: "initial mention" }),
+          message("m-gap", { mentions: [ME], text: "arrived before ready" }),
+        ],
+        hasMore: false,
+      };
+    });
+    stub.deferReady = true;
+    await using _screen = await mount();
+    await expect.element(page.getByText("initial mention")).toBeVisible();
+    expect(document.body.textContent ?? "").not.toContain("arrived before ready");
+
+    await stub.publish({ type: "ready" });
+    await expect.element(page.getByText("arrived before ready")).toBeVisible();
+  });
+
+  it("exposes join, leave and listener toggle in the Chat actions menu only when canConfigure is true", async () => {
+    using stub = installStub(byChannel);
+    const onBindingChanged = vi.fn();
+    await using screen = await mount({ canConfigure: false });
+    await expect.element(page.getByText("can you review?")).toBeVisible();
+    expect(page.getByRole("button", { name: "Chat actions" }).elements()).toHaveLength(0);
+
+    await screen.rerender(
+      <>
+        <OrchestrationAccent />
+        <AChatTab
+          threadId={THREAD}
+          binding={binding()}
+          canConfigure
+          onBindingChanged={onBindingChanged}
+          onBindingRevoked={() => undefined}
+        />
+      </>,
+    );
+
+    await act(async () =>
+      (page.getByRole("button", { name: "Chat actions" }).element() as HTMLElement).click(),
+    );
+    await expect.element(page.getByRole("switch", { name: "Listen for mentions" })).toBeVisible();
+    await act(async () =>
+      (page.getByRole("switch", { name: "Listen for mentions" }).element() as HTMLElement).click(),
+    );
+    await expect.poll(() => stub.bindingPuts.length).toBe(1);
+    expect(stub.bindingPuts[0]).toMatchObject({ listenerEnabled: true, expectedRevision: 1 });
+    await expect.poll(() => onBindingChanged.mock.calls.length).toBe(1);
+
+    await act(async () =>
+      (page.getByRole("button", { name: "Chat actions" }).element() as HTMLElement).click(),
+    );
+    await page.getByRole("textbox", { name: "Channel to join" }).fill("#triage");
+    await act(async () =>
+      (page.getByRole("button", { name: "Join" }).element() as HTMLElement).click(),
+    );
+    await expect.poll(() => stub.joins.length).toBe(1);
+    expect(stub.joins[0]).toEqual({ channel: "#triage" });
+    await expect.poll(() => channelButton("#triage")).not.toBeNull();
+
+    await act(async () =>
+      (page.getByRole("button", { name: "Chat actions" }).element() as HTMLElement).click(),
+    );
+    await expect.element(page.getByRole("button", { name: "Leave #triage" })).toBeVisible();
+    await act(async () =>
+      (page.getByRole("button", { name: "Leave #triage" }).element() as HTMLElement).click(),
+    );
+    await expect.poll(() => stub.leaves.length).toBe(1);
+    expect(stub.leaves[0]).toEqual({ channel: "#triage" });
+    await expect.poll(() => channelButton("#triage")).toBeNull();
   });
 });
