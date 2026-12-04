@@ -10,6 +10,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
+import * as ThreadCommandExecutor from "../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
@@ -148,9 +149,42 @@ const withSortedThreadLocks = <A, E, R>(
   return unique.reduceRight((acc, id) => store.withThreadLock(id, acc), effect);
 };
 
+const withChildCommandLock = Effect.fn("OrchPlan.withChildCommandLock")(function* <A, E, R>(
+  threadId: string | null,
+  effect: Effect.Effect<A, E, R>,
+) {
+  if (threadId === null) return yield* effect;
+  const executorOpt = yield* Effect.serviceOption(ThreadCommandExecutor.ThreadCommandExecutor);
+  if (Option.isNone(executorOpt)) return yield* effect;
+  return yield* executorOpt.value.withLock(ThreadId.make(threadId), effect);
+});
+
+const reservedNodeThreadIdBytes = (node: PlanNodeRow): number => {
+  if (node.threadId !== null) return node.threadId.length;
+  if (node.status === "running" && node.dispatchCommandId !== null) {
+    return derive.delegatedTaskThread({ commandId: CommandId.make(node.dispatchCommandId) }).length;
+  }
+  return 0;
+};
+
+const planNodeThreadIdBytesExcluding = (
+  nodes: ReadonlyArray<PlanNodeRow>,
+  excludeNodeId: string,
+): number =>
+  nodes.reduce(
+    (sum, item) => (item.nodeId === excludeNodeId ? sum : sum + reservedNodeThreadIdBytes(item)),
+    0,
+  );
+
 // Mutated strictly under `store.withPlanLock(rootThreadId)`.
-const inFlightLaunches = new Set<string>();
+const inFlightLaunches = new Map<string, number>();
 const planThreads = new Map<string, string>();
+
+const clearInFlightLaunch = (attemptId: string, dispatchEpoch: number): void => {
+  if (inFlightLaunches.get(attemptId) === dispatchEpoch) {
+    inFlightLaunches.delete(attemptId);
+  }
+};
 
 export const resetPlanRuntimeForTests = (): void => {
   inFlightLaunches.clear();
@@ -815,23 +849,33 @@ export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function*
       snapshot.ownedFiles.length > 0,
     );
 
-    const bound = yield* store.withPlanLock(
+    const boundResult = yield* store.withPlanLock(
       rootThreadId,
       store.transaction(
         Effect.gen(function* () {
-          if (inFlightLaunches.has(launchAttemptId)) return false;
+          if (inFlightLaunches.has(launchAttemptId)) return "noop" as const;
           const mode = yield* store.getMode(rootThreadId);
-          if (mode === null || mode.deletedAt !== null) return false;
+          if (mode === null || mode.deletedAt !== null) return "noop" as const;
           const active = yield* store.plans.getActive(rootThreadId);
-          if (active === null || active.planId !== planId) return false;
-          const node = yield* store.plans.getNode(planId, nodeId);
+          if (active === null || active.planId !== planId) return "noop" as const;
+          const snap = yield* store.plans.getSnapshot(planId);
+          const node = snap?.nodes.find((n) => n.nodeId === nodeId) ?? null;
           if (
+            snap === null ||
             node === null ||
             node.status !== "running" ||
             node.launchAttemptId !== launchAttemptId ||
             node.dispatchEpoch !== snapshot.epoch
           ) {
-            return false;
+            return "noop" as const;
+          }
+          if (!isPlanThreadId(resolved.threadId)) {
+            return "invalid_thread_id" as const;
+          }
+          const totalThreadIdBytes =
+            planNodeThreadIdBytesExcluding(snap.nodes, nodeId) + resolved.threadId.length;
+          if (totalThreadIdBytes > PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal) {
+            return "budget_exceeded" as const;
           }
           const alreadyBound =
             node.threadId === resolved.threadId &&
@@ -839,7 +883,7 @@ export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function*
             (node.ownedFiles.length === 0 || node.baseSource !== null);
           if (alreadyBound) {
             planThreads.set(resolved.threadId, rootThreadId);
-            return false;
+            return "noop" as const;
           }
           const worktreeToBind =
             isolatedWorktree !== null &&
@@ -866,15 +910,21 @@ export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function*
               ? { baseCommitSha: null, baseSource: "unknown" as PlanBaseSource }
               : {}),
           });
-          if (updated === null) return false;
+          if (updated === null) return "noop" as const;
           planThreads.set(resolved.threadId, rootThreadId);
-          return true;
+          return "bound" as const;
         }),
       ),
     );
-    if (bound) {
+    if (boundResult === "bound") {
       publishPlan(rootThreadId);
       return { outcome: "bound", threadId: resolved.threadId, taskId: resolved.taskId };
+    }
+    if (boundResult === "budget_exceeded") {
+      return { outcome: "unknown", reason: "thread_id_budget_exceeded" };
+    }
+    if (boundResult === "invalid_thread_id") {
+      return { outcome: "unknown", reason: "invalid_thread_id" };
     }
     return { outcome: "noop" };
   }
@@ -1537,438 +1587,505 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
   }
 
   const manualAttemptId = manualBindInfo !== null ? yield* newAttemptId : null;
+  const lockChildThreadId =
+    leavingRunning || retryingFailed
+      ? checkedThreadId
+      : manualBindInfo !== null
+        ? manualBindInfo.threadId
+        : null;
+  const needsThreadLocks = leavingRunning || retryingFailed || manualBindInfo !== null;
 
   const commitLocked = store.withPlanLock(
     args.rootThreadId,
-    store.transaction(
-      Effect.gen(function* () {
-        const { plan } = yield* requireLiveRootAndPlan(
-          store,
-          args.rootThreadId,
-          prelim.plan.planId,
-        );
-        const snap = (yield* store.plans.getSnapshot(plan.planId))!;
-        const node = snap.nodes.find((n) => n.nodeId === args.nodeId);
-        if (node === null || node === undefined) {
-          return yield* failNotFound(`Node "${args.nodeId}" not found.`);
-        }
-        if (args.expectedRevision !== undefined && node.revision !== args.expectedRevision) {
-          return yield* failStale("Node changed since you read it.", {
-            currentRevision: node.revision,
-          });
-        }
-        if (args.status !== undefined || manualBindInfo !== null || explicitBasePin !== null) {
-          if (
-            node.status !== checkedStatus ||
-            node.launchAttemptId !== checkedAttemptId ||
-            node.dispatchEpoch !== checkedEpoch ||
-            ((leavingRunning || retryingFailed) && node.threadId !== checkedThreadId)
-          ) {
-            return yield* failStale("Node execution state changed since preflight check.", {
-              currentRevision: node.revision,
-            });
-          }
-          if (
-            leavingRunning &&
-            node.launchAttemptId !== null &&
-            inFlightLaunches.has(node.launchAttemptId)
-          ) {
-            return yield* failInvalid(
-              `Launch ${node.launchAttemptId} is still in flight; wait for it to settle.`,
-            );
-          }
-          if ((leavingRunning || retryingFailed) && node.threadId !== null) {
-            yield* requireQuiescent(node.threadId);
-          }
-        }
-        if (manualBindInfo !== null) {
-          const totalThreadIdBytes = snap.nodes.reduce(
-            (sum, other) =>
-              sum +
-              (other.nodeId === node.nodeId
-                ? manualBindInfo.threadId.length
-                : (other.threadId?.length ?? 0)),
-            0,
+    withChildCommandLock(
+      lockChildThreadId,
+      store.transaction(
+        Effect.gen(function* () {
+          const { plan } = yield* requireLiveRootAndPlan(
+            store,
+            args.rootThreadId,
+            prelim.plan.planId,
           );
-          if (totalThreadIdBytes > PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal) {
-            return yield* failInvalid(
-              `Plan node threadId budget exceeded (${totalThreadIdBytes} > ${PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal} bytes).`,
-            );
+          const snap = (yield* store.plans.getSnapshot(plan.planId))!;
+          const node = snap.nodes.find((n) => n.nodeId === args.nodeId);
+          if (node === null || node === undefined) {
+            return yield* failNotFound(`Node "${args.nodeId}" not found.`);
           }
-          const commitOwnedCount = (normalizedOwned ?? node.ownedFiles).length;
-          if (commitOwnedCount > 0 && checkedOwnedCount === 0) {
-            return yield* failStale("Node ownedFiles changed since preflight check.", {
+          if (args.expectedRevision !== undefined && node.revision !== args.expectedRevision) {
+            return yield* failStale("Node changed since you read it.", {
               currentRevision: node.revision,
             });
           }
-          if (commitOwnedCount > 0 && manualBindInfo.worktreePath !== null) {
-            const runningConflict = snap.nodes.some(
-              (other) =>
-                other.nodeId !== node.nodeId &&
-                other.status === "running" &&
-                other.worktreePath === manualBindInfo.worktreePath,
-            );
-            if (runningConflict) {
+          if (args.status !== undefined || manualBindInfo !== null || explicitBasePin !== null) {
+            if (
+              node.status !== checkedStatus ||
+              node.launchAttemptId !== checkedAttemptId ||
+              node.dispatchEpoch !== checkedEpoch ||
+              ((leavingRunning || retryingFailed) && node.threadId !== checkedThreadId)
+            ) {
+              return yield* failStale("Node execution state changed since preflight check.", {
+                currentRevision: node.revision,
+              });
+            }
+            if (
+              leavingRunning &&
+              node.launchAttemptId !== null &&
+              inFlightLaunches.has(node.launchAttemptId)
+            ) {
               return yield* failInvalid(
-                "File-owning nodes require an isolated worktree distinct from root, project, and other running lanes.",
+                `Launch ${node.launchAttemptId} is still in flight; wait for it to settle.`,
               );
             }
+            if ((leavingRunning || retryingFailed) && node.threadId !== null) {
+              yield* requireQuiescent(node.threadId);
+            }
           }
-        }
+          if (manualBindInfo !== null) {
+            const liveMember = yield* store.getMember(manualBindInfo.threadId);
+            if (
+              liveMember === null ||
+              liveMember.deletedAt !== null ||
+              liveMember.rootThreadId !== args.rootThreadId
+            ) {
+              return yield* failInvalid(
+                `Thread ${manualBindInfo.threadId} is no longer a live member of this tree.`,
+              );
+            }
+            const liveShellResult = yield* threads
+              .getThreadShell(ThreadId.make(manualBindInfo.threadId))
+              .pipe(Effect.result);
+            if (
+              liveShellResult._tag === "Failure" ||
+              liveShellResult.success === null ||
+              liveShellResult.success.deletedAt !== null
+            ) {
+              return yield* failInvalid(`Thread ${manualBindInfo.threadId} is no longer live.`);
+            }
+            const totalThreadIdBytes =
+              planNodeThreadIdBytesExcluding(snap.nodes, node.nodeId) +
+              manualBindInfo.threadId.length;
+            if (totalThreadIdBytes > PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal) {
+              return yield* failInvalid(
+                `Plan node threadId budget exceeded (${totalThreadIdBytes} > ${PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal} bytes).`,
+              );
+            }
+            const commitOwnedCount = (normalizedOwned ?? node.ownedFiles).length;
+            if (commitOwnedCount > 0 && checkedOwnedCount === 0) {
+              return yield* failStale("Node ownedFiles changed since preflight check.", {
+                currentRevision: node.revision,
+              });
+            }
+            if (commitOwnedCount > 0) {
+              const liveWorktreePath = liveShellResult.success.worktreePath;
+              if (liveWorktreePath === null) {
+                return yield* failInvalid(
+                  "File-owning nodes require an isolated worktree checkout.",
+                );
+              }
+              const liveWorktreeReal = yield* resolveRealpathOrSelf(liveWorktreePath);
+              if (liveWorktreeReal !== manualBindInfo.worktreePath) {
+                return yield* failStale("Child thread worktree changed since preflight check.", {
+                  currentRevision: node.revision,
+                });
+              }
+              if (manualBindInfo.worktreePath !== null) {
+                const runningConflict = snap.nodes.some(
+                  (other) =>
+                    other.nodeId !== node.nodeId &&
+                    other.status === "running" &&
+                    other.worktreePath === manualBindInfo.worktreePath,
+                );
+                if (runningConflict) {
+                  return yield* failInvalid(
+                    "File-owning nodes require an isolated worktree distinct from root, project, and other running lanes.",
+                  );
+                }
+              }
+            }
+          }
 
-        if (node.kind === "decision") {
-          if (args.status !== undefined && args.status !== node.status) {
-            return yield* failForbidden(DECISION_ONLY_OWNER);
-          }
-          if (normalizedDeps !== undefined) {
-            const decision = snap.decisions.find((d) => d.nodeId === node.nodeId);
-            if (decision !== undefined && decision.status === "pending") {
-              return yield* failForbidden(
-                `${decision.decisionId}'s prerequisites are fixed until the owner answers.`,
-              );
+          if (node.kind === "decision") {
+            if (args.status !== undefined && args.status !== node.status) {
+              return yield* failForbidden(DECISION_ONLY_OWNER);
             }
-            return yield* failInvalid("Decision node dependencies cannot be modified.");
+            if (normalizedDeps !== undefined) {
+              const decision = snap.decisions.find((d) => d.nodeId === node.nodeId);
+              if (decision !== undefined && decision.status === "pending") {
+                return yield* failForbidden(
+                  `${decision.decisionId}'s prerequisites are fixed until the owner answers.`,
+                );
+              }
+              return yield* failInvalid("Decision node dependencies cannot be modified.");
+            }
+            if (
+              args.title !== undefined ||
+              normalizedOwned !== undefined ||
+              normalizedProduces !== undefined ||
+              normalizedConsumes !== undefined ||
+              args.allowEmpty !== undefined
+            ) {
+              return yield* failInvalid("Decision node topology fields cannot be modified.");
+            }
           }
-          if (
+
+          const topologyChanged =
+            args.title !== undefined ||
+            normalizedDeps !== undefined ||
+            normalizedOwned !== undefined ||
+            normalizedProduces !== undefined ||
+            normalizedConsumes !== undefined ||
+            args.allowEmpty !== undefined ||
+            args.sortKey !== undefined;
+
+          if (topologyChanged && (node.status === "running" || node.status === "done")) {
+            return yield* failInvalid(
+              `Topology fields cannot be edited while node "${node.nodeId}" is ${node.status}.`,
+            );
+          }
+
+          if (normalizedDeps !== undefined) {
+            const existingNodeIds = new Set(snap.nodes.map((n) => n.nodeId));
+            for (const dep of normalizedDeps) {
+              if (!existingNodeIds.has(dep)) {
+                return yield* failInvalid(`Dependency "${dep}" does not exist in this plan.`);
+              }
+            }
+            const currentDeps = snap.edges
+              .filter((e) => e.nodeId === node.nodeId)
+              .map((e) => e.dependsOn);
+            const nextDepSet = new Set(normalizedDeps);
+            for (const removedDep of currentDeps) {
+              if (nextDepSet.has(removedDep)) continue;
+              const depNode = snap.nodes.find((n) => n.nodeId === removedDep);
+              if (depNode?.kind === "decision") {
+                const dec = snap.decisions.find((d) => d.nodeId === removedDep);
+                if (dec === undefined || dec.status !== "resolved") {
+                  return yield* failForbidden(
+                    `Cannot remove gate into unresolved decision ${dec?.decisionId ?? removedDep}.`,
+                  );
+                }
+              }
+            }
+          }
+
+          if (topologyChanged) {
+            const nextOwned = normalizedOwned ?? node.ownedFiles;
+            const nextProduces = normalizedProduces ?? node.produces;
+            const nextConsumes = normalizedConsumes ?? node.consumes;
+            const nextEdges =
+              normalizedDeps === undefined
+                ? snap.edges
+                : [
+                    ...snap.edges.filter((e) => e.nodeId !== node.nodeId),
+                    ...normalizedDeps.map((dependsOn) => ({
+                      planId: plan.planId,
+                      nodeId: node.nodeId,
+                      dependsOn,
+                    })),
+                  ];
+            const nextNodes = snap.nodes.map((n) =>
+              n.nodeId === node.nodeId
+                ? { ...n, ownedFiles: nextOwned, produces: nextProduces, consumes: nextConsumes }
+                : n,
+            );
+            yield* checkGraphLimits(nextNodes, nextEdges.length);
+            const beforeGate = validatePlanGate1(
+              toGateNodes(snap.nodes),
+              toGateEdges(snap.edges),
+              toGateFindings(snap.findings),
+            );
+            const afterGate = validatePlanGate1(
+              toGateNodes(nextNodes),
+              toGateEdges(nextEdges),
+              toGateFindings(snap.findings),
+            );
+            yield* enforceGateWrite(beforeGate, afterGate);
+          }
+
+          const hasPatch =
             args.title !== undefined ||
             normalizedOwned !== undefined ||
             normalizedProduces !== undefined ||
             normalizedConsumes !== undefined ||
-            args.allowEmpty !== undefined
-          ) {
-            return yield* failInvalid("Decision node topology fields cannot be modified.");
-          }
-        }
+            args.allowEmpty !== undefined ||
+            args.artifactPath !== undefined ||
+            (args.notes !== undefined && args.status === undefined) ||
+            args.sortKey !== undefined;
 
-        const topologyChanged =
-          args.title !== undefined ||
-          normalizedDeps !== undefined ||
-          normalizedOwned !== undefined ||
-          normalizedProduces !== undefined ||
-          normalizedConsumes !== undefined ||
-          args.allowEmpty !== undefined ||
-          args.sortKey !== undefined;
+          const guard = {
+            expectedStatus: node.status,
+            expectedAttemptId: node.launchAttemptId,
+            expectedEpoch: node.dispatchEpoch,
+          };
 
-        if (topologyChanged && (node.status === "running" || node.status === "done")) {
-          return yield* failInvalid(
-            `Topology fields cannot be edited while node "${node.nodeId}" is ${node.status}.`,
-          );
-        }
-
-        if (normalizedDeps !== undefined) {
-          const existingNodeIds = new Set(snap.nodes.map((n) => n.nodeId));
-          for (const dep of normalizedDeps) {
-            if (!existingNodeIds.has(dep)) {
-              return yield* failInvalid(`Dependency "${dep}" does not exist in this plan.`);
-            }
-          }
-          const currentDeps = snap.edges
-            .filter((e) => e.nodeId === node.nodeId)
-            .map((e) => e.dependsOn);
-          const nextDepSet = new Set(normalizedDeps);
-          for (const removedDep of currentDeps) {
-            if (nextDepSet.has(removedDep)) continue;
-            const depNode = snap.nodes.find((n) => n.nodeId === removedDep);
-            if (depNode?.kind === "decision") {
-              const dec = snap.decisions.find((d) => d.nodeId === removedDep);
-              if (dec === undefined || dec.status !== "resolved") {
-                return yield* failForbidden(
-                  `Cannot remove gate into unresolved decision ${dec?.decisionId ?? removedDep}.`,
-                );
-              }
-            }
-          }
-        }
-
-        if (topologyChanged) {
-          const nextOwned = normalizedOwned ?? node.ownedFiles;
-          const nextProduces = normalizedProduces ?? node.produces;
-          const nextConsumes = normalizedConsumes ?? node.consumes;
-          const nextEdges =
-            normalizedDeps === undefined
-              ? snap.edges
-              : [
-                  ...snap.edges.filter((e) => e.nodeId !== node.nodeId),
-                  ...normalizedDeps.map((dependsOn) => ({
-                    planId: plan.planId,
-                    nodeId: node.nodeId,
-                    dependsOn,
-                  })),
-                ];
-          const nextNodes = snap.nodes.map((n) =>
-            n.nodeId === node.nodeId
-              ? { ...n, ownedFiles: nextOwned, produces: nextProduces, consumes: nextConsumes }
-              : n,
-          );
-          yield* checkGraphLimits(nextNodes, nextEdges.length);
-          const beforeGate = validatePlanGate1(
-            toGateNodes(snap.nodes),
-            toGateEdges(snap.edges),
-            toGateFindings(snap.findings),
-          );
-          const afterGate = validatePlanGate1(
-            toGateNodes(nextNodes),
-            toGateEdges(nextEdges),
-            toGateFindings(snap.findings),
-          );
-          yield* enforceGateWrite(beforeGate, afterGate);
-        }
-
-        const hasPatch =
-          args.title !== undefined ||
-          normalizedOwned !== undefined ||
-          normalizedProduces !== undefined ||
-          normalizedConsumes !== undefined ||
-          args.allowEmpty !== undefined ||
-          args.artifactPath !== undefined ||
-          (args.notes !== undefined && args.status === undefined) ||
-          args.sortKey !== undefined;
-
-        const guard = {
-          expectedStatus: node.status,
-          expectedAttemptId: node.launchAttemptId,
-          expectedEpoch: node.dispatchEpoch,
-        };
-
-        if (hasPatch) {
-          const patched = yield* store.plans.updateNode(plan.planId, node.nodeId, {
-            ...(args.title === undefined ? {} : { title: args.title }),
-            ...(args.allowEmpty === undefined ? {} : { allowEmpty: args.allowEmpty }),
-            ...(normalizedOwned === undefined ? {} : { ownedFiles: normalizedOwned }),
-            ...(normalizedProduces === undefined ? {} : { produces: normalizedProduces }),
-            ...(normalizedConsumes === undefined ? {} : { consumes: normalizedConsumes }),
-            ...(args.artifactPath === undefined ? {} : { artifactPath: args.artifactPath }),
-            ...(args.notes !== undefined && args.status === undefined ? { notes: args.notes } : {}),
-            ...(args.sortKey === undefined ? {} : { sortKey: args.sortKey }),
-            ...guard,
-          });
-          if (patched === null) {
-            return yield* failStale("Node execution state changed during update.", {
-              currentRevision: node.revision,
+          if (hasPatch) {
+            const patched = yield* store.plans.updateNode(plan.planId, node.nodeId, {
+              ...(args.title === undefined ? {} : { title: args.title }),
+              ...(args.allowEmpty === undefined ? {} : { allowEmpty: args.allowEmpty }),
+              ...(normalizedOwned === undefined ? {} : { ownedFiles: normalizedOwned }),
+              ...(normalizedProduces === undefined ? {} : { produces: normalizedProduces }),
+              ...(normalizedConsumes === undefined ? {} : { consumes: normalizedConsumes }),
+              ...(args.artifactPath === undefined ? {} : { artifactPath: args.artifactPath }),
+              ...(args.notes !== undefined && args.status === undefined
+                ? { notes: args.notes }
+                : {}),
+              ...(args.sortKey === undefined ? {} : { sortKey: args.sortKey }),
+              ...guard,
             });
-          }
-        }
-
-        if (normalizedDeps !== undefined) {
-          yield* store.plans.replaceNodeDependencies(plan.planId, node.nodeId, normalizedDeps);
-        }
-
-        if (explicitBasePin !== null) {
-          if (
-            node.status !== "running" ||
-            node.launchAttemptId !== explicitBasePin.launchAttemptId
-          ) {
-            return yield* failStale("Node launch attempt changed while resolving baseRef.");
-          }
-          if (node.baseSource === "prepared" || node.baseSource === "manual") {
-            return yield* failInvalid(
-              `Base commit is already pinned (${node.baseSource}) and cannot be overwritten.`,
-            );
-          }
-          yield* store.plans.pinNodeBase(plan.planId, node.nodeId, {
-            launchAttemptId: explicitBasePin.launchAttemptId,
-            baseCommitSha: explicitBasePin.baseCommitSha,
-            baseSource: "manual",
-            allowOverwriteUnknown: true,
-          });
-        }
-
-        if (args.status !== undefined && args.status !== node.status) {
-          const from = node.status;
-          const to = args.status;
-
-          if (from === "running" && to === "blocked") {
-            return yield* failInvalid(RUNNING_TO_BLOCKED_MSG);
-          }
-
-          if (from === "pending" && to === "running") {
-            if (manualBindInfo === null || manualAttemptId === null) {
-              return yield* failInvalid("Manual bind metadata missing.");
+            if (patched === null) {
+              return yield* failStale("Node execution state changed during update.", {
+                currentRevision: node.revision,
+              });
             }
-            const currentSnap = (yield* store.plans.getSnapshot(plan.planId))!;
-            const gNodes = toGateNodes(currentSnap.nodes);
-            const gEdges = toGateEdges(currentSnap.edges);
-            const gate = validatePlanGate1(gNodes, gEdges, toGateFindings(currentSnap.findings));
-            if (!gate.valid) {
+          }
+
+          if (normalizedDeps !== undefined) {
+            yield* store.plans.replaceNodeDependencies(plan.planId, node.nodeId, normalizedDeps);
+          }
+
+          if (explicitBasePin !== null) {
+            if (
+              node.status !== "running" ||
+              node.launchAttemptId !== explicitBasePin.launchAttemptId
+            ) {
+              return yield* failStale("Node launch attempt changed while resolving baseRef.");
+            }
+            if (node.baseSource === "prepared" || node.baseSource === "manual") {
               return yield* failInvalid(
-                "Plan failed Gate-1 validation; fix errors before starting.",
+                `Base commit is already pinned (${node.baseSource}) and cannot be overwritten.`,
               );
             }
-            const ready = readySet(gNodes, gEdges, gate);
-            if (!ready.ready.includes(node.nodeId)) {
-              const withheld = ready.withheld.find((w) => w.nodeId === node.nodeId);
-              if (withheld !== undefined) {
+            yield* store.plans.pinNodeBase(plan.planId, node.nodeId, {
+              launchAttemptId: explicitBasePin.launchAttemptId,
+              baseCommitSha: explicitBasePin.baseCommitSha,
+              baseSource: "manual",
+              allowOverwriteUnknown: true,
+            });
+          }
+
+          if (args.status !== undefined && args.status !== node.status) {
+            const from = node.status;
+            const to = args.status;
+
+            if (from === "running" && to === "blocked") {
+              return yield* failInvalid(RUNNING_TO_BLOCKED_MSG);
+            }
+
+            if (from === "pending" && to === "running") {
+              if (manualBindInfo === null || manualAttemptId === null) {
+                return yield* failInvalid("Manual bind metadata missing.");
+              }
+              const currentSnap = (yield* store.plans.getSnapshot(plan.planId))!;
+              const gNodes = toGateNodes(currentSnap.nodes);
+              const gEdges = toGateEdges(currentSnap.edges);
+              const gate = validatePlanGate1(gNodes, gEdges, toGateFindings(currentSnap.findings));
+              if (!gate.valid) {
                 return yield* failInvalid(
-                  `Node "${node.nodeId}" overlaps with running node "${withheld.runningNodeId}".`,
+                  "Plan failed Gate-1 validation; fix errors before starting.",
                 );
               }
-              return yield* failInvalid(`Node "${node.nodeId}" is not ready to start.`);
-            }
-            const claimed = yield* store.plans.claimNode(plan.planId, node.nodeId, {
-              launchAttemptId: manualAttemptId,
-              dispatchCommandId: `manual:${plan.planId}:${node.nodeId}:${manualAttemptId}`,
-              clientRequestAlias: null,
-              claimRootHead: null,
-              threadId: manualBindInfo.threadId,
-              taskId: manualBindInfo.taskId,
-              worktreePath: manualBindInfo.worktreePath,
-              baseCommitSha: manualBindInfo.baseCommitSha,
-              baseSource: manualBindInfo.baseSource,
-            });
-            if (claimed === null) {
-              return yield* failStale("Node execution state changed during manual bind.", {
-                currentRevision: node.revision,
+              const ready = readySet(gNodes, gEdges, gate);
+              if (!ready.ready.includes(node.nodeId)) {
+                const withheld = ready.withheld.find((w) => w.nodeId === node.nodeId);
+                if (withheld !== undefined) {
+                  return yield* failInvalid(
+                    `Node "${node.nodeId}" overlaps with running node "${withheld.runningNodeId}".`,
+                  );
+                }
+                return yield* failInvalid(`Node "${node.nodeId}" is not ready to start.`);
+              }
+              const claimed = yield* store.plans.claimNode(plan.planId, node.nodeId, {
+                launchAttemptId: manualAttemptId,
+                dispatchCommandId: `manual:${plan.planId}:${node.nodeId}:${manualAttemptId}`,
+                clientRequestAlias: null,
+                claimRootHead: null,
+                threadId: manualBindInfo.threadId,
+                taskId: manualBindInfo.taskId,
+                worktreePath: manualBindInfo.worktreePath,
+                baseCommitSha: manualBindInfo.baseCommitSha,
+                baseSource: manualBindInfo.baseSource,
               });
-            }
-            planThreads.set(manualBindInfo.threadId, args.rootThreadId);
-          } else if (from === "running" && to === "done") {
-            if (node.ownedFiles.length > 0) {
+              if (claimed === null) {
+                return yield* failStale("Node execution state changed during manual bind.", {
+                  currentRevision: node.revision,
+                });
+              }
+              planThreads.set(manualBindInfo.threadId, args.rootThreadId);
+            } else if (from === "running" && to === "done") {
+              if (node.ownedFiles.length > 0) {
+                return yield* failInvalid(
+                  "File-owning nodes can only be marked done through plan_verify_lane with markDone: true.",
+                );
+              }
+              const openOnNode = snap.findings.filter(
+                (f) => f.nodeId === node.nodeId && (f.status === "open" || f.status === "assigned"),
+              );
+              if (openOnNode.length > 0) {
+                return yield* failInvalid(
+                  `Cannot mark "${node.nodeId}" done while findings are open: ${openOnNode.map((f) => f.findingId).join(", ")}.`,
+                );
+              }
+              const transitioned = yield* store.plans.transitionNodeStatus(
+                plan.planId,
+                node.nodeId,
+                {
+                  status: "done",
+                  ...(args.notes === undefined ? {} : { notes: args.notes }),
+                  ...guard,
+                },
+              );
+              if (transitioned === null) {
+                return yield* failStale("Node execution state changed during transition.", {
+                  currentRevision: node.revision,
+                });
+              }
+              if (node.threadId !== null) planThreads.delete(node.threadId);
+            } else if (from === "running" && to === "failed") {
+              if (
+                args.notes === undefined ||
+                args.notes === null ||
+                args.notes.trim().length === 0
+              ) {
+                return yield* failInvalid(
+                  'Transitioning a running node to "failed" requires notes.',
+                );
+              }
+              const transitioned = yield* store.plans.transitionNodeStatus(
+                plan.planId,
+                node.nodeId,
+                {
+                  status: "failed",
+                  notes: args.notes,
+                  ...guard,
+                },
+              );
+              if (transitioned === null) {
+                return yield* failStale("Node execution state changed during transition.", {
+                  currentRevision: node.revision,
+                });
+              }
+              if (node.threadId !== null) planThreads.delete(node.threadId);
+            } else if (from === "running" && to === "pending") {
+              const reset = yield* store.plans.transitionNodeToPending(plan.planId, node.nodeId, {
+                ...(args.notes === undefined ? {} : { notes: args.notes }),
+                ...guard,
+              });
+              if (reset === null) {
+                return yield* failStale("Node execution state changed during reset.", {
+                  currentRevision: node.revision,
+                });
+              }
+              if (node.threadId !== null) planThreads.delete(node.threadId);
+            } else if ((from === "pending" || from === "failed") && to === "blocked") {
+              if (
+                args.notes === undefined ||
+                args.notes === null ||
+                args.notes.trim().length === 0
+              ) {
+                return yield* failInvalid('Transitioning a node to "blocked" requires notes.');
+              }
+              const transitioned = yield* store.plans.transitionNodeStatus(
+                plan.planId,
+                node.nodeId,
+                {
+                  status: "blocked",
+                  notes: args.notes,
+                  ...guard,
+                },
+              );
+              if (transitioned === null) {
+                return yield* failStale("Node execution state changed during transition.", {
+                  currentRevision: node.revision,
+                });
+              }
+            } else if (from === "blocked" && to === "pending") {
+              const reset = yield* store.plans.transitionNodeToPending(plan.planId, node.nodeId, {
+                ...(args.notes === undefined ? {} : { notes: args.notes }),
+                ...guard,
+              });
+              if (reset === null) {
+                return yield* failStale("Node execution state changed during reset.", {
+                  currentRevision: node.revision,
+                });
+              }
+            } else if (from === "blocked" && to === "failed") {
+              const transitioned = yield* store.plans.transitionNodeStatus(
+                plan.planId,
+                node.nodeId,
+                {
+                  status: "failed",
+                  ...(args.notes === undefined ? {} : { notes: args.notes }),
+                  ...guard,
+                },
+              );
+              if (transitioned === null) {
+                return yield* failStale("Node execution state changed during transition.", {
+                  currentRevision: node.revision,
+                });
+              }
+            } else if (from === "failed" && to === "pending") {
+              const reset = yield* store.plans.transitionNodeToPending(plan.planId, node.nodeId, {
+                ...(args.notes === undefined ? {} : { notes: args.notes }),
+                ...guard,
+              });
+              if (reset === null) {
+                return yield* failStale("Node execution state changed during reset.", {
+                  currentRevision: node.revision,
+                });
+              }
+            } else if (from === "done" && to === "pending") {
+              const dependents = transitiveDependents(node.nodeId, snap.edges);
+              const progressed = snap.nodes
+                .filter(
+                  (n) =>
+                    dependents.has(n.nodeId) && (n.status === "running" || n.status === "done"),
+                )
+                .map((n) => n.nodeId)
+                .toSorted(compareUtf8);
+              if (progressed.length > 0) {
+                return yield* failConflict(
+                  "downstream_progressed",
+                  `Cannot reopen "${node.nodeId}" because downstream nodes are running or done: ${progressed.join(", ")}.`,
+                  { affected: progressed.slice(0, PLAN_LIMITS.maxConflictItems) },
+                );
+              }
+              const reset = yield* store.plans.transitionNodeToPending(plan.planId, node.nodeId, {
+                ...(args.notes === undefined ? {} : { notes: args.notes }),
+                ...guard,
+              });
+              if (reset === null) {
+                return yield* failStale("Node execution state changed during reset.", {
+                  currentRevision: node.revision,
+                });
+              }
+            } else {
               return yield* failInvalid(
-                "File-owning nodes can only be marked done through plan_verify_lane with markDone: true.",
+                `Transition "${from}" -> "${to}" is not allowed for node "${node.nodeId}".`,
               );
             }
-            const openOnNode = snap.findings.filter(
-              (f) => f.nodeId === node.nodeId && (f.status === "open" || f.status === "assigned"),
-            );
-            if (openOnNode.length > 0) {
-              return yield* failInvalid(
-                `Cannot mark "${node.nodeId}" done while findings are open: ${openOnNode.map((f) => f.findingId).join(", ")}.`,
-              );
-            }
-            const transitioned = yield* store.plans.transitionNodeStatus(plan.planId, node.nodeId, {
-              status: "done",
-              ...(args.notes === undefined ? {} : { notes: args.notes }),
-              ...guard,
-            });
-            if (transitioned === null) {
-              return yield* failStale("Node execution state changed during transition.", {
-                currentRevision: node.revision,
-              });
-            }
-            if (node.threadId !== null) planThreads.delete(node.threadId);
-          } else if (from === "running" && to === "failed") {
-            if (args.notes === undefined || args.notes === null || args.notes.trim().length === 0) {
-              return yield* failInvalid('Transitioning a running node to "failed" requires notes.');
-            }
-            const transitioned = yield* store.plans.transitionNodeStatus(plan.planId, node.nodeId, {
-              status: "failed",
-              notes: args.notes,
-              ...guard,
-            });
-            if (transitioned === null) {
-              return yield* failStale("Node execution state changed during transition.", {
-                currentRevision: node.revision,
-              });
-            }
-            if (node.threadId !== null) planThreads.delete(node.threadId);
-          } else if (from === "running" && to === "pending") {
-            const reset = yield* store.plans.transitionNodeToPending(plan.planId, node.nodeId, {
-              ...(args.notes === undefined ? {} : { notes: args.notes }),
-              ...guard,
-            });
-            if (reset === null) {
-              return yield* failStale("Node execution state changed during reset.", {
-                currentRevision: node.revision,
-              });
-            }
-            if (node.threadId !== null) planThreads.delete(node.threadId);
-          } else if ((from === "pending" || from === "failed") && to === "blocked") {
-            if (args.notes === undefined || args.notes === null || args.notes.trim().length === 0) {
-              return yield* failInvalid('Transitioning a node to "blocked" requires notes.');
-            }
-            const transitioned = yield* store.plans.transitionNodeStatus(plan.planId, node.nodeId, {
-              status: "blocked",
-              notes: args.notes,
-              ...guard,
-            });
-            if (transitioned === null) {
-              return yield* failStale("Node execution state changed during transition.", {
-                currentRevision: node.revision,
-              });
-            }
-          } else if (from === "blocked" && to === "pending") {
-            const reset = yield* store.plans.transitionNodeToPending(plan.planId, node.nodeId, {
-              ...(args.notes === undefined ? {} : { notes: args.notes }),
-              ...guard,
-            });
-            if (reset === null) {
-              return yield* failStale("Node execution state changed during reset.", {
-                currentRevision: node.revision,
-              });
-            }
-          } else if (from === "blocked" && to === "failed") {
-            const transitioned = yield* store.plans.transitionNodeStatus(plan.planId, node.nodeId, {
-              status: "failed",
-              ...(args.notes === undefined ? {} : { notes: args.notes }),
-              ...guard,
-            });
-            if (transitioned === null) {
-              return yield* failStale("Node execution state changed during transition.", {
-                currentRevision: node.revision,
-              });
-            }
-          } else if (from === "failed" && to === "pending") {
-            const reset = yield* store.plans.transitionNodeToPending(plan.planId, node.nodeId, {
-              ...(args.notes === undefined ? {} : { notes: args.notes }),
-              ...guard,
-            });
-            if (reset === null) {
-              return yield* failStale("Node execution state changed during reset.", {
-                currentRevision: node.revision,
-              });
-            }
-          } else if (from === "done" && to === "pending") {
-            const dependents = transitiveDependents(node.nodeId, snap.edges);
-            const progressed = snap.nodes
-              .filter(
-                (n) => dependents.has(n.nodeId) && (n.status === "running" || n.status === "done"),
-              )
-              .map((n) => n.nodeId)
-              .toSorted(compareUtf8);
-            if (progressed.length > 0) {
-              return yield* failConflict(
-                "downstream_progressed",
-                `Cannot reopen "${node.nodeId}" because downstream nodes are running or done: ${progressed.join(", ")}.`,
-                { affected: progressed.slice(0, PLAN_LIMITS.maxConflictItems) },
-              );
-            }
-            const reset = yield* store.plans.transitionNodeToPending(plan.planId, node.nodeId, {
-              ...(args.notes === undefined ? {} : { notes: args.notes }),
-              ...guard,
-            });
-            if (reset === null) {
-              return yield* failStale("Node execution state changed during reset.", {
-                currentRevision: node.revision,
-              });
-            }
-          } else {
-            return yield* failInvalid(
-              `Transition "${from}" -> "${to}" is not allowed for node "${node.nodeId}".`,
-            );
           }
-        }
 
-        const updatedSnap = (yield* store.plans.getSnapshot(plan.planId))!;
-        const view = buildPlanView(updatedSnap);
-        const updatedNode = view.nodes.find((n) => n.nodeId === args.nodeId)!;
-        return {
-          planId: plan.planId,
-          planRevision: updatedSnap.plan.revision,
-          node: updatedNode,
-          view,
-        };
-      }),
+          const updatedSnap = (yield* store.plans.getSnapshot(plan.planId))!;
+          const view = buildPlanView(updatedSnap);
+          const updatedNode = view.nodes.find((n) => n.nodeId === args.nodeId)!;
+          return {
+            planId: plan.planId,
+            planRevision: updatedSnap.plan.revision,
+            node: updatedNode,
+            view,
+          };
+        }),
+      ),
     ),
   );
 
-  const result =
-    leavingRunning || retryingFailed
-      ? yield* withSortedThreadLocks(
-          store,
-          checkedThreadId !== null ? [args.rootThreadId, checkedThreadId] : [args.rootThreadId],
-          commitLocked,
-        )
-      : yield* commitLocked;
+  const result = needsThreadLocks
+    ? yield* withSortedThreadLocks(
+        store,
+        lockChildThreadId !== null ? [args.rootThreadId, lockChildThreadId] : [args.rootThreadId],
+        commitLocked,
+      )
+    : yield* commitLocked;
 
   publishPlan(args.rootThreadId);
   return result;
@@ -2890,71 +3007,29 @@ export const verifyPlanLane = Effect.fn("OrchPlan.verifyPlanLane")(function* (
     [args.rootThreadId, S.threadId],
     store.withPlanLock(
       args.rootThreadId,
-      store.transaction(
-        Effect.gen(function* () {
-          const mode = yield* store.getMode(args.rootThreadId);
-          if (mode === null || mode.deletedAt !== null) {
-            return yield* failStale("Orchestration root no longer exists.", {
-              currentPlanId: null,
-            });
-          }
-          const active = yield* store.plans.getActive(args.rootThreadId);
-          if (active === null || active.planId !== S.planId) {
-            return yield* failStale("Plan changed during verification.", {
-              currentPlanId: active?.planId ?? null,
-            });
-          }
-          const live = yield* store.plans.getNode(S.planId, S.nodeId);
-          if (live === null) {
-            return yield* failStale("Node was removed during verification.");
-          }
-          if (live.worktreePath !== S.worktreePath || live.baseCommitSha !== S.baseCommitSha) {
-            const snap = (yield* store.plans.getSnapshot(S.planId))!;
-            const view = buildPlanView(snap);
-            return {
-              planId: S.planId,
-              planRevision: snap.plan.revision,
-              changed: false,
-              verify: {
-                ...verifyResult,
-                ok: false,
-                stamped: false,
-                done: false,
-                policyErrors: [
-                  ...verifyResult.policyErrors,
-                  {
-                    code: "checkout_changed" as const,
-                    detail: "Node worktree or base commit changed during verification.",
-                  },
-                ],
-              } satisfies PlanVerifyResult,
-              node: view.nodes.find((n) => n.nodeId === S.nodeId)!,
-            };
-          }
-          if (
-            live.status !== "running" ||
-            live.launchAttemptId !== S.launchAttemptId ||
-            live.threadId !== S.threadId ||
-            live.revision !== S.nodeRevision ||
-            active.policyRevision !== S.policyRevision
-          ) {
-            return yield* failStale(
-              "Node state or plan policy changed during verification; re-run plan_verify_lane.",
-              { currentRevision: live.revision },
-            );
-          }
-
-          if (verifyResult.ok && verifyResult.head !== null && verifyResult.diffHash !== null) {
-            const finalChild = yield* isChildQuiescent(S.threadId).pipe(
-              Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
-            );
-            if (!finalChild.quiescent) {
+      withChildCommandLock(
+        S.threadId,
+        store.transaction(
+          Effect.gen(function* () {
+            const mode = yield* store.getMode(args.rootThreadId);
+            if (mode === null || mode.deletedAt !== null) {
+              return yield* failStale("Orchestration root no longer exists.", {
+                currentPlanId: null,
+              });
+            }
+            const active = yield* store.plans.getActive(args.rootThreadId);
+            if (active === null || active.planId !== S.planId) {
+              return yield* failStale("Plan changed during verification.", {
+                currentPlanId: active?.planId ?? null,
+              });
+            }
+            const live = yield* store.plans.getNode(S.planId, S.nodeId);
+            if (live === null) {
+              return yield* failStale("Node was removed during verification.");
+            }
+            if (live.worktreePath !== S.worktreePath || live.baseCommitSha !== S.baseCommitSha) {
               const snap = (yield* store.plans.getSnapshot(S.planId))!;
               const view = buildPlanView(snap);
-              const detail =
-                finalChild.reason === "shell_unreadable"
-                  ? `Could not verify that ${linkOf(S.threadId)} has stopped before committing verification.`
-                  : `${linkOf(S.threadId)} is still running; cancel it before verifying.`;
               return {
                 planId: S.planId,
                 planRevision: snap.plan.revision,
@@ -2966,83 +3041,157 @@ export const verifyPlanLane = Effect.fn("OrchPlan.verifyPlanLane")(function* (
                   done: false,
                   policyErrors: [
                     ...verifyResult.policyErrors,
-                    { code: "lane_active" as const, detail },
+                    {
+                      code: "checkout_changed" as const,
+                      detail: "Node worktree or base commit changed during verification.",
+                    },
                   ],
                 } satisfies PlanVerifyResult,
                 node: view.nodes.find((n) => n.nodeId === S.nodeId)!,
               };
             }
-            const existingStamps = yield* store.plans.listStamps(S.planId, S.nodeId);
-            const duplicate = existingStamps.some(
-              (st) =>
-                st.launchAttemptId === S.launchAttemptId &&
-                st.verifiedHeadSha === verifyResult.head &&
-                st.policyRevision === S.policyRevision,
-            );
-            if (!duplicate && existingStamps.length >= PLAN_LIMITS.maxStampsPerNode) {
-              return yield* failInvalid(
-                `Node "${S.nodeId}" reached the maximum of ${PLAN_LIMITS.maxStampsPerNode} verification stamps.`,
+            if (
+              live.status !== "running" ||
+              live.launchAttemptId !== S.launchAttemptId ||
+              live.threadId !== S.threadId ||
+              live.revision !== S.nodeRevision ||
+              active.policyRevision !== S.policyRevision
+            ) {
+              return yield* failStale(
+                "Node state or plan policy changed during verification; re-run plan_verify_lane.",
+                { currentRevision: live.revision },
               );
             }
-            const { stamp } = yield* store.plans.appendStamp(S.planId, S.nodeId, {
-              launchAttemptId: S.launchAttemptId,
-              worktreePath: S.worktreePath,
-              baseCommitSha: S.baseCommitSha,
-              verifiedHeadSha: verifyResult.head,
-              diffHash: verifyResult.diffHash,
-              policyRevision: S.policyRevision,
-              changedCount: verifyResult.changedCount,
-              statsJson: encodeVerifyStats(verifyResult.stats),
-              verifiedBy: args.callerId,
-            });
-            const findings = yield* store.plans.listFindings(S.planId);
-            const openFindings = findings
-              .filter(
-                (f) => f.nodeId === S.nodeId && (f.status === "open" || f.status === "assigned"),
-              )
-              .map((f) => f.findingId);
-            const wantDone = args.markDone === true;
-            const canMarkDone = wantDone && openFindings.length === 0;
-            yield* store.plans.attachStampToNode(
-              S.planId,
-              S.nodeId,
-              stamp.stampId,
-              verifyResult.head,
-              canMarkDone,
-            );
-            if (canMarkDone) planThreads.delete(S.threadId);
+
+            if (verifyResult.ok && verifyResult.head !== null && verifyResult.diffHash !== null) {
+              const finalChild = yield* isChildQuiescent(S.threadId).pipe(
+                Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+              );
+              if (!finalChild.quiescent) {
+                const snap = (yield* store.plans.getSnapshot(S.planId))!;
+                const view = buildPlanView(snap);
+                const detail =
+                  finalChild.reason === "shell_unreadable"
+                    ? `Could not verify that ${linkOf(S.threadId)} has stopped before committing verification.`
+                    : `${linkOf(S.threadId)} is still running; cancel it before verifying.`;
+                return {
+                  planId: S.planId,
+                  planRevision: snap.plan.revision,
+                  changed: false,
+                  verify: {
+                    ...verifyResult,
+                    ok: false,
+                    stamped: false,
+                    done: false,
+                    policyErrors: [
+                      ...verifyResult.policyErrors,
+                      { code: "lane_active" as const, detail },
+                    ],
+                  } satisfies PlanVerifyResult,
+                  node: view.nodes.find((n) => n.nodeId === S.nodeId)!,
+                };
+              }
+              const finalWorktree =
+                finalChild.worktreePath === null
+                  ? null
+                  : yield* resolveRealpathOrSelf(finalChild.worktreePath).pipe(
+                      Effect.provideService(FileSystem.FileSystem, fsOpt.value),
+                    );
+              if (finalWorktree !== S.worktreePath) {
+                const snap = (yield* store.plans.getSnapshot(S.planId))!;
+                const view = buildPlanView(snap);
+                return {
+                  planId: S.planId,
+                  planRevision: snap.plan.revision,
+                  changed: false,
+                  verify: {
+                    ...verifyResult,
+                    ok: false,
+                    stamped: false,
+                    done: false,
+                    policyErrors: [
+                      ...verifyResult.policyErrors,
+                      {
+                        code: "checkout_changed" as const,
+                        detail: "Child thread worktreePath changed before verification committed.",
+                      },
+                    ],
+                  } satisfies PlanVerifyResult,
+                  node: view.nodes.find((n) => n.nodeId === S.nodeId)!,
+                };
+              }
+              const existingStamps = yield* store.plans.listStamps(S.planId, S.nodeId);
+              const duplicate = existingStamps.some(
+                (st) =>
+                  st.launchAttemptId === S.launchAttemptId &&
+                  st.verifiedHeadSha === verifyResult.head &&
+                  st.policyRevision === S.policyRevision,
+              );
+              if (!duplicate && existingStamps.length >= PLAN_LIMITS.maxStampsPerNode) {
+                return yield* failInvalid(
+                  `Node "${S.nodeId}" reached the maximum of ${PLAN_LIMITS.maxStampsPerNode} verification stamps.`,
+                );
+              }
+              const { stamp } = yield* store.plans.appendStamp(S.planId, S.nodeId, {
+                launchAttemptId: S.launchAttemptId,
+                worktreePath: S.worktreePath,
+                baseCommitSha: S.baseCommitSha,
+                verifiedHeadSha: verifyResult.head,
+                diffHash: verifyResult.diffHash,
+                policyRevision: S.policyRevision,
+                changedCount: verifyResult.changedCount,
+                statsJson: encodeVerifyStats(verifyResult.stats),
+                verifiedBy: args.callerId,
+              });
+              const findings = yield* store.plans.listFindings(S.planId);
+              const openFindings = findings
+                .filter(
+                  (f) => f.nodeId === S.nodeId && (f.status === "open" || f.status === "assigned"),
+                )
+                .map((f) => f.findingId);
+              const wantDone = args.markDone === true;
+              const canMarkDone = wantDone && openFindings.length === 0;
+              yield* store.plans.attachStampToNode(
+                S.planId,
+                S.nodeId,
+                stamp.stampId,
+                verifyResult.head,
+                canMarkDone,
+              );
+              if (canMarkDone) planThreads.delete(S.threadId);
+              const updatedSnap = (yield* store.plans.getSnapshot(S.planId))!;
+              const view = buildPlanView(updatedSnap);
+              const finalVerify: PlanVerifyResult = {
+                ...verifyResult,
+                stamped: true,
+                done: canMarkDone,
+                stampId: stamp.stampId,
+                ...(wantDone && openFindings.length > 0
+                  ? { blockedBy: { findings: openFindings } }
+                  : {}),
+              };
+              return {
+                planId: S.planId,
+                planRevision: updatedSnap.plan.revision,
+                changed: true,
+                verify: finalVerify,
+                node: view.nodes.find((n) => n.nodeId === S.nodeId)!,
+              };
+            }
+
+            // Verification failed while live row still matched S: clear any prior stamp and bump revisions.
+            yield* store.plans.attachStampToNode(S.planId, S.nodeId, null, null, false);
             const updatedSnap = (yield* store.plans.getSnapshot(S.planId))!;
             const view = buildPlanView(updatedSnap);
-            const finalVerify: PlanVerifyResult = {
-              ...verifyResult,
-              stamped: true,
-              done: canMarkDone,
-              stampId: stamp.stampId,
-              ...(wantDone && openFindings.length > 0
-                ? { blockedBy: { findings: openFindings } }
-                : {}),
-            };
             return {
               planId: S.planId,
               planRevision: updatedSnap.plan.revision,
               changed: true,
-              verify: finalVerify,
+              verify: { ...verifyResult, stamped: false, done: false } satisfies PlanVerifyResult,
               node: view.nodes.find((n) => n.nodeId === S.nodeId)!,
             };
-          }
-
-          // Verification failed while live row still matched S: clear any prior stamp and bump revisions.
-          yield* store.plans.attachStampToNode(S.planId, S.nodeId, null, null, false);
-          const updatedSnap = (yield* store.plans.getSnapshot(S.planId))!;
-          const view = buildPlanView(updatedSnap);
-          return {
-            planId: S.planId,
-            planRevision: updatedSnap.plan.revision,
-            changed: true,
-            verify: { ...verifyResult, stamped: false, done: false } satisfies PlanVerifyResult,
-            node: view.nodes.find((n) => n.nodeId === S.nodeId)!,
-          };
-        }),
+          }),
+        ),
       ),
     ),
   );
@@ -3262,6 +3411,17 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
               const planNamespace = planDelegateNamespace(plan.planId, node.nodeId);
               const requestKey = `plan:${plan.planId}:${node.nodeId}:${freshAttemptId}`;
               const dispatchCommandId = delegateRequestKey(planNamespace, requestKey, false);
+              const expectedChildThreadId = derive.delegatedTaskThread({
+                commandId: CommandId.make(dispatchCommandId),
+              });
+              const totalThreadIdBytes =
+                planNodeThreadIdBytesExcluding(snap.nodes, node.nodeId) +
+                expectedChildThreadId.length;
+              if (totalThreadIdBytes > PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal) {
+                return yield* failInvalid(
+                  `Plan node threadId budget exceeded (${totalThreadIdBytes} > ${PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal} bytes).`,
+                );
+              }
               const claimed = yield* store.plans.claimNode(plan.planId, node.nodeId, {
                 launchAttemptId: freshAttemptId,
                 dispatchCommandId,
@@ -3292,7 +3452,7 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
               };
             }),
           );
-          inFlightLaunches.add(txResult.launchAttemptId);
+          inFlightLaunches.set(txResult.launchAttemptId, txResult.dispatchEpoch);
           activeClaim = txResult;
           return txResult;
         }),
@@ -3349,12 +3509,22 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
               Effect.gen(function* () {
                 const committed = yield* store.transaction(
                   Effect.gen(function* () {
-                    const node = yield* store.plans.getNode(claim.planId, claim.nodeId);
+                    const snap = yield* store.plans.getSnapshot(claim.planId);
+                    const node = snap?.nodes.find((n) => n.nodeId === claim.nodeId) ?? null;
                     if (
+                      snap === null ||
                       node === null ||
                       node.status !== "running" ||
                       node.launchAttemptId !== claim.launchAttemptId ||
                       node.dispatchEpoch !== claim.dispatchEpoch
+                    ) {
+                      return false;
+                    }
+                    if (
+                      !isPlanThreadId(childThreadId) ||
+                      planNodeThreadIdBytesExcluding(snap.nodes, claim.nodeId) +
+                        childThreadId.length >
+                        PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal
                     ) {
                       return false;
                     }
@@ -3405,7 +3575,7 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
                     return true;
                   }),
                 );
-                inFlightLaunches.delete(claim.launchAttemptId);
+                clearInFlightLaunch(claim.launchAttemptId, claim.dispatchEpoch);
                 return committed;
               }),
             );
@@ -3415,7 +3585,7 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
           yield* store.withPlanLock(
             args.rootThreadId,
             Effect.sync(() => {
-              inFlightLaunches.delete(claim.launchAttemptId);
+              clearInFlightLaunch(claim.launchAttemptId, claim.dispatchEpoch);
             }),
           );
           yield* recoverPlanClaim(
@@ -3437,7 +3607,7 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
             store.withPlanLock(
               args.rootThreadId,
               Effect.sync(() => {
-                inFlightLaunches.delete(claim.launchAttemptId);
+                clearInFlightLaunch(claim.launchAttemptId, claim.dispatchEpoch);
               }),
             ),
           ),

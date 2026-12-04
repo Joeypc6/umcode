@@ -4,8 +4,12 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  CommandId,
   ProjectId,
+  RunId,
+  ThreadId,
 } from "@t3tools/contracts";
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -20,15 +24,18 @@ import * as Stream from "effect/Stream";
 import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import * as ThreadCommandExecutor from "../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
+import { delegateRequestKey } from "./admission.ts";
 import * as Bus from "./bus.ts";
 import {
   addPlanDecision,
   addPlanFinding,
   addPlanNode,
   initPlan,
+  planDelegateNamespace,
   removePlanNode,
   resetPlanRuntimeForTests,
   updatePlanFinding,
@@ -1248,16 +1255,15 @@ describe("plan engine", () => {
         let lockCount = 0;
         const pausingStore: OrchStore["Service"] = {
           ...realStore,
-          withPlanLock: (rootThreadId, eff) => {
+          withThreadLock: (threadId, eff) => {
             lockCount += 1;
-            const call = lockCount;
-            if (call === 2) {
+            if (lockCount === 1) {
               return Deferred.succeed(preflightPaused, undefined).pipe(
                 Effect.andThen(Deferred.await(allowCommit)),
-                Effect.andThen(realStore.withPlanLock(rootThreadId, eff)),
+                Effect.andThen(realStore.withThreadLock(threadId, eff)),
               );
             }
-            return realStore.withPlanLock(rootThreadId, eff);
+            return realStore.withThreadLock(threadId, eff);
           },
         };
 
@@ -1754,6 +1760,485 @@ describe("plan engine", () => {
         const decoded = yield* decodePlanView(buildPlanView(snap));
         expect(decoded.plan?.policy.rules[0]?.description).toBe(escapedDesc);
       }).pipe(Effect.provide(env(world)));
+    },
+  );
+
+  it.effect(
+    "serializes updatePlanNode and verifyPlanLane with ThreadCommandExecutor.withLock and detects checkout_changed at verify commit",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD);
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { repoDir, wtDir, baseSha } = yield* makeTempGitWorktree;
+        const wtDir2Raw = path.join(path.dirname(wtDir), "lane-wt-2");
+        yield* git(repoDir, ["worktree", "add", "-b", "lane-2", wtDir2Raw, "HEAD"]);
+        const wtDir2 = yield* fs.realPath(wtDir2Raw);
+        world.idle(ROOT, { worktreePath: repoDir } as never);
+        world.idle(CHILD, { worktreePath: wtDir } as never);
+
+        yield* Effect.gen(function* () {
+          const realStore = yield* OrchStore;
+          const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+          yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Executor Lock Plan",
+            nodes: [
+              { nodeId: "rev", title: "Review", kind: "review" },
+              { nodeId: "lane", title: "Lane", kind: "lane", ownedFiles: ["src/**"] },
+            ],
+          });
+          const planId = view.plan!.planId;
+
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "rev",
+            status: "running",
+            threadId: CHILD,
+          });
+
+          const checkUpdateSerialized = (nextStatus: "done" | "failed") =>
+            Effect.gen(function* () {
+              world.idle(CHILD, { worktreePath: wtDir } as never);
+              const lockHeld = yield* Deferred.make<void>();
+              const releaseLock = yield* Deferred.make<void>();
+              const enteredPlanLock = yield* Deferred.make<void>();
+              let planLockCalls = 0;
+              let txEntered = false;
+              const observedStore: OrchStore["Service"] = {
+                ...realStore,
+                withPlanLock: (rootId, eff) => {
+                  planLockCalls += 1;
+                  if (planLockCalls === 2) {
+                    return realStore.withPlanLock(
+                      rootId,
+                      Deferred.succeed(enteredPlanLock, undefined).pipe(Effect.andThen(eff)),
+                    );
+                  }
+                  return realStore.withPlanLock(rootId, eff);
+                },
+                transaction: (eff) =>
+                  realStore.transaction(
+                    Effect.sync(() => {
+                      txEntered = true;
+                    }).pipe(Effect.andThen(eff)),
+                  ),
+              };
+
+              const wsFiber = yield* executor
+                .withLock(
+                  ThreadId.make(CHILD),
+                  Deferred.succeed(lockHeld, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseLock)),
+                    Effect.andThen(
+                      Effect.sync(() => {
+                        world.working(CHILD, {
+                          activeRunId: RunId.make("run-ws"),
+                          worktreePath: wtDir,
+                        } as never);
+                      }),
+                    ),
+                  ),
+                )
+                .pipe(Effect.forkChild({ startImmediately: true }));
+
+              yield* Deferred.await(lockHeld);
+              const updateFiber = yield* updatePlanNode({
+                rootThreadId: ROOT,
+                planId,
+                nodeId: "rev",
+                status: nextStatus,
+                ...(nextStatus === "failed" ? { notes: "ws race" } : {}),
+              }).pipe(
+                Effect.provideService(OrchStore, observedStore),
+                Effect.exit,
+                Effect.forkChild({ startImmediately: true }),
+              );
+
+              yield* Deferred.await(enteredPlanLock);
+              yield* Effect.yieldNow;
+              expect(txEntered).toBe(false);
+
+              yield* Deferred.succeed(releaseLock, undefined);
+              yield* Fiber.join(wsFiber);
+              const updateExit = yield* Fiber.join(updateFiber);
+              expect(Exit.isFailure(updateExit)).toBe(true);
+              if (Exit.isFailure(updateExit)) {
+                expect(String(updateExit.cause)).toContain("is still running");
+              }
+              expect((yield* realStore.plans.getNode(planId, "rev"))?.status).toBe("running");
+            });
+
+          yield* checkUpdateSerialized("done");
+          yield* checkUpdateSerialized("failed");
+
+          world.idle(CHILD, { worktreePath: wtDir } as never);
+          yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "rev", status: "done" });
+
+          yield* fs.makeDirectory(path.join(wtDir, "src"), { recursive: true });
+          yield* fs.writeFileString(path.join(wtDir, "src/x.ts"), "export const x = 1;\n");
+          yield* git(wtDir, ["add", "src/x.ts"]);
+          yield* git(wtDir, ["commit", "-m", "add x"]);
+          yield* realStore.plans.claimNode(planId, "lane", {
+            launchAttemptId: "la_exec_v",
+            dispatchCommandId: "cmd-exec-v",
+            clientRequestAlias: null,
+            claimRootHead: baseSha,
+            threadId: CHILD,
+            taskId: "task-child",
+            worktreePath: wtDir,
+            baseCommitSha: baseSha,
+            baseSource: "manual",
+          });
+
+          const runVerifyUnderWsLock = (mutateBeforeRelease: () => void) =>
+            Effect.gen(function* () {
+              world.idle(CHILD, { worktreePath: wtDir } as never);
+              const lockHeld = yield* Deferred.make<void>();
+              const releaseLock = yield* Deferred.make<void>();
+              const enteredPlanLock = yield* Deferred.make<void>();
+              let planLockCalls = 0;
+              let txEntered = false;
+              const observedStore: OrchStore["Service"] = {
+                ...realStore,
+                withPlanLock: (rootId, eff) => {
+                  planLockCalls += 1;
+                  if (planLockCalls === 2) {
+                    return realStore.withPlanLock(
+                      rootId,
+                      Deferred.succeed(enteredPlanLock, undefined).pipe(Effect.andThen(eff)),
+                    );
+                  }
+                  return realStore.withPlanLock(rootId, eff);
+                },
+                transaction: (eff) =>
+                  realStore.transaction(
+                    Effect.sync(() => {
+                      txEntered = true;
+                    }).pipe(Effect.andThen(eff)),
+                  ),
+              };
+
+              let wsFiber: Fiber.Fiber<void> | undefined;
+              const verifyFiber = yield* verifyPlanLane({
+                rootThreadId: ROOT,
+                callerId: ROOT,
+                planId,
+                nodeId: "lane",
+                markDone: true,
+                hooks: {
+                  afterFinalGitCheck: () =>
+                    Effect.gen(function* () {
+                      wsFiber = yield* executor
+                        .withLock(
+                          ThreadId.make(CHILD),
+                          Deferred.succeed(lockHeld, undefined).pipe(
+                            Effect.andThen(Deferred.await(releaseLock)),
+                            Effect.andThen(Effect.sync(mutateBeforeRelease)),
+                          ),
+                        )
+                        .pipe(Effect.forkChild({ startImmediately: true }));
+                      yield* Deferred.await(lockHeld);
+                    }),
+                },
+              }).pipe(
+                Effect.provideService(OrchStore, observedStore),
+                Effect.forkChild({ startImmediately: true }),
+              );
+
+              yield* Deferred.await(enteredPlanLock);
+              yield* Effect.yieldNow;
+              expect(txEntered).toBe(false);
+
+              yield* Deferred.succeed(releaseLock, undefined);
+              if (wsFiber !== undefined) yield* Fiber.join(wsFiber);
+              return yield* Fiber.join(verifyFiber);
+            });
+
+          const activeRes = yield* runVerifyUnderWsLock(() => {
+            world.working(CHILD, {
+              activeRunId: RunId.make("run-ws"),
+              worktreePath: wtDir,
+            } as never);
+          });
+          expect(activeRes.verify.ok).toBe(false);
+          expect(activeRes.verify.stamped).toBe(false);
+          expect(activeRes.verify.done).toBe(false);
+          expect(activeRes.verify.policyErrors.some((e) => e.code === "lane_active")).toBe(true);
+          expect((yield* realStore.plans.getNode(planId, "lane"))?.status).toBe("running");
+          expect(yield* realStore.plans.countStamps(planId, "lane")).toBe(0);
+
+          const movedRes = yield* runVerifyUnderWsLock(() => {
+            world.idle(CHILD, { worktreePath: wtDir2 } as never);
+          });
+          expect(movedRes.verify.ok).toBe(false);
+          expect(movedRes.verify.stamped).toBe(false);
+          expect(movedRes.verify.done).toBe(false);
+          expect(movedRes.verify.policyErrors.some((e) => e.code === "checkout_changed")).toBe(
+            true,
+          );
+          expect((yield* realStore.plans.getNode(planId, "lane"))?.status).toBe("running");
+          expect(yield* realStore.plans.countStamps(planId, "lane")).toBe(0);
+
+          const clearedRes = yield* runVerifyUnderWsLock(() => {
+            world.idle(CHILD, { worktreePath: null } as never);
+          });
+          expect(clearedRes.verify.ok).toBe(false);
+          expect(clearedRes.verify.stamped).toBe(false);
+          expect(clearedRes.verify.done).toBe(false);
+          expect(clearedRes.verify.policyErrors.some((e) => e.code === "checkout_changed")).toBe(
+            true,
+          );
+          expect((yield* realStore.plans.getNode(planId, "lane"))?.status).toBe("running");
+          expect(yield* realStore.plans.countStamps(planId, "lane")).toBe(0);
+        }).pipe(Effect.provide(Layer.mergeAll(env(world), ThreadCommandExecutor.layer)));
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+          ),
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "reserves expected child threadId bytes for claimed unclaimed nodes against concurrent manual binds",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT);
+      const fullIds = Array.from({ length: 13 }, (_, i) => {
+        const id = `thread:${"p".repeat(3989)}-${String(i).padStart(3, "0")}`;
+        world.idle(id);
+        return id;
+      });
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        for (let i = 0; i < fullIds.length; i++) {
+          yield* member(fullIds[i]!, ROOT, ROOT, { taskId: `task-p-${i}` });
+        }
+        const nodes = [
+          ...fullIds.map((_, i) => ({
+            nodeId: `n-p-${i}`,
+            title: `P ${i}`,
+            kind: "review" as const,
+          })),
+          { nodeId: "n-claimed", title: "Claimed", kind: "review" as const },
+          { nodeId: "n-tail", title: "Tail", kind: "review" as const },
+        ];
+        const view = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Reserved Headroom Plan",
+          nodes,
+        });
+        const planId = view.plan!.planId;
+
+        for (let i = 0; i < fullIds.length; i++) {
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: `n-p-${i}`,
+            status: "running",
+            threadId: fullIds[i]!,
+          });
+        }
+
+        const cmdId = delegateRequestKey(
+          planDelegateNamespace(planId, "n-claimed"),
+          "req-r",
+          false,
+        );
+        yield* store.plans.claimNode(planId, "n-claimed", {
+          launchAttemptId: "la_reserved",
+          dispatchCommandId: cmdId,
+          clientRequestAlias: null,
+          claimRootHead: null,
+        });
+        const reservedLen = derive.delegatedTaskThread({ commandId: CommandId.make(cmdId) }).length;
+        const remaining = PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal - 13 * 4000;
+        const tooBigId = `thread:${"q".repeat(remaining - reservedLen + 1 - 7)}`;
+        const exactFitId = `thread:${"r".repeat(remaining - reservedLen - 7)}`;
+        expect(tooBigId.length).toBe(remaining - reservedLen + 1);
+        expect(exactFitId.length).toBe(remaining - reservedLen);
+        world.idle(tooBigId).idle(exactFitId);
+        yield* member(tooBigId, ROOT, ROOT, { taskId: "task-toobig" });
+        yield* member(exactFitId, ROOT, ROOT, { taskId: "task-fit" });
+
+        const rejected = yield* Effect.exit(
+          updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "n-tail",
+            status: "running",
+            threadId: tooBigId,
+          }),
+        );
+        expect(Exit.isFailure(rejected)).toBe(true);
+        if (Exit.isFailure(rejected)) {
+          expect(String(rejected.cause)).toContain("PlanInvalid");
+        }
+        expect((yield* store.plans.getNode(planId, "n-tail"))?.status).toBe("pending");
+
+        const accepted = yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "n-tail",
+          status: "running",
+          threadId: exactFitId,
+        });
+        expect(accepted.node.status).toBe("running");
+        expect(accepted.node.threadId).toBe(exactFitId);
+      }).pipe(Effect.provide(env(world)));
+    },
+  );
+
+  it.effect(
+    "rechecks child member liveness, shell liveness, and worktree at commit during manual bind",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD).idle(CHILD2);
+      return Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const fs = yield* FileSystem.FileSystem;
+        const { repoDir, wtDir, baseSha } = yield* makeTempGitWorktree;
+        const wtDir2Raw = path.join(path.dirname(wtDir), "lane-wt-bind2");
+        yield* git(repoDir, ["worktree", "add", "-b", "lane-bind2", wtDir2Raw, "HEAD"]);
+        const wtDir2 = yield* fs.realPath(wtDir2Raw);
+        world.idle(ROOT, { worktreePath: repoDir } as never);
+        world.idle(CHILD, { worktreePath: wtDir } as never);
+        world.idle(CHILD2, { worktreePath: wtDir } as never);
+
+        yield* Effect.gen(function* () {
+          const realStore = yield* OrchStore;
+          yield* member(CHILD, ROOT, ROOT, { taskId: "task-child-1" });
+          yield* member(CHILD2, ROOT, ROOT, { taskId: "task-child-2" });
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Manual Bind Commit Recheck",
+            nodes: [
+              { nodeId: "rev-member", title: "Rev Member", kind: "review" },
+              { nodeId: "rev-shell", title: "Rev Shell", kind: "review" },
+              { nodeId: "lane-wt", title: "Lane WT", kind: "lane", ownedFiles: ["src/a.ts"] },
+            ],
+          });
+          const planId = view.plan!.planId;
+
+          const pauseBindAndMutate = <E>(
+            args: Parameters<typeof updatePlanNode>[0],
+            mutate: () => Effect.Effect<void, E>,
+          ) =>
+            Effect.gen(function* () {
+              const paused = yield* Deferred.make<void>();
+              const resume = yield* Deferred.make<void>();
+              let lockCalls = 0;
+              const pausingStore: OrchStore["Service"] = {
+                ...realStore,
+                withThreadLock: (threadId, eff) => {
+                  lockCalls += 1;
+                  if (lockCalls === 1) {
+                    return Deferred.succeed(paused, undefined).pipe(
+                      Effect.andThen(Deferred.await(resume)),
+                      Effect.andThen(realStore.withThreadLock(threadId, eff)),
+                    );
+                  }
+                  return realStore.withThreadLock(threadId, eff);
+                },
+              };
+              const fiber = yield* updatePlanNode(args).pipe(
+                Effect.provideService(OrchStore, pausingStore),
+                Effect.exit,
+                Effect.forkChild({ startImmediately: true }),
+              );
+              yield* Deferred.await(paused);
+              yield* mutate();
+              yield* Deferred.succeed(resume, undefined);
+              return yield* Fiber.join(fiber);
+            });
+
+          const memberDeletedExit = yield* pauseBindAndMutate(
+            {
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "rev-member",
+              status: "running",
+              threadId: CHILD,
+            },
+            () => realStore.softDeleteMember(CHILD, "2026-12-05T00:00:00.000Z").pipe(Effect.asVoid),
+          );
+          expect(Exit.isFailure(memberDeletedExit)).toBe(true);
+          if (Exit.isFailure(memberDeletedExit)) {
+            expect(String(memberDeletedExit.cause)).toContain("PlanInvalid");
+          }
+          expect(yield* realStore.plans.getNode(planId, "rev-member")).toMatchObject({
+            status: "pending",
+            threadId: null,
+          });
+
+          const shellDeletedExit = yield* pauseBindAndMutate(
+            {
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "rev-shell",
+              status: "running",
+              threadId: CHILD2,
+            },
+            () =>
+              Effect.sync(() => {
+                world.thread(CHILD2, {
+                  deletedAt: DateTime.makeUnsafe("2026-12-05T00:00:00.000Z"),
+                });
+              }),
+          );
+          expect(Exit.isFailure(shellDeletedExit)).toBe(true);
+          if (Exit.isFailure(shellDeletedExit)) {
+            expect(String(shellDeletedExit.cause)).toContain("PlanInvalid");
+          }
+          expect(yield* realStore.plans.getNode(planId, "rev-shell")).toMatchObject({
+            status: "pending",
+            threadId: null,
+          });
+
+          world.idle(CHILD2, { deletedAt: null, worktreePath: wtDir } as never);
+          const wtChangedExit = yield* pauseBindAndMutate(
+            {
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "lane-wt",
+              status: "running",
+              threadId: CHILD2,
+              baseRef: baseSha,
+            },
+            () =>
+              Effect.sync(() => {
+                world.idle(CHILD2, { deletedAt: null, worktreePath: wtDir2 } as never);
+              }),
+          );
+          expect(Exit.isFailure(wtChangedExit)).toBe(true);
+          if (Exit.isFailure(wtChangedExit)) {
+            expect(String(wtChangedExit.cause)).toContain("PlanStale");
+          }
+          expect(yield* realStore.plans.getNode(planId, "lane-wt")).toMatchObject({
+            status: "pending",
+            threadId: null,
+          });
+        }).pipe(Effect.provide(Layer.mergeAll(env(world), ThreadCommandExecutor.layer)));
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+          ),
+        ),
+      );
     },
   );
 });

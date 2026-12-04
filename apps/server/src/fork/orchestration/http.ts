@@ -22,6 +22,7 @@ import * as SessionStore from "../../auth/SessionStore.ts";
 import { eventStreamResponse } from "../../eventStreamResponse.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ThreadCommandExecutor from "../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
@@ -1181,6 +1182,7 @@ export const routeLayer = Layer.mergeAll(routesLayer, daemonsLayer, liveRolesLay
       storeLayer,
       workflowsStoreLayer,
       CommandReceiptStore.layerFromApplicationReceipts,
+      ThreadCommandExecutor.layer,
     ),
   ),
 );

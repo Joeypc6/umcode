@@ -10,6 +10,7 @@ import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
 import * as OrchestratorMcpService from "../../mcp/OrchestratorMcpService.ts";
 import * as ThreadMetadataMcpService from "../../mcp/ThreadMetadataMcpService.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
+import * as ThreadCommandExecutor from "../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { admissionLayer } from "./admission.ts";
 import { bubbleLayer } from "./bubbleUp.ts";
@@ -131,9 +132,11 @@ export const withForkTools =
       register(TodosToolkit, todosHandlersLayer),
       register(PlanToolkit, planHandlersLayer).pipe(
         Layer.provide(CommandReceiptStore.layerFromApplicationReceipts),
+        Layer.provide(ThreadCommandExecutor.layer),
       ),
       register(OrchRolesToolkit, rolesHandlersLayer).pipe(
         Layer.provide(CommandReceiptStore.layerFromApplicationReceipts),
+        Layer.provide(ThreadCommandExecutor.layer),
         Layer.provide(OrchestratorMcpService.layer),
         Layer.provide(ThreadMetadataMcpService.layer),
       ),

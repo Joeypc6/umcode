@@ -18,6 +18,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
@@ -38,7 +39,9 @@ import {
   updatePlanNode,
   verifyPlanLane,
 } from "./plan.ts";
+import { buildPlanView } from "./planStore.ts";
 import { runRawGit } from "./planVerify.ts";
+import { PLAN_LIMITS, PlanView } from "./planWire.ts";
 import { Phase3World, member } from "./phase3.testkit.ts";
 import { OrchStore } from "./store.ts";
 import { layerWithRoots } from "./testkit.ts";
@@ -46,6 +49,7 @@ import { layerWithRoots } from "./testkit.ts";
 const ROOT = "thread:rec-root";
 const CHILD1 = "thread:rec-child-1";
 const CHILD2 = "thread:rec-child-2";
+const decodePlanView = Schema.decodeEffect(PlanView);
 
 class FakeReceiptStore {
   readonly receipts = new Map<string, CommandReceiptStore.CommandReceiptV2>();
@@ -1286,6 +1290,265 @@ describe("plan claim recovery and server-owned dispatch", () => {
           ),
         );
       }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, vcsLayer)));
+    },
+  );
+
+  it.effect(
+    "preserves newer replay dispatchEpoch in inFlightLaunches when older failed launch finalizes",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD1);
+      return Effect.gen(function* () {
+        const probeEntered = yield* Deferred.make<void>();
+        const releaseProbe = yield* Deferred.make<void>();
+        let probeCalls = 0;
+        const pausingReceipts = Layer.mock(CommandReceiptStore.CommandReceiptStoreV2)({
+          getByCommandId: () => {
+            probeCalls += 1;
+            if (probeCalls === 1) {
+              return Deferred.succeed(probeEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseProbe)),
+                Effect.as(Option.none()),
+              );
+            }
+            return Effect.succeedNone;
+          },
+          getProjectByCommandId: () => Effect.succeedNone,
+          insertIfAbsent: () => Effect.succeed(true),
+          upsert: () => Effect.void,
+        });
+
+        yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Epoch Cleanup Plan",
+            nodes: [{ nodeId: "n1", title: "Review 1", kind: "review" }],
+          });
+          const planId = view.plan!.planId;
+
+          const launch1Fiber = yield* launchPlanNode({
+            scope: makeScope("session-epoch-1"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "n1",
+            task: "Review 1",
+            clientRequestId: "epoch-race-key",
+            dispatch: () => Effect.fail("transient dispatch failure"),
+          }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+
+          yield* Deferred.await(probeEntered);
+          const afterFailClaim = (yield* store.plans.getNode(planId, "n1"))!;
+          const attemptId = afterFailClaim.launchAttemptId!;
+          expect(afterFailClaim.dispatchEpoch).toBe(1);
+
+          const replay2InDispatch = yield* Deferred.make<void>();
+          const releaseReplay2 = yield* Deferred.make<void>();
+          const replay2Fiber = yield* launchPlanNode({
+            scope: makeScope("session-epoch-2"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "n1",
+            task: "Review 1",
+            clientRequestId: "epoch-race-key",
+            dispatch: () =>
+              Deferred.succeed(replay2InDispatch, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseReplay2)),
+                Effect.as({ childThreadId: CHILD1, taskId: "task-2", raw: "ok-2" }),
+              ),
+          }).pipe(Effect.forkChild({ startImmediately: true }));
+
+          yield* Deferred.await(replay2InDispatch);
+          expect((yield* store.plans.getNode(planId, "n1"))?.dispatchEpoch).toBe(2);
+
+          yield* Deferred.succeed(releaseProbe, undefined);
+          const launch1Exit = yield* Fiber.join(launch1Fiber);
+          expect(Exit.isFailure(launch1Exit)).toBe(true);
+
+          let thirdDispatchCalls = 0;
+          const replay3Exit = yield* Effect.exit(
+            launchPlanNode({
+              scope: makeScope("session-epoch-3"),
+              rootThreadId: ROOT,
+              callerKind: "root",
+              planNodeId: "n1",
+              task: "Review 1",
+              clientRequestId: "epoch-race-key",
+              dispatch: () =>
+                Effect.sync(() => {
+                  thirdDispatchCalls += 1;
+                  return { childThreadId: CHILD1, taskId: "task-3", raw: "ok-3" };
+                }),
+            }),
+          );
+          expect(Exit.isFailure(replay3Exit)).toBe(true);
+          if (Exit.isFailure(replay3Exit)) {
+            expect(String(replay3Exit.cause)).toContain("still in flight");
+          }
+          expect(thirdDispatchCalls).toBe(0);
+
+          const liveCheck = yield* recoverPlanClaim(ROOT, planId, "n1", attemptId);
+          expect(liveCheck).toEqual({ outcome: "live" });
+
+          yield* Deferred.succeed(releaseReplay2, undefined);
+          expect(yield* Fiber.join(replay2Fiber)).toBe("ok-2");
+
+          const finalNode = (yield* store.plans.getNode(planId, "n1"))!;
+          expect(finalNode.threadId).toBe(CHILD1);
+          expect(finalNode.dispatchEpoch).toBe(2);
+          expect(yield* recoverPlanClaim(ROOT, planId, "n1", attemptId)).toEqual({
+            outcome: "already_bound",
+            threadId: CHILD1,
+          });
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              layerWithRoots([ROOT]),
+              world.layer,
+              pausingReceipts,
+              NodeServices.layer,
+              vcsLayer,
+            ),
+          ),
+        );
+      });
+    },
+  );
+
+  it.effect(
+    "enforces maxPlanNodeThreadIdBytesTotal on launch claim, settlement binding, and recoverPlanClaim",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT);
+      const receipts = new FakeReceiptStore();
+      const fullIds = Array.from({ length: 13 }, (_, i) => {
+        const id = `thread:${"a".repeat(3989)}-${String(i).padStart(3, "0")}`;
+        world.idle(id);
+        return id;
+      });
+      const fillExact = `thread:${"b".repeat(1993)}`;
+      const fillNear = `thread:${"c".repeat(1693)}`;
+      const oversizedChild = `thread:${"z".repeat(493)}`;
+      expect(fullIds[0]!.length).toBe(4000);
+      expect(fillExact.length).toBe(2000);
+      expect(fillNear.length).toBe(1700);
+      expect(oversizedChild.length).toBe(500);
+      world.idle(fillExact).idle(fillNear).idle(oversizedChild);
+
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        for (let i = 0; i < fullIds.length; i++) {
+          yield* member(fullIds[i]!, ROOT, ROOT, { taskId: `task-full-${i}` });
+        }
+        yield* member(fillExact, ROOT, ROOT, { taskId: "task-fill-exact" });
+        yield* member(fillNear, ROOT, ROOT, { taskId: "task-fill-near" });
+
+        const nodes = [
+          ...fullIds.map((_, i) => ({
+            nodeId: `n-full-${i}`,
+            title: `Full ${i}`,
+            kind: "review" as const,
+          })),
+          { nodeId: "n-fill", title: "Fill", kind: "review" as const },
+          { nodeId: "n-launch", title: "Launch", kind: "review" as const },
+          { nodeId: "n-settle", title: "Settle", kind: "review" as const },
+          { nodeId: "n-recover", title: "Recover", kind: "review" as const },
+        ];
+        const initView = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Budget Guard Plan",
+          nodes,
+        });
+        const planId = initView.plan!.planId;
+
+        for (let i = 0; i < fullIds.length; i++) {
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: `n-full-${i}`,
+            status: "running",
+            threadId: fullIds[i]!,
+          });
+        }
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "n-fill",
+          status: "running",
+          threadId: fillExact,
+        });
+        const exactSnap = (yield* store.plans.getSnapshot(planId))!;
+        expect(exactSnap.nodes.reduce((sum, n) => sum + (n.threadId?.length ?? 0), 0)).toBe(
+          PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal,
+        );
+
+        let dispatchCalls = 0;
+        const launchOver = yield* Effect.exit(
+          launchPlanNode({
+            scope: makeScope("session-budget-1"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "n-launch",
+            task: "Over budget",
+            dispatch: () =>
+              Effect.sync(() => {
+                dispatchCalls += 1;
+                return { childThreadId: CHILD1, taskId: "t-over", raw: "ok" };
+              }),
+          }),
+        );
+        expect(Exit.isFailure(launchOver)).toBe(true);
+        if (Exit.isFailure(launchOver)) {
+          expect(String(launchOver.cause)).toContain("PlanInvalid");
+        }
+        expect(dispatchCalls).toBe(0);
+        expect((yield* store.plans.getNode(planId, "n-launch"))?.status).toBe("pending");
+        yield* decodePlanView(buildPlanView((yield* store.plans.getSnapshot(planId))!));
+
+        yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "n-fill", status: "pending" });
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "n-fill",
+          status: "running",
+          threadId: fillNear,
+        });
+
+        const settledRaw = yield* launchPlanNode({
+          scope: makeScope("session-budget-2"),
+          rootThreadId: ROOT,
+          callerKind: "root",
+          planNodeId: "n-settle",
+          task: "Custom oversized settle",
+          dispatch: () =>
+            Effect.succeed({ childThreadId: oversizedChild, taskId: "t-big", raw: "dispatched" }),
+        });
+        expect(settledRaw).toBe("dispatched");
+        expect((yield* store.plans.getNode(planId, "n-settle"))?.threadId).toBeNull();
+        yield* decodePlanView(buildPlanView((yield* store.plans.getSnapshot(planId))!));
+
+        const recCmd = delegateRequestKey(
+          planDelegateNamespace(planId, "n-recover"),
+          "req-rec-big",
+          false,
+        );
+        const recTask = derive.delegatedTaskNode({ commandId: CommandId.make(recCmd) });
+        yield* store.plans.claimNode(planId, "n-recover", {
+          launchAttemptId: "la_rec_big",
+          dispatchCommandId: recCmd,
+          clientRequestAlias: null,
+          claimRootHead: null,
+        });
+        receipts.put(recCmd, "accepted");
+        yield* member(oversizedChild, ROOT, ROOT, { taskId: recTask });
+
+        const recOut = yield* recoverPlanClaim(ROOT, planId, "n-recover", "la_rec_big");
+        expect(recOut).toEqual({ outcome: "unknown", reason: "thread_id_budget_exceeded" });
+        expect((yield* store.plans.getNode(planId, "n-recover"))?.threadId).toBeNull();
+        yield* decodePlanView(buildPlanView((yield* store.plans.getSnapshot(planId))!));
+      }).pipe(Effect.provide(env(world, receipts)));
     },
   );
 });

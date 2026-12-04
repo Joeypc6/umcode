@@ -10,6 +10,7 @@ import {
   CommandId,
   EnvironmentId,
   NonNegativeInt,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
@@ -37,6 +38,7 @@ import * as McpAppModelContext from "../../mcpApps/McpAppModelContext.ts";
 import * as McpToolAccessTestkit from "../../mcp/McpToolAccess.testkit.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as RuntimeLayer from "../../orchestration-v2/runtimeLayer.ts";
+import * as ThreadCommandExecutor from "../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as MilestoneHub from "../../milestones/MilestoneHub.ts";
 import * as OrchestrationCommandReceipts from "../../persistence/OrchestrationCommandReceipts.ts";
@@ -1487,6 +1489,137 @@ it.live(
           store.plans.getNode(bootSeed.planId, "n-mcp"),
         ).pipe(Effect.provide(orchStoreLayer));
         expect(afterMcp).toMatchObject({ status: "pending", launchAttemptId: null });
+      }).pipe(Effect.provide(environment)),
+    ),
+);
+
+it.live(
+  "shares singleton ThreadCommandExecutor.layer between t3_orch_plan MCP handlers and concurrent thread command locks",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        resetForTests();
+        resetPlanRuntimeForTests();
+        const planId = yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* store.putMode("thread-lead", { enabled: true, source: "owner" }, null);
+          yield* store.upsertMember({
+            threadId: "thread-deep",
+            rootThreadId: "thread-lead",
+            parentThreadId: "thread-lead",
+            depth: 1,
+            kind: "subagent",
+            source: "delegate",
+          });
+          yield* refreshCache();
+          const view = yield* initPlan({
+            rootThreadId: "thread-lead",
+            callerId: "thread-lead",
+            title: "Executor Wiring Plan",
+            nodes: [{ nodeId: "n-lock", title: "Review Lock", kind: "review" }],
+          });
+          yield* store.plans.claimNode(view.plan!.planId, "n-lock", {
+            launchAttemptId: "la_prod_lock",
+            dispatchCommandId: "cmd-prod-lock",
+            clientRequestAlias: null,
+            claimRootHead: null,
+            threadId: "thread-deep",
+            taskId: "task-deep",
+          });
+          return view.plan!.planId;
+        }).pipe(Effect.provide(orchStoreLayer));
+
+        let deepActiveRunId: RunId | null = null;
+        const preflightRead = yield* Deferred.make<void>();
+        const wiringThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
+          hasReceipt: () => Effect.succeed(false),
+          getThreadShell: (id) => {
+            const base = McpToolAccessTestkit.liveThreadShell(id as never);
+            if (id === "thread-deep") {
+              return Deferred.succeed(preflightRead, undefined).pipe(
+                Effect.as({
+                  ...base,
+                  activeRunId: deepActiveRunId,
+                  lineage: {
+                    rootThreadId: ThreadId.make("thread-lead"),
+                    parentThreadId: ThreadId.make("thread-lead"),
+                    relationshipToParent: "subagent",
+                  },
+                }),
+              );
+            }
+            return Effect.succeed(base);
+          },
+          getThreadRecords: () => Effect.succeed({ subagents: [] } as never),
+        });
+
+        const serverContext = yield* Layer.mergeAll(
+          HttpRouter.serve(Layer.mergeAll(McpHttpServer.layer, routeLayer), {
+            disableListenLog: true,
+            disableLogger: true,
+          }).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                handlerServices,
+                MilestoneHub.layer,
+                wiringThreads,
+                auth,
+                Layer.succeed(SessionStore.SessionStore, {} as never),
+                sessions,
+                emptyReceipts,
+              ),
+            ),
+            Layer.provide(ServerSettings.layerTest()),
+          ),
+          ThreadCommandExecutor.layer,
+        ).pipe(Layer.build);
+
+        const executor = yield* Effect.serviceOption(
+          ThreadCommandExecutor.ThreadCommandExecutor,
+        ).pipe(Effect.provideContext(serverContext));
+        expect(executor._tag).toBe("Some");
+        if (executor._tag !== "Some") return;
+
+        const httpClient = yield* HttpClient.HttpClient;
+        const lead = yield* mcpSession(httpClient, "lead");
+
+        const wsLockHeld = yield* Deferred.make<void>();
+        const releaseWsLock = yield* Deferred.make<void>();
+        const wsFiber = yield* executor.value
+          .withLock(
+            ThreadId.make("thread-deep"),
+            Deferred.succeed(wsLockHeld, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseWsLock)),
+              Effect.andThen(
+                Effect.sync(() => {
+                  deepActiveRunId = RunId.make("run-ws");
+                }),
+              ),
+            ),
+          )
+          .pipe(Effect.forkChild({ startImmediately: true }));
+
+        yield* Deferred.await(wsLockHeld);
+        const mcpFiber = yield* lead
+          .call("t3_orch_plan", {
+            action: "plan_update_node",
+            planId,
+            nodeId: "n-lock",
+            status: "done",
+          })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+
+        yield* Deferred.await(preflightRead);
+        yield* Deferred.succeed(releaseWsLock, undefined);
+        yield* Fiber.join(wsFiber);
+        const reply = yield* Fiber.join(mcpFiber);
+        expect(reply.result.isError).toBe(true);
+        expect(JSON.stringify(reply.result)).toContain("is still running");
+
+        const afterNode = yield* OrchStore.use((store) =>
+          store.plans.getNode(planId, "n-lock"),
+        ).pipe(Effect.provide(orchStoreLayer));
+        expect(afterNode?.status).toBe("running");
       }).pipe(Effect.provide(environment)),
     ),
 );
