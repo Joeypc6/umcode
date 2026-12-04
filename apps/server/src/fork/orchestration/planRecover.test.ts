@@ -4,6 +4,7 @@ import {
   CommandId,
   EnvironmentId,
   NonNegativeInt,
+  ProjectId,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -11,13 +12,19 @@ import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
+import * as ProjectService from "../../project/ProjectService.ts";
+import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import { delegateRequestKey, reserveSlot, whileDispatching } from "./admission.ts";
+import { MEMBER_TASK_LIMIT } from "./instructions.ts";
 import {
   bootPlanRecover,
   handlePlanMetadataUpdate,
@@ -27,7 +34,10 @@ import {
   probeReceipt,
   recoverPlanClaim,
   resetPlanRuntimeForTests,
+  updatePlanNode,
+  verifyPlanLane,
 } from "./plan.ts";
+import { runRawGit } from "./planVerify.ts";
 import { Phase3World, member } from "./phase3.testkit.ts";
 import { OrchStore } from "./store.ts";
 import { layerWithRoots } from "./testkit.ts";
@@ -79,11 +89,46 @@ const makeScope = (namespace: string): McpInvocationContext.McpInvocationScope =
   issuedAt: 1,
 });
 
+const vcsLayer = VcsProcess.layer.pipe(Layer.provide(NodeServices.layer));
+
+const git = (cwd: string, args: ReadonlyArray<string>) =>
+  runRawGit({ operation: "planRecover.test.git", cwd, args, maxOutputBytes: 1024 * 1024 }).pipe(
+    Effect.tap((res) =>
+      res.exitCode === 0 ? Effect.void : Effect.die(`git ${args.join(" ")} failed: ${res.stderr}`),
+    ),
+  );
+
+const makeTempGitWorktree = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const rootDir = yield* fs.makeTempDirectoryScoped({ prefix: "fork-plan-rec-git-" });
+  const repoDir = path.join(rootDir, "main");
+  const wt1Dir = path.join(rootDir, "lane-wt-1");
+  const wt2Dir = path.join(rootDir, "lane-wt-2");
+  yield* fs.makeDirectory(repoDir, { recursive: true });
+  yield* git(repoDir, ["init", "-b", "main"]);
+  yield* git(repoDir, ["config", "user.email", "test@example.com"]);
+  yield* git(repoDir, ["config", "user.name", "Test User"]);
+  yield* fs.writeFileString(path.join(repoDir, "README.md"), "hello\n");
+  yield* git(repoDir, ["add", "README.md"]);
+  yield* git(repoDir, ["commit", "-m", "initial"]);
+  const baseSha = (yield* git(repoDir, ["rev-parse", "HEAD"])).stdout.toString("ascii").trim();
+  yield* git(repoDir, ["worktree", "add", "-b", "lane-1", wt1Dir, "HEAD"]);
+  yield* git(repoDir, ["worktree", "add", "-b", "lane-2", wt2Dir, "HEAD"]);
+  return {
+    repoDir: yield* fs.realPath(repoDir),
+    wt1Dir: yield* fs.realPath(wt1Dir),
+    wt2Dir: yield* fs.realPath(wt2Dir),
+    baseSha,
+  };
+});
+
 const env = (world: Phase3World, receipts?: FakeReceiptStore) =>
   Layer.mergeAll(
     layerWithRoots([ROOT]),
     world.layer,
     NodeServices.layer,
+    vcsLayer,
     ...(receipts === undefined ? [] : [receipts.layer]),
   );
 
@@ -514,6 +559,427 @@ describe("plan claim recovery and server-owned dispatch", () => {
         expect(node.threadId).toBe(CHILD1);
         expect(node.dispatchEpoch).toBe(2);
       }).pipe(Effect.provide(env(world)));
+    },
+  );
+
+  it.effect(
+    "clears inFlightLaunches on pre-dispatch interruption and claim-transaction failure so recover is never stranded",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD1);
+      const receipts = new FakeReceiptStore();
+      return Effect.gen(function* () {
+        const realStore = yield* OrchStore;
+        const view = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Interrupt Plan",
+          nodes: [
+            { nodeId: "a", title: "Review A", kind: "review" },
+            { nodeId: "b", title: "Review B", kind: "review" },
+            { nodeId: "c", title: "Review C", kind: "review" },
+          ],
+        });
+        const planId = view.plan!.planId;
+
+        // 1. Interrupt fiber AFTER claim commits and BEFORE dispatch starts while receipts are temporarily unreadable.
+        receipts.failReads = true;
+        const enteredPreDispatch = yield* Deferred.make<void>();
+        const holdPreDispatch = yield* Deferred.make<void>();
+        let dispatchCalled = false;
+
+        const fiber = yield* launchPlanNode({
+          scope: makeScope("session-int"),
+          rootThreadId: ROOT,
+          callerKind: "root",
+          planNodeId: "a",
+          task: "Do A",
+          clientRequestId: "req-int-a",
+          hooks: {
+            beforeDispatch: () =>
+              Deferred.succeed(enteredPreDispatch, undefined).pipe(
+                Effect.andThen(Deferred.await(holdPreDispatch)),
+              ),
+          },
+          dispatch: () =>
+            Effect.sync(() => {
+              dispatchCalled = true;
+              return { childThreadId: CHILD1, taskId: "task-a", raw: "ok" };
+            }),
+        }).pipe(Effect.forkChild({ startImmediately: true }));
+
+        yield* Deferred.await(enteredPreDispatch);
+        const claimedBeforeInterrupt = (yield* realStore.plans.getNode(planId, "a"))!;
+        expect(claimedBeforeInterrupt.status).toBe("running");
+        expect(claimedBeforeInterrupt.launchAttemptId).not.toBeNull();
+
+        yield* Fiber.interrupt(fiber);
+        expect(dispatchCalled).toBe(false);
+
+        // Once receipt store is readable, recoverPlanClaim MUST NOT return "live" — it releases cleanly!
+        receipts.failReads = false;
+        const recovered = yield* recoverPlanClaim(
+          ROOT,
+          planId,
+          "a",
+          claimedBeforeInterrupt.launchAttemptId!,
+        );
+        expect(recovered.outcome).toBe("released");
+        expect((yield* realStore.plans.getNode(planId, "a"))?.status).toBe("pending");
+
+        // 2. Failure inside claim transaction (MEMBER_TASK_LIMIT rejection on replay) never strands inFlightLaunches.
+        const cmdB = delegateRequestKey(planDelegateNamespace(planId, "b"), "req-b", false);
+        yield* realStore.plans.claimNode(planId, "b", {
+          launchAttemptId: "la_replay_oversize",
+          dispatchCommandId: cmdB,
+          clientRequestAlias: "alias-b",
+          claimRootHead: null,
+        });
+        const oversizeReplay = yield* Effect.exit(
+          launchPlanNode({
+            scope: makeScope("session-oversize"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "b",
+            task: "x".repeat(MEMBER_TASK_LIMIT - 10),
+            clientRequestId: "alias-b",
+            dispatch: () => Effect.succeed({ childThreadId: CHILD1, taskId: "task-b", raw: "ok" }),
+          }),
+        );
+        expect(Exit.isFailure(oversizeReplay)).toBe(true);
+        const recoverB = yield* recoverPlanClaim(ROOT, planId, "b", "la_replay_oversize");
+        expect(recoverB.outcome).toBe("released");
+
+        // 3. Injected failure after claimNode inside claim transaction rolls back cleanly without stranding inFlightLaunches.
+        let snapshotCalls = 0;
+        const failingStore: OrchStore["Service"] = {
+          ...realStore,
+          plans: {
+            ...realStore.plans,
+            getSnapshot: (id) => {
+              snapshotCalls += 1;
+              if (snapshotCalls === 2) {
+                return Effect.fail({
+                  _tag: "OrchStoreError",
+                  message: "injected post-claim snapshot failure",
+                } as never);
+              }
+              return realStore.plans.getSnapshot(id);
+            },
+          },
+        };
+        const failedClaim = yield* Effect.exit(
+          launchPlanNode({
+            scope: makeScope("session-fail"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "c",
+            task: "Do C",
+            clientRequestId: "alias-c",
+            dispatch: () => Effect.succeed({ childThreadId: CHILD1, taskId: "task-c", raw: "ok" }),
+          }).pipe(Effect.provideService(OrchStore, failingStore)),
+        );
+        expect(Exit.isFailure(failedClaim)).toBe(true);
+        expect((yield* realStore.plans.getNode(planId, "c"))?.status).toBe("pending");
+        const retryOk = yield* launchPlanNode({
+          scope: makeScope("session-fail"),
+          rootThreadId: ROOT,
+          callerKind: "root",
+          planNodeId: "c",
+          task: "Do C",
+          clientRequestId: "alias-c",
+          dispatch: () => Effect.succeed({ childThreadId: CHILD1, taskId: "task-c", raw: "ok" }),
+        });
+        expect(retryOk).toBe("ok");
+      }).pipe(Effect.provide(env(world, receipts)));
+    },
+  );
+
+  it.effect(
+    "preserves an explicitly pinned manual base across replay settlement so verification does not return base_unknown",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD1);
+      const receipts = new FakeReceiptStore();
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { repoDir, wt1Dir, baseSha } = yield* makeTempGitWorktree;
+        world.idle(ROOT, { worktreePath: repoDir } as never);
+        world.idle(CHILD1, { worktreePath: wt1Dir } as never);
+
+        yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Replay Base Preservation",
+            nodes: [{ nodeId: "lane-a", title: "Lane A", kind: "lane", ownedFiles: ["src/**"] }],
+          });
+          const planId = view.plan!.planId;
+
+          // 1. Initial launch settles with baseSource: "unknown".
+          yield* launchPlanNode({
+            scope: makeScope("session-1"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "lane-a",
+            task: "Build A",
+            clientRequestId: "req-lane-a",
+            dispatch: () => Effect.succeed({ childThreadId: CHILD1, taskId: "task-a", raw: "ok" }),
+          });
+          const settled = (yield* store.plans.getNode(planId, "lane-a"))!;
+          expect(settled.worktreePath).toBe(wt1Dir);
+          expect(settled.baseSource).toBe("unknown");
+
+          // 2. Pin manual base via updatePlanNode.
+          const pinned = yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane-a",
+            baseRef: baseSha,
+          });
+          expect(pinned.node.baseSource).toBe("manual");
+          expect(pinned.node.baseCommitSha).toBe(baseSha);
+
+          // 3. Replay launchPlanNode with the same clientRequestId returning the same child & worktree.
+          yield* launchPlanNode({
+            scope: makeScope("session-2"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "lane-a",
+            task: "Build A",
+            clientRequestId: "req-lane-a",
+            dispatch: () =>
+              Effect.succeed({ childThreadId: CHILD1, taskId: "task-a", raw: "ok-replay" }),
+          });
+
+          const afterReplay = (yield* store.plans.getNode(planId, "lane-a"))!;
+          expect(afterReplay.baseSource).toBe("manual");
+          expect(afterReplay.baseCommitSha).toBe(baseSha);
+          expect(afterReplay.worktreePath).toBe(wt1Dir);
+
+          // 4. Commit a change and verify lane — MUST succeed without returning base_unknown!
+          yield* fs.makeDirectory(path.join(wt1Dir, "src"), { recursive: true });
+          yield* fs.writeFileString(path.join(wt1Dir, "src/a.ts"), "export const a = 1;\n");
+          yield* git(wt1Dir, ["add", "src/a.ts"]);
+          yield* git(wt1Dir, ["commit", "-m", "add a"]);
+
+          const verified = yield* verifyPlanLane({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            planId,
+            nodeId: "lane-a",
+            markDone: true,
+          });
+          expect(verified.verify.ok).toBe(true);
+          expect(verified.verify.done).toBe(true);
+        }).pipe(Effect.provide(env(world, receipts)));
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, vcsLayer)));
+    },
+  );
+
+  it.effect(
+    "refuses to record non-isolated worktrees (root, project, or another running lane) on settlement, recover, and metadata pin",
+    () => {
+      resetPlanRuntimeForTests();
+      const PROJECT_ID = ProjectId.make("project:iso-check");
+      const world = new Phase3World().idle(ROOT).idle(CHILD1).idle(CHILD2);
+      const receipts = new FakeReceiptStore();
+      return Effect.gen(function* () {
+        const { repoDir, wt1Dir } = yield* makeTempGitWorktree;
+        world.idle(ROOT, { projectId: PROJECT_ID, worktreePath: repoDir } as never);
+        const projectLayer = Layer.mock(ProjectService.ProjectService)({
+          getById: () => Effect.succeedSome({ id: PROJECT_ID, workspaceRoot: repoDir } as never),
+        });
+
+        yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Isolation Bind Plan",
+            nodes: [
+              { nodeId: "lane-settle", title: "Settle", kind: "lane", ownedFiles: ["a.ts"] },
+              { nodeId: "lane-recover", title: "Recover", kind: "lane", ownedFiles: ["b.ts"] },
+              { nodeId: "lane-meta", title: "Meta", kind: "lane", ownedFiles: ["c.ts"] },
+              { nodeId: "lane-other", title: "Other", kind: "lane", ownedFiles: ["d.ts"] },
+            ],
+          });
+          const planId = view.plan!.planId;
+
+          // Occupy wt1Dir with another running lane.
+          yield* store.plans.claimNode(planId, "lane-other", {
+            launchAttemptId: "la_other",
+            dispatchCommandId: "cmd-other",
+            clientRequestAlias: null,
+            claimRootHead: null,
+            threadId: "thread:other-runner",
+            taskId: "task-other",
+            worktreePath: wt1Dir,
+            baseCommitSha: null,
+            baseSource: "unknown",
+          });
+
+          // 1. Settlement bind with child on root/project checkout -> thread bound, worktreePath stays null.
+          world.idle(CHILD1, { projectId: PROJECT_ID, worktreePath: repoDir } as never);
+          yield* launchPlanNode({
+            scope: makeScope("session-iso"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "lane-settle",
+            task: "Do settle",
+            dispatch: () => Effect.succeed({ childThreadId: CHILD1, taskId: "task-s", raw: "ok" }),
+          });
+          const settledNode = (yield* store.plans.getNode(planId, "lane-settle"))!;
+          expect(settledNode.threadId).toBe(CHILD1);
+          expect(settledNode.worktreePath).toBeNull();
+          expect(settledNode.baseSource).toBeNull();
+
+          // 2. Recover bind with child sharing another running lane's worktree -> thread bound, worktreePath stays null.
+          world.idle(CHILD2, { projectId: PROJECT_ID, worktreePath: wt1Dir } as never);
+          const recCmd = delegateRequestKey(
+            planDelegateNamespace(planId, "lane-recover"),
+            "req-rec",
+            false,
+          );
+          const recTask = derive.delegatedTaskNode({ commandId: CommandId.make(recCmd) });
+          yield* store.plans.claimNode(planId, "lane-recover", {
+            launchAttemptId: "la_rec_iso",
+            dispatchCommandId: recCmd,
+            clientRequestAlias: null,
+            claimRootHead: null,
+          });
+          receipts.put(recCmd, "accepted");
+          yield* member(CHILD2, ROOT, ROOT, { taskId: recTask });
+          const recOut = yield* recoverPlanClaim(ROOT, planId, "lane-recover", "la_rec_iso");
+          expect(recOut.outcome).toBe("bound");
+          const recoveredNode = (yield* store.plans.getNode(planId, "lane-recover"))!;
+          expect(recoveredNode.threadId).toBe(CHILD2);
+          expect(recoveredNode.worktreePath).toBeNull();
+
+          // 3. Metadata pin with root checkout or another running lane's worktree MUST NOT record worktreePath.
+          yield* store.plans.claimNode(planId, "lane-meta", {
+            launchAttemptId: "la_meta_iso",
+            dispatchCommandId: "cmd-meta-iso",
+            clientRequestAlias: null,
+            claimRootHead: null,
+            threadId: CHILD1,
+            taskId: "task-meta",
+          });
+          yield* handlePlanMetadataUpdate({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane-meta",
+            threadId: CHILD1,
+            worktreePath: repoDir,
+          });
+          expect((yield* store.plans.getNode(planId, "lane-meta"))?.worktreePath).toBeNull();
+          yield* handlePlanMetadataUpdate({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane-meta",
+            threadId: CHILD1,
+            worktreePath: wt1Dir,
+          });
+          expect((yield* store.plans.getNode(planId, "lane-meta"))?.worktreePath).toBeNull();
+        }).pipe(Effect.provide(Layer.mergeAll(env(world, receipts), projectLayer)));
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, vcsLayer)));
+    },
+  );
+
+  it.effect(
+    "checks expectedRevision before state checks and refuses fileless seam/lane/build nodes in launchPlanNode",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD1);
+      const receipts = new FakeReceiptStore();
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const view = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Eligibility and Revision Plan",
+          nodes: [
+            { nodeId: "rev-ready", title: "Ready Review", kind: "review" },
+            {
+              nodeId: "rev-blocked",
+              title: "Blocked Review",
+              kind: "review",
+              dependsOn: ["rev-ready"],
+            },
+            { nodeId: "seam-empty", title: "Fileless Seam", kind: "seam" },
+            { nodeId: "lane-empty", title: "Fileless Lane", kind: "lane" },
+            { nodeId: "build-empty", title: "Fileless Build", kind: "build" },
+          ],
+        });
+        const planId = view.plan!.planId;
+
+        // Fileless seam, lane, and build nodes are refused.
+        for (const id of ["seam-empty", "lane-empty", "build-empty"] as const) {
+          const res = yield* Effect.exit(
+            launchPlanNode({
+              scope: makeScope("session-elig"),
+              rootThreadId: ROOT,
+              callerKind: "root",
+              planNodeId: id,
+              task: "Do work",
+              dispatch: () => Effect.succeed({ childThreadId: CHILD1, taskId: "t", raw: "ok" }),
+            }),
+          );
+          expect(Exit.isFailure(res), id).toBe(true);
+          if (Exit.isFailure(res)) {
+            expect(String(res.cause)).toContain("PlanInvalid");
+          }
+        }
+
+        // Stale expectedRevision beats not-ready state check.
+        const staleNotReady = yield* Effect.exit(
+          launchPlanNode({
+            scope: makeScope("session-elig"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "rev-blocked",
+            expectedRevision: 999,
+            task: "Blocked",
+            dispatch: () => Effect.succeed({ childThreadId: CHILD1, taskId: "t", raw: "ok" }),
+          }),
+        );
+        expect(Exit.isFailure(staleNotReady)).toBe(true);
+        if (Exit.isFailure(staleNotReady)) {
+          expect(String(staleNotReady.cause)).toContain("PlanStale");
+        }
+
+        // Matching expectedRevision succeeds on ready fileless review node.
+        const revNode = (yield* store.plans.getNode(planId, "rev-ready"))!;
+        const launched = yield* launchPlanNode({
+          scope: makeScope("session-elig"),
+          rootThreadId: ROOT,
+          callerKind: "root",
+          planNodeId: "rev-ready",
+          expectedRevision: revNode.revision,
+          task: "Review it",
+          dispatch: () => Effect.succeed({ childThreadId: CHILD1, taskId: "t1", raw: "ok-rev" }),
+        });
+        expect(launched).toBe("ok-rev");
+
+        // Stale expectedRevision beats already-running state check too.
+        const staleRunning = yield* Effect.exit(
+          launchPlanNode({
+            scope: makeScope("session-elig"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "rev-ready",
+            expectedRevision: revNode.revision,
+            task: "Review again",
+            dispatch: () => Effect.succeed({ childThreadId: CHILD1, taskId: "t1", raw: "ok" }),
+          }),
+        );
+        expect(Exit.isFailure(staleRunning)).toBe(true);
+        if (Exit.isFailure(staleRunning)) {
+          expect(String(staleRunning.cause)).toContain("PlanStale");
+        }
+      }).pipe(Effect.provide(env(world, receipts)));
     },
   );
 });

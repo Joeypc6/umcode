@@ -1021,11 +1021,11 @@ function NodeDetailDrawer({
           <button
             type="button"
             aria-label={`Open child thread ${node.threadId}`}
-            className="inline-flex items-center gap-1 rounded-sm border px-2 py-0.5 text-xs hover:bg-accent/50"
+            className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-sm border px-2 py-0.5 text-xs hover:bg-accent/50"
             {...openThread(node.threadId)}
           >
-            <ExternalLinkIcon aria-hidden className="size-3" />
-            <span>Open thread ({node.threadId})</span>
+            <ExternalLinkIcon aria-hidden className="size-3 shrink-0" />
+            <span className="truncate">Open thread ({node.threadId})</span>
           </button>
           {node.threadEnded ? (
             <Badge size="sm" variant="secondary">

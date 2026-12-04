@@ -1,3 +1,6 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- deterministic SHA-256 compaction for >64-byte actor attribution IDs.
+import * as NodeCrypto from "node:crypto";
+
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
@@ -171,7 +174,7 @@ export const PLAN_MIGRATION: ReadonlyArray<string> = [
     decision_id   TEXT NOT NULL CHECK (decision_id GLOB 'D[1-9]*' AND decision_id NOT GLOB 'D*[^0-9]*' AND length(decision_id) <= 6),
     node_id       TEXT NOT NULL,
     question      TEXT NOT NULL CHECK (length(question) BETWEEN 1 AND 400),
-    options_json  TEXT NOT NULL DEFAULT '[]' CHECK (length(options_json) <= 800),
+    options_json  TEXT NOT NULL DEFAULT '[]' CHECK (length(options_json) <= 3200),
     linked_json   TEXT NOT NULL DEFAULT '[]' CHECK (length(linked_json) <= 200),
     status        TEXT NOT NULL CHECK (status IN ('pending','resolved')),
     answer        TEXT CHECK (answer IS NULL OR length(answer) BETWEEN 1 AND 2000),
@@ -824,6 +827,9 @@ export interface PlanNodePatchInput {
   readonly artifactPath?: string | null | undefined;
   readonly notes?: string | null | undefined;
   readonly sortKey?: number | undefined;
+  readonly expectedStatus?: PlanNodeStatus | undefined;
+  readonly expectedAttemptId?: string | null | undefined;
+  readonly expectedEpoch?: number | undefined;
 }
 
 export interface PlanNodeClaimInput {
@@ -861,7 +867,8 @@ export interface PlanNodeTransitionInput {
   readonly notes?: string | null | undefined;
   readonly stampId?: number | null | undefined;
   readonly verifiedHeadSha?: string | null | undefined;
-  readonly expectedAttemptId?: string | undefined;
+  readonly expectedStatus?: PlanNodeStatus | undefined;
+  readonly expectedAttemptId?: string | null | undefined;
   readonly expectedEpoch?: number | undefined;
 }
 
@@ -1190,6 +1197,13 @@ const truncateCodeUnits = (
   return { value: text.slice(0, cut), truncated: true };
 };
 
+const PLAN_VIEW_ACTOR_ID_PATTERN = /^[\x21\x23-\x5b\x5d-\x7e]{1,64}$/;
+
+const formatPlanViewActorId = (raw: string): string =>
+  PLAN_VIEW_ACTOR_ID_PATTERN.test(raw)
+    ? raw
+    : `actor:${NodeCrypto.createHash("sha256").update(raw).digest("hex").slice(0, 16)}`;
+
 const numericSuffix = (id: string): number => Number(id.slice(1));
 
 export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
@@ -1243,7 +1257,7 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
       diffHash: stamp.diffHash,
       policyRevision: stamp.policyRevision,
       changedCount: stamp.changedCount,
-      verifiedBy: stamp.verifiedBy,
+      verifiedBy: formatPlanViewActorId(stamp.verifiedBy),
       verifiedAt: stamp.verifiedAt,
     });
   }
@@ -1310,8 +1324,8 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
       deferredBy: finding.deferredBy,
       note: note.value,
       noteTruncated: note.truncated,
-      createdBy: finding.createdBy,
-      closedBy: finding.closedBy,
+      createdBy: formatPlanViewActorId(finding.createdBy),
+      closedBy: finding.closedBy === null ? null : formatPlanViewActorId(finding.closedBy),
       revision: finding.revision,
       createdAt: finding.createdAt,
       updatedAt: finding.updatedAt,
@@ -1345,9 +1359,9 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
       answer: answer.value,
       answerTruncated: answer.truncated,
       optionId: decision.optionId,
-      resolvedBy: decision.resolvedBy,
+      resolvedBy: decision.resolvedBy === null ? null : formatPlanViewActorId(decision.resolvedBy),
       resolvedAt: decision.resolvedAt,
-      createdBy: decision.createdBy,
+      createdBy: formatPlanViewActorId(decision.createdBy),
       revision: decision.revision,
       createdAt: decision.createdAt,
       updatedAt: decision.updatedAt,
@@ -1405,7 +1419,7 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
       policy: plan.policy,
       policyRevision: plan.policyRevision,
       revision: plan.revision,
-      createdBy: plan.createdBy,
+      createdBy: formatPlanViewActorId(plan.createdBy),
       createdAt: plan.createdAt,
       updatedAt: plan.updatedAt,
     },
@@ -1540,11 +1554,14 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     at: string,
     options?: {
       readonly notes?: string | null | undefined;
-      readonly expectedAttemptId?: string | undefined;
+      readonly expectedStatus?: PlanNodeStatus | undefined;
+      readonly expectedAttemptId?: string | null | undefined;
       readonly expectedEpoch?: number | undefined;
     },
   ) {
     const setNotes = options !== undefined && options.notes !== undefined;
+    const expectedStatus = options?.expectedStatus ?? null;
+    const hasExpectedAttempt = options !== undefined && options.expectedAttemptId !== undefined;
     const expectedAttempt = options?.expectedAttemptId ?? null;
     const expectedEpoch = options?.expectedEpoch ?? null;
     const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
@@ -1568,7 +1585,8 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         updated_at = ${at}
       WHERE plan_id = ${planId}
         AND node_id = ${nodeId}
-        AND (${expectedAttempt} IS NULL OR launch_attempt_id = ${expectedAttempt})
+        AND (${expectedStatus} IS NULL OR status = ${expectedStatus})
+        AND (${hasExpectedAttempt ? 1 : 0} = 0 OR launch_attempt_id IS ${expectedAttempt})
         AND (${expectedEpoch} IS NULL OR dispatch_epoch = ${expectedEpoch})
       RETURNING *`;
     return rows[0] === undefined ? null : toNode(rows[0]);
@@ -1770,6 +1788,10 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         const current = yield* readNode(planId, nodeId);
         if (current === null) return null;
         const at = yield* now;
+        const expectedStatus = patch.expectedStatus ?? null;
+        const hasExpectedAttempt = patch.expectedAttemptId !== undefined;
+        const expectedAttempt = patch.expectedAttemptId ?? null;
+        const expectedEpoch = patch.expectedEpoch ?? null;
         const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
             title = ${patch.title ?? current.title},
             allow_empty = ${(patch.allowEmpty ?? current.allowEmpty) ? 1 : 0},
@@ -1781,7 +1803,11 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             sort_key = ${patch.sortKey ?? current.sortKey},
             revision = revision + 1,
             updated_at = ${at}
-          WHERE plan_id = ${planId} AND node_id = ${nodeId}
+          WHERE plan_id = ${planId}
+            AND node_id = ${nodeId}
+            AND (${expectedStatus} IS NULL OR status = ${expectedStatus})
+            AND (${hasExpectedAttempt ? 1 : 0} = 0 OR launch_attempt_id IS ${expectedAttempt})
+            AND (${expectedEpoch} IS NULL OR dispatch_epoch = ${expectedEpoch})
           RETURNING *`;
         if (rows[0] === undefined) return null;
         yield* bumpPlanSql(planId, at);
@@ -1809,7 +1835,8 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     nodeId: string,
     options?: {
       readonly notes?: string | null | undefined;
-      readonly expectedAttemptId?: string | undefined;
+      readonly expectedStatus?: PlanNodeStatus | undefined;
+      readonly expectedAttemptId?: string | null | undefined;
       readonly expectedEpoch?: number | undefined;
     },
   ): StoreResult<PlanNodeRow | null> =>
@@ -1831,6 +1858,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     input.status === "pending"
       ? transitionNodeToPending(planId, nodeId, {
           notes: input.notes,
+          expectedStatus: input.expectedStatus,
           expectedAttemptId: input.expectedAttemptId,
           expectedEpoch: input.expectedEpoch,
         })
@@ -1842,6 +1870,8 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             const setStamp = input.stampId !== undefined;
             const setHead = input.verifiedHeadSha !== undefined;
             const setFinished = input.status === "done" || input.status === "failed";
+            const expectedStatus = input.expectedStatus ?? null;
+            const hasExpectedAttempt = input.expectedAttemptId !== undefined;
             const expectedAttempt = input.expectedAttemptId ?? null;
             const expectedEpoch = input.expectedEpoch ?? null;
             const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
@@ -1854,7 +1884,8 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
                 updated_at = ${at}
               WHERE plan_id = ${planId}
                 AND node_id = ${nodeId}
-                AND (${expectedAttempt} IS NULL OR launch_attempt_id = ${expectedAttempt})
+                AND (${expectedStatus} IS NULL OR status = ${expectedStatus})
+                AND (${hasExpectedAttempt ? 1 : 0} = 0 OR launch_attempt_id IS ${expectedAttempt})
                 AND (${expectedEpoch} IS NULL OR dispatch_epoch = ${expectedEpoch})
               RETURNING *`;
             if (rows[0] === undefined) return null;
@@ -1929,14 +1960,21 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       Effect.gen(function* () {
         const at = yield* now;
         const expectedEpoch = input.expectedEpoch ?? null;
-        const hasWorktree = input.worktreePath !== undefined;
         const hasBase = input.baseCommitSha !== undefined || input.baseSource !== undefined;
         const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
             thread_id = ${input.threadId},
             task_id = ${input.taskId},
-            worktree_path = CASE WHEN ${hasWorktree ? 1 : 0} = 1 THEN ${input.worktreePath ?? null} ELSE worktree_path END,
-            base_commit_sha = CASE WHEN ${hasBase ? 1 : 0} = 1 THEN ${input.baseCommitSha ?? null} ELSE base_commit_sha END,
-            base_source = CASE WHEN ${hasBase ? 1 : 0} = 1 THEN ${input.baseSource ?? null} ELSE base_source END,
+            worktree_path = COALESCE(worktree_path, ${input.worktreePath ?? null}),
+            base_commit_sha = CASE
+              WHEN base_source IN ('prepared', 'manual') THEN base_commit_sha
+              WHEN ${hasBase ? 1 : 0} = 1 THEN ${input.baseCommitSha ?? null}
+              ELSE base_commit_sha
+            END,
+            base_source = CASE
+              WHEN base_source IN ('prepared', 'manual') THEN base_source
+              WHEN ${hasBase ? 1 : 0} = 1 THEN ${input.baseSource ?? null}
+              ELSE base_source
+            END,
             revision = revision + 1,
             updated_at = ${at}
           WHERE plan_id = ${planId}

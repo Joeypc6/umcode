@@ -82,8 +82,8 @@ const OCTAL_MODE_RE = /^[0-7]{6}$/;
 const STATUS_CODE_RE = /^(?:[AMDTUXB]|[RC]\d+)$/;
 const DRIVE_PREFIX_RE = /^[A-Za-z]:/;
 
-const utf8Fatal = new TextDecoder("utf-8", { fatal: true });
-const utf8Lossy = new TextDecoder("utf-8", { fatal: false });
+const utf8Fatal = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const utf8Lossy = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 
 export interface RawGitOutput {
   readonly exitCode: number;

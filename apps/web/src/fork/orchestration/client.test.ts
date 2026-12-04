@@ -1712,4 +1712,84 @@ describe("plan owner mutations", () => {
       ).toEqual({ _tag: "Failed", message: "Oops." });
     }),
   );
+
+  it.effect(
+    "decodes real ~311-char delegated threadId and taskId verbatim through fetchPlanAt and resolvePlanDecisionAt",
+    () =>
+      Effect.gen(function* () {
+        const planId = `plan_${"a".repeat(35)}`;
+        const nodeId = "n".repeat(48);
+        const attemptId = `la_${"b".repeat(37)}`;
+        const longCmd = `command:mcp:${encodeURIComponent(`fork-plan:${planId}:${nodeId}`)}:delegate-task:${encodeURIComponent(`plan:${planId}:${nodeId}:${attemptId}`)}`;
+        const longThreadId = `thread:delegated-task:${encodeURIComponent(longCmd)}`;
+        const longTaskId = `node:delegated-task:${encodeURIComponent(longCmd)}`;
+        expect(longThreadId.length).toBeGreaterThan(300);
+        expect(longTaskId.length).toBeGreaterThan(300);
+
+        const planWithLongIds: PlanView = {
+          ...ACTIVE_PLAN,
+          plan: { ...ACTIVE_PLAN.plan!, planId, rootThreadId: longThreadId },
+          nodes: [
+            {
+              nodeId,
+              title: "Delegated Worker",
+              kind: "lane",
+              status: "running",
+              allowEmpty: false,
+              ownedFiles: ["src/a.ts"],
+              produces: [],
+              consumes: [],
+              launchAttemptId: attemptId,
+              launchCount: 1,
+              threadId: longThreadId,
+              taskId: longTaskId,
+              threadEnded: false,
+              worktreeBound: true,
+              baseCommitSha: "a".repeat(40),
+              baseSource: "manual",
+              verifiedHeadSha: null,
+              stamp: null,
+              artifactPath: null,
+              notes: null,
+              notesTruncated: false,
+              sortKey: 1,
+              revision: 1,
+              createdAt: "2026-12-04T10:00:00.000Z",
+              updatedAt: "2026-12-04T10:05:00.000Z",
+              startedAt: "2026-12-04T10:01:00.000Z",
+              finishedAt: null,
+            },
+          ],
+        };
+
+        const fetched = yield* fetchPlanAt("http://x/ops?sections=plan").pipe(
+          Effect.provideService(
+            HttpClient.HttpClient,
+            respond(200, JSON.stringify({ version: 1, plan: planWithLongIds })),
+          ),
+        );
+        expect(fetched._tag).toBe("Ok");
+        if (fetched._tag !== "Ok") return;
+        expect(fetched.data.plan?.rootThreadId).toBe(longThreadId);
+        expect(fetched.data.nodes[0]?.threadId).toBe(longThreadId);
+        expect(fetched.data.nodes[0]?.taskId).toBe(longTaskId);
+
+        const resolvedClient = request(200, {
+          version: 1,
+          planRevision: 3,
+          decision: RESOLVED_DECISION,
+          newlyReady: [],
+          notified: [longThreadId],
+        });
+        const resolved = yield* resolvePlanDecisionAt("http://x/resolve", {
+          expectedRevision: 1,
+          answer: { kind: "option", optionId: "sqlite" },
+          deferLinkedFindings: false,
+        }).pipe(Effect.provideService(HttpClient.HttpClient, resolvedClient.client));
+        expect(resolved._tag).toBe("Done");
+        if (resolved._tag === "Done") {
+          expect(resolved.value.notified).toEqual([longThreadId]);
+        }
+      }),
+  );
 });

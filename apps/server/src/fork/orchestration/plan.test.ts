@@ -1,5 +1,11 @@
+import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  ProjectId,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -7,8 +13,13 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 
+import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../../project/ProjectService.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import * as Bus from "./bus.ts";
 import {
@@ -16,8 +27,6 @@ import {
   addPlanFinding,
   addPlanNode,
   initPlan,
-  mintOwnerProof,
-  ownerPlanOps,
   removePlanNode,
   resetPlanRuntimeForTests,
   updatePlanFinding,
@@ -25,6 +34,7 @@ import {
   updatePlanPolicy,
   verifyPlanLane,
 } from "./plan.ts";
+import { planRoutes } from "./planHttp.ts";
 import { buildPlanView } from "./planStore.ts";
 import { runRawGit } from "./planVerify.ts";
 import { PLAN_LIMITS, PLAN_VIEW_MAX_BYTES, type Policy } from "./planWire.ts";
@@ -35,7 +45,55 @@ import { layerWithRoots } from "./testkit.ts";
 const ROOT = "thread:plan-root";
 const LEAD = "thread:plan-lead";
 const CHILD = "thread:plan-child";
-const OWNER = mintOwnerProof("session:owner-1");
+const CHILD2 = "thread:plan-child-2";
+
+const ownerAuthLayer = Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+  authenticateHttpRequest: () =>
+    Effect.succeed({
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      sessionId: "session:owner-1",
+      proofKeyThumbprint: undefined,
+    } as never),
+});
+
+const postJson = (client: HttpClient.HttpClient, url: string, body: unknown) =>
+  client.post(url, { body: HttpBody.text(JSON.stringify(body), "application/json") }).pipe(
+    Effect.flatMap((response) =>
+      Effect.map(response.json, (payload) => ({
+        status: response.status,
+        body: payload as any,
+      })),
+    ),
+  );
+
+const runWithOwnerHttp = <A, E>(
+  world: Phase3World,
+  body: (
+    client: HttpClient.HttpClient,
+  ) => Effect.Effect<
+    A,
+    E,
+    OrchStore | ThreadManagementService.ThreadManagementService | Scope.Scope
+  >,
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      resetPlanRuntimeForTests();
+      const storeContext = yield* Layer.build(layerWithRoots([ROOT]));
+      const threads = world.layer;
+      yield* HttpRouter.serve(planRoutes({ deliverMode: "skip" }), {
+        disableListenLog: true,
+        disableLogger: true,
+      }).pipe(
+        Layer.provide(Layer.mergeAll(threads, ownerAuthLayer, Layer.succeedContext(storeContext))),
+        Layer.build,
+      );
+      return yield* body(yield* HttpClient.HttpClient).pipe(
+        Effect.provideContext(storeContext),
+        Effect.provide(threads),
+      );
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
 
 const env = (world: Phase3World) =>
   Layer.mergeAll(
@@ -236,227 +294,223 @@ describe("plan engine", () => {
     }).pipe(Effect.provide(env(world)));
   });
 
-  it.effect(
+  it.live(
     "enforces owner resolve/reopen/archive precedence, pending cap exemption, outbox ids, and publishes",
     () => {
-      resetPlanRuntimeForTests();
       const world = new Phase3World().idle(ROOT).idle(LEAD);
-      return Effect.gen(function* () {
-        const store = yield* OrchStore;
-        yield* member(LEAD, ROOT, ROOT, { taskId: "task-lead" });
-        const events: Array<Bus.BusEvent> = [];
-        const stream = yield* Bus.subscribe;
-        const collector = yield* Stream.runForEach(stream, (event) =>
-          Effect.sync(() => void events.push(event)),
-        ).pipe(Effect.forkScoped);
+      return runWithOwnerHttp(world, (client) =>
+        Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* member(LEAD, ROOT, ROOT, { taskId: "task-lead" });
+          const events: Array<Bus.BusEvent> = [];
+          const stream = yield* Bus.subscribe;
+          const collector = yield* Stream.runForEach(stream, (event) =>
+            Effect.sync(() => void events.push(event)),
+          ).pipe(Effect.forkScoped);
 
-        const view = yield* initPlan({
-          rootThreadId: ROOT,
-          callerId: ROOT,
-          title: "Decision Plan",
-          nodes: [
-            { nodeId: "prep", title: "Prep", kind: "review" },
-            { nodeId: "after", title: "After", kind: "review", dependsOn: ["prep"] },
-          ],
-        });
-        const planId = view.plan!.planId;
-        const f1 = yield* addPlanFinding({
-          rootThreadId: ROOT,
-          callerId: LEAD,
-          planId,
-          source: "audit",
-          severity: "P0",
-          summary: "needs decision",
-          nodeId: "after",
-        });
-
-        const dec = yield* addPlanDecision({
-          rootThreadId: ROOT,
-          callerId: LEAD,
-          canGate: true,
-          planId,
-          question: "Ship option A or B?",
-          options: [
-            { id: "opt-a", label: "Option A" },
-            { id: "opt-b", label: "Option B" },
-          ],
-          linkedFindingIds: [f1.finding.findingId],
-          dependsOn: ["prep"],
-          gates: ["after"],
-        });
-
-        // Findings cannot be attached to decision nodes.
-        const findingOnDec = yield* Effect.exit(
-          addPlanFinding({
+          const view = yield* initPlan({
             rootThreadId: ROOT,
             callerId: ROOT,
+            title: "Decision Plan",
+            nodes: [
+              { nodeId: "prep", title: "Prep", kind: "review" },
+              { nodeId: "after", title: "After", kind: "review", dependsOn: ["prep"] },
+            ],
+          });
+          const planId = view.plan!.planId;
+          const f1 = yield* addPlanFinding({
+            rootThreadId: ROOT,
+            callerId: LEAD,
             planId,
             source: "audit",
-            severity: "P2",
-            summary: "illegal",
-            nodeId: dec.node.nodeId,
-          }),
-        );
-        expect(Exit.isFailure(findingOnDec)).toBe(true);
-        if (Exit.isFailure(findingOnDec)) {
-          expect(String(findingOnDec.cause)).toContain("Findings belong to work nodes.");
-        }
-
-        // Cannot remove gate into unresolved decision.
-        const dropGate = yield* Effect.exit(
-          updatePlanNode({
-            rootThreadId: ROOT,
-            planId,
+            severity: "P0",
+            summary: "needs decision",
             nodeId: "after",
-            dependsOn: ["prep"],
-          }),
-        );
-        expect(Exit.isFailure(dropGate)).toBe(true);
-
-        // Precedence: stale planId beats conflict and not_found.
-        const stalePlan = yield* Effect.exit(
-          ownerPlanOps.resolveDecision(OWNER, {
-            rootThreadId: ROOT,
-            planId: "plan_wrong",
-            decisionId: "D99",
-            expectedRevision: 99,
-            answer: { kind: "custom", text: "yes" },
-            deferLinkedFindings: false,
-            deliverMode: "skip",
-          }),
-        );
-        expect(Exit.isFailure(stalePlan)).toBe(true);
-        if (Exit.isFailure(stalePlan)) {
-          expect(String(stalePlan.cause)).toContain("PlanStale");
-        }
-
-        // Conflict: prerequisite prep is not done.
-        const prereqConflict = yield* Effect.exit(
-          ownerPlanOps.resolveDecision(OWNER, {
-            rootThreadId: ROOT,
-            planId,
-            decisionId: dec.decision.decisionId,
-            expectedRevision: dec.decision.revision,
-            answer: { kind: "option", optionId: "opt-a" },
-            deferLinkedFindings: true,
-            deliverMode: "skip",
-          }),
-        );
-        expect(Exit.isFailure(prereqConflict)).toBe(true);
-        if (Exit.isFailure(prereqConflict)) {
-          expect(String(prereqConflict.cause)).toContain("prerequisites");
-        }
-
-        // Complete prep.
-        yield* updatePlanNode({
-          rootThreadId: ROOT,
-          planId,
-          nodeId: "prep",
-          status: "running",
-          threadId: LEAD,
-        });
-        yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "prep", status: "done" });
-
-        // Resolve decision -> defers F1, marks decision node done, unlocks `after`, creates root+creator outbox rows.
-        events.length = 0;
-        const resolved = yield* ownerPlanOps.resolveDecision(OWNER, {
-          rootThreadId: ROOT,
-          planId,
-          decisionId: dec.decision.decisionId,
-          expectedRevision: dec.decision.revision,
-          answer: { kind: "option", optionId: "opt-a", note: "go with A" },
-          deferLinkedFindings: true,
-          deliverMode: "skip",
-        });
-        expect(resolved.decision.status).toBe("resolved");
-        expect(resolved.decision.optionId).toBe("opt-a");
-        expect(resolved.newlyReady).toEqual(["after"]);
-        expect(resolved.notified).toEqual([ROOT, LEAD]);
-        expect(resolved.outboxRows).toHaveLength(2);
-        expect(resolved.outboxRows[0]!.commandId).toContain(":root");
-        expect(resolved.outboxRows[1]!.commandId).toContain(":creator");
-        expect(resolved.outboxRows[0]!.commandId).not.toBe(resolved.outboxRows[1]!.commandId);
-        expect(resolved.outboxRows[0]!.dedupeKey).not.toBe(resolved.outboxRows[1]!.dedupeKey);
-
-        yield* Effect.yieldNow;
-        expect(events.some((e) => e.type === "ops" && e.sections.includes("plan"))).toBe(true);
-        expect(events.some((e) => e.type === "ops" && e.sections.includes("holds"))).toBe(true);
-        expect(events.some((e) => e.type === "summary")).toBe(true);
-
-        // Stale expectedRevision beats already_resolved conflict!
-        const staleBeatsConflict = yield* Effect.exit(
-          ownerPlanOps.resolveDecision(OWNER, {
-            rootThreadId: ROOT,
-            planId,
-            decisionId: dec.decision.decisionId,
-            expectedRevision: dec.decision.revision,
-            answer: { kind: "custom", text: "again" },
-            deferLinkedFindings: false,
-            deliverMode: "skip",
-          }),
-        );
-        expect(Exit.isFailure(staleBeatsConflict)).toBe(true);
-        if (Exit.isFailure(staleBeatsConflict)) {
-          expect(String(staleBeatsConflict.cause)).toContain("PlanStale");
-        }
-
-        // Pending cap: add 20 pending decisions (agent limit), verify 21st refused, then owner reopen makes 21!
-        for (let i = 0; i < PLAN_LIMITS.maxPendingDecisionsAgent; i++) {
-          yield* addPlanDecision({
-            rootThreadId: ROOT,
-            callerId: ROOT,
-            canGate: true,
-            planId,
-            question: `Question ${i + 1}?`,
           });
-        }
-        const capHit = yield* Effect.exit(
-          addPlanDecision({
+
+          const dec = yield* addPlanDecision({
             rootThreadId: ROOT,
-            callerId: ROOT,
+            callerId: LEAD,
             canGate: true,
             planId,
-            question: "21st decision?",
-          }),
-        );
-        expect(Exit.isFailure(capHit)).toBe(true);
-        if (Exit.isFailure(capHit)) {
-          expect(String(capHit.cause)).toContain("20 owner decisions are already pending.");
-        }
+            question: "Ship option A or B?",
+            options: [
+              { id: "opt-a", label: "Option A" },
+              { id: "opt-b", label: "Option B" },
+            ],
+            linkedFindingIds: [f1.finding.findingId],
+            dependsOn: ["prep"],
+            gates: ["after"],
+          });
 
-        // Owner reopen succeeds even at 20 pending (bringing total pending to 21) and abandons outbox rows!
-        const reopened = yield* ownerPlanOps.reopenDecision(OWNER, {
-          rootThreadId: ROOT,
-          planId,
-          decisionId: dec.decision.decisionId,
-          expectedRevision: resolved.decision.revision,
-        });
-        expect(reopened.decision.status).toBe("pending");
-        expect(reopened.reopenedFindings).toEqual([f1.finding.findingId]);
-        for (const row of resolved.outboxRows) {
-          expect((yield* store.getOutbox(row.commandId))?.state).toBe("abandoned");
-        }
+          // Findings cannot be attached to decision nodes.
+          const findingOnDec = yield* Effect.exit(
+            addPlanFinding({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              planId,
+              source: "audit",
+              severity: "P2",
+              summary: "illegal",
+              nodeId: dec.node.nodeId,
+            }),
+          );
+          expect(Exit.isFailure(findingOnDec)).toBe(true);
+          if (Exit.isFailure(findingOnDec)) {
+            expect(String(findingOnDec.cause)).toContain("Findings belong to work nodes.");
+          }
 
-        // Agent replace is refused while pending decisions exist; owner archive succeeds.
-        const agentReplace = yield* Effect.exit(
-          initPlan({
+          // Cannot remove gate into unresolved decision.
+          const dropGate = yield* Effect.exit(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "after",
+              dependsOn: ["prep"],
+            }),
+          );
+          expect(Exit.isFailure(dropGate)).toBe(true);
+
+          // Precedence: stale planId beats conflict and not_found.
+          const stalePlan = yield* postJson(
+            client,
+            `/api/fork/orchestration/threads/${ROOT}/plans/plan_wrong/decisions/D99/resolve`,
+            {
+              expectedRevision: 99,
+              answer: { kind: "custom", text: "yes" },
+              deferLinkedFindings: false,
+            },
+          );
+          expect(stalePlan.status).toBe(409);
+          expect(stalePlan.body.error).toBe("stale");
+
+          // Conflict: prerequisite prep is not done.
+          const prereqConflict = yield* postJson(
+            client,
+            `/api/fork/orchestration/threads/${ROOT}/plans/${planId}/decisions/${dec.decision.decisionId}/resolve`,
+            {
+              expectedRevision: dec.decision.revision,
+              answer: { kind: "option", optionId: "opt-a" },
+              deferLinkedFindings: true,
+            },
+          );
+          expect(prereqConflict.status).toBe(409);
+          expect(prereqConflict.body.reason).toBe("prerequisites");
+
+          // Complete prep.
+          yield* updatePlanNode({
             rootThreadId: ROOT,
-            callerId: ROOT,
-            title: "Replace",
-            replace: true,
-          }),
-        );
-        expect(Exit.isFailure(agentReplace)).toBe(true);
+            planId,
+            nodeId: "prep",
+            status: "running",
+            threadId: LEAD,
+          });
+          yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "prep", status: "done" });
 
-        const archived = yield* ownerPlanOps.archivePlan(OWNER, {
-          rootThreadId: ROOT,
-          planId,
-          expectedRevision: reopened.planRevision,
-        });
-        expect(archived.planId).toBe(planId);
-        expect(yield* store.plans.getActive(ROOT)).toBeNull();
-        yield* Fiber.interrupt(collector);
-      }).pipe(Effect.scoped, Effect.provide(env(world)));
+          // Resolve decision -> defers F1, marks decision node done, unlocks `after`, creates root+creator outbox rows.
+          events.length = 0;
+          const resolvedRes = yield* postJson(
+            client,
+            `/api/fork/orchestration/threads/${ROOT}/plans/${planId}/decisions/${dec.decision.decisionId}/resolve`,
+            {
+              expectedRevision: dec.decision.revision,
+              answer: { kind: "option", optionId: "opt-a", note: "go with A" },
+              deferLinkedFindings: true,
+            },
+          );
+          expect(resolvedRes.status).toBe(200);
+          const resolved = resolvedRes.body;
+          expect(resolved.decision.status).toBe("resolved");
+          expect(resolved.decision.optionId).toBe("opt-a");
+          expect(resolved.newlyReady).toEqual(["after"]);
+          expect(resolved.notified).toEqual([ROOT, LEAD]);
+          const outboxRows = yield* store.pendingOutbox("2099-01-01T00:00:00.000Z", 10);
+          expect(outboxRows).toHaveLength(2);
+          const rootOutbox = outboxRows.find((r) => r.threadId === ROOT)!;
+          const creatorOutbox = outboxRows.find((r) => r.threadId === LEAD)!;
+          expect(rootOutbox.commandId).toContain(":root");
+          expect(creatorOutbox.commandId).toContain(":creator");
+          expect(rootOutbox.commandId).not.toBe(creatorOutbox.commandId);
+          expect(rootOutbox.dedupeKey).not.toBe(creatorOutbox.dedupeKey);
+
+          yield* Effect.yieldNow;
+          expect(events.some((e) => e.type === "ops" && e.sections.includes("plan"))).toBe(true);
+          expect(events.some((e) => e.type === "ops" && e.sections.includes("holds"))).toBe(true);
+          expect(events.some((e) => e.type === "summary")).toBe(true);
+
+          // Stale expectedRevision beats already_resolved conflict!
+          const staleBeatsConflict = yield* postJson(
+            client,
+            `/api/fork/orchestration/threads/${ROOT}/plans/${planId}/decisions/${dec.decision.decisionId}/resolve`,
+            {
+              expectedRevision: dec.decision.revision,
+              answer: { kind: "custom", text: "again" },
+              deferLinkedFindings: false,
+            },
+          );
+          expect(staleBeatsConflict.status).toBe(409);
+          expect(staleBeatsConflict.body.error).toBe("stale");
+
+          // Pending cap: add 20 pending decisions (agent limit), verify 21st refused, then owner reopen makes 21!
+          for (let i = 0; i < PLAN_LIMITS.maxPendingDecisionsAgent; i++) {
+            yield* addPlanDecision({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              canGate: true,
+              planId,
+              question: `Question ${i + 1}?`,
+            });
+          }
+          const capHit = yield* Effect.exit(
+            addPlanDecision({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              canGate: true,
+              planId,
+              question: "21st decision?",
+            }),
+          );
+          expect(Exit.isFailure(capHit)).toBe(true);
+          if (Exit.isFailure(capHit)) {
+            expect(String(capHit.cause)).toContain("20 owner decisions are already pending.");
+          }
+
+          // Owner reopen succeeds even at 20 pending (bringing total pending to 21) and abandons outbox rows!
+          const reopenedRes = yield* postJson(
+            client,
+            `/api/fork/orchestration/threads/${ROOT}/plans/${planId}/decisions/${dec.decision.decisionId}/reopen`,
+            { expectedRevision: resolved.decision.revision },
+          );
+          expect(reopenedRes.status).toBe(200);
+          const reopened = reopenedRes.body;
+          expect(reopened.decision.status).toBe("pending");
+          expect(reopened.reopenedFindings).toEqual([f1.finding.findingId]);
+          for (const row of outboxRows) {
+            expect((yield* store.getOutbox(row.commandId))?.state).toBe("abandoned");
+          }
+
+          // Agent replace is refused while pending decisions exist; owner archive succeeds.
+          const agentReplace = yield* Effect.exit(
+            initPlan({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              title: "Replace",
+              replace: true,
+            }),
+          );
+          expect(Exit.isFailure(agentReplace)).toBe(true);
+
+          const archivedRes = yield* postJson(
+            client,
+            `/api/fork/orchestration/threads/${ROOT}/plans/${planId}/archive`,
+            { expectedRevision: reopened.planRevision },
+          );
+          expect(archivedRes.status).toBe(200);
+          expect(archivedRes.body.planId).toBe(planId);
+          expect(yield* store.plans.getActive(ROOT)).toBeNull();
+          yield* Fiber.interrupt(collector);
+        }),
+      );
     },
   );
 
@@ -596,62 +650,63 @@ describe("plan engine", () => {
     },
   );
 
-  it.effect(
+  it.live(
     "races deleteRoot (thread -> plan) against plan writes and owner resolve without deadlock",
     () => {
-      resetPlanRuntimeForTests();
       const world = new Phase3World().idle(ROOT);
-      return Effect.gen(function* () {
-        const store = yield* OrchStore;
-        const view = yield* initPlan({
-          rootThreadId: ROOT,
-          callerId: ROOT,
-          title: "Lock Order",
-          nodes: [{ nodeId: "n1", title: "Node 1", kind: "review" }],
-        });
-        const planId = view.plan!.planId;
-        const dec = yield* addPlanDecision({
-          rootThreadId: ROOT,
-          callerId: ROOT,
-          canGate: true,
-          planId,
-          question: "Proceed?",
-        });
-        const at = DateTime.formatIso(yield* DateTime.now);
-        const [delExit, writeExit, resolveExit] = yield* Effect.all(
-          [
-            Effect.exit(
-              store.withThreadLock(
-                ROOT,
-                store.withPlanLock(ROOT, store.transaction(store.deleteRoot(ROOT, at))),
+      return runWithOwnerHttp(world, (client) =>
+        Effect.gen(function* () {
+          const store = yield* OrchStore;
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Lock Order",
+            nodes: [{ nodeId: "n1", title: "Node 1", kind: "review" }],
+          });
+          const planId = view.plan!.planId;
+          const dec = yield* addPlanDecision({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            canGate: true,
+            planId,
+            question: "Proceed?",
+          });
+          const at = DateTime.formatIso(yield* DateTime.now);
+          const [delExit, writeExit, resolveRes] = yield* Effect.all(
+            [
+              Effect.exit(
+                store.withThreadLock(
+                  ROOT,
+                  store.withPlanLock(ROOT, store.transaction(store.deleteRoot(ROOT, at))),
+                ),
               ),
-            ),
-            Effect.exit(
-              addPlanNode({
-                rootThreadId: ROOT,
-                planId,
-                node: { nodeId: "n2", title: "Node 2", kind: "review" },
-              }),
-            ),
-            Effect.exit(
-              ownerPlanOps.resolveDecision(OWNER, {
-                rootThreadId: ROOT,
-                planId,
-                decisionId: dec.decision.decisionId,
-                expectedRevision: dec.decision.revision,
-                answer: { kind: "custom", text: "yes" },
-                deferLinkedFindings: false,
-                deliverMode: "skip",
-              }),
-            ),
-          ],
-          { concurrency: 3 },
-        );
-        expect(Exit.isSuccess(delExit)).toBe(true);
-        if (Exit.isFailure(writeExit)) expect(String(writeExit.cause)).toContain("PlanStale");
-        if (Exit.isFailure(resolveExit)) expect(String(resolveExit.cause)).toContain("PlanStale");
-        expect((yield* store.plans.get(planId))?.state).toBe("archived");
-      }).pipe(Effect.provide(env(world)));
+              Effect.exit(
+                addPlanNode({
+                  rootThreadId: ROOT,
+                  planId,
+                  node: { nodeId: "n2", title: "Node 2", kind: "review" },
+                }),
+              ),
+              postJson(
+                client,
+                `/api/fork/orchestration/threads/${ROOT}/plans/${planId}/decisions/${dec.decision.decisionId}/resolve`,
+                {
+                  expectedRevision: dec.decision.revision,
+                  answer: { kind: "custom", text: "yes" },
+                  deferLinkedFindings: false,
+                },
+              ),
+            ],
+            { concurrency: 3 },
+          );
+          expect(Exit.isSuccess(delExit)).toBe(true);
+          if (Exit.isFailure(writeExit)) expect(String(writeExit.cause)).toContain("PlanStale");
+          if (resolveRes.status !== 200) {
+            expect(["stale", "member_not_found"]).toContain(resolveRes.body.error);
+          }
+          expect((yield* store.plans.get(planId))?.state).toBe("archived");
+        }),
+      );
     },
   );
 
@@ -817,6 +872,353 @@ describe("plan engine", () => {
         });
         const removed = yield* removePlanNode({ rootThreadId: ROOT, planId, nodeId: "c" });
         expect(removed.removedNodeId).toBe("c");
+      }).pipe(Effect.provide(env(world)));
+    },
+  );
+
+  it.effect(
+    "fails closed when getThreadShell errors and rejects updatePlanNode races against concurrent claims/epochs",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD);
+      let failShellRead = false;
+      const flakeyThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadShell: (id) =>
+          failShellRead && id === CHILD
+            ? Effect.fail(new Error("db read error") as never)
+            : Effect.succeed(world.shellOf(id)),
+      });
+      return Effect.gen(function* () {
+        const realStore = yield* OrchStore;
+        yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+        const view = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Quiescence and Race Plan",
+          nodes: [
+            { nodeId: "a", title: "Review A", kind: "review" },
+            { nodeId: "b", title: "Review B", kind: "review" },
+            { nodeId: "c", title: "Review C", kind: "review" },
+          ],
+        });
+        const planId = view.plan!.planId;
+
+        // 1. Shell read error on running node MUST fail closed and keep node running.
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "a",
+          status: "running",
+          threadId: CHILD,
+        });
+        failShellRead = true;
+        const unreadable = yield* Effect.exit(
+          updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "a",
+            status: "failed",
+            notes: "trying while unreadable",
+          }),
+        );
+        failShellRead = false;
+        expect(Exit.isFailure(unreadable)).toBe(true);
+        expect((yield* realStore.plans.getNode(planId, "a"))?.status).toBe("running");
+
+        // 2. Race with expectedRevision omitted: pending -> failed races a concurrent claim to running -> PlanStale.
+        let lockCount = 0;
+        const claimRacingStore: OrchStore["Service"] = {
+          ...realStore,
+          withPlanLock: (rootThreadId, eff) =>
+            realStore.withPlanLock(
+              rootThreadId,
+              Effect.gen(function* () {
+                lockCount += 1;
+                if (lockCount === 2) {
+                  yield* realStore.plans
+                    .claimNode(planId, "b", {
+                      launchAttemptId: "la_concurrent_1",
+                      dispatchCommandId: "cmd-concurrent-1",
+                      clientRequestAlias: null,
+                      claimRootHead: null,
+                      threadId: CHILD,
+                      taskId: "task-child",
+                    })
+                    .pipe(Effect.orDie);
+                }
+                return yield* eff;
+              }),
+            ),
+        };
+        const racedPending = yield* Effect.exit(
+          updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "b",
+            status: "failed",
+            notes: "stale fail on pending",
+          }).pipe(Effect.provideService(OrchStore, claimRacingStore)),
+        );
+        expect(Exit.isFailure(racedPending)).toBe(true);
+        if (Exit.isFailure(racedPending)) {
+          expect(String(racedPending.cause)).toContain("PlanStale");
+        }
+        expect((yield* realStore.plans.getNode(planId, "b"))?.status).toBe("running");
+
+        // 3. Race on running node when dispatchEpoch advances between preflight and commit -> PlanStale.
+        let epochLockCount = 0;
+        const epochRacingStore: OrchStore["Service"] = {
+          ...realStore,
+          withPlanLock: (rootThreadId, eff) =>
+            realStore.withPlanLock(
+              rootThreadId,
+              Effect.gen(function* () {
+                epochLockCount += 1;
+                if (epochLockCount === 2) {
+                  yield* realStore.plans
+                    .bumpNodeDispatchEpoch(planId, "b", "la_concurrent_1")
+                    .pipe(Effect.orDie);
+                }
+                return yield* eff;
+              }),
+            ),
+        };
+        const racedEpoch = yield* Effect.exit(
+          updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "b",
+            status: "failed",
+            notes: "stale epoch",
+          }).pipe(Effect.provideService(OrchStore, epochRacingStore)),
+        );
+        expect(Exit.isFailure(racedEpoch)).toBe(true);
+        if (Exit.isFailure(racedEpoch)) {
+          expect(String(racedEpoch.cause)).toContain("PlanStale");
+        }
+        expect((yield* realStore.plans.getNode(planId, "b"))?.status).toBe("running");
+
+        // 4. Race on running node when launchAttemptId changes between preflight and commit -> PlanStale.
+        yield* realStore.plans.claimNode(planId, "c", {
+          launchAttemptId: "la_old_c",
+          dispatchCommandId: "cmd-old-c",
+          clientRequestAlias: null,
+          claimRootHead: null,
+          threadId: CHILD,
+          taskId: "task-child",
+        });
+        let attemptLockCount = 0;
+        const attemptRacingStore: OrchStore["Service"] = {
+          ...realStore,
+          withPlanLock: (rootThreadId, eff) =>
+            realStore.withPlanLock(
+              rootThreadId,
+              Effect.gen(function* () {
+                attemptLockCount += 1;
+                if (attemptLockCount === 2) {
+                  yield* realStore.plans.transitionNodeToPending(planId, "c").pipe(Effect.orDie);
+                  yield* realStore.plans
+                    .claimNode(planId, "c", {
+                      launchAttemptId: "la_new_c",
+                      dispatchCommandId: "cmd-new-c",
+                      clientRequestAlias: null,
+                      claimRootHead: null,
+                      threadId: CHILD,
+                      taskId: "task-child",
+                    })
+                    .pipe(Effect.orDie);
+                }
+                return yield* eff;
+              }),
+            ),
+        };
+        const racedAttempt = yield* Effect.exit(
+          updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "c",
+            status: "failed",
+            notes: "stale attempt",
+          }).pipe(Effect.provideService(OrchStore, attemptRacingStore)),
+        );
+        expect(Exit.isFailure(racedAttempt)).toBe(true);
+        if (Exit.isFailure(racedAttempt)) {
+          expect(String(racedAttempt.cause)).toContain("PlanStale");
+        }
+        expect((yield* realStore.plans.getNode(planId, "c"))?.launchAttemptId).toBe("la_new_c");
+      }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots([ROOT]), flakeyThreads)));
+    },
+  );
+
+  it.effect(
+    "enforces checkout isolation and baseRef against post-update ownedFiles during manual bind",
+    () => {
+      resetPlanRuntimeForTests();
+      const PROJECT_ID = ProjectId.make("project:manual-bind");
+      const world = new Phase3World().idle(ROOT).idle(CHILD).idle(CHILD2);
+      return Effect.gen(function* () {
+        const { repoDir, wtDir, baseSha } = yield* makeTempGitWorktree;
+        world.idle(ROOT, { projectId: PROJECT_ID, worktreePath: repoDir } as never);
+        world.idle(CHILD, { projectId: PROJECT_ID, worktreePath: wtDir } as never);
+        world.idle(CHILD2, { projectId: PROJECT_ID, worktreePath: repoDir } as never);
+        const projectLayer = Layer.mock(ProjectService.ProjectService)({
+          getById: () => Effect.succeedSome({ id: PROJECT_ID, workspaceRoot: repoDir } as never),
+        });
+
+        yield* Effect.gen(function* () {
+          yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+          yield* member(CHILD2, ROOT, ROOT, { taskId: "task-child-2" });
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Manual Bind Isolation Plan",
+            nodes: [
+              { nodeId: "lane-a", title: "Lane A", kind: "lane" },
+              { nodeId: "lane-b", title: "Lane B", kind: "lane" },
+            ],
+          });
+          const planId = view.plan!.planId;
+
+          // Adding ownedFiles while manually binding without baseRef MUST be rejected.
+          const missingBase = yield* Effect.exit(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "lane-a",
+              ownedFiles: ["src/a.ts"],
+              status: "running",
+              threadId: CHILD,
+            }),
+          );
+          expect(Exit.isFailure(missingBase)).toBe(true);
+          if (Exit.isFailure(missingBase)) {
+            expect(String(missingBase.cause)).toContain("explicit baseRef");
+          }
+
+          // Adding ownedFiles while manually binding to root checkout MUST be rejected even with baseRef.
+          const sharedRoot = yield* Effect.exit(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "lane-a",
+              ownedFiles: ["src/a.ts"],
+              status: "running",
+              threadId: CHILD2,
+              baseRef: baseSha,
+            }),
+          );
+          expect(Exit.isFailure(sharedRoot)).toBe(true);
+          if (Exit.isFailure(sharedRoot)) {
+            expect(String(sharedRoot.cause)).toContain("isolated worktree");
+          }
+
+          // Isolated worktree + explicit baseRef succeeds and commits both ownedFiles and manual base.
+          const okBind = yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane-a",
+            ownedFiles: ["src/a.ts"],
+            status: "running",
+            threadId: CHILD,
+            baseRef: baseSha,
+          });
+          expect(okBind.node.status).toBe("running");
+          expect(okBind.node.ownedFiles).toEqual(["src/a.ts"]);
+          expect(okBind.node.baseSource).toBe("manual");
+          expect(okBind.node.baseCommitSha).toBe(baseSha);
+
+          // Another lane attempting manual bind against the same running worktree MUST be rejected.
+          world.idle(CHILD2, { projectId: PROJECT_ID, worktreePath: wtDir } as never);
+          const duplicateWt = yield* Effect.exit(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "lane-b",
+              ownedFiles: ["src/b.ts"],
+              status: "running",
+              threadId: CHILD2,
+              baseRef: baseSha,
+            }),
+          );
+          expect(Exit.isFailure(duplicateWt)).toBe(true);
+          if (Exit.isFailure(duplicateWt)) {
+            expect(String(duplicateWt.cause)).toContain("isolated worktree");
+          }
+        }).pipe(Effect.provide(Layer.mergeAll(env(world), projectLayer)));
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+          ),
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "refuses addPlanDecision gates that would push a target node past 16 prerequisites",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT);
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const prereqs = Array.from({ length: 15 }, (_, idx) => ({
+          nodeId: `p${idx + 1}`,
+          title: `Prereq ${idx + 1}`,
+          kind: "review" as const,
+        }));
+        const view = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Gate Limit Plan",
+          nodes: [
+            ...prereqs,
+            {
+              nodeId: "target",
+              title: "Target",
+              kind: "review",
+              dependsOn: prereqs.map((p) => p.nodeId),
+            },
+          ],
+        });
+        const planId = view.plan!.planId;
+
+        // 15 -> 16 prerequisites succeeds.
+        const sixteenth = yield* addPlanDecision({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          canGate: true,
+          planId,
+          question: "Gate number 16?",
+          gates: ["target"],
+        });
+        expect(sixteenth.decision.decisionId).toBe("D1");
+        const edgesAt16 = (yield* store.plans.listEdges(planId)).filter(
+          (e) => e.nodeId === "target",
+        );
+        expect(edgesAt16).toHaveLength(PLAN_LIMITS.maxDependsOnPerNode);
+
+        // 16 -> 17 prerequisites MUST fail with PlanInvalid and leave edges unchanged.
+        const seventeenth = yield* Effect.exit(
+          addPlanDecision({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            canGate: true,
+            planId,
+            question: "Gate number 17?",
+            gates: ["target"],
+          }),
+        );
+        expect(Exit.isFailure(seventeenth)).toBe(true);
+        if (Exit.isFailure(seventeenth)) {
+          expect(String(seventeenth.cause)).toContain("PlanInvalid");
+        }
+        const edgesAfter = (yield* store.plans.listEdges(planId)).filter(
+          (e) => e.nodeId === "target",
+        );
+        expect(edgesAfter).toHaveLength(PLAN_LIMITS.maxDependsOnPerNode);
       }).pipe(Effect.provide(env(world)));
     },
   );

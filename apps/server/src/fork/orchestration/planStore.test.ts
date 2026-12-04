@@ -1,6 +1,8 @@
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import { CommandId } from "@t3tools/contracts";
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -9,7 +11,9 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { PLAN_LIMITS, PlanView } from "./planWire.ts";
+import { delegateRequestKey } from "./admission.ts";
+import { planDelegateNamespace } from "./plan.ts";
+import { PLAN_LIMITS, PlanView, PlanViewId } from "./planWire.ts";
 import { layerFile, layerFromSql, layerMemory, OrchStore, OrchStoreError } from "./store.ts";
 
 const SHA_A = "a".repeat(40);
@@ -1513,5 +1517,332 @@ it.effect(
       const empty = yield* store.plans.getPlanView("no-plan-root");
       expect(empty.plan).toBeNull();
       yield* decodePlanView(empty);
+    }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect(
+  "preserves verbatim ~212-311-char IdAllocator thread/task IDs while compacting >64-char actor attribution in PlanView",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const planId = `plan_${"a".repeat(35)}`;
+      const nodeId = "n".repeat(48);
+      const attemptId = `la_${"b".repeat(37)}`;
+      const commandId = CommandId.make(
+        delegateRequestKey(
+          planDelegateNamespace(planId, nodeId),
+          `plan:${planId}:${nodeId}:${attemptId}`,
+          false,
+        ),
+      );
+      const longThreadId = derive.delegatedTaskThread({ commandId });
+      const longTaskId = derive.delegatedTaskNode({ commandId });
+      expect(longThreadId.length).toBeGreaterThan(300);
+      expect(longTaskId.length).toBeGreaterThan(300);
+
+      const quotedActor = 'actor"with\\escapes';
+      yield* store.putMode(longThreadId, { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId,
+        rootThreadId: longThreadId,
+        title: "Long IDs",
+        createdBy: longThreadId,
+        nodes: [{ nodeId, title: "Worker", kind: "lane", ownedFiles: ["src/a.ts"] }],
+      });
+      yield* store.plans.claimNode(planId, nodeId, {
+        launchAttemptId: attemptId,
+        dispatchCommandId: commandId,
+        clientRequestAlias: null,
+        claimRootHead: SHA_A,
+      });
+      yield* store.plans.bindNodeExecution(planId, nodeId, {
+        launchAttemptId: attemptId,
+        threadId: longThreadId,
+        taskId: longTaskId,
+        worktreePath: "/wt/long",
+        baseCommitSha: SHA_A,
+        baseSource: "manual",
+      });
+      const { stamp } = yield* store.plans.appendStamp(planId, nodeId, {
+        launchAttemptId: attemptId,
+        worktreePath: "/wt/long",
+        baseCommitSha: SHA_A,
+        verifiedHeadSha: SHA_B,
+        diffHash: HASH_A,
+        policyRevision: 1,
+        changedCount: 1,
+        statsJson: "{}",
+        verifiedBy: longThreadId,
+      });
+      yield* store.plans.attachStampToNode(planId, nodeId, stamp.stampId, SHA_B, false);
+
+      const f1 = yield* store.plans.addFinding(planId, {
+        source: "review",
+        severity: "P1",
+        summary: "Worker finding",
+        nodeId,
+        createdBy: longThreadId,
+      });
+      yield* store.plans.updateFinding(planId, f1.findingId, {
+        status: "verified_closed",
+        note: "fixed",
+        closedBy: quotedActor,
+      });
+      const { decision } = yield* store.plans.addDecision(planId, {
+        nodeId: "dec-long",
+        title: "Approve",
+        question: "Proceed?",
+        createdBy: longThreadId,
+      });
+      yield* store.plans.resolveDecision(planId, decision.decisionId, {
+        answer: "Yes",
+        optionId: null,
+        deferredFindingIds: [],
+        resolvedBy: quotedActor,
+      });
+
+      const view = yield* store.plans.getPlanView(longThreadId);
+      const decoded = yield* decodePlanView(view);
+      const isViewId = Schema.is(PlanViewId);
+
+      expect(decoded.plan?.rootThreadId).toBe(longThreadId);
+      expect(decoded.nodes.find((n) => n.nodeId === nodeId)?.threadId).toBe(longThreadId);
+      expect(decoded.nodes.find((n) => n.nodeId === nodeId)?.taskId).toBe(longTaskId);
+
+      const expectedCompacted = decoded.plan!.createdBy;
+      expect(expectedCompacted).toMatch(/^actor:[0-9a-f]{16}$/);
+      expect(isViewId(expectedCompacted)).toBe(true);
+      expect(decoded.nodes.find((n) => n.nodeId === nodeId)?.stamp?.verifiedBy).toBe(
+        expectedCompacted,
+      );
+      expect(decoded.findings[0]?.createdBy).toBe(expectedCompacted);
+      expect(decoded.findings[0]?.closedBy).toMatch(/^actor:[0-9a-f]{16}$/);
+      expect(decoded.decisions[0]?.createdBy).toBe(expectedCompacted);
+      expect(decoded.decisions[0]?.resolvedBy).toBe(decoded.findings[0]?.closedBy);
+
+      // SQLite retains full verbatim actor IDs so decision resolution still wakes the real thread.
+      expect((yield* store.plans.getDecision(planId, decision.decisionId))?.createdBy).toBe(
+        longThreadId,
+      );
+      expect((yield* store.plans.getFinding(planId, f1.findingId))?.createdBy).toBe(longThreadId);
+    }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect(
+  "persists and decodes worst-case JSON-escaped decision options exceeding 2500 chars",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-opts", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_opts",
+        rootThreadId: "root-opts",
+        title: "Escaped Options",
+        createdBy: "root-opts",
+      });
+      const options = Array.from({ length: PLAN_LIMITS.maxDecisionOptions }, (_, idx) => ({
+        id: `opt-${idx}-${"a".repeat(PLAN_LIMITS.maxDecisionOptionId - 6)}`,
+        label: "\u001f".repeat(PLAN_LIMITS.maxDecisionOptionLabel),
+      }));
+      expect(JSON.stringify(options).length).toBeGreaterThan(2500);
+
+      yield* store.plans.addDecision("plan_opts", {
+        nodeId: "dec-opts",
+        title: "Big Options",
+        question: "Choose one?",
+        options,
+        createdBy: "root-opts",
+      });
+
+      const view = yield* store.plans.getPlanView("root-opts");
+      const decoded = yield* decodePlanView(view);
+      expect(decoded.decisions[0]?.options).toEqual(options);
+    }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect(
+  "keeps bindNodeExecution idempotent on replay without erasing manual/prepared base, worktree, or stamp",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-bind", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_bind",
+        rootThreadId: "root-bind",
+        title: "Bind Idempotency",
+        createdBy: "root-bind",
+        nodes: [
+          { nodeId: "lane-manual", title: "Manual Base", kind: "lane", ownedFiles: ["src/a.ts"] },
+          {
+            nodeId: "lane-prepared",
+            title: "Prepared Base",
+            kind: "lane",
+            ownedFiles: ["src/b.ts"],
+          },
+        ],
+      });
+
+      yield* store.plans.claimNode("plan_bind", "lane-manual", {
+        launchAttemptId: "la_m1",
+        dispatchCommandId: "cmd-m1",
+        clientRequestAlias: "req-m1",
+        claimRootHead: SHA_A,
+      });
+      yield* store.plans.bindNodeExecution("plan_bind", "lane-manual", {
+        launchAttemptId: "la_m1",
+        threadId: "t-m1",
+        taskId: "task-m1",
+        worktreePath: "/wt/manual",
+        baseCommitSha: null,
+        baseSource: "unknown",
+      });
+      yield* store.plans.pinNodeBase("plan_bind", "lane-manual", {
+        launchAttemptId: "la_m1",
+        baseCommitSha: SHA_A,
+        baseSource: "manual",
+        allowOverwriteUnknown: true,
+      });
+      const { stamp } = yield* store.plans.appendStamp("plan_bind", "lane-manual", {
+        launchAttemptId: "la_m1",
+        worktreePath: "/wt/manual",
+        baseCommitSha: SHA_A,
+        verifiedHeadSha: SHA_B,
+        diffHash: HASH_A,
+        policyRevision: 1,
+        changedCount: 1,
+        statsJson: "{}",
+        verifiedBy: "root-bind",
+      });
+      yield* store.plans.attachStampToNode("plan_bind", "lane-manual", stamp.stampId, SHA_B, false);
+
+      const replayedManual = yield* store.plans.bindNodeExecution("plan_bind", "lane-manual", {
+        launchAttemptId: "la_m1",
+        threadId: "t-m1",
+        taskId: "task-m1",
+        worktreePath: "/wt/replay-different",
+        baseCommitSha: null,
+        baseSource: "unknown",
+      });
+      expect(replayedManual).toMatchObject({
+        worktreePath: "/wt/manual",
+        baseCommitSha: SHA_A,
+        baseSource: "manual",
+        stampId: stamp.stampId,
+        verifiedHeadSha: SHA_B,
+      });
+
+      yield* store.plans.claimNode("plan_bind", "lane-prepared", {
+        launchAttemptId: "la_p1",
+        dispatchCommandId: "cmd-p1",
+        clientRequestAlias: "req-p1",
+        claimRootHead: SHA_A,
+        worktreePath: "/wt/prepared",
+        baseCommitSha: SHA_A,
+        baseSource: "prepared",
+      });
+      const replayedPrepared = yield* store.plans.bindNodeExecution("plan_bind", "lane-prepared", {
+        launchAttemptId: "la_p1",
+        threadId: "t-p1",
+        taskId: "task-p1",
+        worktreePath: null,
+        baseCommitSha: null,
+        baseSource: "unknown",
+      });
+      expect(replayedPrepared).toMatchObject({
+        worktreePath: "/wt/prepared",
+        baseCommitSha: SHA_A,
+        baseSource: "prepared",
+      });
+    }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect(
+  "enforces optimistic expectedStatus, expectedAttemptId, and expectedEpoch guards on node updates and transitions",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-guard", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_guard",
+        rootThreadId: "root-guard",
+        title: "Optimistic Guards",
+        createdBy: "root-guard",
+        nodes: [{ nodeId: "n1", title: "Initial", kind: "review" }],
+      });
+
+      expect(
+        yield* store.plans.updateNode("plan_guard", "n1", {
+          title: "Wrong Status",
+          expectedStatus: "running",
+        }),
+      ).toBeNull();
+      expect(
+        yield* store.plans.updateNode("plan_guard", "n1", {
+          title: "Wrong Attempt",
+          expectedAttemptId: "la_1",
+        }),
+      ).toBeNull();
+      expect(
+        yield* store.plans.updateNode("plan_guard", "n1", {
+          title: "Wrong Epoch",
+          expectedEpoch: 1,
+        }),
+      ).toBeNull();
+      const updatedPending = yield* store.plans.updateNode("plan_guard", "n1", {
+        title: "Guarded Title",
+        expectedStatus: "pending",
+        expectedAttemptId: null,
+        expectedEpoch: 0,
+      });
+      expect(updatedPending?.title).toBe("Guarded Title");
+
+      yield* store.plans.claimNode("plan_guard", "n1", {
+        launchAttemptId: "la_g1",
+        dispatchCommandId: "cmd-g1",
+        clientRequestAlias: null,
+        claimRootHead: null,
+      });
+      expect(
+        yield* store.plans.transitionNodeStatus("plan_guard", "n1", {
+          status: "failed",
+          notes: "stale",
+          expectedStatus: "pending",
+        }),
+      ).toBeNull();
+      expect(
+        yield* store.plans.transitionNodeStatus("plan_guard", "n1", {
+          status: "failed",
+          notes: "stale",
+          expectedAttemptId: null,
+        }),
+      ).toBeNull();
+      expect(
+        yield* store.plans.transitionNodeStatus("plan_guard", "n1", {
+          status: "failed",
+          notes: "stale",
+          expectedEpoch: 99,
+        }),
+      ).toBeNull();
+
+      const failed = yield* store.plans.transitionNodeStatus("plan_guard", "n1", {
+        status: "failed",
+        notes: "real fail",
+        expectedStatus: "running",
+        expectedAttemptId: "la_g1",
+        expectedEpoch: 1,
+      });
+      expect(failed?.status).toBe("failed");
+
+      expect(
+        yield* store.plans.transitionNodeToPending("plan_guard", "n1", {
+          expectedStatus: "running",
+        }),
+      ).toBeNull();
+      const reset = yield* store.plans.transitionNodeToPending("plan_guard", "n1", {
+        expectedStatus: "failed",
+        expectedAttemptId: "la_g1",
+        expectedEpoch: 1,
+      });
+      expect(reset?.status).toBe("pending");
     }).pipe(Effect.provide(layerMemory)),
 );

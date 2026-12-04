@@ -717,4 +717,65 @@ describe("PlanTab Gate-1, findings, Tree/DAG, drawer and child threads", () => {
     expect(document.querySelectorAll('[data-umcode-plan-edge="back"]').length).toBeGreaterThan(0);
     expect(localStorage.getItem("umcode:orch:plan-view")).toContain("dag");
   });
+
+  it("renders real ~311-char IdAllocator threadId and taskId and navigates with the exact verbatim threadId", async () => {
+    const planId = `plan_${"a".repeat(35)}`;
+    const nodeId = "n".repeat(48);
+    const attemptId = `la_${"b".repeat(37)}`;
+    const longCmd = `command:mcp:${encodeURIComponent(`fork-plan:${planId}:${nodeId}`)}:delegate-task:${encodeURIComponent(`plan:${planId}:${nodeId}:${attemptId}`)}`;
+    const longThreadId = `thread:delegated-task:${encodeURIComponent(longCmd)}`;
+    const longTaskId = `node:delegated-task:${encodeURIComponent(longCmd)}`;
+    expect(longThreadId.length).toBeGreaterThan(300);
+
+    const plan = activePlan(
+      {
+        nodes: [
+          node(nodeId, {
+            title: "Long Delegated Lane",
+            kind: "lane",
+            status: "running",
+            launchAttemptId: attemptId,
+            launchCount: 1,
+            threadId: longThreadId,
+            taskId: longTaskId,
+            worktreeBound: true,
+          }),
+        ],
+      },
+      planId,
+    );
+    using _stub = installStub(plan);
+    const threadId = nextThread("long-thread-id");
+    await using screen = await mountPlan(threadId);
+
+    await expect.element(page.getByText("Long Delegated Lane")).toBeVisible();
+    const rowBtn = document.querySelector<HTMLButtonElement>(
+      `[data-umcode-plan-tree-row="${nodeId}"] button[aria-pressed]`,
+    )!;
+    await act(() => rowBtn.click());
+    const drawer = document.querySelector(`[data-umcode-plan-drawer="${nodeId}"]`)!;
+    expect(drawer.textContent).toContain(longThreadId);
+
+    const threadBtn = document.querySelector<HTMLButtonElement>(
+      `[data-umcode-plan-tree-row="${nodeId}"] [data-umcode-node-thread="${CSS.escape(longThreadId)}"]`,
+    )!;
+    expect(threadBtn.getAttribute("data-umcode-node-thread")).toBe(longThreadId);
+    await act(() => threadBtn.click());
+
+    const rootRef = ref(threadId);
+    const panelKey = scopedThreadKey(rightPanelHostRef(rootRef));
+    if (getClientSettings().sideThreadOpenTarget === "panel") {
+      await expect
+        .poll(() =>
+          (useRightPanelStore.getState().byThreadKey[panelKey]?.surfaces ?? [])
+            .filter((surface) => surface.kind === "thread")
+            .map((surface) => surface.threadId),
+        )
+        .toEqual([longThreadId]);
+    } else {
+      await expect
+        .poll(() => decodeURIComponent(screen.router?.state.location.pathname ?? ""))
+        .toContain(longThreadId);
+    }
+  });
 });

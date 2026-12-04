@@ -526,6 +526,122 @@ describe("planVerify git integration", () => {
   );
 
   it.live(
+    "preserves leading U+FEFF in Git path decoding for ownership, policy globs, and status",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { dir, baseSha } = yield* makeTempRepo;
+          const bomName = "\uFEFFfoo.txt";
+          const plainName = "foo.txt";
+
+          yield* fs.writeFileString(path.join(dir, bomName), "FORBIDDEN_TOKEN\n");
+          yield* gitExec(dir, ["add", "--", bomName]);
+          yield* gitExec(dir, ["commit", "-m", "add leading U+FEFF file"]);
+
+          const ownedPlain = yield* verifyCheckoutDiff(
+            makeVerifyInput(dir, baseSha, {
+              ownedFiles: [plainName],
+              policy: {
+                rules: [
+                  {
+                    id: "plain-only",
+                    description: "Only match plain foo.txt",
+                    pattern: "FORBIDDEN_TOKEN",
+                    pathGlob: plainName,
+                    scope: "added_lines",
+                  },
+                ],
+                builtins: [],
+              },
+            }),
+          );
+          expect(ownedPlain.ok).toBe(false);
+          expect(ownedPlain.policyErrors).toEqual([]);
+          expect(ownedPlain.changed).toEqual([bomName]);
+          expect(ownedPlain.strays).toEqual([bomName]);
+          expect(ownedPlain.straysCount).toBe(1);
+          expect(ownedPlain.violations).toEqual([]);
+          expect(ownedPlain.stats.unscanned).toEqual([bomName]);
+
+          const ownedBomClean = yield* verifyCheckoutDiff(
+            makeVerifyInput(dir, baseSha, {
+              ownedFiles: [bomName],
+            }),
+          );
+          expect(ownedBomClean.ok).toBe(true);
+          expect(ownedBomClean.changed).toEqual([bomName]);
+          expect(ownedBomClean.strays).toEqual([]);
+
+          const ownedBomWithGlob = yield* verifyCheckoutDiff(
+            makeVerifyInput(dir, baseSha, {
+              ownedFiles: [bomName],
+              policy: {
+                rules: [
+                  {
+                    id: "bom-only",
+                    description: "Only match leading U+FEFF path",
+                    pattern: "FORBIDDEN_TOKEN",
+                    pathGlob: bomName,
+                    scope: "added_lines",
+                  },
+                ],
+                builtins: [],
+              },
+            }),
+          );
+          expect(ownedBomWithGlob.ok).toBe(false);
+          expect(ownedBomWithGlob.strays).toEqual([]);
+          expect(ownedBomWithGlob.violations).toHaveLength(1);
+          expect(ownedBomWithGlob.violations[0]).toMatchObject({
+            ruleId: "bom-only",
+            path: bomName,
+            line: 1,
+          });
+
+          const afterBom = yield* gitExec(dir, ["rev-parse", "HEAD"]);
+          yield* fs.writeFileString(path.join(dir, plainName), "FORBIDDEN_TOKEN\n");
+          yield* gitExec(dir, ["add", "--", plainName]);
+          yield* gitExec(dir, ["commit", "-m", "add plain foo.txt"]);
+
+          const plainAgainstBomOwner = yield* verifyCheckoutDiff(
+            makeVerifyInput(dir, afterBom, {
+              ownedFiles: [bomName],
+              policy: {
+                rules: [
+                  {
+                    id: "bom-only",
+                    description: "Only match leading U+FEFF path",
+                    pattern: "FORBIDDEN_TOKEN",
+                    pathGlob: bomName,
+                    scope: "added_lines",
+                  },
+                ],
+                builtins: [],
+              },
+            }),
+          );
+          expect(plainAgainstBomOwner.ok).toBe(false);
+          expect(plainAgainstBomOwner.changed).toEqual([plainName]);
+          expect(plainAgainstBomOwner.strays).toEqual([plainName]);
+          expect(plainAgainstBomOwner.straysCount).toBe(1);
+          expect(plainAgainstBomOwner.violations).toEqual([]);
+          expect(plainAgainstBomOwner.stats.unscanned).toEqual([plainName]);
+
+          const bomDirty = "\uFEFFuntracked.txt";
+          yield* fs.writeFileString(path.join(dir, bomDirty), "temp\n");
+          const dirtyRes = yield* verifyCheckoutDiff(
+            makeVerifyInput(dir, afterBom, { ownedFiles: [plainName] }),
+          );
+          expect(dirtyRes.ok).toBe(false);
+          expect(dirtyRes.dirty).toContain(bomDirty);
+          expect(dirtyRes.dirty).not.toContain("untracked.txt");
+        }),
+      ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live(
     "excludes binary blobs and out-of-scope large files, and scans full lines beyond column 2000",
     () =>
       Effect.scoped(

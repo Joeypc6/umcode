@@ -105,6 +105,11 @@ const OrchDelegateInput = Schema.Struct({
       description: "Optional active plan id guard when launching planNodeId.",
     }),
   ),
+  expectedRevision: Schema.optional(
+    Schema.Int.annotate({
+      description: "Optional node revision guard when launching planNodeId.",
+    }),
+  ),
 });
 type OrchDelegateInput = typeof OrchDelegateInput.Type;
 
@@ -240,7 +245,7 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
       message: `Unknown role ${input.role}. Roles: ${roles.map((candidate) => candidate.slug).join(", ")}.`,
     });
   }
-  const { role: _slug, excludeModels, planNodeId, planId, ...rest } = input;
+  const { role: _slug, excludeModels, planNodeId, planId, expectedRevision, ...rest } = input;
   const upstreamRole = UPSTREAM_ROLES.find((candidate) => candidate === role.upstreamRole);
   const formatDelegated = (delegated: Effect.Success<ReturnType<typeof delegateRouted>>) => ({
     ...delegated.result,
@@ -259,6 +264,7 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
       callerKind: caller.membership.kind,
       planNodeId,
       planId,
+      expectedRevision,
       task: rest.task,
       isolation: rest.isolation,
       clientRequestId: rest.clientRequestId,

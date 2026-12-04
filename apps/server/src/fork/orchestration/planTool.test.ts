@@ -408,18 +408,29 @@ describe("t3_orch_plan MCP tool", () => {
     },
   );
 
-  it.effect("verifies planTool.ts and roles/mcp.ts never import OwnerProof or ownerPlanOps", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const dir = path.dirname(new URL(import.meta.url).pathname);
-      const planToolSrc = yield* fs.readFileString(path.join(dir, "planTool.ts"));
-      const rolesMcpSrc = yield* fs.readFileString(path.join(dir, "roles", "mcp.ts"));
-      for (const forbidden of ["OwnerProof", "mintOwnerProof", "ownerPlanOps"]) {
-        expect(planToolSrc).not.toContain(forbidden);
-        expect(rolesMcpSrc).not.toContain(forbidden);
-      }
-    }).pipe(Effect.provide(NodeServices.layer)),
+  it.effect(
+    "enforces module-private OwnerProof boundary across plan.ts, planHttp.ts, and MCP tool modules",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = path.dirname(new URL(import.meta.url).pathname);
+        const planSrc = yield* fs.readFileString(path.join(dir, "plan.ts"));
+        const planHttpSrc = yield* fs.readFileString(path.join(dir, "planHttp.ts"));
+        const planToolSrc = yield* fs.readFileString(path.join(dir, "planTool.ts"));
+        const rolesMcpSrc = yield* fs.readFileString(path.join(dir, "roles", "mcp.ts"));
+        const mcpSrc = yield* fs.readFileString(path.join(dir, "mcp.ts"));
+
+        for (const forbidden of ["OwnerProof", "mintOwnerProof", "ownerPlanOps", "planHttp"]) {
+          expect(planSrc).not.toContain(forbidden);
+          expect(planToolSrc).not.toContain(forbidden);
+          expect(rolesMcpSrc).not.toContain(forbidden);
+          expect(mcpSrc).not.toContain(forbidden);
+        }
+        expect(planHttpSrc).not.toMatch(
+          /export\s+[\w\s{,]*(OwnerProof|mintOwnerProof|ownerPlanOps)/,
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
@@ -581,6 +592,9 @@ describe("t3_orch_plan MCP tool", () => {
                 ownedFiles: ["b.ts"],
               },
               { nodeId: "rev-1", title: "Review 1", kind: "review" },
+              { nodeId: "seam-empty", title: "Fileless Seam", kind: "seam" },
+              { nodeId: "lane-empty", title: "Fileless Lane", kind: "lane" },
+              { nodeId: "build-empty", title: "Fileless Build", kind: "build" },
             ],
           });
           const planId = (init.result as PlanToolResult).planId!;
@@ -593,6 +607,31 @@ describe("t3_orch_plan MCP tool", () => {
                 .pipe(Stream.unwrap, Stream.runCollect);
               return parts.at(-1)!;
             }).pipe(Effect.provide(scopeFor(threadId, ns)));
+
+          // Ready fileless seam, lane, and build nodes are refused via t3_orch_delegate.
+          for (const emptyId of ["seam-empty", "lane-empty", "build-empty"] as const) {
+            const refused = yield* callDelegate(ROOT, {
+              role: "reviewer",
+              planNodeId: emptyId,
+              task: "Do work",
+            });
+            expect(refused.isFailure, emptyId).toBe(true);
+            expect(String((refused.result as OrchestratorMcpFailure).message)).toContain(
+              "Only file-owning nodes or review nodes",
+            );
+          }
+
+          // Stale expectedRevision fails with stale BEFORE state checks (even on not-ready lane-b).
+          const staleNotReady = yield* callDelegate(ROOT, {
+            role: "reviewer",
+            planNodeId: "lane-b",
+            expectedRevision: 99,
+            task: "Implement B",
+          });
+          expect(staleNotReady.isFailure).toBe(true);
+          expect(String((staleNotReady.result as OrchestratorMcpFailure).message)).toContain(
+            "stale:",
+          );
 
           // Explicit isolation: "shared" refused on file-owning node.
           const shared = yield* callDelegate(ROOT, {
@@ -629,7 +668,44 @@ describe("t3_orch_plan MCP tool", () => {
           expect(oversize.isFailure).toBe(true);
           expect((yield* store.plans.getNode(planId, "rev-1"))?.status).toBe("pending");
 
+          // Ready fileless review node succeeds when expectedRevision matches.
+          const revRow = (yield* store.plans.getNode(planId, "rev-1"))!;
+          const revLaunched = yield* callDelegate(ROOT, {
+            role: "reviewer",
+            planNodeId: "rev-1",
+            expectedRevision: revRow.revision,
+            task: "Review everything",
+          });
+          expect(revLaunched.isFailure).toBe(false);
+
+          // Stale expectedRevision beats running and done state checks.
+          const staleRunning = yield* callDelegate(ROOT, {
+            role: "reviewer",
+            planNodeId: "rev-1",
+            expectedRevision: revRow.revision,
+            task: "Review again",
+          });
+          expect(staleRunning.isFailure).toBe(true);
+          expect(String((staleRunning.result as OrchestratorMcpFailure).message)).toContain(
+            "stale:",
+          );
+          yield* invokePlan(ROOT, {
+            action: "plan_update_node",
+            planId,
+            nodeId: "rev-1",
+            status: "done",
+          });
+          const staleDone = yield* callDelegate(ROOT, {
+            role: "reviewer",
+            planNodeId: "rev-1",
+            expectedRevision: revRow.revision,
+            task: "Review done",
+          });
+          expect(staleDone.isFailure).toBe(true);
+          expect(String((staleDone.result as OrchestratorMcpFailure).message)).toContain("stale:");
+
           // Concurrent replay while in flight -> "still in flight".
+          const laneARow = (yield* store.plans.getNode(planId, "lane-a"))!;
           startedNext = yield* Deferred.make<void>();
           blockNext = yield* Deferred.make<void>();
           const firstFiber = yield* callDelegate(
@@ -637,6 +713,7 @@ describe("t3_orch_plan MCP tool", () => {
             {
               role: "reviewer",
               planNodeId: "lane-a",
+              expectedRevision: laneARow.revision,
               task: "Implement A",
               clientRequestId: "caller-alias-1",
             },
@@ -666,14 +743,12 @@ describe("t3_orch_plan MCP tool", () => {
           yield* Deferred.succeed(blockNext, undefined);
           const firstDone = yield* Fiber.join(firstFiber);
           expect(firstDone.isFailure).toBe(false);
-          expect(delegatedCalls).toHaveLength(1);
-          expect(delegatedCalls[0]!.namespace).toBe(`fork-plan:${planId}:lane-a`);
-          expect(delegatedCalls[0]!.isolation).toBe("worktree");
-          expect(delegatedCalls[0]!.clientRequestId).toMatch(
-            new RegExp(`^plan:${planId}:lane-a:la_`),
-          );
-          expect(delegatedCalls[0]!.task).toContain("## Plan Scope: lane-a (Lane A)");
-          expect(delegatedCalls[0]!.task).toContain("Implement A");
+          const laneACall = delegatedCalls.at(-1)!;
+          expect(laneACall.namespace).toBe(`fork-plan:${planId}:lane-a`);
+          expect(laneACall.isolation).toBe("worktree");
+          expect(laneACall.clientRequestId).toMatch(new RegExp(`^plan:${planId}:lane-a:la_`));
+          expect(laneACall.task).toContain("## Plan Scope: lane-a (Lane A)");
+          expect(laneACall.task).toContain("Implement A");
 
           const nodeRow = (yield* store.plans.getNode(planId, "lane-a"))!;
           expect(nodeRow.clientRequestAlias).toBe("caller-alias-1");
