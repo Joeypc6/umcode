@@ -4,6 +4,7 @@ import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3to
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -30,6 +31,7 @@ const front = (id: string): Store.FrontUpsert => ({
 });
 
 interface Options {
+  readonly sendGate?: Deferred.Deferred<void>;
   readonly sendFailures?: number;
   readonly sendNotFound?: boolean;
   readonly seed?: (
@@ -54,14 +56,23 @@ const harness = (options: Options = {}) =>
 
     const sent: Array<ThreadManagement.ThreadManagementSendInput> = [];
     const firstSend = yield* Deferred.make<void>();
+    const lookupAfterSend = yield* Deferred.make<void>();
     const failures = { remaining: options.sendFailures ?? 0 };
     const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
       getThreadShell: (id) =>
-        Effect.succeed(id === "thread:gone" ? null : liveThreadShell(id as never)),
+        Deferred.isDone(firstSend).pipe(
+          Effect.flatMap((started) =>
+            started ? Deferred.succeed(lookupAfterSend, undefined) : Effect.void,
+          ),
+          Effect.as(id === "thread:gone" ? null : liveThreadShell(id as never)),
+        ),
       sendToThread: (input) =>
         Effect.gen(function* () {
           sent.push(input);
           yield* Deferred.succeed(firstSend, undefined);
+          if (options.sendGate !== undefined && sent.length === 1) {
+            yield* Deferred.await(options.sendGate);
+          }
           for (let tick = 0; tick < 5; tick++) yield* Effect.yieldNow;
           if (options.sendNotFound === true) {
             return yield* new ThreadManagement.ThreadManagementThreadNotFoundError({
@@ -124,7 +135,7 @@ const harness = (options: Options = {}) =>
         };
       });
     const list = call("GET", `?threadId=${THREAD}`).pipe(Effect.map((result) => result.json!));
-    return { call, list, sent, seedStore, firstSend };
+    return { call, list, sent, seedStore, firstSend, lookupAfterSend };
   });
 
 const unpark = (revision: number, notifyAgent = true, id = "a", threadId = THREAD) => ({
@@ -324,6 +335,31 @@ it.live("a failed imported pending note, then a Retry POST, re-delivers with the
       const again = yield* call("POST", "/unpark", { body: unpark(1) });
       expect(again.json).toMatchObject({ replayed: true, notify: { state: "sent" } });
       expect(sent).toHaveLength(2);
+    }).pipe(Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "fronts-http-" }))),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("a Retry POST while the daemon is paused mid-send waits for it and sends nothing", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const gate = yield* Deferred.make<void>();
+      const { call, sent, list, firstSend, lookupAfterSend } = yield* harness({
+        sendGate: gate,
+        seed: (store) =>
+          store.ownerAction(THREAD, "a", 1, { _tag: "Unpark", notify: true }).pipe(Effect.asVoid),
+      });
+      yield* call("GET", `?threadId=${THREAD}`);
+      yield* Deferred.await(firstSend);
+      const retry = yield* call("POST", "/unpark", { body: unpark(1) }).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.await(lookupAfterSend);
+      expect(retry.pollUnsafe()).toBeUndefined();
+      yield* Deferred.succeed(gate, undefined);
+      const response = yield* Fiber.join(retry);
+      expect(response.json).toMatchObject({ replayed: true, notify: { state: "sent" } });
+      expect(sent.map((input) => input.commandId)).toEqual([`fork-fronts-unpark:${THREAD}:a:1`]);
+      expect((yield* list).undelivered).toEqual([]);
     }).pipe(Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "fronts-http-" }))),
   ).pipe(Effect.provide(NodeServices.layer)),
 );

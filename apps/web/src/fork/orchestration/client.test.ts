@@ -1238,8 +1238,29 @@ describe("mergeOps with todos, holds and flags", () => {
     expect(next.flags).toEqual([]);
   });
 
+  it("keeps held undelivered notes a partial does not name and replaces them when it does", () => {
+    const note = {
+      threadId: THREAD,
+      todoId: "ship-it",
+      title: "Ship it",
+      fromRevision: 3,
+      attempts: 2,
+      error: "offline",
+    };
+    const held = mergeOps(current, decodeOpsPartial({ version: 1, undelivered: [note] }));
+    expect(held.undelivered).toEqual([note]);
+    expect(mergeOps(held, { version: 1, tree: [] }).undelivered).toBe(held.undelivered);
+    expect(mergeOps(held, decodeOpsPartial({ version: 1, todos: [] })).undelivered).toBe(
+      held.undelivered,
+    );
+    expect(mergeOps(held, decodeOpsPartial({ version: 1, undelivered: [] })).undelivered).toEqual(
+      [],
+    );
+  });
+
   it("leaves the sections out until one arrives", () => {
     const bare = mergeOps(decodeOps({ ...JSON.parse(opsBody(0)) }), { version: 1 });
+    expect("undelivered" in bare).toBe(false);
     expect("todos" in bare).toBe(false);
     expect("holds" in bare).toBe(false);
     expect("flags" in bare).toBe(false);
@@ -1346,6 +1367,18 @@ describe("todo and flag mutations", () => {
         expectedRevision: 3,
       }).pipe(Effect.provideService(HttpClient.HttpClient, bad.client));
       expect(result).toEqual({ _tag: "Failed", message: "Not open." });
+    }),
+  );
+
+  it.effect("reads a 422 limit_reached as Failed with the server message, not Stale", () =>
+    Effect.gen(function* () {
+      const message = "This list already has 200 open todos; close one first.";
+      const full = request(422, { error: "limit_reached", message });
+      const result = yield* postTodoActionAt("http://x/a", {
+        action: "reopen",
+        expectedRevision: 3,
+      }).pipe(Effect.provideService(HttpClient.HttpClient, full.client));
+      expect(result).toEqual({ _tag: "Failed", message });
     }),
   );
 

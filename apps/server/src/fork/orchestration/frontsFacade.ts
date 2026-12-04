@@ -58,7 +58,7 @@ const notifyOf = (row: OutboxRow): NotifyRow => ({
   attempts: row.attempts,
 });
 
-const unparkOnly = (row: OutboxRow | null) =>
+export const unparkOnly = (row: OutboxRow | null) =>
   row === null || row.kind !== "unpark" ? null : notifyOf(row);
 
 const isFront = (row: TodoRow) => isOpenTodo(row) && row.frontState !== null;
@@ -194,7 +194,7 @@ export const makeFrontsFacade = Effect.gen(function* () {
 
 /** Self-contained: an in-memory orchestration store under the facade. */
 export const layerMemory = Layer.effect(FrontsStore, makeFrontsFacade).pipe(
-  Layer.provide(orchLayerMemory),
+  Layer.provideMerge(orchLayerMemory),
 );
 
 export const storeLayer = Layer.effect(FrontsStore, makeFrontsFacade).pipe(

@@ -377,6 +377,16 @@ export const TreeNode = Schema.Struct({
 });
 export type TreeNode = typeof TreeNode.Type;
 
+export const UndeliveredUnpark = Schema.Struct({
+  threadId: ThreadId,
+  todoId: TodoId,
+  title: Schema.String,
+  fromRevision: Schema.Int,
+  attempts: Schema.Int,
+  error: Schema.NullOr(Schema.String),
+});
+export type UndeliveredUnpark = typeof UndeliveredUnpark.Type;
+
 export const OpsResponse = Schema.Struct({
   version: Schema.Literal(ORCHESTRATION_API_VERSION),
   mode: Mode,
@@ -385,6 +395,7 @@ export const OpsResponse = Schema.Struct({
   roles: Schema.optionalKey(RootRoles),
   burn: Schema.optionalKey(TreeBurn),
   todos: Schema.optionalKey(Schema.Array(TodoItem)),
+  undelivered: Schema.optionalKey(Schema.Array(UndeliveredUnpark)),
   holds: Schema.optionalKey(HoldsView),
   flags: Schema.optionalKey(Schema.Array(FlagView)),
 });
@@ -398,6 +409,7 @@ export const OpsPartialResponse = Schema.Struct({
   roles: Schema.optionalKey(RootRoles),
   burn: Schema.optionalKey(TreeBurn),
   todos: Schema.optionalKey(Schema.Array(TodoItem)),
+  undelivered: Schema.optionalKey(Schema.Array(UndeliveredUnpark)),
   holds: Schema.optionalKey(HoldsView),
   flags: Schema.optionalKey(Schema.Array(FlagView)),
 });
@@ -515,6 +527,7 @@ export const OrchErrorCode = Schema.Literals([
   "member_not_found",
   "not_top_level",
   "stale",
+  "limit_reached",
   "not_found",
   "bad_request",
   "too_large",

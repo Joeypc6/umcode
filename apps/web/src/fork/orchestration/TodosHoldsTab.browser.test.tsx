@@ -9,7 +9,7 @@ import { act, render } from "../../../test/render";
 import { getClientSettings } from "~/hooks/useSettings";
 import { rightPanelHostRef, useRightPanelStore } from "~/rightPanelStore";
 import { TodosHoldsTab } from "./TodosHoldsTab";
-import type { FlagView, HoldItem, HoldsView, TodoItem } from "./wire";
+import type { FlagView, HoldItem, HoldsView, TodoItem, UndeliveredUnpark } from "./wire";
 
 const ENVIRONMENT = "environment-todos" as EnvironmentId;
 const ROOT = "root-todos" as ThreadId;
@@ -106,6 +106,7 @@ const tab = (props: Partial<Parameters<typeof TodosHoldsTab>[0]> = {}) => (
     shown={ref}
     panelRef={ref}
     todos={[]}
+    undelivered={[]}
     holds={undefined}
     flags={[]}
     threadTitles={new Map()}
@@ -369,6 +370,21 @@ describe("plain todos", () => {
     await expect.element(page.getByText("Not open.")).toBeVisible();
   });
 
+  it("shows the server's capacity message on reopen, not the stale one", async () => {
+    const closed = todo("b", {
+      status: "done",
+      revision: 7,
+      closedAt: "2026-12-04T11:00:00.000Z",
+    });
+    await using _screen = await mount({ todos: [closed] });
+    const message = "This list already has 200 open todos; close one first.";
+    reply = { status: 422, body: { error: "limit_reached", message } };
+    await press("Closed 1");
+    await press("Reopen");
+    await expect.element(page.getByText(message)).toBeVisible();
+    expect(page.getByText("Changed elsewhere; reloaded.").elements()).toHaveLength(0);
+  });
+
   it("is read-only without the operate scope", async () => {
     await using _screen = await mount(
       {
@@ -391,6 +407,58 @@ describe("plain todos", () => {
     for (const name of ["Done", "Retire", "Unpark", "Reopen"]) {
       expect(page.getByRole("button", { name, exact: true }).elements()).toHaveLength(0);
     }
+  });
+});
+
+describe("undelivered unpark notes", () => {
+  const note = (over: Partial<UndeliveredUnpark> = {}): UndeliveredUnpark => ({
+    threadId: ROOT,
+    todoId: "park" as UndeliveredUnpark["todoId"],
+    title: "Parked work",
+    fromRevision: 5,
+    attempts: 2,
+    error: "The thread is offline.",
+    ...over,
+  });
+
+  it("lists the shown thread's notes and retries with the original revision", async () => {
+    const onChanged = vi.fn();
+    const other = note({
+      threadId: "other-thread" as ThreadId,
+      todoId: "elsewhere" as UndeliveredUnpark["todoId"],
+      title: "Elsewhere",
+    });
+    await using _screen = await mount({ undelivered: [note(), other], onChanged });
+    await expect.element(page.getByText("Not yet told the agent")).toBeVisible();
+    await expect.element(page.getByText("Parked work")).toBeVisible();
+    await expect.element(page.getByText("The thread is offline.")).toBeVisible();
+    await expect.element(page.getByText("2 attempts")).toBeVisible();
+    expect(page.getByText("Elsewhere").elements()).toHaveLength(0);
+    reply = { status: 200, body: response(todo("park", { revision: 6 })) };
+    await press("Retry Parked work");
+    await expect
+      .poll(() => posts[0])
+      .toEqual({
+        path: `/threads/${ROOT}/todos/park/actions`,
+        body: { action: "unpark", expectedRevision: 5, notify: true },
+      });
+    await expect.poll(() => onChanged.mock.calls.length).toBe(1);
+  });
+
+  it("says so when the retry still could not tell the agent", async () => {
+    await using _screen = await mount({ undelivered: [note({ error: null, attempts: 0 })] });
+    reply = {
+      status: 200,
+      body: response(todo("park"), { state: "pending", error: "Still offline." }),
+    };
+    await press("Retry Parked work");
+    await expect.element(page.getByText("Still offline.")).toBeVisible();
+  });
+
+  it("offers no retry without the operate scope", async () => {
+    await using _screen = await mount({ undelivered: [note()] }, false);
+    await expect.element(page.getByText("Parked work")).toBeVisible();
+    expect(page.getByRole("button", { name: /^Retry/ }).elements()).toHaveLength(0);
   });
 });
 

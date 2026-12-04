@@ -333,6 +333,7 @@ export const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): Ops
   const roles = partial.roles ?? current.roles;
   const burn = partial.burn ?? current.burn;
   const todos = partial.todos ?? current.todos;
+  const undelivered = partial.undelivered ?? current.undelivered;
   const holds = partial.holds ?? current.holds;
   const flags = partial.flags ?? current.flags;
   return {
@@ -343,6 +344,7 @@ export const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): Ops
     ...(roles === undefined ? {} : { roles }),
     ...(burn === undefined ? {} : { burn }),
     ...(todos === undefined ? {} : { todos }),
+    ...(undelivered === undefined ? {} : { undelivered }),
     ...(holds === undefined ? {} : { holds }),
     ...(flags === undefined ? {} : { flags }),
   };

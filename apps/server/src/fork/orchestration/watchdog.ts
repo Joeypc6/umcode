@@ -1,4 +1,9 @@
-import { NodeId, ThreadId } from "@t3tools/contracts";
+import {
+  NodeId,
+  ThreadId,
+  type OrchestrationV2ThreadShell,
+  type OrchestrationV2TurnItemStatus,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -17,17 +22,24 @@ const TICK = Duration.seconds(60);
 const ANTIGRAVITY_FLOOR_MS = 30 * 60_000;
 const BACKGROUND_KINDS: ReadonlySet<string> = new Set(["command", "monitor", "background_task"]);
 const LIVE_TASK: ReadonlySet<string> = new Set(["pending", "running", "waiting"]);
+const ACTIVE_ITEM: ReadonlySet<OrchestrationV2TurnItemStatus> =
+  new Set<OrchestrationV2TurnItemStatus>(["pending", "running", "waiting"]);
 const TERMINAL: ReadonlySet<string> = new Set(["completed", "failed", "cancelled", "interrupted"]);
 const RECHECK_TODO_LIMIT = 2_000;
+const LIVE_WORK_PREFIX = "live_work:";
+const LIVE_WORK_FLUSH = Duration.seconds(5);
 
 const lastActivity = new Map<string, number>();
 const quietThreads = new Set<string>();
 const clears = new Set<string>();
+const liveWorkDirty = new Set<string>();
+const liveWorkWritten = new Map<string, string>();
 let wakeClears: (() => void) | undefined;
 
 /** The follower reports every member activity event here; cheap and synchronous. */
 export const noteActivity = (threadId: string, atMs: number): void => {
   if (atMs > (lastActivity.get(threadId) ?? 0)) lastActivity.set(threadId, atMs);
+  liveWorkDirty.add(threadId);
   if (quietThreads.has(threadId)) {
     quietThreads.delete(threadId);
     clears.add(threadId);
@@ -39,6 +51,8 @@ export const resetWatchdogForTests = (): void => {
   lastActivity.clear();
   quietThreads.clear();
   clears.clear();
+  liveWorkDirty.clear();
+  liveWorkWritten.clear();
 };
 
 export interface QuietNoteInput {
@@ -108,43 +122,104 @@ export const evaluateQuiet = Effect.fn("OrchWatchdog.evaluate")(function* (
     },
   );
   if (records.runtimeRequests.length > 0) return false;
-  const commandRunning = records.turnItems.some(
-    (item) =>
-      item.type === "command_execution" &&
-      (item as { readonly status?: string }).status === "in_progress",
-  );
-  if (commandRunning) return false;
+  if (
+    records.turnItems.some(
+      (item) => item.type === "command_execution" && ACTIVE_ITEM.has(item.status),
+    )
+  )
+    return false;
   if (records.subagents.some((task) => task.origin === "app_owned" && !TERMINAL.has(task.status)))
     return false;
   const episode = String(Math.floor(last));
   const minutes = Math.floor((nowMs - last) / 60_000);
-  const raised = yield* store.todos.raiseFlag({
-    threadId: member.threadId,
-    kind: "quiet",
-    episode,
-    detail: { minutes, ...(bgUnknown ? { bgUnknown: true } : {}) },
-  });
-  quietThreads.add(member.threadId);
-  if (!raised) return false;
-  const note = yield* store.enqueueOutbox({
-    commandId: `command:umcode-orch:quiet:${member.threadId}:${episode}`,
-    messageId: `message:umcode-orch:quiet:${member.threadId}:${episode}`,
-    threadId: member.parentThreadId,
-    kind: "quiet",
-    dedupeKey: `quiet:${member.threadId}:${episode}`,
-    text: quietNoteText({
-      childLink: linkOf(member.threadId),
-      minutes,
-      bgUnknown,
-      taskId: member.taskId,
-      worker: workerOf(member),
+  const note = yield* store.transaction(
+    Effect.gen(function* () {
+      const raised = yield* store.todos.raiseFlag({
+        threadId: member.threadId,
+        kind: "quiet",
+        episode,
+        detail: { minutes, ...(bgUnknown ? { bgUnknown: true } : {}) },
+      });
+      if (!raised) return null;
+      const row = yield* store.enqueueOutbox({
+        commandId: `command:umcode-orch:quiet:${member.threadId}:${episode}`,
+        messageId: `message:umcode-orch:quiet:${member.threadId}:${episode}`,
+        threadId: member.parentThreadId,
+        kind: "quiet",
+        dedupeKey: `quiet:${member.threadId}:${episode}`,
+        text: quietNoteText({
+          childLink: linkOf(member.threadId),
+          minutes,
+          bgUnknown,
+          taskId: member.taskId,
+          worker: workerOf(member),
+        }),
+        createdBy: "agent",
+      });
+      yield* store.todos.markFlagNotified({ threadId: member.threadId, kind: "quiet", episode });
+      return row;
     }),
-    createdBy: "agent",
-  });
-  yield* store.todos.markFlagNotified({ threadId: member.threadId, kind: "quiet", episode });
+  );
+  quietThreads.add(member.threadId);
+  if (note === null) return false;
   yield* publishTodoChange(store, member.threadId).pipe(Effect.ignore);
   yield* deliver(note).pipe(Effect.ignore);
   return true;
+});
+
+interface LiveWork {
+  readonly run: boolean;
+  readonly tasks: ReadonlyArray<string>;
+  readonly prs: ReadonlyArray<string>;
+}
+
+const liveWorkOf = (shell: OrchestrationV2ThreadShell | null): LiveWork | null => {
+  if (shell === null || shell.deletedAt !== null) return null;
+  const work: LiveWork = {
+    run: shell.activeRunId !== null,
+    tasks: (shell.pendingBackgroundTasks ?? [])
+      .filter((task) => BACKGROUND_KINDS.has(task.kind))
+      .map((task) => task.taskId)
+      .sort(),
+    prs: (shell.pullRequests ?? [])
+      .filter((pr) => pr.watch !== undefined)
+      .map((pr) => pr.url)
+      .sort(),
+  };
+  return work.run || work.tasks.length > 0 || work.prs.length > 0 ? work : null;
+};
+
+/** Persists each thread's live run, background tasks and PR watches so the next boot can see what vanished. */
+export const refreshLiveWork = Effect.fn("OrchWatchdog.refreshLiveWork")(function* (
+  threadIds: Iterable<string>,
+) {
+  const store = yield* OrchStore;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  for (const threadId of threadIds) {
+    const shell = yield* threads
+      .getThreadShell(ThreadId.make(threadId))
+      .pipe(Effect.orElseSucceed(() => null));
+    const work = liveWorkOf(shell);
+    const value = work === null ? null : JSON.stringify(work);
+    if ((liveWorkWritten.get(threadId) ?? null) === value) continue;
+    if (value === null) yield* store.deleteMeta(`${LIVE_WORK_PREFIX}${threadId}`);
+    else yield* store.setMeta(`${LIVE_WORK_PREFIX}${threadId}`, value);
+    if (value === null) liveWorkWritten.delete(threadId);
+    else liveWorkWritten.set(threadId, value);
+  }
+});
+
+const treeThreadIds = Effect.fn("OrchWatchdog.treeThreadIds")(function* () {
+  const store = yield* OrchStore;
+  const ids: Array<string> = [];
+  for (const mode of yield* store.listModes()) {
+    if (!mode.enabled || mode.deletedAt !== null) continue;
+    ids.push(mode.threadId);
+    for (const row of yield* store.membersOfRoot(mode.threadId)) {
+      if (row.deletedAt === null) ids.push(row.threadId);
+    }
+  }
+  return ids;
 });
 
 const quietPass = Effect.fn("OrchWatchdog.pass")(function* () {
@@ -167,6 +242,14 @@ const quietPass = Effect.fn("OrchWatchdog.pass")(function* () {
       ),
     );
   }
+  yield* refreshLiveWork(yield* treeThreadIds());
+});
+
+const flushDirtyLiveWork = Effect.fn("OrchWatchdog.flushDirtyLiveWork")(function* () {
+  if (liveWorkDirty.size === 0) return;
+  const threadIds = [...liveWorkDirty];
+  liveWorkDirty.clear();
+  yield* refreshLiveWork(threadIds);
 });
 
 export const clearQuietFlags = Effect.fn("OrchWatchdog.clear")(function* (
@@ -181,11 +264,41 @@ export const clearQuietFlags = Effect.fn("OrchWatchdog.clear")(function* (
 
 const PR_URL = /\/pull\/\d+/;
 
-/** Once per boot: open todos whose running owner or PR watch did not survive the restart get a needs_recheck flag. */
+const parseLiveWork = (value: string): LiveWork | null => {
+  try {
+    const parsed = JSON.parse(value) as Partial<LiveWork>;
+    return {
+      run: parsed.run === true,
+      tasks: Array.isArray(parsed.tasks) ? parsed.tasks.map(String) : [],
+      prs: Array.isArray(parsed.prs) ? parsed.prs.map(String) : [],
+    };
+  } catch {
+    return null;
+  }
+};
+
+/** The background work or PR watch a thread held before the boot and does not hold now, or null. */
+const vanishedWork = (before: LiveWork, now: LiveWork | null): string | null => {
+  const tasks = new Set(now?.tasks ?? []);
+  const prs = new Set(now?.prs ?? []);
+  if (before.tasks.some((taskId) => !tasks.has(taskId))) return "background work";
+  if (before.prs.some((url) => !prs.has(url))) return "a PR watch";
+  return null;
+};
+
+/** Once per boot: open todos whose owner, background work, PR watch or running turn did not survive the restart get a needs_recheck flag. */
 export const recheckScan = Effect.fn("OrchWatchdog.recheckScan")(function* (bootId: string) {
   const store = yield* OrchStore;
   const threads = yield* ThreadManagementService.ThreadManagementService;
+  const before = new Map<string, LiveWork>();
+  for (const { key, value } of yield* store.metaWithPrefix(LIVE_WORK_PREFIX)) {
+    const threadId = key.slice(LIVE_WORK_PREFIX.length);
+    liveWorkWritten.set(threadId, value);
+    const work = parseLiveWork(value);
+    if (work !== null) before.set(threadId, work);
+  }
   let raised = 0;
+  const seen = new Set<string>();
   for (const mode of yield* store.listModes()) {
     if (!mode.enabled || mode.deletedAt !== null) continue;
     const members = yield* store.membersOfRoot(mode.threadId);
@@ -193,10 +306,18 @@ export const recheckScan = Effect.fn("OrchWatchdog.recheckScan")(function* (boot
     const listIds = [mode.threadId, ...members.map((row) => row.threadId)];
     const watched = new Set<string>();
     const running = new Map<string, boolean>();
+    const lost = new Map<string, string>();
+    const lostRun = new Set<string>();
     for (const threadId of listIds) {
+      seen.add(threadId);
       const shell = yield* threads
         .getThreadShell(ThreadId.make(threadId))
         .pipe(Effect.orElseSucceed(() => null));
+      const prior = before.get(threadId);
+      const now = liveWorkOf(shell);
+      const gone = prior === undefined ? null : vanishedWork(prior, now);
+      if (gone !== null) lost.set(threadId, gone);
+      if (prior?.run === true && now?.run !== true) lostRun.add(threadId);
       if (shell === null || shell.deletedAt !== null) continue;
       for (const pr of shell.pullRequests ?? []) if (pr.watch !== undefined) watched.add(pr.url);
       running.set(
@@ -218,6 +339,13 @@ export const recheckScan = Effect.fn("OrchWatchdog.recheckScan")(function* (boot
         if (owner === undefined || !running.has(row.ownerThreadId)) {
           return `its owner ${linkOf(row.ownerThreadId)} is gone`;
         }
+        const ownerLost = lost.get(row.ownerThreadId);
+        if (ownerLost !== undefined) {
+          return `${ownerLost} on its owner ${linkOf(row.ownerThreadId)} did not survive the restart`;
+        }
+        if (lostRun.has(row.ownerThreadId)) {
+          return `its owner ${linkOf(row.ownerThreadId)} was running before the restart and is not running now`;
+        }
         if (owner.taskId !== null && running.get(row.ownerThreadId) === false) {
           if (!taskStatus.has(owner.taskId)) {
             const { subagents } = yield* threads
@@ -232,6 +360,9 @@ export const recheckScan = Effect.fn("OrchWatchdog.recheckScan")(function* (boot
           }
         }
       }
+      const threadLost = lost.get(row.threadId);
+      if (threadLost !== undefined)
+        return `${threadLost} on its thread did not survive the restart`;
       if (
         row.ref !== null &&
         PR_URL.test(row.ref) &&
@@ -258,6 +389,12 @@ export const recheckScan = Effect.fn("OrchWatchdog.recheckScan")(function* (boot
       }
     }
   }
+  for (const threadId of before.keys()) {
+    if (seen.has(threadId)) continue;
+    yield* store.deleteMeta(`${LIVE_WORK_PREFIX}${threadId}`);
+    liveWorkWritten.delete(threadId);
+  }
+  yield* refreshLiveWork(seen);
   return raised;
 });
 
@@ -275,6 +412,11 @@ export const watchdogLayer = Layer.effectDiscard(
       );
       yield* Effect.forkScoped(
         Effect.forever(Effect.sleep(TICK).pipe(Effect.andThen(quietPass()), Effect.ignore)),
+      );
+      yield* Effect.forkScoped(
+        Effect.forever(
+          Effect.sleep(LIVE_WORK_FLUSH).pipe(Effect.andThen(flushDirtyLiveWork()), Effect.ignore),
+        ),
       );
       return yield* Effect.forever(
         Effect.gen(function* () {

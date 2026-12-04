@@ -10,7 +10,7 @@ import * as Path from "effect/Path";
 
 import * as Legacy from "../fronts/legacyStore.ts";
 import { FrontsStore } from "../fronts/frontsStore.ts";
-import { FRONTS_IMPORTED_KEY } from "./cutover.ts";
+import { archivePath, FRONTS_IMPORTED_KEY } from "./cutover.ts";
 import { makeFrontsFacade } from "./frontsFacade.ts";
 import { deliver } from "./outbox.ts";
 import { Phase3World } from "./phase3.testkit.ts";
@@ -169,6 +169,30 @@ it.effect("a crash between commit and rename only renames on the next boot", () 
       expect((yield* store.todos.list(T, false)).length).toBe(6);
     }).pipe(Effect.provide(open(where)));
     expect(yield* where.fileSystem.exists(where.fronts)).toBe(false);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a crash after fronts.sqlite moved still retires its WAL and SHM on the next boot", () =>
+  Effect.gen(function* () {
+    const where = yield* paths;
+    yield* writeFixture(where.fronts);
+    const importedAt = yield* Effect.gen(function* () {
+      return (yield* (yield* OrchStore).getMeta(FRONTS_IMPORTED_KEY))!;
+    }).pipe(Effect.provide(open(where)));
+    const archive = archivePath(where.fronts, importedAt);
+    expect(yield* where.fileSystem.exists(archive)).toBe(true);
+    for (const extension of ["-wal", "-shm"]) {
+      yield* where.fileSystem.remove(`${archive}${extension}`).pipe(Effect.ignore);
+      yield* where.fileSystem.writeFileString(`${where.fronts}${extension}`, `left${extension}`);
+    }
+    yield* Effect.scoped(Layer.build(open(where)));
+    for (const extension of ["-wal", "-shm"]) {
+      expect(yield* where.fileSystem.exists(`${where.fronts}${extension}`)).toBe(false);
+      expect(yield* where.fileSystem.readFileString(`${archive}${extension}`)).toBe(
+        `left${extension}`,
+      );
+    }
+    expect(yield* where.fileSystem.exists(archive)).toBe(true);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

@@ -7,7 +7,7 @@ import { forkOrchestrationNotes } from "./context.ts";
 import { computeHolds } from "./holds.ts";
 import { STATUS_NOTE_KEY, STATUS_NOTE_MAX_BYTES, statusNote } from "./instructions.ts";
 import { putMember } from "./membershipCache.ts";
-import { member, Phase3World, seedTodos } from "./phase3.testkit.ts";
+import { endMember, member, Phase3World, seedTodos } from "./phase3.testkit.ts";
 import { statusLayer, statusNoteFor } from "./status.ts";
 import { OrchStore } from "./store.ts";
 import { layerWithRoots } from "./testkit.ts";
@@ -231,6 +231,46 @@ it.effect(
     }).pipe(provide(phase3));
   },
 );
+
+it.effect(
+  "an ended child's surviving PR watch still holds the tree; a deleted one does not",
+  () => {
+    const childPr = "https://github.test/o/r/pull/8";
+    const phase3 = world().idle(LEAF, {
+      pendingRuntimeRequest: null,
+      pullRequests: [{ url: childPr, number: 8, watch: {} }] as never,
+    });
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* tree;
+      yield* endMember(LEAF);
+      expect((yield* store.getMember(LEAF))?.endedAt).not.toBeNull();
+      const holds = yield* computeHolds(ROOT);
+      const watch = holds.waiting.find((item) => item.id === `pr:${LEAF}:${childPr}`);
+      expect(watch).toMatchObject({ kind: "watched_pr", url: childPr });
+      expect(holds.total).toBe(holds.running.length + holds.waiting.length);
+      yield* store.softDeleteMember(LEAF, "2026-12-04T00:00:00.000Z");
+      const after = yield* computeHolds(ROOT);
+      expect(after.waiting.some((item) => item.id === `pr:${LEAF}:${childPr}`)).toBe(false);
+      expect(after.total).toBe(holds.total - 1);
+    }).pipe(provide(phase3));
+  },
+);
+
+it.effect("holds count every open todo of a large tree without a row cap", () => {
+  const phase3 = world();
+  return Effect.gen(function* () {
+    yield* tree;
+    const lists = [ROOT, LEAD, LEAF];
+    for (let n = 0; n < 3; n++) {
+      yield* member(`thread:hold-extra-${n}`, ROOT, ROOT);
+      lists.push(`thread:hold-extra-${n}`);
+    }
+    for (const list of lists) yield* seedTodos(list, 200);
+    const holds = yield* computeHolds(ROOT);
+    expect(holds.waiting.filter((item) => item.kind === "todo")).toHaveLength(1_200);
+  }).pipe(provide(phase3));
+});
 
 it("statusNote keeps whole lines and never cuts one", () => {
   const lines = Array.from({ length: 40 }, (_, n) => `line ${n} ${"é".repeat(40)}`);

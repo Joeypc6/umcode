@@ -236,9 +236,15 @@ const closed = (
   lastFrontState: row.frontState ?? row.lastFrontState,
 });
 
+export const SUPERSEDED = "superseded by a later change";
+
 /** Writes `next` as the row's next revision and bumps the list revision; call inside the todo lock and a transaction. */
 const commit = Effect.fn("OrchTodos.commit")(function* (store: Store, next: TodoRow, at: string) {
   const row: TodoRow = { ...next, revision: next.revision + 1, updatedAt: at };
+  // An unpark note is only true while the todo stays open and off the fronts; re-parking or closing voids it.
+  if (!isOpenTodo(row) || row.frontState !== null) {
+    yield* store.todos.abandonUnpark(row.threadId, row.id, SUPERSEDED);
+  }
   yield* store.todos.write(row);
   yield* store.todos.bump(row.threadId);
   return row;
@@ -318,7 +324,6 @@ export const upsertTodo = (store: Store, threadId: string, input: UpsertInput) =
       } else {
         if (fronting && existing.frontState === null) {
           yield* ensureCapacity(store, threadId, false, true);
-          yield* store.todos.abandonUnpark(threadId, input.id, REVIVED);
         }
         base = existing;
       }

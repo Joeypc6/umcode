@@ -1,4 +1,4 @@
-import { NodeId, ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -17,8 +17,12 @@ import { publishTodoChange, slugFromTitle, withJournal } from "./todos.ts";
 import { TODO_OPEN_LIMIT } from "./wire.ts";
 
 const TERMINAL: ReadonlySet<string> = new Set(["completed", "failed", "cancelled", "interrupted"]);
+const RUN_SETTLED: ReadonlySet<string> = new Set([...TERMINAL, "rolled_back"]);
+const UNSETTLED_RUNS = ["preparing", "queued", "starting", "running", "waiting"] as const;
 const LIVE_RUN: ReadonlySet<string> = new Set(["preparing", "starting", "running", "waiting"]);
+const ATTEMPT_ENDED: ReadonlySet<string> = new Set(["settled", "stopped"]);
 const WAKE_PENDING: ReadonlySet<string> = new Set(["pending", "claimed"]);
+const FRONTS_LIMIT = 50;
 const TICK = Duration.seconds(60);
 const RECENT_MS = 24 * 60 * 60_000;
 const ID_MAX = 48;
@@ -41,54 +45,83 @@ interface Episode {
   readonly wakePending: boolean;
 }
 
-/** The child's canonical terminal episode, or null while it has none. */
-const episodeOf = Effect.fn("OrchBubble.episode")(function* (child: MemberRow) {
-  const threads = yield* ThreadManagementService.ThreadManagementService;
-  if (child.kind === "script_worker") {
-    if (child.endedAt === null || child.scriptRunId === null || child.callName === null)
-      return null;
-    return {
-      key: `${child.scriptRunId}:${attemptKeyOf(child.callName, child.attempt ?? 0)}`,
-      status: "ended",
-      summary: null,
-      wakePending: false,
-    } satisfies Episode;
-  }
-  if (child.taskId === null) return null;
-  const { subagents } = yield* threads.getThreadRecords(
-    ThreadId.make(child.parentThreadId),
-    ["subagents"],
-    {
-      subagentIds: [NodeId.make(child.taskId)],
-    },
-  );
-  const record = subagents.find((task) => task.id === child.taskId);
-  if (record === undefined || record.origin !== "app_owned" || !TERMINAL.has(record.status))
-    return null;
-  return {
-    key: `${child.threadId}:${record.id}`,
-    status: record.status,
-    summary: record.result,
-    wakePending: WAKE_PENDING.has(record.completionDelivery?.state ?? ""),
-  } satisfies Episode;
-});
+interface ChildEpisode {
+  readonly child: MemberRow;
+  readonly episode: Episode;
+  readonly at: number;
+}
 
-/** No active or queued run, no live child and no running script: only then does the episode move. */
-const quiescent = Effect.fn("OrchBubble.quiescent")(function* (childThreadId: string) {
-  const store = yield* OrchStore;
+/** Every canonical terminal episode of this parent's children: app-owned task records and ended script attempts, whatever the member row says. */
+const episodesOf = Effect.fn("OrchBubble.episodes")(function* (
+  parentThreadId: string,
+  children: ReadonlyArray<MemberRow>,
+) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const jobs = yield* Effect.serviceOption(WorkflowsJobStore);
-  const shell = yield* threads.getThreadShell(ThreadId.make(childThreadId));
-  if (shell === null) return { quiet: true, shell: null };
-  const running =
-    shell.activeRunId !== null ||
-    LIVE_RUN.has(shell.activityRunStatus ?? "") ||
-    (shell.status !== "idle" && !TERMINAL.has(shell.status));
-  if (running) return { quiet: false, shell };
-  const liveChildren = (yield* store.membersByParent(childThreadId)).some(
-    (row) => row.endedAt === null && row.deletedAt === null,
+  const found: Array<ChildEpisode> = [];
+  const subagents = new Map(
+    children.filter((row) => row.kind === "subagent").map((row) => [row.threadId, row]),
   );
-  if (liveChildren) return { quiet: false, shell };
+  if (subagents.size > 0) {
+    const records = yield* threads.getThreadRecords(ThreadId.make(parentThreadId), ["subagents"], {
+      subagentChildThreadIds: [...subagents.keys()].map((id) => ThreadId.make(id)),
+    });
+    for (const record of records.subagents) {
+      const child = record.childThreadId === null ? undefined : subagents.get(record.childThreadId);
+      if (child === undefined || record.origin !== "app_owned" || !TERMINAL.has(record.status))
+        continue;
+      found.push({
+        child,
+        at: record.completedAt === null ? 0 : DateTime.toEpochMillis(record.completedAt),
+        episode: {
+          key: `${child.threadId}:${record.id}`,
+          status: record.status,
+          summary: record.result,
+          wakePending: WAKE_PENDING.has(record.completionDelivery?.state ?? ""),
+        },
+      });
+    }
+  }
+  for (const child of children) {
+    if (child.kind !== "script_worker" || child.scriptRunId === null || child.callName === null)
+      continue;
+    const attempt = child.attempt ?? 0;
+    const attempts = Option.isSome(jobs)
+      ? yield* jobs.value
+          .attemptsOf(child.scriptRunId, child.callName)
+          .pipe(Effect.orElseSucceed(() => []))
+      : [];
+    const row = attempts.find((entry) => entry.attemptIndex === attempt);
+    const ended = row === undefined ? child.endedAt !== null : ATTEMPT_ENDED.has(row.status);
+    if (!ended) continue;
+    found.push({
+      child,
+      at: Date.parse(child.endedAt ?? "") || 0,
+      episode: {
+        key: `${child.scriptRunId}:${attemptKeyOf(child.callName, attempt)}`,
+        status: "ended",
+        summary: null,
+        wakePending: false,
+      },
+    });
+  }
+  return found.toSorted((a, b) => a.at - b.at);
+});
+
+/** No unsettled run (held queued runs included), no live app-owned task and no open script job on the child. */
+const quiescent = Effect.fn("OrchBubble.quiescent")(function* (childThreadId: string) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const jobs = yield* Effect.serviceOption(WorkflowsJobStore);
+  const id = ThreadId.make(childThreadId);
+  const shell = yield* threads.getThreadShell(id);
+  if (shell === null) return { quiet: true, shell: null };
+  const records = yield* threads.getThreadRecords(id, ["runs", "subagents"], {
+    runStatuses: UNSETTLED_RUNS,
+    omitSettledSubagents: true,
+  });
+  if (records.runs.some((run) => !RUN_SETTLED.has(run.status))) return { quiet: false, shell };
+  if (records.subagents.some((task) => task.origin === "app_owned" && !TERMINAL.has(task.status)))
+    return { quiet: false, shell };
   if (Option.isSome(jobs)) {
     const open = yield* jobs.value
       .openJobsByCallerThread(childThreadId)
@@ -98,26 +131,42 @@ const quiescent = Effect.fn("OrchBubble.quiescent")(function* (childThreadId: st
   return { quiet: true, shell };
 });
 
+/** Whether the child's final run left a non-empty assistant message. */
+const finalRunSpoke = Effect.fn("OrchBubble.finalRunSpoke")(function* (childThreadId: string) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const id = ThreadId.make(childThreadId);
+  const { runs } = yield* threads.getThreadRecords(id, ["runs"], { latestRunLimit: 1 });
+  const last = runs.toSorted((a, b) => b.ordinal - a.ordinal)[0];
+  if (last === undefined) return false;
+  const { messages } = yield* threads.getThreadRecords(id, ["messages"], {
+    messageRunIds: [last.id],
+    messageRoles: ["assistant"],
+  });
+  return messages.some(
+    (message) =>
+      message.runId === last.id && message.role === "assistant" && message.text.trim() !== "",
+  );
+});
+
 const fitId = (base: string, suffix = "") => {
   const head = base.slice(0, ID_MAX - suffix.length).replace(/-+$/g, "");
   return `${head === "" ? "todo" : head}${suffix}`;
 };
 
-/** `<child-slug>-<id>`, then `-2`, `-3`, … until the id is free on the parent's list. */
-const freeId = Effect.fn("OrchBubble.freeId")(function* (
-  parentThreadId: string,
-  id: string,
-  childSlug: string,
-) {
-  const store = yield* OrchStore;
-  if ((yield* store.todos.get(parentThreadId, id)) === null) return id;
+/** Hands out parent ids against everything on the list plus every id this pass already took. */
+const idAllocator = (taken: Set<string>, childSlug: string) => (id: string) => {
+  const pick = (candidate: string) => {
+    taken.add(candidate);
+    return candidate;
+  };
+  if (!taken.has(id)) return pick(id);
   const base = fitId(`${childSlug}-${id}`);
-  if ((yield* store.todos.get(parentThreadId, base)) === null) return base;
+  if (!taken.has(base)) return pick(base);
   for (let n = 2; ; n++) {
     const candidate = fitId(base, `-${n}`);
-    if ((yield* store.todos.get(parentThreadId, candidate)) === null) return candidate;
+    if (!taken.has(candidate)) return pick(candidate);
   }
-});
+};
 
 const newTodo = (
   threadId: string,
@@ -165,10 +214,9 @@ export interface BubbleResult {
 const processChild = Effect.fn("OrchBubble.child")(function* (
   parentThreadId: string,
   child: MemberRow,
+  episode: Episode,
 ) {
   const store = yield* OrchStore;
-  const episode = yield* episodeOf(child);
-  if (episode === null) return null;
   if ((yield* store.getMeta(bubbledKey(episode.key))) !== null) return null;
   const { quiet, shell } = yield* quiescent(child.threadId);
   if (!quiet) return null;
@@ -182,170 +230,205 @@ const processChild = Effect.fn("OrchBubble.child")(function* (
   const childSlug = slugFromTitle(shell?.title ?? "", "child")
     .slice(0, 20)
     .replace(/-+$/g, "");
-  const summary = (episode.summary ?? shell?.latestVisibleMessage?.text ?? "").trim();
+  const reported =
+    (episode.summary ?? "").trim() !== "" ||
+    (yield* store.todos.openCounts(child.threadId)).open === 0 ||
+    (shell !== null && (yield* finalRunSpoke(child.threadId)));
   const watched = (shell?.pullRequests ?? []).filter((pr) => pr.watch !== undefined);
 
-  const result = yield* store.withThreadLock(
-    parentThreadId,
-    store.transaction(
-      Effect.gen(function* () {
-        if ((yield* store.getMeta(bubbledKey(episode.key))) !== null) return null;
-        const at = DateTime.formatIso(yield* DateTime.now);
-        const open = (yield* store.todos.list(child.threadId)).filter(isOpenTodo);
-        const n = open.length;
-        const p = (yield* store.todos.openCounts(parentThreadId)).open;
-        const overflowId = fitId(`handed-up-${childSlug}`);
-        const overflow = yield* store.todos.get(parentThreadId, overflowId);
-        const overflowOpen = overflow !== null && isOpenTodo(overflow);
-        const m =
-          p + n <= TODO_OPEN_LIMIT
-            ? n
-            : overflowOpen
-              ? Math.max(0, TODO_OPEN_LIMIT - p)
-              : p < TODO_OPEN_LIMIT - 1
-                ? TODO_OPEN_LIMIT - 1 - p
-                : 0;
-        const line = `handed up from ${childLink}: child ended ${episode.status}`;
-        const moved: Array<MovedTodo> = [];
-        for (const row of open.slice(0, m)) {
-          yield* store.todos.abandonUnpark(child.threadId, row.id, "handed up to the parent");
-          const id = yield* freeId(parentThreadId, row.id, childSlug);
-          yield* store.todos.remove(child.threadId, row.id);
-          const next: TodoRow = {
-            ...row,
-            threadId: parentThreadId,
-            id,
-            ownerThreadId: null,
-            sortKey: yield* store.todos.nextSortKey(parentThreadId),
-            revision: row.revision + 1,
-            updatedAt: at,
-            journal: withJournal(row.journal, at, "system", line),
-            handedUpFrom: null,
-          };
-          yield* store.todos.write(next);
-          moved.push({ threadId: parentThreadId, id, revision: next.revision });
-        }
-        const stayed = open.slice(m);
-        for (const row of stayed) {
-          yield* store.todos.write({
-            ...row,
-            handedUpFrom: parentThreadId,
-            revision: row.revision + 1,
-            updatedAt: at,
-          });
-        }
-        if (stayed.length > 0 && (overflowOpen || m > 0)) {
-          const existing = overflow;
-          const title = `${stayed.length} more open todos from ${childLink}`;
-          yield* store.todos.write(
-            existing === null
-              ? newTodo(
-                  parentThreadId,
-                  overflowId,
-                  title,
-                  childLink,
-                  at,
-                  yield* store.todos.nextSortKey(parentThreadId),
-                  child.threadId,
-                  line,
-                )
-              : {
-                  ...existing,
-                  title,
-                  status: "pending",
-                  closedAt: null,
-                  closedBy: null,
-                  closeReason: null,
-                  revision: existing.revision + 1,
-                  updatedAt: at,
-                  journal: withJournal(existing.journal, at, "system", line),
-                },
-          );
-        }
-        for (const row of yield* store.todos.openOwnedBy([child.threadId])) {
-          if (row.threadId !== parentThreadId) continue;
-          yield* store.todos.write({
-            ...row,
-            ownerThreadId: null,
-            revision: row.revision + 1,
-            updatedAt: at,
-            journal: withJournal(
-              row.journal,
-              at,
-              "system",
-              `owner ${childLink} ended ${episode.status}`,
-            ),
-          });
-        }
-        const prTitles: Array<string> = [];
-        for (const pr of watched) {
-          const dedupe = `bubble:pr:${parentThreadId}:${pr.url}`;
-          if ((yield* store.getMeta(dedupe)) !== null) continue;
-          if ((yield* store.todos.openCounts(parentThreadId)).open >= TODO_OPEN_LIMIT) break;
-          const id = yield* freeId(parentThreadId, `watch-pr-${pr.number}`, childSlug);
-          const title = `Watch PR #${pr.number} (was watched by ${childLink})`;
-          yield* store.todos.write(
-            newTodo(
-              parentThreadId,
+  const lockIds = [
+    ...new Set([
+      ...(yield* store.todos.list(child.threadId)).filter(isOpenTodo).map((row) => row.id),
+      ...(yield* store.todos.pendingUnparks(child.threadId)).flatMap((row) =>
+        row.subjectId === null ? [] : [row.subjectId],
+      ),
+    ]),
+  ].toSorted();
+  const withChildTodoLocks = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+    lockIds.reduceRight((acc, id) => store.withTodoLock(child.threadId, id, acc), effect);
+
+  const result = yield* withChildTodoLocks(
+    store.withThreadLock(
+      parentThreadId,
+      store.transaction(
+        Effect.gen(function* () {
+          if ((yield* store.getMeta(bubbledKey(episode.key))) !== null) return null;
+          const at = DateTime.formatIso(yield* DateTime.now);
+          const open = (yield* store.todos.list(child.threadId)).filter(isOpenTodo);
+          const n = open.length;
+          const parentRows = yield* store.todos.list(parentThreadId, false);
+          const parentOpen = parentRows.filter(isOpenTodo);
+          const overflow =
+            parentRows
+              .filter(
+                (row) =>
+                  row.originThreadId === child.threadId && row.handedUpFrom === child.threadId,
+              )
+              .toSorted(
+                (a, b) =>
+                  Number(isOpenTodo(b)) - Number(isOpenTodo(a)) ||
+                  b.updatedAt.localeCompare(a.updatedAt),
+              )[0] ?? null;
+          const overflowOpen = overflow !== null && isOpenTodo(overflow);
+          const slots = TODO_OPEN_LIMIT - parentOpen.length;
+          let frontSlots =
+            FRONTS_LIMIT - parentOpen.filter((row) => row.frontState !== null).length;
+          const fits = open.filter((row) => row.frontState === null || frontSlots-- > 0);
+          const capacity =
+            fits.length === n && n <= slots ? n : Math.max(0, slots - (overflowOpen ? 0 : 1));
+          const movedRows = new Set(fits.slice(0, capacity));
+          const stayed = open.filter((row) => !movedRows.has(row));
+          const writeOverflow =
+            stayed.length > 0 && (overflowOpen || parentOpen.length < TODO_OPEN_LIMIT - 1);
+          const alloc = idAllocator(new Set(parentRows.map((row) => row.id)), childSlug);
+          const overflowId =
+            overflow?.id ?? (writeOverflow ? alloc(fitId(`handed-up-${childSlug}`)) : null);
+          let openNow =
+            parentOpen.length + movedRows.size + (writeOverflow && !overflowOpen ? 1 : 0);
+          const line = `handed up from ${childLink}: child ended ${episode.status}`;
+          const moved: Array<MovedTodo> = [];
+          for (const row of movedRows) {
+            yield* store.todos.abandonUnpark(child.threadId, row.id, "handed up to the parent");
+            const id = alloc(row.id);
+            yield* store.todos.remove(child.threadId, row.id);
+            const next: TodoRow = {
+              ...row,
+              threadId: parentThreadId,
               id,
-              title,
-              pr.url,
-              at,
-              yield* store.todos.nextSortKey(parentThreadId),
-              child.threadId,
-              line,
-            ),
-          );
-          yield* store.setMeta(dedupe, at);
-          prTitles.push(`PR #${pr.number}`);
-        }
-        const silentExit = summary === "" && n > 0;
-        if (silentExit) {
-          yield* store.todos.raiseFlag({
-            threadId: child.threadId,
-            kind: "silent_exit",
-            episode: episode.key,
-            detail: { count: n, parentThreadId, moved },
-          });
-        }
-        let note: OutboxRow | null = null;
-        if (parentIdle && !episode.wakePending && (n > 0 || prTitles.length > 0 || silentExit)) {
-          note = yield* store.enqueueOutbox({
-            commandId: `command:umcode-orch:bubble:${encodeURIComponent(episode.key)}`,
-            messageId: `message:umcode-orch:bubble:${encodeURIComponent(episode.key)}`,
-            threadId: parentThreadId,
-            kind: "bubble_up",
-            dedupeKey: `bubble:${episode.key}`,
-            text: bubbleText({
-              childLink,
-              status: episode.status,
-              moved: m,
-              stayed: stayed.length,
-              total: n,
-              prs: prTitles,
-              silentExit,
-            }),
-            createdBy: "agent",
-          });
-          if (silentExit)
-            yield* store.todos.markFlagNotified({
+              ownerThreadId: null,
+              sortKey: yield* store.todos.nextSortKey(parentThreadId),
+              revision: row.revision + 1,
+              updatedAt: at,
+              journal: withJournal(row.journal, at, "system", line),
+              handedUpFrom: null,
+            };
+            yield* store.todos.write(next);
+            moved.push({ threadId: parentThreadId, id, revision: next.revision });
+          }
+          for (const row of stayed) {
+            yield* store.todos.write({
+              ...row,
+              handedUpFrom: parentThreadId,
+              revision: row.revision + 1,
+              updatedAt: at,
+            });
+          }
+          if (writeOverflow && overflowId !== null) {
+            const title = `${stayed.length} more open todos from ${childLink}`;
+            yield* store.todos.write(
+              overflow === null
+                ? {
+                    ...newTodo(
+                      parentThreadId,
+                      overflowId,
+                      title,
+                      childLink,
+                      at,
+                      yield* store.todos.nextSortKey(parentThreadId),
+                      child.threadId,
+                      line,
+                    ),
+                    handedUpFrom: child.threadId,
+                  }
+                : {
+                    ...overflow,
+                    title,
+                    status: "pending",
+                    closedAt: null,
+                    closedBy: null,
+                    closeReason: null,
+                    revision: overflow.revision + 1,
+                    updatedAt: at,
+                    journal: withJournal(overflow.journal, at, "system", line),
+                  },
+            );
+          }
+          for (const row of yield* store.todos.openOwnedBy([child.threadId])) {
+            if (row.threadId !== parentThreadId) continue;
+            yield* store.todos.write({
+              ...row,
+              ownerThreadId: null,
+              revision: row.revision + 1,
+              updatedAt: at,
+              journal: withJournal(
+                row.journal,
+                at,
+                "system",
+                `owner ${childLink} ended ${episode.status}`,
+              ),
+            });
+          }
+          const prTitles: Array<string> = [];
+          for (const pr of watched) {
+            const dedupe = `bubble:pr:${parentThreadId}:${pr.url}`;
+            if ((yield* store.getMeta(dedupe)) !== null) continue;
+            if (openNow >= TODO_OPEN_LIMIT) break;
+            const id = alloc(`watch-pr-${pr.number}`);
+            const title = `Watch PR #${pr.number} (was watched by ${childLink})`;
+            yield* store.todos.write(
+              newTodo(
+                parentThreadId,
+                id,
+                title,
+                pr.url,
+                at,
+                yield* store.todos.nextSortKey(parentThreadId),
+                child.threadId,
+                line,
+              ),
+            );
+            yield* store.setMeta(dedupe, at);
+            openNow += 1;
+            prTitles.push(`PR #${pr.number}`);
+          }
+          const silentExit = !reported && n > 0;
+          if (silentExit) {
+            yield* store.todos.raiseFlag({
               threadId: child.threadId,
               kind: "silent_exit",
               episode: episode.key,
+              detail: { count: n, parentThreadId, moved },
             });
-        }
-        yield* store.setMeta(bubbledKey(episode.key), at);
-        if (moved.length > 0 || prTitles.length > 0 || m > 0)
-          yield* store.todos.bump(parentThreadId);
-        if (n > 0) yield* store.todos.bump(child.threadId);
-        return {
-          episode: episode.key,
-          moved: m,
-          stayed: stayed.length,
-          silentExit,
-          note,
-        } satisfies BubbleResult;
-      }).pipe(Effect.provideService(OrchStore, store)),
+          }
+          let note: OutboxRow | null = null;
+          if (parentIdle && !episode.wakePending && (n > 0 || prTitles.length > 0 || silentExit)) {
+            note = yield* store.enqueueOutbox({
+              commandId: `command:umcode-orch:bubble:${encodeURIComponent(episode.key)}`,
+              messageId: `message:umcode-orch:bubble:${encodeURIComponent(episode.key)}`,
+              threadId: parentThreadId,
+              kind: "bubble_up",
+              dedupeKey: `bubble:${episode.key}`,
+              text: bubbleText({
+                childLink,
+                status: episode.status,
+                moved: moved.length,
+                stayed: stayed.length,
+                total: n,
+                prs: prTitles,
+                silentExit,
+              }),
+              createdBy: "agent",
+            });
+            if (silentExit)
+              yield* store.todos.markFlagNotified({
+                threadId: child.threadId,
+                kind: "silent_exit",
+                episode: episode.key,
+              });
+          }
+          yield* store.setMeta(bubbledKey(episode.key), at);
+          if (moved.length > 0 || prTitles.length > 0 || writeOverflow)
+            yield* store.todos.bump(parentThreadId);
+          if (n > 0) yield* store.todos.bump(child.threadId);
+          return {
+            episode: episode.key,
+            moved: moved.length,
+            stayed: stayed.length,
+            silentExit,
+            note,
+          } satisfies BubbleResult;
+        }).pipe(Effect.provideService(OrchStore, store)),
+      ),
     ),
   );
   if (result === null) return null;
@@ -367,7 +450,7 @@ const bubbleText = (input: {
     `[Umcode] ${input.childLink} ended ${input.status}.`,
     input.moved > 0 ? `${input.moved} open todos were handed up to your list (t3_todos list).` : "",
     input.stayed > 0
-      ? `${input.stayed} more stay on its list because yours is full; close some and read them with t3_todos list threadId.`
+      ? `${input.stayed} more stay on its list because your list or fronts are full; close some and read them with t3_todos list threadId.`
       : "",
     input.prs.length > 0 ? `Watched PRs became todos: ${input.prs.join(", ")}.` : "",
     input.silentExit
@@ -377,26 +460,37 @@ const bubbleText = (input: {
     .filter((part) => part !== "")
     .join(" ");
 
-/** Processes every ended child of this parent whose episode has not bubbled yet. */
+const deferred = (childThreadId: string) => (error: { readonly message?: string }) =>
+  Effect.logWarning("Orchestration bubble-up deferred.", {
+    childThreadId,
+    message: String(error.message ?? error),
+  }).pipe(Effect.as(null));
+
+/** Processes every canonical terminal episode of this parent's children that has not bubbled yet, oldest first. */
 export const reconcile = Effect.fn("OrchBubble.reconcile")(function* (parentThreadId: string) {
   const store = yield* OrchStore;
   const results: Array<BubbleResult> = [];
-  for (const child of yield* store.membersByParent(parentThreadId)) {
-    if (child.endedAt === null || child.deletedAt !== null) continue;
-    const result = yield* processChild(parentThreadId, child).pipe(
-      Effect.catch((error: { readonly message?: string }) =>
-        Effect.logWarning("Orchestration bubble-up deferred.", {
-          childThreadId: child.threadId,
-          message: String(error.message ?? error),
-        }).pipe(Effect.as(null)),
-      ),
+  const children = (yield* store.membersByParent(parentThreadId)).filter(
+    (row) => row.deletedAt === null,
+  );
+  if (children.length === 0) return results;
+  const episodes = yield* episodesOf(parentThreadId, children).pipe(
+    Effect.catch(deferred(parentThreadId)),
+  );
+  const blocked = new Set<string>();
+  for (const { child, episode } of episodes ?? []) {
+    if (blocked.has(child.threadId)) continue;
+    if ((yield* store.getMeta(bubbledKey(episode.key))) !== null) continue;
+    const result = yield* processChild(parentThreadId, child, episode).pipe(
+      Effect.catch(deferred(child.threadId)),
     );
-    if (result !== null) results.push(result);
+    if (result === null) blocked.add(child.threadId);
+    else results.push(result);
   }
   return results;
 });
 
-/** Parents with a recently ended child: the ticker's catch-all for episodes that were not quiet yet. */
+/** Parents with a live or recently ended child: the ticker's catch-all for episodes that were not quiet yet or whose member row lags. */
 const parentsToRecheck = Effect.fn("OrchBubble.parentsToRecheck")(function* () {
   const store = yield* OrchStore;
   const since = DateTime.toEpochMillis(yield* DateTime.now) - RECENT_MS;
@@ -404,7 +498,7 @@ const parentsToRecheck = Effect.fn("OrchBubble.parentsToRecheck")(function* () {
   for (const mode of yield* store.listModes()) {
     if (!mode.enabled || mode.deletedAt !== null) continue;
     for (const row of yield* store.membersOfRoot(mode.threadId)) {
-      if (row.endedAt !== null && Date.parse(row.endedAt) >= since) parents.add(row.parentThreadId);
+      if (row.endedAt === null || Date.parse(row.endedAt) >= since) parents.add(row.parentThreadId);
     }
   }
   return [...parents];

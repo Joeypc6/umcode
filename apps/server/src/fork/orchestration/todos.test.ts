@@ -1,16 +1,22 @@
 import { expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import type { AiError } from "effect/ai";
 
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
-import type * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
+import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
+import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
+import { FrontsNotifier, notifierLayer } from "../fronts/notify.ts";
+import { unparkOnly } from "./frontsFacade.ts";
+import { deliver } from "./outbox.ts";
 import { member, Phase3World, scopeFor, seedTodos } from "./phase3.testkit.ts";
 import { OrchStore } from "./store.ts";
 import { layerWithRoots } from "./testkit.ts";
-import { dropDeletedThread, ownerTodoAction, upsertTodo } from "./todos.ts";
+import { dropDeletedThread, ownerTodoAction, SUPERSEDED, upsertTodo } from "./todos.ts";
 import { TodosToolkit, todosHandlersLayer } from "./todosTool.ts";
 
 const ROOT = "thread:todo-root";
@@ -272,3 +278,75 @@ it.effect("a deleted thread drops its open todos with a journal line and clears 
     expect(yield* store.todos.openFlags([CHILD])).toEqual([]);
   }).pipe(Effect.provide(layerWithRoots([ROOT]))),
 );
+
+const parkedA = {
+  id: "a",
+  title: "A",
+  front: { state: "parked", why: "w", unparkCondition: "when ready" },
+} as const;
+
+it.effect("a Retry during a paused daemon send waits for it and never sends twice", () => {
+  const entered = Deferred.makeUnsafe<void>();
+  const gate = Deferred.makeUnsafe<void>();
+  const sent: Array<string> = [];
+  const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
+    getThreadShell: (id) => Effect.succeed(liveThreadShell(id as never)),
+    sendToThread: (input) =>
+      Effect.gen(function* () {
+        sent.push(input.commandId);
+        if (sent.length === 1) {
+          yield* Deferred.succeed(entered, undefined);
+          yield* Deferred.await(gate);
+        }
+        return { delivery: "queued" } as never;
+      }),
+  });
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const notifier = yield* FrontsNotifier;
+    yield* upsertTodo(store, ROOT, parkedA);
+    const note = (yield* ownerTodoAction(store, ROOT, "a", 1, "unpark", true)).notify!;
+    const daemon = yield* deliver(note).pipe(Effect.forkChild({ startImmediately: true }));
+    yield* Deferred.await(entered);
+    const retry = yield* ownerTodoAction(store, ROOT, "a", 1, "unpark", true).pipe(
+      Effect.flatMap((replay) => notifier.deliver(unparkOnly(replay.notify)!)),
+      Effect.forkChild({ startImmediately: true }),
+    );
+    for (let tick = 0; tick < 5; tick++) yield* Effect.yieldNow;
+    expect(retry.pollUnsafe()).toBeUndefined();
+    yield* Deferred.succeed(gate, undefined);
+    expect((yield* Fiber.join(daemon))?.state).toBe("sent");
+    expect((yield* Fiber.join(retry))?.state).toBe("sent");
+    expect(sent).toEqual([note.commandId]);
+  }).pipe(
+    Effect.provide(
+      notifierLayer.pipe(Layer.provideMerge(Layer.mergeAll(layerWithRoots([ROOT]), threads))),
+    ),
+  );
+});
+
+it.effect("re-parking or closing an unparked todo abandons its pending unpark note", () => {
+  const world = freshWorld();
+  return run(world, (call) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* upsertTodo(store, ROOT, parkedA);
+      const first = (yield* ownerTodoAction(store, ROOT, "a", 1, "unpark", true)).notify!;
+      const parked = yield* call({
+        action: "front",
+        id: "a",
+        front: { state: "parked", why: "still blocked", unparkCondition: "later" },
+      });
+      expect(parked.changed).toMatchObject({ revision: 3, front: { state: "parked" } });
+      expect(yield* store.getOutbox(first.commandId)).toMatchObject({
+        state: "abandoned",
+        lastError: SUPERSEDED,
+      });
+      expect((yield* deliver(first))?.state).toBe("abandoned");
+      const second = (yield* ownerTodoAction(store, ROOT, "a", 3, "unpark", true)).notify!;
+      yield* call({ action: "status", id: "a", status: "done" });
+      expect((yield* deliver(second))?.state).toBe("abandoned");
+      expect(world.sent).toEqual([]);
+    }),
+  );
+});

@@ -5,7 +5,7 @@ import * as Layer from "effect/Layer";
 import { computeHolds } from "./holds.ts";
 import { member, Phase3World } from "./phase3.testkit.ts";
 import { resetLiveRolesForTests, setProviders } from "./roles/cache.ts";
-import { OrchStore, type MemberRow } from "./store.ts";
+import { OrchStore, OrchStoreError, type MemberRow } from "./store.ts";
 import { fakeProvider, layerWithRoots } from "./testkit.ts";
 import { afterAgentWrite, logTodo, recheckKey, recheckSet, upsertTodo } from "./todos.ts";
 import {
@@ -14,6 +14,7 @@ import {
   noteActivity,
   quietNoteText,
   recheckScan,
+  refreshLiveWork,
   resetWatchdogForTests,
 } from "./watchdog.ts";
 
@@ -96,7 +97,9 @@ it.effect(
           }),
         () => world.working(CHILD, { blockedOnThreadWait: true }),
         () => world.runtimeRequests.set(CHILD, [{ id: "req-2", status: "pending" }]),
-        () => world.turnItems.set(CHILD, [{ type: "command_execution", status: "in_progress" }]),
+        () => world.turnItems.set(CHILD, [{ type: "command_execution", status: "running" }]),
+        () => world.turnItems.set(CHILD, [{ type: "command_execution", status: "waiting" }]),
+        () => world.turnItems.set(CHILD, [{ type: "command_execution", status: "pending" }]),
         () =>
           world.task(CHILD, {
             id: "task-grand",
@@ -123,13 +126,37 @@ it.effect(
       world.working(CHILD, {
         pendingBackgroundTasks: [{ kind: "subagent", taskId: "native" }] as never,
       });
-      world.turnItems.set(CHILD, [{ type: "command_execution", status: "completed" }]);
+      world.turnItems.set(CHILD, [
+        { type: "command_execution", status: "completed" },
+        { type: "command_execution", status: "failed" },
+      ]);
       world.task(CHILD, { id: "task-done", childThreadId: "thread:dog-done", status: "completed" });
       expect(yield* evaluateQuiet(row, QUIET, late)).toBe(true);
       expect(world.sent).toHaveLength(1);
     }).pipe(provide(world));
   },
 );
+
+it.effect("a failed note enqueue rolls the quiet flag back so the next pass retries", () => {
+  const world = new Phase3World().idle(ROOT).working(CHILD);
+  return Effect.gen(function* () {
+    const row = yield* setup(world);
+    const store = yield* OrchStore;
+    const broken = {
+      ...store,
+      enqueueOutbox: () => Effect.fail(new OrchStoreError({ message: "disk full" })),
+    };
+    const failed = yield* evaluateQuiet(row, QUIET, T0 + QUIET).pipe(
+      Effect.provideService(OrchStore, broken),
+      Effect.flip,
+    );
+    expect(failed).toMatchObject({ _tag: "OrchStoreError" });
+    expect(yield* quietFlags).toEqual([]);
+    expect(yield* evaluateQuiet(row, QUIET, T0 + QUIET)).toBe(true);
+    expect((yield* quietFlags)[0]?.notifiedAt).not.toBeNull();
+    expect(world.sent).toHaveLength(1);
+  }).pipe(provide(world));
+});
 
 it.effect(
   "an Antigravity child waits at least 30 minutes and says its background is unknown",
@@ -257,3 +284,68 @@ it.effect("needs_recheck leaves a running owner, a live PR watch and closed todo
     expect(yield* recheckScan("boot-2")).toBe(0);
   }).pipe(provide(world));
 });
+
+it.effect(
+  "needs_recheck marks an ordinary todo whose thread's background command vanished in the restart",
+  () => {
+    const world = new Phase3World()
+      .idle(ROOT)
+      .working(CHILD, {
+        pendingBackgroundTasks: [{ kind: "command", taskId: "bg-build" }] as never,
+      })
+      .task(ROOT, { id: "task-dog", childThreadId: CHILD, status: "running" });
+    return Effect.gen(function* () {
+      resetWatchdogForTests();
+      const store = yield* OrchStore;
+      yield* member(CHILD, ROOT, ROOT, { taskId: "task-dog" });
+      yield* upsertTodo(store, CHILD, { id: "build", title: "Ship the build" });
+      yield* upsertTodo(store, ROOT, { id: "steady", title: "Steady work" });
+      yield* refreshLiveWork([ROOT, CHILD]);
+      expect(yield* store.getMeta(`live_work:${CHILD}`)).not.toBeNull();
+      resetWatchdogForTests();
+      world.working(CHILD, { pendingBackgroundTasks: [] });
+      expect(yield* recheckScan("boot-3")).toBe(1);
+      const flags = (yield* store.todos.openFlags([ROOT, CHILD])).filter(
+        (flag) => flag.kind === "needs_recheck",
+      );
+      expect(flags).toEqual([
+        expect.objectContaining({
+          threadId: CHILD,
+          detail: {
+            todoId: "build",
+            message: `Recheck "Ship the build": background work on its thread did not survive the restart.`,
+          },
+        }),
+      ]);
+      expect(JSON.parse((yield* store.getMeta(`live_work:${CHILD}`))!)).toEqual({
+        run: true,
+        tasks: [],
+        prs: [],
+      });
+      resetWatchdogForTests();
+      expect(yield* recheckScan("boot-4")).toBe(0);
+    }).pipe(provide(world));
+  },
+);
+
+it.effect(
+  "needs_recheck marks a todo whose owner's running turn did not survive the restart",
+  () => {
+    const world = new Phase3World().idle(ROOT).working(CHILD);
+    return Effect.gen(function* () {
+      resetWatchdogForTests();
+      const store = yield* OrchStore;
+      yield* member(CHILD, ROOT, ROOT, { taskId: null });
+      yield* upsertTodo(store, ROOT, { id: "owned", title: "Owned work" });
+      yield* store.todos.write({
+        ...(yield* store.todos.get(ROOT, "owned"))!,
+        ownerThreadId: CHILD,
+      });
+      yield* refreshLiveWork([ROOT, CHILD]);
+      resetWatchdogForTests();
+      world.idle(CHILD);
+      expect(yield* recheckScan("boot-5")).toBe(1);
+      expect(yield* store.getMeta(`live_work:${CHILD}`)).toBeNull();
+    }).pipe(provide(world));
+  },
+);

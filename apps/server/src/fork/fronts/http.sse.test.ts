@@ -42,7 +42,7 @@ it.live("drops the change subscriber when the client disconnects", () =>
                 .pipe(Stream.ensuring(Deferred.succeed(closed, undefined).pipe(Effect.asVoid))),
           }),
         ),
-      ).pipe(Layer.provide(Store.layerMemory));
+      ).pipe(Layer.provideMerge(Store.layerMemory));
       const fronts = yield* Layer.build(
         notifierLayer.pipe(Layer.provideMerge(watched), Layer.provide(threads)),
       );

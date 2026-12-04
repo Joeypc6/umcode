@@ -1089,7 +1089,9 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
             root_thread_id = excluded.root_thread_id,
             parent_thread_id = excluded.parent_thread_id,
             depth = MAX(fork_orch_members.depth, excluded.depth),
-            task_id = COALESCE(fork_orch_members.task_id, excluded.task_id),
+            ended_at = CASE WHEN excluded.task_id IS NOT NULL AND excluded.task_id IS NOT fork_orch_members.task_id
+              THEN NULL ELSE fork_orch_members.ended_at END,
+            task_id = COALESCE(excluded.task_id, fork_orch_members.task_id),
             child_run_id = COALESCE(fork_orch_members.child_run_id, excluded.child_run_id)`;
         return (yield* readMember(input.threadId))!;
       }),

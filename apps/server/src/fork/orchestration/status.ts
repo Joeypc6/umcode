@@ -103,7 +103,8 @@ export const statusNoteFor = Effect.fn("OrchStatus.note")(function* (threadId: s
   }
   const holds = yield* computeHolds(membership.rootThreadId).pipe(Effect.orElseSucceed(() => null));
   const counts = openCountOf(rows, { runningDelegates: 0, watchedPullRequests: 0 });
-  if (lines.length === 0 && counts.total === 0) return null;
+  const held = holds === null ? 0 : holds.running.length + holds.waiting.length;
+  if (lines.length === 0 && counts.total === 0 && held === 0) return null;
   lines.unshift(
     `Open todos here: ${counts.total} (${counts.inProgress} in progress, ${counts.pending} pending, ${counts.parked} parked, ${counts.needsOwner} needs owner).${
       holds === null

@@ -46,7 +46,7 @@ import {
   setRootOverride,
 } from "./roles/store.ts";
 import { OrchStale, OrchStore, storeLayer, type ModeRow, type OutboxRow } from "./store.ts";
-import type { FlagRow } from "./todoStore.ts";
+import type { FlagRow, TodoRow } from "./todoStore.ts";
 import { ownerTodoAction, publishTodoChange, recheckSet, todoView } from "./todos.ts";
 import { buildTree } from "./tree.ts";
 import { burnLayer, treeBurn } from "./usage/burn.ts";
@@ -64,6 +64,7 @@ import {
   SetModeRequest,
   TODO_ID_PATTERN,
   TodoActionRequest,
+  type UndeliveredUnpark,
   type CooldownView,
   type FlagDismissResponse,
   type FlagView,
@@ -473,9 +474,10 @@ const flagViewOf = (flag: FlagRow, nowMs: number): FlagView => {
   };
 };
 
-/** Todos of every list in the tree (recently closed ones too, for reopen) and the tree's open flags. */
+/** Todos of every list in the tree (recently closed ones too, for reopen), never cutting the requested or root list, plus open flags and undelivered unpark notes. */
 const todosAndFlags = Effect.fn("orchestration.http.todosAndFlags")(function* (
   rootThreadId: string,
+  threadId: string,
 ) {
   const store = yield* OrchStore;
   const members = yield* store.membersOfRoot(rootThreadId);
@@ -487,9 +489,33 @@ const todosAndFlags = Effect.fn("orchestration.http.todosAndFlags")(function* (
   );
   const flags = yield* store.todos.openFlags(listIds);
   const recheck = recheckSet(flags);
-  const rows = yield* store.todos.listForThreads(listIds, closedSince, OPS_TODO_LIMIT);
+  const rows = new Map<string, TodoRow>();
+  for (const listId of new Set([threadId, rootThreadId])) {
+    for (const row of yield* store.todos.listForThreads([listId], closedSince, OPS_TODO_LIMIT)) {
+      rows.set(`${row.threadId}\u0000${row.id}`, row);
+    }
+  }
+  for (const row of yield* store.todos.listForThreads(listIds, closedSince, OPS_TODO_LIMIT)) {
+    const key = `${row.threadId}\u0000${row.id}`;
+    if (!rows.has(key)) rows.set(key, row);
+  }
+  const undelivered: Array<UndeliveredUnpark> = [];
+  for (const listId of listIds) {
+    for (const row of yield* store.todos.pendingUnparks(listId)) {
+      if (row.subjectId === null || row.title === null || row.fromRevision === null) continue;
+      undelivered.push({
+        threadId: ThreadId.make(row.threadId),
+        todoId: row.subjectId,
+        title: row.title,
+        fromRevision: row.fromRevision,
+        attempts: row.attempts,
+        error: publicNotifyError(row.lastError),
+      });
+    }
+  }
   return {
-    todos: rows.map((row) => todoView(row, recheck)),
+    todos: [...rows.values()].map((row) => todoView(row, recheck)),
+    undelivered,
     flags: flags.map((flag) => flagViewOf(flag, nowMs)),
   };
 });
@@ -555,7 +581,7 @@ const opsRoute = (services: Services) =>
           : undefined;
         const lists =
           wants("todos") || wants("flags")
-            ? yield* todosAndFlags(membership.rootThreadId).pipe(
+            ? yield* todosAndFlags(membership.rootThreadId, threadId).pipe(
                 Effect.mapError(internal("Could not read the todos.")),
               )
             : undefined;
@@ -571,7 +597,9 @@ const opsRoute = (services: Services) =>
           ...(tree === undefined ? {} : { tree: tree.nodes }),
           ...(roles === undefined ? {} : { roles }),
           ...(burn === undefined ? {} : { burn }),
-          ...(lists !== undefined && wants("todos") ? { todos: lists.todos } : {}),
+          ...(lists !== undefined && wants("todos")
+            ? { todos: lists.todos, undelivered: lists.undelivered }
+            : {}),
           ...(holds === undefined ? {} : { holds }),
           ...(lists !== undefined && wants("flags") ? { flags: lists.flags } : {}),
         } as OpsPartialResponse);
@@ -619,9 +647,9 @@ const todoActionRoute = (services: Services) =>
             TodoLimit: (error) =>
               Effect.fail(
                 fail(
-                  409,
-                  "stale",
-                  `This list already has ${error.limit} open todos; close one first.`,
+                  422,
+                  "limit_reached",
+                  `This list already has ${error.limit} open ${error.what}; close one first.`,
                 ),
               ),
             OrchStoreError: () => Effect.fail(fail(500, "internal", "Could not update the todo.")),

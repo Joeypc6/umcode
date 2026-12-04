@@ -477,6 +477,7 @@ function TodosHost({
           shown={shown}
           panelRef={panelRef}
           todos={data.todos}
+          undelivered={data.undelivered ?? []}
           holds={data.holds}
           flags={data.flags ?? []}
           threadTitles={new Map(data.tree.map((node) => [node.threadId, node.title]))}

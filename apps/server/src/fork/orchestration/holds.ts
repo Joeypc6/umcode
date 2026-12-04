@@ -7,7 +7,7 @@ import { WorkflowsJobStore } from "../workflows/store.ts";
 import { OrchStore } from "./store.ts";
 import { isOpenTodo } from "./todoStore.ts";
 import { recheckKey, recheckSet } from "./todos.ts";
-import type { HoldItem, HoldsView } from "./wire.ts";
+import { TODO_OPEN_LIMIT, type HoldItem, type HoldsView } from "./wire.ts";
 
 const RUNNING_STATUSES: ReadonlySet<string> = new Set(["running", "starting"]);
 const BACKGROUND_KINDS: ReadonlySet<string> = new Set(["command", "monitor", "background_task"]);
@@ -17,8 +17,6 @@ const OPEN_JOB_STATES: ReadonlySet<string> = new Set([
   "stopping",
   "finishing",
 ]);
-const HOLDS_TODO_LIMIT = 1_000;
-
 const FLAG_TITLES = {
   silent_exit: "Silent exit",
   quiet: "Quiet worker",
@@ -33,16 +31,15 @@ export const computeHolds = Effect.fn("OrchHolds.compute")(function* (rootThread
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const jobs = yield* Effect.serviceOption(WorkflowsJobStore);
   const members = yield* store.membersOfRoot(rootThreadId);
-  const liveIds = [
+  const listIds = [
     rootThreadId,
-    ...members.filter((row) => row.endedAt === null).map((row) => row.threadId),
+    ...members.filter((row) => row.deletedAt === null).map((row) => row.threadId),
   ];
-  const listIds = [rootThreadId, ...members.map((row) => row.threadId)];
   const inTree = new Set(listIds);
   const running: Array<HoldItem> = [];
   const waiting: Array<HoldItem> = [];
 
-  for (const threadId of liveIds) {
+  for (const threadId of listIds) {
     const shell = yield* threads
       .getThreadShell(tid(threadId))
       .pipe(Effect.orElseSucceed(() => null));
@@ -159,7 +156,7 @@ export const computeHolds = Effect.fn("OrchHolds.compute")(function* (rootThread
 
   const flags = yield* store.todos.openFlags(listIds);
   const recheck = recheckSet(flags);
-  const todos = yield* store.todos.listForThreads(listIds, null, HOLDS_TODO_LIMIT);
+  const todos = yield* store.todos.listForThreads(listIds, null, listIds.length * TODO_OPEN_LIMIT);
   for (const row of todos) {
     if (!isOpenTodo(row)) continue;
     const needsRecheck = recheck.has(recheckKey(row.threadId, row.id));

@@ -1,6 +1,5 @@
 import * as NodeSqlite from "node:sqlite";
 
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import type * as SqlClient from "effect/sql/SqlClient";
@@ -144,18 +143,22 @@ export const importFronts = Effect.fn("importFronts")(function* (
       ON CONFLICT (key) DO NOTHING`;
 });
 
-/** After the import committed, moves the legacy file aside; a crash before this is repaired on the next boot. */
+/** The archive name for the legacy file, derived from the import time the cutover committed. */
+export const archivePath = (legacyPath: string, importedAt: string) =>
+  `${legacyPath}.imported-${importedAt.replaceAll(":", "-")}`;
+
+/** After the import committed, moves the legacy file and its WAL/SHM aside; each is retried alone on the next boot. */
 export const retireImportedFronts = Effect.fn("retireImportedFronts")(
   function* (sql: SqlClient.SqlClient, legacy: LegacyFronts | undefined) {
-    if (legacy === undefined || !(yield* exists(legacy, legacy.path))) return;
+    if (legacy === undefined) return;
     const marker = yield* sql<{ readonly value: string }>`SELECT value FROM fork_orch_meta
       WHERE key = ${FRONTS_IMPORTED_KEY}`;
-    if (marker.length === 0) return;
-    const stamp = DateTime.formatIso(yield* DateTime.now).replaceAll(":", "-");
+    if (marker[0] === undefined) return;
+    const archive = archivePath(legacy.path, marker[0].value);
     for (const extension of ["", "-wal", "-shm"]) {
       const from = `${legacy.path}${extension}`;
       if (!(yield* exists(legacy, from))) continue;
-      yield* legacy.fileSystem.rename(from, `${legacy.path}.imported-${stamp}${extension}`).pipe(
+      yield* legacy.fileSystem.rename(from, `${archive}${extension}`).pipe(
         Effect.catch((cause) =>
           Effect.logWarning("fork orchestration: could not retire fronts.sqlite", {
             from,

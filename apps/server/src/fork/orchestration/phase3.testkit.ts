@@ -24,10 +24,26 @@ export interface WorldTask {
   origin?: "app_owned" | "provider_native";
 }
 
+export interface WorldRun {
+  readonly id: string;
+  readonly ordinal: number;
+  status: string;
+  queueHeld?: boolean;
+}
+
+export interface WorldMessage {
+  readonly id: string;
+  readonly runId: string | null;
+  readonly role: "user" | "assistant" | "system";
+  readonly text: string;
+}
+
 /** A mutable world for Phase 3: every shell field the holds, bubble-up and watchdog read can be set per thread. */
 export class Phase3World {
   readonly shells = new Map<string, Partial<OrchestrationV2ThreadShell>>();
   readonly tasks = new Map<string, Array<WorldTask>>();
+  readonly runs = new Map<string, Array<WorldRun>>();
+  readonly messages = new Map<string, Array<WorldMessage>>();
   readonly runtimeRequests = new Map<string, Array<unknown>>();
   readonly turnItems = new Map<string, Array<{ readonly type: string; readonly status: string }>>();
   readonly sent: Array<{
@@ -60,6 +76,17 @@ export class Phase3World {
     return this;
   }
 
+  run(threadId: string, run: WorldRun) {
+    const list = (this.runs.get(threadId) ?? []).filter((entry) => entry.id !== run.id);
+    this.runs.set(threadId, [...list, run]);
+    return this;
+  }
+
+  message(threadId: string, message: WorldMessage) {
+    this.messages.set(threadId, [...(this.messages.get(threadId) ?? []), message]);
+    return this;
+  }
+
   shellOf(id: string): OrchestrationV2ThreadShell | null {
     const over = this.shells.get(id);
     if (over === undefined) return null;
@@ -68,6 +95,23 @@ export class Phase3World {
       title: id,
       ...over,
     } as OrchestrationV2ThreadShell;
+  }
+
+  runsOf(
+    id: string,
+    filter?: {
+      readonly runStatuses?: ReadonlyArray<string>;
+      readonly latestRunLimit?: number;
+    },
+  ) {
+    const all = (this.runs.get(id) ?? []).toSorted((a, b) => b.ordinal - a.ordinal);
+    const latest = new Set(
+      filter?.latestRunLimit === undefined ? [] : all.slice(0, filter.latestRunLimit),
+    );
+    if (filter?.runStatuses === undefined && filter?.latestRunLimit === undefined) return all;
+    return all.filter(
+      (run) => latest.has(run) || (filter.runStatuses?.includes(run.status) ?? false),
+    );
   }
 
   get layer() {
@@ -79,7 +123,10 @@ export class Phase3World {
           subagents: (world.tasks.get(id) ?? [])
             .filter(
               (task) =>
-                filter?.subagentIds === undefined || filter.subagentIds.includes(task.id as never),
+                (filter?.subagentIds === undefined ||
+                  filter.subagentIds.includes(task.id as never)) &&
+                (filter?.subagentChildThreadIds === undefined ||
+                  filter.subagentChildThreadIds.includes(task.childThreadId as never)),
             )
             .map((task) => ({
               id: task.id,
@@ -91,6 +138,13 @@ export class Phase3World {
               completionDelivery:
                 task.wake === undefined ? undefined : { state: task.wake, observedByRunId: null },
             })),
+          runs: world.runsOf(id, filter),
+          messages: (world.messages.get(id) ?? []).filter(
+            (message) =>
+              (filter?.messageRunIds === undefined ||
+                filter.messageRunIds.includes(message.runId as never)) &&
+              (filter?.messageRoles === undefined || filter.messageRoles.includes(message.role)),
+          ),
           runtimeRequests: world.runtimeRequests.get(id) ?? [],
           turnItems: world.turnItems.get(id) ?? [],
         } as never),

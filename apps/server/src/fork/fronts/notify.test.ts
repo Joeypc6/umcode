@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 
 import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
+import { OrchStore, OrchStoreError } from "../orchestration/store.ts";
 import { FrontsNotifier, notifierLayer } from "./notify.ts";
 import * as Store from "./store.ts";
 
@@ -28,7 +29,7 @@ interface Hooks {
 
 const harness = (
   hooks: Hooks,
-  wrap?: (store: Store.FrontsStore["Service"]) => Store.FrontsStore["Service"],
+  wrapOrch?: (store: OrchStore["Service"]) => OrchStore["Service"],
 ) => {
   const sent: Array<ThreadManagement.ThreadManagementSendInput> = [];
   let lookups = 0;
@@ -46,12 +47,12 @@ const harness = (
       }),
   });
   const store =
-    wrap === undefined
+    wrapOrch === undefined
       ? Store.layerMemory
       : Layer.effect(
-          Store.FrontsStore,
-          Effect.map(Store.FrontsStore, (inner) => Store.FrontsStore.of(wrap(inner))),
-        ).pipe(Layer.provide(Store.layerMemory));
+          OrchStore,
+          Effect.map(OrchStore, (inner) => OrchStore.of(wrapOrch(inner))),
+        ).pipe(Layer.provideMerge(Store.layerMemory));
   return {
     sent,
     layer: notifierLayer.pipe(Layer.provideMerge(threads), Layer.provideMerge(store)),
@@ -148,12 +149,12 @@ it.live("a failed outbox update leaves the note pending and the sweep goes on", 
   const failing = `fork-fronts-unpark:${THREAD}:a:1`;
   const { sent, layer } = harness({}, (inner) => ({
     ...inner,
-    markNotify: (commandId, outcome) =>
+    markOutbox: (commandId, outcome) =>
       commandId === failing
         ? Effect.fail(
-            new Store.FrontsStoreError({ message: "disk full at /srv/state/fronts.sqlite" }),
+            new OrchStoreError({ message: "disk full at /srv/state/orchestration.sqlite" }),
           )
-        : inner.markNotify(commandId, outcome),
+        : inner.markOutbox(commandId, outcome),
   }));
   return Effect.gen(function* () {
     const store = yield* Store.FrontsStore;

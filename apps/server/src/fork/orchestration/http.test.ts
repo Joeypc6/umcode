@@ -16,6 +16,7 @@ import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
 import * as Bus from "./bus.ts";
 import { putMember } from "./membershipCache.ts";
+import { seedTodos } from "./phase3.testkit.ts";
 import { routesLayer } from "./http.ts";
 import { OrchStore } from "./store.ts";
 import { resetLiveRolesForTests } from "./roles/cache.ts";
@@ -359,6 +360,7 @@ it.live("narrows the ops reply to the requested sections and refuses unknown nam
         "summary",
         "todos",
         "tree",
+        "undelivered",
         "version",
       ]);
       const rolesOnly = (yield* (yield* client.get(`${url}?sections=roles,burn`)).json) as any;
@@ -709,6 +711,110 @@ it.live("dismissing a flag clears it once; ops shows flags and needsRecheck unti
       const after = (yield* (yield* client.get(ops)).json) as any;
       expect(after.flags).toEqual([]);
       expect(after.todos.find((todo: any) => todo.id === "a").needsRecheck).toBeUndefined();
+    }),
+  );
+});
+
+const post = (client: HttpClient.HttpClient, target: string, body: unknown) =>
+  client
+    .post(target, { body: json(body) })
+    .pipe(
+      Effect.flatMap((response) =>
+        Effect.map(response.json, (payload) => ({ status: response.status, body: payload as any })),
+      ),
+    );
+
+it.live(
+  "a member's own todo list is never cut by its siblings' lists, and holds count the whole tree",
+  () => {
+    const fake = world();
+    const siblings = ["thread-s1", "thread-s2", "thread-s3", "thread-s4"];
+    for (const [index, id] of siblings.entries()) fake.child(ROOT, id, `task-s${index + 1}`);
+    return run(fake, (client) =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        for (const [index, id] of siblings.entries()) {
+          yield* store.upsertMember({
+            threadId: id,
+            rootThreadId: ROOT,
+            parentThreadId: ROOT,
+            depth: 1,
+            kind: "subagent",
+            taskId: `task-s${index + 1}`,
+            source: "delegate",
+          });
+          putMember(id, { rootThreadId: ROOT, depth: 1, kind: "subagent", parentThreadId: ROOT });
+          yield* seedTodos(id, 200);
+        }
+        yield* upsertTodo(store, ROOT, { id: "root-a", title: "Root A" });
+        const ops = (yield* (yield* client.get(
+          "/api/fork/orchestration/threads/thread-s4/ops?sections=todos,holds",
+        )).json) as any;
+        expect(ops.todos.filter((todo: any) => todo.threadId === "thread-s4")).toHaveLength(200);
+        expect(ops.todos.some((todo: any) => todo.id === "root-a")).toBe(true);
+        expect(ops.holds.waiting.filter((item: any) => item.kind === "todo")).toHaveLength(801);
+        expect(ops.holds.total).toBe(ops.holds.running.length + ops.holds.waiting.length);
+      }),
+    );
+  },
+);
+
+it.live("ops lists an unpark note that has not been delivered yet", () => {
+  const fake = world();
+  return run(fake, (client) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* upsertTodo(store, ROOT, {
+        id: "a",
+        title: "A",
+        front: { state: "parked", why: "w", unparkCondition: "when ready" },
+      });
+      fake.sendFailures = 1;
+      const unpark = yield* post(
+        client,
+        `/api/fork/orchestration/threads/${ROOT}/todos/a/actions`,
+        {
+          action: "unpark",
+          expectedRevision: 1,
+          notify: true,
+        },
+      );
+      expect(unpark.body.notify.state).toBe("pending");
+      const ops = (yield* (yield* client.get(
+        `/api/fork/orchestration/threads/${ROOT}/ops?sections=todos`,
+      )).json) as any;
+      expect(ops.undelivered).toEqual([
+        {
+          threadId: ROOT,
+          todoId: "a",
+          title: "A",
+          fromRevision: 1,
+          attempts: 1,
+          error: expect.any(String),
+        },
+      ]);
+      const holdsOnly = (yield* (yield* client.get(
+        `/api/fork/orchestration/threads/${ROOT}/ops?sections=holds`,
+      )).json) as any;
+      expect(holdsOnly.undelivered).toBeUndefined();
+    }),
+  );
+});
+
+it.live("reopening a todo on a full list answers 422 limit_reached", () => {
+  const fake = world();
+  return run(fake, (client) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* upsertTodo(store, ROOT, { id: "old", title: "Old" });
+      const url = `/api/fork/orchestration/threads/${ROOT}/todos/old/actions`;
+      expect((yield* post(client, url, { action: "done", expectedRevision: 1 })).status).toBe(200);
+      yield* seedTodos(ROOT, 200);
+      const reopen = yield* post(client, url, { action: "reopen", expectedRevision: 2 });
+      expect(reopen).toEqual({
+        status: 422,
+        body: { error: "limit_reached", message: expect.stringContaining("200 open todos") },
+      });
     }),
   );
 });

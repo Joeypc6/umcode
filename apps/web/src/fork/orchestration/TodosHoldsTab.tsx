@@ -41,7 +41,14 @@ import {
   recentJournal,
   todosForThread,
 } from "./holds";
-import type { FlagView, HoldItem, HoldsView, TodoActionRequest, TodoItem } from "./wire";
+import type {
+  FlagView,
+  HoldItem,
+  HoldsView,
+  TodoActionRequest,
+  TodoItem,
+  UndeliveredUnpark,
+} from "./wire";
 
 const STALE_MESSAGE = "Changed elsewhere; reloaded.";
 
@@ -84,6 +91,7 @@ interface Actions {
   readonly canOperate: boolean;
   readonly run: (todo: TodoItem, request: Omit<TodoActionRequest, "expectedRevision">) => void;
   readonly dismiss: (flag: { kind: FlagView["kind"]; episode: string; threadId: string }) => void;
+  readonly retry: (note: UndeliveredUnpark) => void;
 }
 
 function Disclosure({
@@ -370,6 +378,53 @@ function TodoList({
   );
 }
 
+function UndeliveredSection({
+  notes,
+  actions,
+}: {
+  readonly notes: ReadonlyArray<UndeliveredUnpark>;
+  readonly actions: Actions;
+}) {
+  if (notes.length === 0) return null;
+  return (
+    <section className="flex flex-col gap-2" aria-label="Not yet told the agent">
+      <h3 className="font-medium text-sm">Not yet told the agent</h3>
+      <ul className="flex flex-col gap-2">
+        {notes.map((note) => (
+          <li
+            key={note.todoId}
+            data-umcode-undelivered={note.todoId}
+            className="flex items-center gap-2 rounded-md border p-2 text-sm"
+          >
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="truncate font-medium">{note.title}</span>
+              {note.error === null ? null : (
+                <span className="text-xs text-muted-foreground">{note.error}</span>
+              )}
+              {note.attempts > 0 ? (
+                <span className="text-xs text-muted-foreground">
+                  {note.attempts === 1 ? "1 attempt" : `${note.attempts} attempts`}
+                </span>
+              ) : null}
+            </div>
+            {actions.canOperate ? (
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={actions.busy}
+                aria-label={`Retry ${note.title}`}
+                onClick={() => actions.retry(note)}
+              >
+                Retry
+              </Button>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 function HoldRow({
   item,
   shown,
@@ -522,6 +577,7 @@ export function TodosHoldsTab({
   shown,
   panelRef,
   todos,
+  undelivered,
   holds,
   flags,
   threadTitles,
@@ -531,6 +587,7 @@ export function TodosHoldsTab({
   readonly shown: ScopedThreadRef;
   readonly panelRef: ScopedThreadRef;
   readonly todos: ReadonlyArray<TodoItem>;
+  readonly undelivered: ReadonlyArray<UndeliveredUnpark>;
   readonly holds: HoldsView | undefined;
   readonly flags: ReadonlyArray<FlagView>;
   readonly threadTitles: ReadonlyMap<string, string>;
@@ -578,11 +635,25 @@ export function TodosHoldsTab({
         },
       ),
     dismiss: (flag) => void settle(dismiss(flag)),
+    retry: (note) =>
+      void settle(
+        act({
+          threadId: note.threadId,
+          todoId: note.todoId,
+          request: { action: "unpark", expectedRevision: note.fromRevision, notify: true },
+        }),
+        ({ notify }) => {
+          onChanged();
+          if (notify?.state === "pending")
+            setMessage(notify.error ?? "The agent was not told yet.");
+        },
+      ),
   };
 
   const titleOf = (threadId: string) => threadTitles.get(threadId) ?? "Agent";
+  const notes = undelivered.filter((note) => note.threadId === shown.threadId);
   const hasTodos = todos.some((todo) => todo.threadId === shown.threadId);
-  const empty = !hasTodos && (holds === undefined || holds.total === 0);
+  const empty = !hasTodos && notes.length === 0 && (holds === undefined || holds.total === 0);
   return (
     <div className="flex min-h-0 flex-col gap-4">
       {message === null ? null : (
@@ -598,6 +669,7 @@ export function TodosHoldsTab({
       {empty ? (
         <p className="text-sm text-muted-foreground">Nothing is parked or waiting on you.</p>
       ) : null}
+      <UndeliveredSection notes={notes} actions={actions} />
       <TodoList
         todos={todos}
         flags={flags}

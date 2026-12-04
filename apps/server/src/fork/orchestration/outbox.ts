@@ -32,51 +32,39 @@ const inflight = new Map<string, Deferred.Deferred<Delivered>>();
 const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
   const store = yield* OrchStore;
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  return yield* Effect.gen(function* () {
-    const first = yield* store.getOutbox(row.commandId);
-    if (first === null || first.state !== "pending") return first;
-    const threadId = ThreadId.make(row.threadId);
-    const shell = yield* threads.getThreadShell(threadId).pipe(Effect.result);
-    if (shell._tag === "Failure") {
-      yield* Effect.logWarning("An orchestration note was not delivered.", {
-        commandId: row.commandId,
-        message: messageOf(shell.failure),
-      });
-      return yield* store.markOutbox(row.commandId, {
-        _tag: "Failed",
-        error: SEND_FAILED,
-        nextAt: yield* nextAt(row.attempts),
-      });
-    }
-    if (shell.success === null || shell.success.deletedAt !== null) {
-      return yield* store.markOutbox(row.commandId, { _tag: "Abandoned", reason: GONE });
-    }
-    const projectId = shell.success.projectId;
-    const send = Effect.gen(function* () {
-      const current = yield* store.getOutbox(row.commandId);
-      if (current === null || current.state !== "pending") return { stale: current } as const;
-      const result = yield* threads
-        .sendToThread({
-          projectId,
-          threadId,
-          commandId: CommandId.make(row.commandId),
-          messageId: MessageId.make(row.messageId),
-          text: row.text,
-          attachments: [],
-          mode: "queue",
-          createdBy: row.createdBy,
-          creationSource: row.createdBy === "user" ? "web" : "server",
-        })
-        .pipe(Effect.result);
-      return { result } as const;
-    });
-    // A revival abandons an unpark note under the todo lock, so the re-read and the send cannot straddle one.
-    const attempt =
-      row.kind === "unpark" && row.subjectId !== null
-        ? yield* store.withTodoLock(row.threadId, row.subjectId, send)
-        : yield* send;
-    if ("stale" in attempt) return attempt.stale;
-    const sent = attempt.result;
+  const first = yield* store.getOutbox(row.commandId);
+  if (first === null || first.state !== "pending") return first;
+  const threadId = ThreadId.make(row.threadId);
+  const shell = yield* threads.getThreadShell(threadId).pipe(Effect.result);
+  const failed = (error: unknown) =>
+    Effect.logWarning("An orchestration note was not delivered.", {
+      commandId: row.commandId,
+      message: messageOf(error),
+    }).pipe(
+      Effect.andThen(nextAt(row.attempts)),
+      Effect.flatMap((at) =>
+        store.markOutbox(row.commandId, { _tag: "Failed", error: SEND_FAILED, nextAt: at }),
+      ),
+    );
+  const abandon = () => store.markOutbox(row.commandId, { _tag: "Abandoned", reason: GONE });
+  const critical = Effect.gen(function* () {
+    const current = yield* store.getOutbox(row.commandId);
+    if (current === null || current.state !== "pending") return current;
+    if (shell._tag === "Failure") return yield* failed(shell.failure);
+    if (shell.success === null || shell.success.deletedAt !== null) return yield* abandon();
+    const sent = yield* threads
+      .sendToThread({
+        projectId: shell.success.projectId,
+        threadId,
+        commandId: CommandId.make(row.commandId),
+        messageId: MessageId.make(row.messageId),
+        text: row.text,
+        attachments: [],
+        mode: "queue",
+        createdBy: row.createdBy,
+        creationSource: row.createdBy === "user" ? "web" : "server",
+      })
+      .pipe(Effect.result);
     if (sent._tag === "Success") {
       return yield* store.markOutbox(row.commandId, {
         _tag: "Sent",
@@ -88,20 +76,15 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
       sent.failure !== null &&
       "_tag" in sent.failure &&
       sent.failure._tag === "ThreadManagementThreadNotFoundError";
-    if (gone) return yield* store.markOutbox(row.commandId, { _tag: "Abandoned", reason: GONE });
-    yield* Effect.logWarning("An orchestration note was not delivered.", {
-      commandId: row.commandId,
-      message: messageOf(sent.failure),
-    });
-    return yield* store.markOutbox(row.commandId, {
-      _tag: "Failed",
-      error: SEND_FAILED,
-      nextAt: yield* nextAt(row.attempts),
-    });
+    return yield* gone ? abandon() : failed(sent.failure);
   });
+  // Todo writes that supersede an unpark note take this lock, so check, send and record are one step for them.
+  return yield* row.kind === "unpark" && row.subjectId !== null
+    ? store.withTodoLock(row.threadId, row.subjectId, critical)
+    : critical;
 });
 
-/** Sends one stored note; ids are stable, so a retry is a receipt replay, and concurrent callers share one send. */
+/** The one deliverer for every outbox note; ids are stable, so a retry is a receipt replay, and concurrent callers share one send. */
 export const deliver = (
   row: OutboxRow,
 ): Effect.Effect<
