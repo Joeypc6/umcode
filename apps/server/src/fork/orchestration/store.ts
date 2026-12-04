@@ -11,7 +11,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { SqlError } from "effect/sql/SqlError";
 
 import * as ServerConfig from "../../config.ts";
+import * as Bus from "./bus.ts";
 import { importFronts, type LegacyFronts, retireImportedFronts } from "./cutover.ts";
+import { deleteBoundRoot, setBoundRoot } from "./membershipCache.ts";
 import { publishRevision } from "./revisionFeed.ts";
 import { ROLE_CATALOG } from "./roles/catalog.ts";
 import { makeTodoQueries, TODO_MIGRATION, type TodoQueries } from "./todoStore.ts";
@@ -29,6 +31,11 @@ export class OrchStoreError extends Schema.TaggedError<OrchStoreError>()("OrchSt
 
 export class OrchStale extends Schema.TaggedError<OrchStale>()("OrchStale", {
   currentRevision: Schema.Int,
+}) {}
+
+export class OrchConflict extends Schema.TaggedError<OrchConflict>()("OrchConflict", {
+  message: Schema.String,
+  rootThreadId: Schema.String,
 }) {}
 
 export type MemberKindValue = "subagent" | "script_worker";
@@ -190,6 +197,7 @@ export interface OutboxRow {
   readonly lastError: string | null;
   readonly attempts: number;
   readonly nextAt: string;
+  readonly bindingRevision: number | null;
 }
 
 export interface OutboxInput {
@@ -203,7 +211,71 @@ export interface OutboxInput {
   readonly subjectId?: string | undefined;
   readonly fromRevision?: number | undefined;
   readonly title?: string | undefined;
+  readonly bindingRevision?: number | null | undefined;
 }
+
+export interface AChatBindingRow {
+  readonly rootThreadId: string;
+  readonly identity: string;
+  readonly listenerEnabled: boolean;
+  readonly storageHosts: ReadonlyArray<string>;
+  readonly boundBySession: string;
+  readonly boundAt: string;
+  readonly revision: number;
+}
+
+export interface AChatBindingInput {
+  readonly rootThreadId: string;
+  readonly identity: string;
+  readonly listenerEnabled: boolean;
+  readonly storageHosts: ReadonlyArray<string>;
+  readonly boundBySession: string;
+  readonly expectedRevision: number;
+}
+
+export interface AChatCursorRow {
+  readonly identity: string;
+  readonly api: string;
+  readonly after: string;
+  readonly updatedAt: string;
+}
+
+export interface AChatPageOutboxTarget {
+  readonly targetRootThreadId: string;
+  readonly targetBindingRevision: number;
+  readonly outbox: OutboxInput;
+}
+
+export interface AChatPageCommitInput {
+  readonly rootThreadId: string;
+  readonly expectedBindingRevision: number;
+  readonly identity: string;
+  readonly api: string;
+  readonly nextCursor: string;
+  readonly batchId: string;
+  readonly messageIds: ReadonlyArray<string>;
+  readonly outbox: OutboxInput | null;
+  readonly extraOutbox?: ReadonlyArray<AChatPageOutboxTarget> | undefined;
+  readonly lockRootThreadIds?: ReadonlyArray<string> | undefined;
+  readonly buildOutbox?:
+    | ((freshIds: ReadonlySet<string>) => {
+        readonly batchId: string;
+        readonly outbox: OutboxInput | null;
+        readonly extraOutbox: ReadonlyArray<AChatPageOutboxTarget>;
+      })
+    | undefined;
+}
+
+export type AChatPageCommitResult =
+  | { readonly committed: false; readonly reason: "binding_changed" }
+  | {
+      readonly committed: true;
+      readonly outboxRow: OutboxRow | null;
+      readonly extraOutboxRows: ReadonlyArray<OutboxRow>;
+      readonly freshMessageIds: ReadonlyArray<string>;
+    };
+
+export const ACHAT_BINDING_CHANGED = "binding changed";
 
 export type OutboxOutcome =
   | { readonly _tag: "Sent"; readonly delivery: OutboxDelivery }
@@ -395,10 +467,47 @@ export class OrchStore extends Context.Service<
     readonly putCooldown: (row: CooldownRow) => StoreResult<CooldownRow>;
     readonly deleteCooldown: (providerInstanceId: string, model: string) => StoreResult<boolean>;
     readonly pruneCooldowns: (nowIso: string) => StoreResult<number>;
+    readonly getAChatBinding: (rootThreadId: string) => StoreResult<AChatBindingRow | null>;
+    readonly listAChatBindings: () => StoreResult<ReadonlyArray<AChatBindingRow>>;
+    /** Bind, rebind or change a binding; always bumps the revision and abandons the root's pending a-chat notes. */
+    readonly putAChatBinding: (
+      input: AChatBindingInput,
+    ) => Effect.Effect<AChatBindingRow, OrchStoreError | OrchStale | OrchConflict>;
+    readonly deleteAChatBinding: (
+      rootThreadId: string,
+      expectedRevision: number | null,
+      reason?: string,
+    ) => Effect.Effect<
+      { readonly removed: boolean; readonly revision: number },
+      OrchStoreError | OrchStale
+    >;
+    /** Null when the root has no binding; an already-off listener is returned unchanged. */
+    readonly disableAChatListener: (
+      rootThreadId: string,
+      reason: string,
+    ) => StoreResult<AChatBindingRow | null>;
+    readonly abandonPendingAChatOutbox: (
+      rootThreadId: string,
+      reason: string,
+    ) => StoreResult<number>;
+    readonly getAChatCursor: (identity: string) => StoreResult<AChatCursorRow | null>;
+    /** Seen rows, cursor and note in one transaction, only while the binding revision still matches. */
+    readonly commitAChatPage: (input: AChatPageCommitInput) => StoreResult<AChatPageCommitResult>;
+    readonly pruneAChatSeen: (olderThanIso: string) => StoreResult<number>;
+    readonly recordAChatSent: (
+      identity: string,
+      messageId: string,
+      rootThreadId: string,
+    ) => StoreResult<void>;
+    readonly lookupAChatSentRoot: (
+      identity: string,
+      messageId: string,
+    ) => StoreResult<string | null>;
+    readonly pruneAChatSent: (olderThanIso: string) => StoreResult<number>;
   }
 >()("t3/fork/orchestration/store/OrchStore") {}
 
-const slugList = (slugs: ReadonlyArray<string>): string => JSON.stringify(slugs);
+const slugList = (values: ReadonlyArray<string>): string => JSON.stringify(values);
 
 const sqlText = (value: string) => `'${value.replaceAll("'", "''")}'`;
 
@@ -558,6 +667,44 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
     ],
   ],
   [3, TODO_MIGRATION],
+  [
+    4,
+    [
+      `CREATE TABLE fork_orch_achat_bindings (
+        root_thread_id   TEXT PRIMARY KEY,
+        identity         TEXT NOT NULL CHECK (identity GLOB '@*/*'),
+        listener_enabled INTEGER NOT NULL DEFAULT 0 CHECK (listener_enabled IN (0,1)),
+        storage_hosts    TEXT NOT NULL DEFAULT '[]',
+        bound_by_session TEXT NOT NULL,
+        bound_at         TEXT NOT NULL,
+        revision         INTEGER NOT NULL
+      )`,
+      `CREATE UNIQUE INDEX fork_orch_achat_one_listener ON fork_orch_achat_bindings (identity) WHERE listener_enabled = 1`,
+      `ALTER TABLE fork_orch_outbox ADD COLUMN binding_revision INTEGER`,
+      `CREATE INDEX fork_orch_outbox_achat_pending ON fork_orch_outbox (thread_id) WHERE kind = 'achat' AND state = 'pending'`,
+      `CREATE TABLE fork_orch_achat_cursors (
+        identity   TEXT PRIMARY KEY,
+        api        TEXT NOT NULL,
+        after      TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`,
+      `CREATE TABLE fork_orch_achat_seen (
+        identity   TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        batch_id   TEXT NOT NULL,
+        seen_at    TEXT NOT NULL,
+        PRIMARY KEY (identity, message_id)
+      )`,
+      `CREATE TABLE fork_orch_achat_sent (
+        identity       TEXT NOT NULL,
+        message_id     TEXT NOT NULL,
+        root_thread_id TEXT NOT NULL,
+        sent_at        TEXT NOT NULL,
+        PRIMARY KEY (identity, message_id)
+      )`,
+      `CREATE INDEX fork_orch_achat_sent_at ON fork_orch_achat_sent (sent_at)`,
+    ],
+  ],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
@@ -700,6 +847,7 @@ export interface OutboxDb {
   readonly last_error: string | null;
   readonly attempts: number;
   readonly next_at: string;
+  readonly binding_revision: number | null;
 }
 
 const toOutbox = (row: OutboxDb): OutboxRow => ({
@@ -718,7 +866,39 @@ const toOutbox = (row: OutboxDb): OutboxRow => ({
   lastError: row.last_error,
   attempts: row.attempts,
   nextAt: row.next_at,
+  bindingRevision: row.binding_revision ?? null,
 });
+
+interface AChatBindingDb {
+  readonly root_thread_id: string;
+  readonly identity: string;
+  readonly listener_enabled: number;
+  readonly storage_hosts: string;
+  readonly bound_by_session: string;
+  readonly bound_at: string;
+  readonly revision: number;
+}
+
+const parseHosts = (json: string): ReadonlyArray<string> => {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return Array.isArray(parsed) ? parsed.filter((host) => typeof host === "string") : [];
+  } catch {
+    return [];
+  }
+};
+
+const toAChatBinding = (row: AChatBindingDb): AChatBindingRow => ({
+  rootThreadId: row.root_thread_id,
+  identity: row.identity,
+  listenerEnabled: bool(row.listener_enabled),
+  storageHosts: parseHosts(row.storage_hosts),
+  boundBySession: row.bound_by_session,
+  boundAt: row.bound_at,
+  revision: row.revision,
+});
+
+const achatRevKey = (rootThreadId: string) => `achat_rev:${rootThreadId}`;
 
 interface RouteDb {
   readonly origin_command_id: string;
@@ -893,6 +1073,58 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
       Effect.map((rows) => (rows[0] === undefined ? null : toOutbox(rows[0]))),
     );
 
+  const readAChatBinding = (rootThreadId: string) =>
+    sql<AChatBindingDb>`SELECT * FROM fork_orch_achat_bindings WHERE root_thread_id = ${rootThreadId}`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toAChatBinding(rows[0]))),
+    );
+
+  const nextAChatRevision = Effect.fn("OrchStore.nextAChatRevision")(function* (
+    rootThreadId: string,
+    existing: AChatBindingRow | null,
+  ) {
+    const [stored] = yield* sql<{
+      readonly value: string;
+    }>`SELECT value FROM fork_orch_meta WHERE key = ${achatRevKey(rootThreadId)}`;
+    const persisted = Number(stored?.value ?? 0);
+    const revision =
+      Math.max(existing?.revision ?? 0, Number.isFinite(persisted) ? persisted : 0) + 1;
+    yield* sql`INSERT INTO fork_orch_meta (key, value) VALUES (${achatRevKey(rootThreadId)}, ${String(revision)})
+        ON CONFLICT (key) DO UPDATE SET value = excluded.value`;
+    return revision;
+  });
+
+  const abandonAChat = (rootThreadId: string, reason: string, at: string) =>
+    sql<{
+      readonly command_id: string;
+    }>`UPDATE fork_orch_outbox SET state = 'abandoned', last_error = ${reason}, updated_at = ${at}
+      WHERE thread_id = ${rootThreadId} AND kind = 'achat' AND state = 'pending'
+      RETURNING command_id`.pipe(Effect.map((rows) => rows.length));
+
+  const insertOutbox = Effect.fn("OrchStore.insertOutbox")(function* (
+    input: OutboxInput,
+    at: string,
+  ) {
+    if (
+      input.kind === "achat" &&
+      (input.bindingRevision === undefined || input.bindingRevision === null)
+    ) {
+      return yield* new OrchStoreError({
+        message: "An a-chat note needs the binding revision it was read under.",
+      });
+    }
+    yield* sql`INSERT INTO fork_orch_outbox (
+          command_id, message_id, thread_id, kind, dedupe_key, subject_id, from_revision, title,
+          text, created_by, state, attempts, next_at, created_at, updated_at, binding_revision
+        ) VALUES (
+          ${input.commandId}, ${input.messageId}, ${input.threadId}, ${input.kind}, ${input.dedupeKey},
+          ${input.subjectId ?? null}, ${input.fromRevision ?? null}, ${input.title ?? null},
+          ${input.text}, ${input.createdBy}, 'pending', 0, ${at}, ${at}, ${at}, ${input.bindingRevision ?? null}
+        ) ON CONFLICT (dedupe_key) DO NOTHING`;
+    const rows =
+      yield* sql<OutboxDb>`SELECT * FROM fork_orch_outbox WHERE dedupe_key = ${input.dedupeKey}`;
+    return toOutbox(rows[0]!);
+  });
+
   const countActive = (rootThreadId: string) =>
     sql<{ readonly n: number }>`
       SELECT
@@ -997,6 +1229,25 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
       ),
     );
 
+  const revokeOnSwitchOff = Effect.fn("OrchStore.revokeOnSwitchOff")(function* (
+    rootThreadId: string,
+    at: string,
+  ) {
+    const binding = yield* readAChatBinding(rootThreadId);
+    if (binding === null) return;
+    const revision = yield* nextAChatRevision(rootThreadId, binding);
+    yield* sql`UPDATE fork_orch_achat_bindings SET listener_enabled = 0, revision = ${revision}
+        WHERE root_thread_id = ${rootThreadId}`;
+    yield* abandonAChat(rootThreadId, ACHAT_BINDING_CHANGED, at);
+    yield* sql.afterCommit(
+      Effect.sync(() => {
+        deleteBoundRoot(rootThreadId);
+        Bus.publish({ type: "achat_revoked", rootThreadId, revision, reason: "mode_disabled" });
+        Bus.publish({ type: "ops", rootThreadId, sections: ["achat", "summary"] });
+      }),
+    );
+  });
+
   const putMode: OrchStore["Service"]["putMode"] = (threadId, patch, expectedRevision) =>
     withLock(
       `thread\u0000${threadId}`,
@@ -1046,6 +1297,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
                 revision = excluded.revision, enabled_at = excluded.enabled_at,
                 disabled_at = excluded.disabled_at, updated_at = excluded.updated_at`;
             yield* bump(threadId);
+            if (current?.enabled === true && !next.enabled) yield* revokeOnSwitchOff(threadId, at);
             return next;
           }),
         ),
@@ -1421,22 +1673,9 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     withLock(`request\u0000${originCommandId}`, effect);
 
   const enqueueOutbox: OrchStore["Service"]["enqueueOutbox"] = (input) =>
-    query(
+    guard(
       "Could not queue the note.",
-      Effect.gen(function* () {
-        const at = yield* now;
-        yield* sql`INSERT INTO fork_orch_outbox (
-            command_id, message_id, thread_id, kind, dedupe_key, subject_id, from_revision, title,
-            text, created_by, state, attempts, next_at, created_at, updated_at
-          ) VALUES (
-            ${input.commandId}, ${input.messageId}, ${input.threadId}, ${input.kind}, ${input.dedupeKey},
-            ${input.subjectId ?? null}, ${input.fromRevision ?? null}, ${input.title ?? null},
-            ${input.text}, ${input.createdBy}, 'pending', 0, ${at}, ${at}, ${at}
-          ) ON CONFLICT (dedupe_key) DO NOTHING`;
-        const rows =
-          yield* sql<OutboxDb>`SELECT * FROM fork_orch_outbox WHERE dedupe_key = ${input.dedupeKey}`;
-        return toOutbox(rows[0]!);
-      }),
+      Effect.flatMap(now, (at) => insertOutbox(input, at)),
     );
 
   const getOutbox: OrchStore["Service"]["getOutbox"] = (commandId) =>
@@ -1647,6 +1886,303 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
         RETURNING model`.pipe(Effect.map((rows) => rows.length)),
     );
 
+  const getAChatBinding: OrchStore["Service"]["getAChatBinding"] = (rootThreadId) =>
+    query("Could not read the a-chat binding.", readAChatBinding(rootThreadId));
+
+  const listAChatBindings: OrchStore["Service"]["listAChatBindings"] = () =>
+    query(
+      "Could not list a-chat bindings.",
+      sql<AChatBindingDb>`SELECT * FROM fork_orch_achat_bindings ORDER BY root_thread_id`.pipe(
+        Effect.map((rows) => rows.map(toAChatBinding)),
+      ),
+    );
+
+  const putAChatBinding: OrchStore["Service"]["putAChatBinding"] = (input) =>
+    withThreadLock(
+      input.rootThreadId,
+      guard(
+        "Could not save the a-chat binding.",
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const existing = yield* readAChatBinding(input.rootThreadId);
+            const currentRevision = existing?.revision ?? 0;
+            if (input.expectedRevision !== currentRevision) {
+              return yield* new OrchStale({ currentRevision });
+            }
+            if (input.listenerEnabled) {
+              const [other] = yield* sql<{
+                readonly root_thread_id: string;
+              }>`SELECT root_thread_id FROM fork_orch_achat_bindings
+                WHERE identity = ${input.identity} AND listener_enabled = 1
+                  AND root_thread_id <> ${input.rootThreadId}`;
+              if (other !== undefined) {
+                return yield* new OrchConflict({
+                  message: `${input.identity} already has a listener on another thread.`,
+                  rootThreadId: other.root_thread_id,
+                });
+              }
+            }
+            const at = yield* now;
+            const revision = yield* nextAChatRevision(input.rootThreadId, existing);
+            const boundAt =
+              existing !== null && existing.identity === input.identity ? existing.boundAt : at;
+            yield* sql`INSERT INTO fork_orch_achat_bindings (
+                root_thread_id, identity, listener_enabled, storage_hosts, bound_by_session, bound_at, revision
+              ) VALUES (
+                ${input.rootThreadId}, ${input.identity}, ${input.listenerEnabled ? 1 : 0},
+                ${slugList(input.storageHosts)}, ${input.boundBySession}, ${boundAt}, ${revision}
+              ) ON CONFLICT (root_thread_id) DO UPDATE SET
+                identity = excluded.identity, listener_enabled = excluded.listener_enabled,
+                storage_hosts = excluded.storage_hosts, bound_by_session = excluded.bound_by_session,
+                bound_at = excluded.bound_at, revision = excluded.revision`;
+            yield* abandonAChat(input.rootThreadId, ACHAT_BINDING_CHANGED, at);
+            const row = (yield* readAChatBinding(input.rootThreadId))!;
+            yield* sql.afterCommit(
+              Effect.sync(() =>
+                setBoundRoot(row.rootThreadId, { identity: row.identity, revision: row.revision }),
+              ),
+            );
+            return row;
+          }),
+        ),
+      ),
+    );
+
+  const deleteAChatBinding: OrchStore["Service"]["deleteAChatBinding"] = (
+    rootThreadId,
+    expectedRevision,
+    reason = ACHAT_BINDING_CHANGED,
+  ) =>
+    withThreadLock(
+      rootThreadId,
+      guard(
+        "Could not remove the a-chat binding.",
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const existing = yield* readAChatBinding(rootThreadId);
+            const currentRevision = existing?.revision ?? 0;
+            if (expectedRevision !== null && expectedRevision !== currentRevision) {
+              return yield* new OrchStale({ currentRevision });
+            }
+            const at = yield* now;
+            yield* abandonAChat(rootThreadId, reason, at);
+            if (existing === null) return { removed: false, revision: currentRevision };
+            const revision = yield* nextAChatRevision(rootThreadId, existing);
+            yield* sql`DELETE FROM fork_orch_achat_bindings WHERE root_thread_id = ${rootThreadId}`;
+            yield* sql.afterCommit(Effect.sync(() => deleteBoundRoot(rootThreadId)));
+            return { removed: true, revision };
+          }),
+        ),
+      ),
+    );
+
+  const disableAChatListener: OrchStore["Service"]["disableAChatListener"] = (
+    rootThreadId,
+    reason,
+  ) =>
+    withThreadLock(
+      rootThreadId,
+      query(
+        "Could not switch the a-chat listener off.",
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const existing = yield* readAChatBinding(rootThreadId);
+            if (existing === null || !existing.listenerEnabled) return existing;
+            const at = yield* now;
+            const revision = yield* nextAChatRevision(rootThreadId, existing);
+            yield* sql`UPDATE fork_orch_achat_bindings SET listener_enabled = 0, revision = ${revision}
+              WHERE root_thread_id = ${rootThreadId}`;
+            yield* abandonAChat(rootThreadId, reason, at);
+            yield* sql.afterCommit(
+              Effect.sync(() =>
+                setBoundRoot(rootThreadId, { identity: existing.identity, revision }),
+              ),
+            );
+            return { ...existing, listenerEnabled: false, revision };
+          }),
+        ),
+      ),
+    );
+
+  const abandonPendingAChatOutbox: OrchStore["Service"]["abandonPendingAChatOutbox"] = (
+    rootThreadId,
+    reason,
+  ) =>
+    query(
+      "Could not abandon the a-chat notes.",
+      Effect.flatMap(now, (at) => abandonAChat(rootThreadId, reason, at)),
+    );
+
+  const getAChatCursor: OrchStore["Service"]["getAChatCursor"] = (identity) =>
+    query(
+      "Could not read the a-chat cursor.",
+      sql<{
+        readonly identity: string;
+        readonly api: string;
+        readonly after: string;
+        readonly updated_at: string;
+      }>`SELECT * FROM fork_orch_achat_cursors WHERE identity = ${identity}`.pipe(
+        Effect.map((rows) =>
+          rows[0] === undefined
+            ? null
+            : {
+                identity: rows[0].identity,
+                api: rows[0].api,
+                after: rows[0].after,
+                updatedAt: rows[0].updated_at,
+              },
+        ),
+      ),
+    );
+
+  const withSortedThreadLocks = <A, E, R>(
+    threadIds: ReadonlyArray<string>,
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> => {
+    const unique = [...new Set(threadIds)].toSorted();
+    return unique.reduceRight((acc, id) => withThreadLock(id, acc), effect);
+  };
+
+  const commitAChatPage: OrchStore["Service"]["commitAChatPage"] = (input) => {
+    const extra = input.extraOutbox ?? [];
+    const lockIds = [
+      input.rootThreadId,
+      ...extra.map((item) => item.targetRootThreadId),
+      ...(input.lockRootThreadIds ?? []),
+    ];
+    return withSortedThreadLocks(
+      lockIds,
+      guard(
+        "Could not commit the a-chat page.",
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const binding = yield* readAChatBinding(input.rootThreadId);
+            const mode = yield* readMode(input.rootThreadId);
+            if (
+              binding === null ||
+              binding.revision !== input.expectedBindingRevision ||
+              binding.identity !== input.identity ||
+              !binding.listenerEnabled ||
+              mode?.enabled !== true
+            ) {
+              return { committed: false, reason: "binding_changed" } as const;
+            }
+            const ids = [...new Set(input.messageIds)];
+            const seen = yield* sql<{
+              readonly message_id: string;
+            }>`SELECT message_id FROM fork_orch_achat_seen WHERE identity = ${input.identity}
+              AND message_id IN (SELECT value FROM json_each(${slugList(ids)}))`;
+            const known = new Set(seen.map((row) => row.message_id));
+            const fresh = ids.filter((id) => !known.has(id));
+            const built =
+              input.buildOutbox === undefined || fresh.length === 0
+                ? { batchId: input.batchId, outbox: input.outbox, extraOutbox: extra }
+                : input.buildOutbox(new Set(fresh));
+            const at = yield* now;
+            for (const id of fresh) {
+              yield* sql`INSERT INTO fork_orch_achat_seen (identity, message_id, batch_id, seen_at)
+                VALUES (${input.identity}, ${id}, ${built.batchId}, ${at})`;
+            }
+            yield* sql`INSERT INTO fork_orch_achat_cursors (identity, api, after, updated_at)
+              VALUES (${input.identity}, ${input.api}, ${input.nextCursor}, ${at})
+              ON CONFLICT (identity) DO UPDATE SET api = excluded.api, after = excluded.after,
+                updated_at = excluded.updated_at`;
+            const outboxRow =
+              built.outbox === null || fresh.length === 0
+                ? null
+                : yield* insertOutbox(
+                    {
+                      ...built.outbox,
+                      kind: "achat",
+                      threadId: input.rootThreadId,
+                      bindingRevision: input.expectedBindingRevision,
+                    },
+                    at,
+                  );
+            const extraOutboxRows: Array<OutboxRow> = [];
+            if (fresh.length > 0) {
+              for (const item of built.extraOutbox) {
+                const targetBinding = yield* readAChatBinding(item.targetRootThreadId);
+                const targetMode = yield* readMode(item.targetRootThreadId);
+                const targetOk =
+                  targetBinding !== null &&
+                  targetBinding.identity === input.identity &&
+                  targetBinding.revision === item.targetBindingRevision &&
+                  targetMode?.enabled === true;
+                const row = yield* insertOutbox(
+                  targetOk
+                    ? {
+                        ...item.outbox,
+                        kind: "achat",
+                        threadId: item.targetRootThreadId,
+                        bindingRevision: targetBinding.revision,
+                        subjectId: "reply_affinity",
+                      }
+                    : {
+                        ...item.outbox,
+                        kind: "achat",
+                        threadId: input.rootThreadId,
+                        bindingRevision: input.expectedBindingRevision,
+                      },
+                  at,
+                );
+                extraOutboxRows.push(row);
+              }
+            }
+            return { committed: true, outboxRow, extraOutboxRows, freshMessageIds: fresh } as const;
+          }),
+        ),
+      ),
+    );
+  };
+
+  const pruneAChatSeen: OrchStore["Service"]["pruneAChatSeen"] = (olderThanIso) =>
+    query(
+      "Could not prune seen a-chat messages.",
+      sql<{
+        readonly message_id: string;
+      }>`DELETE FROM fork_orch_achat_seen WHERE seen_at < ${olderThanIso} RETURNING message_id`.pipe(
+        Effect.map((rows) => rows.length),
+      ),
+    );
+
+  const recordAChatSent: OrchStore["Service"]["recordAChatSent"] = (
+    identity,
+    messageId,
+    rootThreadId,
+  ) =>
+    query(
+      "Could not record the sent a-chat message.",
+      Effect.flatMap(
+        now,
+        (at) => sql`INSERT INTO fork_orch_achat_sent (identity, message_id, root_thread_id, sent_at)
+          VALUES (${identity}, ${messageId}, ${rootThreadId}, ${at})
+          ON CONFLICT (identity, message_id) DO UPDATE SET root_thread_id = excluded.root_thread_id,
+            sent_at = excluded.sent_at`,
+      ).pipe(Effect.asVoid),
+    );
+
+  const lookupAChatSentRoot: OrchStore["Service"]["lookupAChatSentRoot"] = (identity, messageId) =>
+    query(
+      "Could not read the sent a-chat message.",
+      sql<{
+        readonly root_thread_id: string;
+      }>`SELECT root_thread_id FROM fork_orch_achat_sent
+        WHERE identity = ${identity} AND message_id = ${messageId}`.pipe(
+        Effect.map((rows) => rows[0]?.root_thread_id ?? null),
+      ),
+    );
+
+  const pruneAChatSent: OrchStore["Service"]["pruneAChatSent"] = (olderThanIso) =>
+    query(
+      "Could not prune sent a-chat messages.",
+      sql<{
+        readonly message_id: string;
+      }>`DELETE FROM fork_orch_achat_sent WHERE sent_at < ${olderThanIso} RETURNING message_id`.pipe(
+        Effect.map((rows) => rows.length),
+      ),
+    );
+
   const todos = makeTodoQueries({ sql, now, bump, query, toOutbox });
 
   return OrchStore.of({
@@ -1704,6 +2240,18 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     putCooldown,
     deleteCooldown,
     pruneCooldowns,
+    getAChatBinding,
+    listAChatBindings,
+    putAChatBinding,
+    deleteAChatBinding,
+    disableAChatListener,
+    abandonPendingAChatOutbox,
+    getAChatCursor,
+    commitAChatPage,
+    pruneAChatSeen,
+    recordAChatSent,
+    lookupAChatSentRoot,
+    pruneAChatSent,
   });
 });
 

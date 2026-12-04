@@ -313,13 +313,14 @@ export const SNAPSHOT_SECTIONS: ReadonlyArray<OpsSection> = [
 
 const CORE_SECTIONS: ReadonlyArray<OpsSection> = ["mode", "summary", "tree"];
 
-/** The dock reads roles for cooldown badges and todos, holds and flags for the Todos tab. */
+/** The dock reads roles, todos/holds/flags and any Agent Chat binding. */
 export const DOCK_SECTIONS: ReadonlyArray<OpsSection> = [
   ...CORE_SECTIONS,
   "roles",
   "todos",
   "holds",
   "flags",
+  "achat",
 ];
 
 /** Burn is costly, so only the mounted Burn view asks for it. */
@@ -336,6 +337,7 @@ export const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): Ops
   const undelivered = partial.undelivered ?? current.undelivered;
   const holds = partial.holds ?? current.holds;
   const flags = partial.flags ?? current.flags;
+  const achat = partial.achat === undefined ? current.achat : partial.achat;
   return {
     version: current.version,
     mode: partial.mode ?? current.mode,
@@ -347,6 +349,7 @@ export const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): Ops
     ...(undelivered === undefined ? {} : { undelivered }),
     ...(holds === undefined ? {} : { holds }),
     ...(flags === undefined ? {} : { flags }),
+    ...(achat === undefined ? {} : { achat }),
   };
 };
 
@@ -531,4 +534,5 @@ const sameSummary = (a: Summary | null, b: Summary | null) =>
     b !== null &&
     a.active === b.active &&
     a.activeScripts === b.activeScripts &&
-    a.holds === b.holds);
+    a.holds === b.holds &&
+    a.listener === b.listener);

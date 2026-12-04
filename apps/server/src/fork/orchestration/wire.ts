@@ -23,12 +23,43 @@ export const RoleView = Schema.Struct({
 });
 export type RoleView = typeof RoleView.Type;
 
+export const AChatListenerState = Schema.Literals(["off", "on", "blocked"]);
+export type AChatListenerState = typeof AChatListenerState.Type;
+
 export const Summary = Schema.Struct({
   active: Schema.Int,
   activeScripts: Schema.Int,
   holds: Schema.optionalKey(Schema.Int),
+  listener: Schema.optionalKey(AChatListenerState),
 });
 export type Summary = typeof Summary.Type;
+
+export const AChatBindingInfo = Schema.Struct({
+  identity: Schema.String,
+  api: Schema.NullOr(Schema.String),
+  listenerEnabled: Schema.Boolean,
+  listenerState: AChatListenerState,
+  blockedDetail: Schema.NullOr(Schema.String),
+  storageHosts: Schema.Array(Schema.String),
+  revision: Schema.Int,
+  boundAt: Schema.String,
+});
+export type AChatBindingInfo = typeof AChatBindingInfo.Type;
+
+export const PutAChatBindingRequest = Schema.Struct({
+  identity: Schema.NullOr(Schema.String),
+  listenerEnabled: Schema.Boolean,
+  storageHosts: Schema.Array(Schema.String),
+  expectedRevision: Schema.Int,
+});
+export type PutAChatBindingRequest = typeof PutAChatBindingRequest.Type;
+
+export const PutAChatBindingResponse = Schema.Struct({
+  version: Schema.Literal(ORCH_API_VERSION),
+  achat: Schema.NullOr(AChatBindingInfo),
+  revision: Schema.Int,
+});
+export type PutAChatBindingResponse = typeof PutAChatBindingResponse.Type;
 
 export const TODO_OPEN_LIMIT = 200;
 const TODO_CHECKLIST_LIMIT = 20;
@@ -555,6 +586,7 @@ export const OpsResponse = Schema.Struct({
   undelivered: Schema.optionalKey(Schema.Array(UndeliveredUnpark)),
   holds: Schema.optionalKey(HoldsView),
   flags: Schema.optionalKey(Schema.Array(FlagView)),
+  achat: Schema.optionalKey(Schema.NullOr(AChatBindingInfo)),
 });
 export type OpsResponse = typeof OpsResponse.Type;
 
@@ -569,6 +601,7 @@ export const OpsPartialResponse = Schema.Struct({
   undelivered: Schema.optionalKey(Schema.Array(UndeliveredUnpark)),
   holds: Schema.optionalKey(HoldsView),
   flags: Schema.optionalKey(Schema.Array(FlagView)),
+  achat: Schema.optionalKey(Schema.NullOr(AChatBindingInfo)),
 });
 export type OpsPartialResponse = typeof OpsPartialResponse.Type;
 
@@ -606,6 +639,8 @@ export type OpsEvent = typeof OpsEvent.Type;
 export const OrchErrorCode = Schema.Literals([
   "unauthorized",
   "forbidden",
+  "insufficient_scope",
+  "conflict",
   "thread_not_found",
   "member_not_found",
   "not_top_level",

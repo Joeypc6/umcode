@@ -21,6 +21,7 @@ const API = "/api/fork/orchestration";
 const state = vi.hoisted(() => ({
   primary: "environment-orch" as string | null,
   operate: true,
+  configure: false,
   shell: null as { title: string } | null,
   shells: [] as ReadonlyArray<object>,
 }));
@@ -32,7 +33,8 @@ vi.mock("~/state/environments", async (importOriginal) => ({
 
 vi.mock("~/state/session", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/state/session")>()),
-  useEnvironmentScope: () => state.operate,
+  useEnvironmentScope: (_environmentId: string | null, scope: string) =>
+    scope === "relay:configure" ? state.configure : state.operate,
 }));
 
 vi.mock("~/state/entities", async (importOriginal) => ({
@@ -129,6 +131,8 @@ interface Stub {
   todoResponse: { status: number; body: unknown };
   dismissals: Array<string>;
   putResponse: { status: number; body: unknown };
+  achat: object | null | undefined;
+  achatPuts: Array<Record<string, unknown>>;
   publish: (event: object) => Promise<void>;
   publishOps: (event: object) => Promise<void>;
 }
@@ -164,6 +168,8 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
     todoResponse: { status: 200, body: null },
     dismissals: [],
     putResponse: { status: 200, body: null },
+    achat: undefined,
+    achatPuts: [],
     publish: async (event) => {
       modesController?.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
       await act(async () => undefined);
@@ -176,6 +182,7 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
   localStorage.clear();
   state.primary = ENVIRONMENT;
   state.operate = true;
+  state.configure = false;
   state.shell = null;
   state.shells = [];
   useRightPanelStore.setState({ byThreadKey: {}, threadPanelVisibilityByThreadKey: {} });
@@ -219,6 +226,37 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
         undelivered: [],
       });
     }
+    if (url.pathname === "/api/fork/achat/identities") {
+      return json(200, {
+        version: 1,
+        identities: [
+          {
+            identity: "@alice/agent",
+            api: "https://chat.example",
+            hasKeyConfig: true,
+            hasPublicKey: true,
+          },
+        ],
+      });
+    }
+    const achatRoute = /^\/api\/fork\/achat\/threads\/[^/]+\/(channels|history|events)$/.exec(
+      url.pathname,
+    );
+    if (achatRoute !== null) {
+      if (achatRoute[1] === "events") {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(started) {
+              started.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "ready" })}\n\n`));
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      const body =
+        achatRoute[1] === "channels" ? { channels: [] } : { messages: [], hasMore: false };
+      return json(200, { version: 1, identity: "@alice/agent", ...body });
+    }
     if (!url.pathname.startsWith(API)) return new Response("not found", { status: 404 });
     const path = url.pathname.slice(API.length);
     if (path === "/modes/events") {
@@ -259,7 +297,7 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
       active.dismissals.push(path);
       return json(200, { version: 1, dismissed: true });
     }
-    const thread = /^\/threads\/([^/]+)\/(ops\/events|ops|mode)$/.exec(path);
+    const thread = /^\/threads\/([^/]+)\/(ops\/events|ops|mode|achat)$/.exec(path);
     if (thread !== null) {
       const id = decodeURIComponent(thread[1]!);
       if (thread[2] === "ops/events") {
@@ -272,6 +310,10 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
           }),
           { headers: { "content-type": "text/event-stream" } },
         );
+      }
+      if (thread[2] === "achat") {
+        active.achatPuts.push((await request.json()) as Record<string, unknown>);
+        return json(200, { version: 1, achat: null, revision: 1 });
       }
       if (thread[2] === "mode") {
         active.puts.push({ threadId: id, body: (await request.json()) as Record<string, unknown> });
@@ -287,6 +329,7 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
         ...(active.todos === undefined ? {} : { todos: active.todos }),
         ...(active.holds === undefined ? {} : { holds: active.holds }),
         ...(active.flags === undefined ? {} : { flags: active.flags }),
+        ...(active.achat === undefined ? {} : { achat: active.achat }),
       });
     }
     return new Response("not found", { status: 404 });
@@ -1506,5 +1549,125 @@ describe("tree flags", () => {
     await using _screen = await render(harness("calm-root"));
     await expect.element(page.getByText("Coordinator")).toBeVisible();
     expect(document.querySelector("[data-umcode-tab-flag]")).toBeNull();
+  });
+});
+
+const BINDING = {
+  identity: "@alice/agent",
+  api: "https://chat.example",
+  listenerEnabled: false,
+  listenerState: "off",
+  blockedDetail: null,
+  storageHosts: [],
+  revision: 3,
+  boundAt: "2026-12-04T09:00:00.000Z",
+};
+
+describe("agent chat in the dock", () => {
+  let seq = 0;
+  const mountChat = async (
+    options: { achat?: object | null | undefined; configure?: boolean } = {},
+  ) => {
+    const rootId = `chat-root-${++seq}`;
+    const stub = installStub({ roots: [root(rootId, 0, 0)] });
+    stub.tree = [node(rootId, null, 0, { title: "Coordinator" })];
+    stub.achat = options.achat;
+    state.configure = options.configure === true;
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    return { stub, rootId, screen: await render(harness(rootId)) };
+  };
+
+  it("hides the Chat tab while the root has no binding, whether the section is absent or null", async () => {
+    for (const achat of [undefined, null]) {
+      const { stub, screen } = await mountChat({ achat });
+      using _stub = stub;
+      await using _screen = screen;
+      await expect.element(tab(/^Usage$/)).toBeVisible();
+      await expect.poll(() => stub.opsFetches).toBeGreaterThan(0);
+      expect(page.getByRole("tab", { name: /^Chat/ }).elements()).toHaveLength(0);
+      expect(page.getByRole("tab").elements()).toHaveLength(4);
+    }
+  });
+
+  it("shows the Chat tab once the root is bound and opens the status line", async () => {
+    const { stub, screen } = await mountChat({ achat: BINDING });
+    using _stub = stub;
+    await using _screen = screen;
+    await expect.element(tab(/^Chat$/)).toBeVisible();
+    expect(page.getByRole("tab").elements()).toHaveLength(5);
+    await act(() => (tab(/^Chat$/).element() as HTMLElement).click());
+    await expect.element(page.getByRole("region", { name: "Agent Chat" })).toBeVisible();
+    await expect.element(page.getByText("Listener: off")).toBeVisible();
+    await expect.element(page.getByText("@alice/agent").first()).toBeVisible();
+  });
+
+  it("falls back to Tree when the selected Chat tab loses its binding", async () => {
+    const { stub, screen } = await mountChat({ achat: BINDING });
+    using _stub = stub;
+    await using _screen = screen;
+    await expect.element(tab(/^Chat$/)).toBeVisible();
+    await act(() => (tab(/^Chat$/).element() as HTMLElement).click());
+    await expect.element(page.getByRole("tab", { name: /^Chat/, selected: true })).toBeVisible();
+    stub.achat = null;
+    await stub.publishOps({ type: "ready" });
+    await expect.element(page.getByRole("tab", { name: /^Tree/, selected: true })).toBeVisible();
+    expect(page.getByRole("tab", { name: /^Chat/ }).elements()).toHaveLength(0);
+  });
+
+  it("offers Agent Chat in the settings menu only to a session with relay:configure and orchestration:operate", async () => {
+    const admin = await mountChat({ configure: true });
+    using _adminStub = admin.stub;
+    await expect.element(page.getByText("max depth 3")).toBeVisible();
+    await expect
+      .poll(
+        () =>
+          (
+            page
+              .getByRole("button", { name: "Orchestration settings" })
+              .element() as HTMLButtonElement
+          ).disabled,
+      )
+      .toBe(false);
+    await press("Orchestration settings");
+    await expect.element(page.getByRole("button", { name: "Agent Chat…" })).toBeVisible();
+    await press("Agent Chat…");
+    await expect.element(page.getByRole("dialog", { name: "Agent Chat" })).toBeVisible();
+    await expect.element(page.getByRole("radio", { name: "@alice/agent" })).toBeVisible();
+    await admin.screen.unmount();
+  });
+
+  it("hides the binding control from a standard client without relay:configure", async () => {
+    const { stub, screen } = await mountChat({ configure: false });
+    using _stub = stub;
+    await using _screen = screen;
+    await expect.element(page.getByText("max depth 3")).toBeVisible();
+    await expect
+      .poll(
+        () =>
+          (
+            page
+              .getByRole("button", { name: "Orchestration settings" })
+              .element() as HTMLButtonElement
+          ).disabled,
+      )
+      .toBe(false);
+    await press("Orchestration settings");
+    await expect.element(page.getByRole("button", { name: "Save" })).toBeVisible();
+    expect(page.getByRole("button", { name: "Agent Chat…" }).elements()).toHaveLength(0);
+  });
+
+  it("hides the binding control from an administrative session that cannot operate", async () => {
+    const { stub, screen } = await mountChat({ configure: true });
+    using _stub = stub;
+    await using _screen = screen;
+    state.operate = false;
+    await screen.rerender(harness(`chat-root-${seq}`));
+    await expect.element(page.getByText("max depth 3")).toBeVisible();
+    expect(
+      (page.getByRole("button", { name: "Orchestration settings" }).element() as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(page.getByRole("button", { name: "Agent Chat…" }).elements()).toHaveLength(0);
   });
 });

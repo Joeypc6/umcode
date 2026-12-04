@@ -5,10 +5,11 @@ import * as Layer from "effect/Layer";
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import { requireMember, requireScriptCaller } from "./gate.ts";
 import { applyMode } from "./membership.ts";
-import { putMember, resetForTests } from "./membershipCache.ts";
+import { deleteBoundRoot, putMember, resetForTests, setBoundRoot } from "./membershipCache.ts";
 import { OrchStore } from "./store.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
 import {
+  achatBoundRoots,
   canStartScripts,
   forkThreadOnlyPredicates,
   orchestrationMembersOnly,
@@ -93,13 +94,36 @@ it.effect(
     }),
 );
 
+it.effect("shows the a-chat tool only to a root with an active binding", () =>
+  Effect.gen(function* () {
+    const seen = (id: string | undefined) => asScope(scopeOf(id), achatBoundRoots);
+    seedCache();
+    expect(yield* seen("root")).toBe(false);
+    setBoundRoot("root", { identity: "@umcode/main", revision: 1 });
+    expect(yield* seen("root")).toBe(true);
+    expect(yield* seen("lead")).toBe(false);
+    expect(yield* seen("edge")).toBe(false);
+    expect(yield* seen("stranger")).toBe(false);
+    expect(yield* seen(undefined)).toBe(false);
+    setBoundRoot("stranger", { identity: "@umcode/other", revision: 1 });
+    expect(yield* seen("stranger")).toBe(false);
+    deleteBoundRoot("root");
+    expect(yield* seen("root")).toBe(false);
+  }),
+);
+
 it("follows upstream's rule when there is no request scope", () => {
   expect(orchestrationMembersOnly()).toBe(true);
   expect(orchestrationScriptCallers()).toBe(true);
+  expect(achatBoundRoots()).toBe(true);
 });
 
-it("exposes exactly the two thread-only predicates", () => {
-  expect(forkThreadOnlyPredicates).toEqual([orchestrationMembersOnly, orchestrationScriptCallers]);
+it("exposes exactly the three thread-only predicates", () => {
+  expect(forkThreadOnlyPredicates).toEqual([
+    orchestrationMembersOnly,
+    orchestrationScriptCallers,
+    achatBoundRoots,
+  ]);
   expect(canStartScripts({ rootThreadId: "r", depth: 0, kind: "root" }, undefined)).toBe(true);
   expect(canStartScripts({ rootThreadId: "r", depth: 1, kind: "subagent" }, undefined)).toBe(false);
   expect(canStartScripts({ rootThreadId: "r", depth: 3, kind: "subagent" }, mode)).toBe(false);

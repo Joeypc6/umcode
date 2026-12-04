@@ -1,7 +1,11 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
 import { useAtomRefresh, useAtomSet, useAtomValue } from "@effect/atom-react";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
-import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthRelayConfigureScope,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
 import { Link } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -11,6 +15,7 @@ import {
   GaugeIcon,
   ListTodoIcon,
   type LucideIcon,
+  MessagesSquareIcon,
   NetworkIcon,
   WorkflowIcon,
 } from "lucide-react";
@@ -38,6 +43,8 @@ import {
 } from "~/rightPanelStore";
 import { useEnvironmentScope } from "~/state/session";
 import { useQuietThreadShell } from "~/state/entities";
+import { AChatTab } from "../achat/AChatTab";
+import { BindingDialog } from "../achat/BindingDialog";
 import { FrontsList, useFrontsBadgeCount } from "../fronts/FrontsDrawer";
 import { frontsLiveAtomFamily } from "../fronts/liveAtom";
 import { ScriptRunsList, useScriptRunsSummary } from "../workflows/ScriptRunsPanel";
@@ -60,7 +67,7 @@ import { TodosHoldsTab } from "./TodosHoldsTab";
 import { TreeTab } from "./TreeTab";
 import type { Mode } from "./wire";
 
-export type DockTab = "tree" | "todos" | "scripts" | "usage";
+export type DockTab = "tree" | "todos" | "scripts" | "usage" | "chat";
 
 const TABS: ReadonlyArray<{
   readonly id: DockTab;
@@ -71,6 +78,7 @@ const TABS: ReadonlyArray<{
   { id: "todos", label: "Todos", Icon: ListTodoIcon },
   { id: "scripts", label: "Scripts", Icon: WorkflowIcon },
   { id: "usage", label: "Usage", Icon: GaugeIcon },
+  { id: "chat", label: "Chat", Icon: MessagesSquareIcon },
 ];
 
 const TAB_STORAGE_KEY = "umcode:orch:tab";
@@ -78,7 +86,7 @@ const FOCUS_STORAGE_KEY = "umcode:orch:tree-focus";
 const WIDTH_STORAGE_KEY = "umcode:orch:dock-width";
 const NARROW_LABELS_BELOW = 340;
 
-const TabSchema = Schema.Literals(["tree", "todos", "scripts", "usage"]);
+const TabSchema = Schema.Literals(["tree", "todos", "scripts", "usage", "chat"]);
 const FocusSchema = Schema.Literals(TREE_FOCUSES);
 
 function readStored<A>(key: string, schema: Schema.Codec<A, unknown>, fallback: A): A {
@@ -213,14 +221,18 @@ export function OrchestrationDock({ variant, shown, root }: DockProps) {
         : todosBadgeCount(ops.todos, ops.flags ?? [], shown.threadId),
     scripts: scripts.running,
     usage: cooldownCount,
+    chat: 0,
   };
+  const tabs = ops?.achat == null ? TABS.filter((entry) => entry.id !== "chat") : TABS;
+  const activeTab = tabs.some((entry) => entry.id === tab) ? tab : "tree";
 
   const panel = (inSheet: boolean) => (
     <DockPanel
       variant={variant}
       shown={shown}
       root={root}
-      tab={tab}
+      tab={activeTab}
+      tabs={tabs}
       counts={counts}
       flagged={flagged}
       onTab={selectTab}
@@ -270,7 +282,7 @@ export function OrchestrationDock({ variant, shown, root }: DockProps) {
           </>
         ) : (
           <nav aria-label="Orchestration tabs" className="flex flex-col items-center gap-1 py-2">
-            {TABS.map((entry) => (
+            {tabs.map((entry) => (
               <TabButton
                 key={entry.id}
                 entry={entry}
@@ -368,6 +380,7 @@ function DockPanel({
   shown,
   root,
   tab,
+  tabs,
   counts,
   flagged,
   onTab,
@@ -384,6 +397,7 @@ function DockPanel({
   readonly shown: ScopedThreadRef;
   readonly root: ScopedThreadRef;
   readonly tab: DockTab;
+  readonly tabs: ReadonlyArray<(typeof TABS)[number]>;
   readonly counts: Record<DockTab, number>;
   readonly flagged: boolean;
   readonly onTab: (tab: DockTab) => void;
@@ -400,7 +414,7 @@ function DockPanel({
     <div className="flex min-h-0 flex-1 flex-col">
       <DockHeader variant={variant} root={root} />
       <div role="tablist" aria-label="Orchestration" className="flex gap-1 border-b px-2 py-1.5">
-        {TABS.map((entry) => (
+        {tabs.map((entry) => (
           <TabButton
             key={entry.id}
             entry={entry}
@@ -440,12 +454,29 @@ function DockPanel({
             scripts={scripts}
             {...(onNavigate ? { onNavigate } : {})}
           />
+        ) : tab === "chat" ? (
+          <ChatHost shown={shown} root={root} />
         ) : (
           <UsageTab shown={shown} root={root} />
         )}
       </div>
     </div>
   );
+}
+
+function ChatHost({
+  shown,
+  root,
+}: {
+  readonly shown: ScopedThreadRef;
+  readonly root: ScopedThreadRef;
+}) {
+  const atom = opsAtomFamily(threadKey(shown));
+  const ops = Option.getOrUndefined(AsyncResult.value(useAtomValue(atom)));
+  const refresh = useAtomRefresh(atom);
+  const binding = ops?._tag === "Ok" ? ops.data.achat : undefined;
+  if (binding == null) return null;
+  return <AChatTab threadId={root.threadId} binding={binding} onBindingRevoked={refresh} />;
 }
 
 function TodosHost({
@@ -597,6 +628,10 @@ function ModeSettings({
   );
   const mode: Mode | undefined = opsValue?._tag === "Ok" ? opsValue.data.mode : undefined;
   const save = useAtomSet(setModeAtom, { mode: "promiseExit" });
+  const canConfigureChat = useEnvironmentScope(root.environmentId, AuthRelayConfigureScope);
+  const refreshOps = useAtomRefresh(opsAtomFamily(threadKey(root)));
+  const binding = opsValue?._tag === "Ok" ? (opsValue.data.achat ?? null) : null;
+  const [chatOpen, setChatOpen] = useState(false);
   const [open, setOpen] = useState(false);
   const [opened, setOpened] = useState<Mode | null>(null);
   const [depth, setDepth] = useState("");
@@ -638,96 +673,124 @@ function ModeSettings({
     setOpen(false);
   };
 
+  const showChatControl = canConfigureChat && !disabled;
+
   return (
-    <Popover
-      open={open}
-      onOpenChange={(next) => {
-        if (next) {
-          if (mode === undefined) return;
-          setOpened(mode);
-          setDepth(String(mode.maxDepth));
-          setActive(String(mode.maxActive));
-          setQuiet(String(minutesOf(mode)));
-          setScripts(mode.scriptsForLeads);
-          setMessage(null);
-        } else {
-          setOpened(null);
-        }
-        setOpen(next);
-      }}
-    >
-      <PopoverTrigger
-        render={
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            aria-label="Orchestration settings"
-            disabled={disabled || mode === undefined}
-          />
-        }
+    <>
+      <Popover
+        open={open}
+        onOpenChange={(next) => {
+          if (next) {
+            if (mode === undefined) return;
+            setOpened(mode);
+            setDepth(String(mode.maxDepth));
+            setActive(String(mode.maxActive));
+            setQuiet(String(minutesOf(mode)));
+            setScripts(mode.scriptsForLeads);
+            setMessage(null);
+          } else {
+            setOpened(null);
+          }
+          setOpen(next);
+        }}
       >
-        <EllipsisIcon aria-hidden />
-      </PopoverTrigger>
-      <PopoverPopup align="end" width="sm">
-        <form
-          className="flex flex-col gap-2 text-sm"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void submit();
-          }}
+        <PopoverTrigger
+          render={
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              aria-label="Orchestration settings"
+              disabled={disabled || mode === undefined}
+            />
+          }
         >
-          <label className="flex items-center justify-between gap-2">
-            Max depth (1–4)
-            <Input
-              type="number"
-              min={1}
-              max={4}
-              className="w-16"
-              value={depth}
-              onChange={(event) => setDepth(event.target.value)}
-            />
-          </label>
-          <label className="flex items-center justify-between gap-2">
-            Max active agents (1–64)
-            <Input
-              type="number"
-              min={1}
-              max={64}
-              className="w-16"
-              value={active}
-              onChange={(event) => setActive(event.target.value)}
-            />
-          </label>
-          <label className="flex items-center justify-between gap-2">
-            Quiet after, minutes (5–30)
-            <Input
-              type="number"
-              min={5}
-              max={30}
-              className="w-16"
-              value={quiet}
-              onChange={(event) => setQuiet(event.target.value)}
-            />
-          </label>
-          <div className="flex items-center justify-between gap-2">
-            Allow leads to run workflow scripts
-            <Switch
-              size="sm"
-              aria-label="Allow leads to run workflow scripts"
-              checked={scripts}
-              onCheckedChange={setScripts}
-            />
-          </div>
-          {message === null ? null : (
-            <p role="status" className="text-destructive-foreground">
-              {message}
-            </p>
-          )}
-          <Button type="submit" size="sm" disabled={busy}>
-            Save
-          </Button>
-        </form>
-      </PopoverPopup>
-    </Popover>
+          <EllipsisIcon aria-hidden />
+        </PopoverTrigger>
+        <PopoverPopup align="end" width="sm">
+          <form
+            className="flex flex-col gap-2 text-sm"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submit();
+            }}
+          >
+            <label className="flex items-center justify-between gap-2">
+              Max depth (1–4)
+              <Input
+                type="number"
+                min={1}
+                max={4}
+                className="w-16"
+                value={depth}
+                onChange={(event) => setDepth(event.target.value)}
+              />
+            </label>
+            <label className="flex items-center justify-between gap-2">
+              Max active agents (1–64)
+              <Input
+                type="number"
+                min={1}
+                max={64}
+                className="w-16"
+                value={active}
+                onChange={(event) => setActive(event.target.value)}
+              />
+            </label>
+            <label className="flex items-center justify-between gap-2">
+              Quiet after, minutes (5–30)
+              <Input
+                type="number"
+                min={5}
+                max={30}
+                className="w-16"
+                value={quiet}
+                onChange={(event) => setQuiet(event.target.value)}
+              />
+            </label>
+            <div className="flex items-center justify-between gap-2">
+              Allow leads to run workflow scripts
+              <Switch
+                size="sm"
+                aria-label="Allow leads to run workflow scripts"
+                checked={scripts}
+                onCheckedChange={setScripts}
+              />
+            </div>
+            {message === null ? null : (
+              <p role="status" className="text-destructive-foreground">
+                {message}
+              </p>
+            )}
+            {showChatControl ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setOpen(false);
+                  setOpened(null);
+                  setChatOpen(true);
+                }}
+              >
+                Agent Chat…
+              </Button>
+            ) : null}
+            <Button type="submit" size="sm" disabled={busy}>
+              Save
+            </Button>
+          </form>
+        </PopoverPopup>
+      </Popover>
+      {showChatControl ? (
+        <BindingDialog
+          open={chatOpen}
+          onOpenChange={setChatOpen}
+          environmentId={root.environmentId}
+          threadId={root.threadId}
+          binding={binding}
+          onSaved={refreshOps}
+        />
+      ) : null}
+    </>
   );
 }

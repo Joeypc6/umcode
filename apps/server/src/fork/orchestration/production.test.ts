@@ -4,6 +4,7 @@ import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  AuthAdministrativeClientScopes,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentId,
@@ -518,6 +519,12 @@ const FORK_ROUTES: ReadonlyArray<
   ["POST", "/api/fork/workflows/runs/script-run/resume", 400],
   ["POST", "/api/fork/workflows/runs/script-run/steer", 400],
   ["GET", "/api/fork/workflows/runs/script-run/timeline?threadId=thread-lead", 200],
+  ["GET", "/api/fork/achat/identities", 403],
+  ["PUT", "/api/fork/orchestration/threads/thread-lead/achat", 403],
+  ["GET", "/api/fork/achat/threads/thread-lead/channels", 404],
+  ["GET", "/api/fork/achat/threads/thread-lead/history", 404],
+  ["GET", "/api/fork/achat/threads/thread-lead/events", 404],
+  ["GET", "/api/fork/achat/threads/thread-lead/files/f1", 404],
 ];
 
 const authEnvironmentId = EnvironmentId.make("environment-orch-prod");
@@ -685,6 +692,84 @@ it.live("rejects an issued guest share token at /mcp and with 401 on every fork 
           `owner ${method} ${path}`,
         ).toBe(ownerStatus);
       }
+
+      const admin = yield* auth.issueSession({
+        label: "admin",
+        scopes: AuthAdministrativeClientScopes,
+      });
+      const stdIds = yield* HttpClient.withScope(httpClient)
+        .get("/api/fork/achat/identities", { headers: { authorization: `Bearer ${owner.token}` } })
+        .pipe(
+          Effect.flatMap((response) =>
+            Effect.map(response.json, (body) => ({ status: response.status, body })),
+          ),
+          Effect.scoped,
+        );
+      expect(stdIds).toMatchObject({ status: 403, body: { error: "insufficient_scope" } });
+      const stdBind = yield* HttpClient.withScope(httpClient)
+        .execute(
+          HttpClientRequest.put("/api/fork/orchestration/threads/thread-lead/achat").pipe(
+            HttpClientRequest.setHeaders({ authorization: `Bearer ${owner.token}` }),
+            HttpClientRequest.bodyJsonUnsafe({
+              identity: null,
+              listenerEnabled: false,
+              storageHosts: [],
+              expectedRevision: 0,
+            }),
+          ),
+        )
+        .pipe(
+          Effect.flatMap((response) =>
+            Effect.map(response.json, (body) => ({ status: response.status, body })),
+          ),
+          Effect.scoped,
+        );
+      expect(stdBind).toMatchObject({ status: 403, body: { error: "insufficient_scope" } });
+
+      expect(
+        yield* sendRoute(httpClient, "GET", "/api/fork/achat/identities", `Bearer ${admin.token}`),
+      ).toBe(200);
+      const adminUnbind = yield* HttpClient.withScope(httpClient)
+        .execute(
+          HttpClientRequest.put("/api/fork/orchestration/threads/thread-lead/achat").pipe(
+            HttpClientRequest.setHeaders({ authorization: `Bearer ${admin.token}` }),
+            HttpClientRequest.bodyJsonUnsafe({
+              identity: null,
+              listenerEnabled: false,
+              storageHosts: [],
+              expectedRevision: 0,
+            }),
+          ),
+        )
+        .pipe(
+          Effect.flatMap((response) =>
+            Effect.map(response.json, (body) => ({ status: response.status, body })),
+          ),
+          Effect.scoped,
+        );
+      expect(adminUnbind).toMatchObject({ status: 200, body: { version: 1, achat: null } });
+
+      const deep = yield* mcpSession(httpClient, yield* issue("thread-deep"));
+      expect(yield* lead.tools).not.toContain("t3_achat");
+      expect(yield* outsider.tools).not.toContain("t3_achat");
+      expect(yield* deep.tools).not.toContain("t3_achat");
+      const bound = yield* OrchStore.use((store) =>
+        store.putAChatBinding({
+          rootThreadId: "thread-lead",
+          identity: "@alice/bot",
+          listenerEnabled: false,
+          storageHosts: [],
+          boundBySession: "admin-1",
+          expectedRevision: 0,
+        }),
+      ).pipe(Effect.provide(orchStoreLayer));
+      expect(yield* lead.tools).toContain("t3_achat");
+      expect(yield* outsider.tools).not.toContain("t3_achat");
+      expect(yield* deep.tools).not.toContain("t3_achat");
+      yield* OrchStore.use((store) =>
+        store.deleteAChatBinding("thread-lead", bound.revision, "unbound"),
+      ).pipe(Effect.provide(orchStoreLayer));
+      expect(yield* lead.tools).not.toContain("t3_achat");
     }).pipe(Effect.provide(realAuth.pipe(Layer.provideMerge(environment)))),
   ),
 );

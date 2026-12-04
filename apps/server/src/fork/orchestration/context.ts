@@ -2,7 +2,7 @@ import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
-import { environmentIdOf, membershipOf, rootModeOf } from "./membershipCache.ts";
+import { activeBindingOf, environmentIdOf, membershipOf, rootModeOf } from "./membershipCache.ts";
 import {
   memberNote,
   NOTE_KEY,
@@ -79,7 +79,10 @@ export const forkOrchestrationNotes = Effect.fn("OrchContext.notes")(function* (
     if (mode === undefined) return [] as ReadonlyArray<ContextNote>;
     const text =
       membership.kind === "root"
-        ? rootNote(mode)
+        ? rootNote({
+            ...mode,
+            achatIdentity: activeBindingOf(membership.rootThreadId)?.identity,
+          })
         : memberNote({
             depth: membership.depth,
             maxDepth: mode.maxDepth,

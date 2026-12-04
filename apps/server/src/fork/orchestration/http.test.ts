@@ -1,8 +1,13 @@
+// @effect-diagnostics nodeBuiltinImport:off -- temp Agent Chat config fixtures for binding route tests.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import { NodeHttpServer } from "@effect/platform-node";
 import { expect, it } from "@effect/vitest";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthRelayConfigureScope,
   AuthSettingsWriteScope,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -353,6 +358,7 @@ it.live("narrows the ops reply to the requested sections and refuses unknown nam
       expect(Object.keys(summaryOnly).sort()).toEqual(["summary", "version"]);
       const full = (yield* (yield* client.get(url)).json) as any;
       expect(Object.keys(full).sort()).toEqual([
+        "achat",
         "burn",
         "flags",
         "holds",
@@ -896,6 +902,121 @@ it.live(
         expect(reopen.status).toBe(200);
         expect(reopen.body.todo).toMatchObject({ id: "real", status: "pending", revision: 3 });
       }),
+    );
+  },
+);
+
+it.live(
+  "binds, detects stale/conflict, exposes ops.achat & summary.listener, and unbinds with relay:configure",
+  () => {
+    const fake = world();
+    fake.add("thread-other");
+    const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "orch-http-achat-"));
+    const idDir = NodePath.join(home, "alice__bot");
+    NodeFS.mkdirSync(idDir, { recursive: true });
+    const keyPath = NodePath.join(idDir, "id_ed25519");
+    NodeFS.writeFileSync(`${keyPath}.pub`, "ssh-ed25519 AAAATEST alice@test\n");
+    NodeFS.writeFileSync(
+      NodePath.join(idDir, "config.json"),
+      JSON.stringify({ identity: "@alice/bot", api: "https://chat.example.com", key: keyPath }),
+    );
+    const prevHome = process.env.AGENT_CHAT_HOME;
+    process.env.AGENT_CHAT_HOME = home;
+    const put = (client: HttpClient.HttpClient, threadId: string, body: unknown) =>
+      client.put(`/api/fork/orchestration/threads/${threadId}/achat`, { body: json(body) }).pipe(
+        Effect.flatMap((response) =>
+          Effect.map(response.json, (decoded) => ({
+            status: response.status,
+            body: decoded as any,
+          })),
+        ),
+      );
+    return run(
+      fake,
+      (client) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const store = yield* OrchStore;
+            yield* store.putMode("thread-other", { enabled: true, source: "owner" }, null);
+            const events = yield* Bus.subscribe;
+            const revoked: Array<Bus.BusEvent> = [];
+            yield* Stream.runForEach(events, (event) =>
+              Effect.sync(() => {
+                if (event.type === "achat_revoked") revoked.push(event);
+              }),
+            ).pipe(Effect.forkScoped);
+
+            const badHost = yield* put(client, ROOT, {
+              identity: "@alice/bot",
+              listenerEnabled: false,
+              storageHosts: ["https://bad/path"],
+              expectedRevision: 0,
+            });
+            expect(badHost.status).toBe(422);
+
+            const bound = yield* put(client, ROOT, {
+              identity: "@alice/bot",
+              listenerEnabled: true,
+              storageHosts: ["Files.Example.com"],
+              expectedRevision: 0,
+            });
+            expect(bound.status).toBe(200);
+            expect(bound.body.achat).toMatchObject({
+              identity: "@alice/bot",
+              api: "https://chat.example.com",
+              listenerEnabled: true,
+              listenerState: "on",
+              storageHosts: ["files.example.com"],
+              revision: 1,
+            });
+
+            const stale = yield* put(client, ROOT, {
+              identity: "@alice/bot",
+              listenerEnabled: false,
+              storageHosts: [],
+              expectedRevision: 0,
+            });
+            expect(stale).toMatchObject({
+              status: 409,
+              body: { error: "stale", currentRevision: 1 },
+            });
+
+            const conflict = yield* put(client, "thread-other", {
+              identity: "@alice/bot",
+              listenerEnabled: true,
+              storageHosts: [],
+              expectedRevision: 0,
+            });
+            expect(conflict).toMatchObject({ status: 409, body: { error: "conflict" } });
+
+            const ops = (yield* (yield* client.get(
+              `/api/fork/orchestration/threads/${ROOT}/ops?sections=summary,achat`,
+            )).json) as any;
+            expect(ops.summary.listener).toBe("on");
+            expect(ops.achat.identity).toBe("@alice/bot");
+
+            const unbound = yield* put(client, ROOT, {
+              identity: null,
+              listenerEnabled: false,
+              storageHosts: [],
+              expectedRevision: 1,
+            });
+            expect(unbound).toMatchObject({ status: 200, body: { achat: null, revision: 2 } });
+            expect(revoked.map((e) => (e.type === "achat_revoked" ? e.reason : null))).toEqual([
+              "binding_changed",
+              "unbound",
+            ]);
+          }),
+        ),
+      [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthRelayConfigureScope],
+    ).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (prevHome === undefined) delete process.env.AGENT_CHAT_HOME;
+          else process.env.AGENT_CHAT_HOME = prevHome;
+          NodeFS.rmSync(home, { recursive: true, force: true });
+        }),
+      ),
     );
   },
 );

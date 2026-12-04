@@ -41,6 +41,7 @@ import {
   resolveMembership,
 } from "./membership.ts";
 import {
+  activeBindingOf,
   MAX_WALK_HOPS,
   membershipOf,
   negativeSize,
@@ -1376,4 +1377,94 @@ it.effect("reconciles a worker's queued steer when the follower sees its thread 
     yield* handleStoredEvent(stored(24, "run.updated", "worker-steer"));
     expect(projection.reads).toEqual([]);
   }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots([]), threads, workflowsLayer)));
+});
+
+const achatRevoked = Bus.subscribe.pipe(
+  Effect.flatMap((feed) =>
+    feed.pipe(
+      Stream.filter((event) => event.type === "achat_revoked"),
+      Stream.take(1),
+      Stream.runCollect,
+    ),
+  ),
+  Effect.scoped,
+  Effect.forkChild({ startImmediately: true }),
+);
+
+const bindWithPendingNote = Effect.gen(function* () {
+  const store = yield* OrchStore;
+  const bound = yield* store.putAChatBinding({
+    rootThreadId: "root",
+    identity: "@umcode/main",
+    listenerEnabled: true,
+    storageHosts: [],
+    boundBySession: "session-1",
+    expectedRevision: 0,
+  });
+  yield* store.enqueueOutbox({
+    commandId: "cmd-achat",
+    messageId: "msg-achat",
+    threadId: "root",
+    kind: "achat",
+    dedupeKey: "achat:@umcode/main:b1",
+    text: "[a-chat] note",
+    createdBy: "agent",
+    bindingRevision: bound.revision,
+  });
+  return bound;
+});
+
+it.effect("switching a root off revokes its a-chat binding and pending notes", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* bindWithPendingNote;
+    yield* refreshCache();
+    expect(activeBindingOf("root")).toEqual({ identity: "@umcode/main", revision: 1 });
+    const feed = yield* achatRevoked;
+    applyMode(yield* store.putMode("root", { enabled: false, source: "owner" }, null));
+    expect([...(yield* Fiber.join(feed))]).toEqual([
+      { type: "achat_revoked", rootThreadId: "root", revision: 2, reason: "mode_disabled" },
+    ]);
+    expect(yield* store.getAChatBinding("root")).toMatchObject({
+      listenerEnabled: false,
+      revision: 2,
+    });
+    expect(yield* store.getOutbox("cmd-achat")).toMatchObject({
+      state: "abandoned",
+      lastError: "binding changed",
+    });
+    expect(activeBindingOf("root")).toBeUndefined();
+    yield* refreshCache();
+    expect(activeBindingOf("root")).toBeUndefined();
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+it.effect("deleting a root removes its a-chat binding and abandons its pending notes", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* bindWithPendingNote;
+    const feed = yield* achatRevoked;
+    yield* handleStoredEvent({
+      sequence: 2,
+      commandId: null,
+      event: {
+        type: "thread.deleted",
+        threadId: "root",
+        occurredAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+      },
+    } as never);
+    expect([...(yield* Fiber.join(feed))]).toEqual([
+      { type: "achat_revoked", rootThreadId: "root", revision: 2, reason: "thread_deleted" },
+    ]);
+    expect(yield* store.getAChatBinding("root")).toBeNull();
+    expect(yield* store.getOutbox("cmd-achat")).toMatchObject({
+      state: "abandoned",
+      lastError: "binding changed",
+    });
+    expect(activeBindingOf("root")).toBeUndefined();
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
 });

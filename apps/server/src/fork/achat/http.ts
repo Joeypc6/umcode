@@ -1,0 +1,510 @@
+import {
+  AuthOrchestrationReadScope,
+  AuthRelayConfigureScope,
+  type ServerAuthSessionMethod,
+} from "@t3tools/contracts";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+
+import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import * as SessionStore from "../../auth/SessionStore.ts";
+import { eventStreamResponse } from "../../eventStreamResponse.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as Bus from "../orchestration/bus.ts";
+import { resolveMembership } from "../orchestration/membership.ts";
+import { OrchStore, storeLayer, type AChatBindingRow } from "../orchestration/store.ts";
+import { listIdentities, resolveIdentity, type AChatIdentityConfig } from "./identities.ts";
+import * as Protocol from "./protocol.ts";
+import { escapeMessage, safeText } from "./safeText.ts";
+import { AChatError, sharedSessions, type AChatSessions } from "./session.ts";
+import {
+  ACHAT_API_VERSION,
+  ACHAT_ROUTE,
+  ACHAT_TARGET_PATTERN,
+  AChatStreamEvent,
+  type AChatChannelsResponse,
+  type AChatErrorResponse,
+  type AChatHistoryResponse,
+  type AChatIdentitiesResponse,
+  type AChatMessage,
+} from "./wire.ts";
+
+const NO_STORE = { "cache-control": "no-store" };
+const HUMAN_METHODS: ReadonlySet<ServerAuthSessionMethod> = new Set([
+  "browser-session-cookie",
+  "bearer-access-token",
+  "dpop-access-token",
+]);
+const DEFAULT_POLL_WAIT_S = 25;
+const DEFAULT_RETRY_DELAY_MS = 1_000;
+const MAX_RETRY_DELAY_MS = 30_000;
+const DEFAULT_HISTORY_LIMIT = 50;
+const MAX_FILE_ID_LENGTH = 256;
+const MAX_FILENAME_LENGTH = 128;
+const LIVE_QUEUE_CAPACITY = 256;
+
+export interface AChatProtocol {
+  readonly channels: typeof Protocol.channels;
+  readonly history: typeof Protocol.history;
+  readonly poll: (
+    ...args: [...Parameters<typeof Protocol.poll>, signal?: AbortSignal]
+  ) => ReturnType<typeof Protocol.poll>;
+  readonly downloadFile: typeof Protocol.downloadFile;
+}
+
+export interface AChatHttpOptions {
+  readonly sessions?: AChatSessions;
+  readonly achatHome?: string;
+  readonly pollWaitS?: number;
+  readonly pollRetryDelayMs?: number;
+  readonly protocol?: AChatProtocol;
+  readonly resolveIdentity?: typeof resolveIdentity;
+}
+
+const fail = (status: number, error: AChatErrorResponse["error"], message: string, host?: string) =>
+  HttpServerResponse.jsonUnsafe(
+    { error, message, ...(host === undefined ? {} : { host }) } satisfies AChatErrorResponse,
+    { status, headers: NO_STORE },
+  );
+
+const ok = (body: AChatIdentitiesResponse | AChatChannelsResponse | AChatHistoryResponse) =>
+  HttpServerResponse.jsonUnsafe(body, { headers: NO_STORE });
+
+const encodeStreamEvent = Schema.encodeEffect(Schema.fromJsonString(AChatStreamEvent));
+
+const upstreamFailure = (error: unknown) => {
+  if (!(error instanceof AChatError)) return fail(500, "internal", "Agent Chat failed.");
+  switch (error.code) {
+    case "not_found":
+      return fail(404, "not_found", error.message);
+    case "bad_request":
+      return fail(422, "bad_request", error.message);
+    case "too_large":
+      return fail(413, "too_large", error.message);
+    case "storage_unapproved":
+      return fail(403, "storage_unapproved", error.message, error.host);
+    default:
+      return fail(502, "upstream_error", error.message);
+  }
+};
+
+const callProtocol = <A>(run: () => Promise<A>) =>
+  Effect.tryPromise({ try: run, catch: upstreamFailure });
+
+const authorize = Effect.fn("achat.http.authorize")(function* (
+  scope: typeof AuthRelayConfigureScope | typeof AuthOrchestrationReadScope,
+) {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const auth = yield* EnvironmentAuth.EnvironmentAuth;
+  const session = yield* auth.authenticateHttpRequest(request).pipe(
+    Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, () =>
+      Effect.fail(fail(401, "unauthorized", "Sign in again.")),
+    ),
+    Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, () =>
+      Effect.fail(fail(500, "internal", "Could not check the session.")),
+    ),
+  );
+  if (!HUMAN_METHODS.has(session.method)) {
+    return yield* Effect.fail(fail(401, "unauthorized", "Sign in again."));
+  }
+  if (!session.scopes.includes(scope)) {
+    return yield* Effect.fail(fail(403, "insufficient_scope", `This session lacks ${scope}.`));
+  }
+  return session;
+});
+
+const pathParam = Effect.fn("achat.http.pathParam")(function* (name: string) {
+  const raw = (yield* HttpRouter.params)[name];
+  if (raw === undefined || raw.length === 0) {
+    return yield* Effect.fail(fail(422, "bad_request", `${name} is required.`));
+  }
+  return yield* Effect.try({
+    try: () => decodeURIComponent(raw),
+    catch: () => fail(422, "bad_request", `${name} is not valid.`),
+  });
+});
+
+const searchParams = Effect.fn("achat.http.searchParams")(function* () {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  return new URL(request.url, "http://localhost").searchParams;
+});
+
+const isLiveBinding = (
+  binding: AChatBindingRow | null,
+  modeEnabled: boolean,
+): binding is AChatBindingRow => binding !== null && modeEnabled;
+
+interface BoundRoot {
+  readonly rootThreadId: string;
+  readonly binding: AChatBindingRow;
+  readonly identity: AChatIdentityConfig;
+}
+
+export const sanitizeFilename = (raw: string): string => {
+  const cleaned = raw
+    .replace(/[^A-Za-z0-9._()+, -]/g, "_")
+    .replace(/^[.\s]+/, "")
+    .trim()
+    .slice(0, MAX_FILENAME_LENGTH);
+  return cleaned === "" ? "download" : cleaned;
+};
+
+const startsWith = (bytes: Uint8Array, prefix: ReadonlyArray<number>, offset = 0) =>
+  bytes.length >= offset + prefix.length && prefix.every((byte, i) => bytes[offset + i] === byte);
+
+export const sniffContentType = (bytes: Uint8Array): string => {
+  if (startsWith(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "image/png";
+  if (startsWith(bytes, [0xff, 0xd8, 0xff])) return "image/jpeg";
+  if (startsWith(bytes, [0x52, 0x49, 0x46, 0x46]) && startsWith(bytes, [0x57, 0x45, 0x42, 0x50], 8))
+    return "image/webp";
+  return "application/octet-stream";
+};
+
+interface LiveFeed {
+  readonly queues: Set<Queue.Queue<AChatMessage>>;
+  fiber: Fiber.Fiber<unknown> | null;
+}
+
+export const makeLiveFeeds = (options: {
+  readonly poll: AChatProtocol["poll"];
+  readonly sessions: AChatSessions;
+  readonly waitS: number;
+  readonly retryDelayMs: number;
+}) => {
+  const feeds = new Map<string, LiveFeed>();
+
+  const loop = Effect.fn("achat.liveFeed.loop")(function* (
+    feed: LiveFeed,
+    identity: AChatIdentityConfig,
+  ) {
+    let after: string | undefined;
+    let delayMs = options.retryDelayMs;
+    while (true) {
+      const input =
+        after === undefined
+          ? { fromNow: true, waitS: options.waitS }
+          : { after, waitS: options.waitS };
+      const page = yield* Effect.tryPromise({
+        try: (signal) => options.poll({ identity, sessions: options.sessions }, input, signal),
+        catch: (cause) =>
+          cause instanceof AChatError ? cause : new AChatError("poll failed", "upstream_error"),
+      }).pipe(Effect.option);
+      if (page._tag === "None") {
+        yield* Effect.sleep(delayMs);
+        delayMs = Math.min(delayMs * 2, MAX_RETRY_DELAY_MS);
+        continue;
+      }
+      delayMs = options.retryDelayMs;
+      if (page.value.cursor !== null) after = page.value.cursor;
+      for (const message of page.value.messages) {
+        const escaped = escapeMessage(message);
+        for (const queue of feed.queues) Queue.offerUnsafe(queue, escaped);
+      }
+    }
+  });
+
+  const stop = (key: string) =>
+    Effect.suspend(() => {
+      const feed = feeds.get(key);
+      if (feed === undefined) return Effect.void;
+      feeds.delete(key);
+      return feed.fiber === null ? Effect.void : Fiber.interrupt(feed.fiber);
+    });
+
+  const subscribe = Effect.fn("achat.liveFeed.subscribe")(function* (
+    key: string,
+    identity: AChatIdentityConfig,
+  ) {
+    const queue = yield* Effect.acquireRelease(
+      Queue.sliding<AChatMessage>(LIVE_QUEUE_CAPACITY),
+      (created) =>
+        Effect.suspend(() => {
+          const feed = feeds.get(key);
+          if (feed === undefined || !feed.queues.delete(created) || feed.queues.size > 0) {
+            return Effect.void;
+          }
+          return stop(key);
+        }),
+    );
+    const existing = feeds.get(key);
+    if (existing !== undefined) {
+      existing.queues.add(queue);
+    } else {
+      const feed: LiveFeed = { queues: new Set([queue]), fiber: null };
+      feeds.set(key, feed);
+      feed.fiber = yield* Effect.forkDetach(loop(feed, identity));
+    }
+    return Stream.fromQueue(queue);
+  });
+
+  return { subscribe, stop, size: () => feeds.size };
+};
+
+type RouteServices = OrchStore | ThreadManagementService.ThreadManagementService;
+type Services = Context.Context<RouteServices>;
+
+const guarded =
+  (services: Services) =>
+  <R>(
+    handler: Effect.Effect<
+      HttpServerResponse.HttpServerResponse,
+      HttpServerResponse.HttpServerResponse,
+      R
+    >,
+  ) =>
+    handler.pipe(
+      Effect.provideContext(services),
+      Effect.catch((response) => Effect.succeed(response)),
+    );
+
+export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
+  const sessions = options.sessions ?? sharedSessions;
+  const protocol: AChatProtocol = options.protocol ?? Protocol;
+  const identityOf = options.resolveIdentity ?? resolveIdentity;
+  const live = makeLiveFeeds({
+    poll: protocol.poll,
+    sessions,
+    waitS: options.pollWaitS ?? DEFAULT_POLL_WAIT_S,
+    retryDelayMs: options.pollRetryDelayMs ?? DEFAULT_RETRY_DELAY_MS,
+  });
+
+  const boundRoot = Effect.fn("achat.http.boundRoot")(function* () {
+    const threadId = yield* pathParam("threadId");
+    const store = yield* OrchStore;
+    const notBound = fail(404, "not_found", "No Agent Chat identity is bound to this thread.");
+    const membership = yield* resolveMembership(threadId).pipe(
+      Effect.mapError(() => fail(500, "internal", "Could not read the thread.")),
+    );
+    if (membership === null) return yield* Effect.fail(notBound);
+    const rootThreadId = membership.rootThreadId;
+    const [binding, mode] = yield* Effect.all([
+      store.getAChatBinding(rootThreadId),
+      store.getMode(rootThreadId),
+    ]).pipe(Effect.mapError(() => fail(500, "internal", "Could not read the binding.")));
+    if (!isLiveBinding(binding, mode?.enabled === true && mode.deletedAt === null)) {
+      return yield* Effect.fail(notBound);
+    }
+    const identity = yield* Effect.promise(() => identityOf(binding.identity, options.achatHome));
+    if (identity === null) {
+      return yield* Effect.fail(
+        fail(404, "not_found", `The identity ${binding.identity} is not configured on this host.`),
+      );
+    }
+    return { rootThreadId, binding, identity } satisfies BoundRoot;
+  });
+
+  const stillBound = Effect.fn("achat.http.stillBound")(
+    function* (rootThreadId: string, revision: number) {
+      const store = yield* OrchStore;
+      const binding = yield* store.getAChatBinding(rootThreadId);
+      const mode = yield* store.getMode(rootThreadId);
+      return (
+        isLiveBinding(binding, mode?.enabled === true && mode.deletedAt === null) &&
+        binding.revision === revision
+      );
+    },
+    Effect.orElseSucceed(() => false),
+  );
+
+  const identitiesRoute = HttpRouter.add(
+    "GET",
+    `${ACHAT_ROUTE}/identities`,
+    Effect.gen(function* () {
+      yield* authorize(AuthRelayConfigureScope);
+      const identities = listIdentities(options.achatHome).map((entry) => ({
+        identity: entry.identity,
+        api: entry.api,
+        hasKeyConfig: entry.hasKeyConfig,
+        hasPublicKey: entry.hasPublicKey,
+      }));
+      return ok({ version: ACHAT_API_VERSION, identities });
+    }).pipe(Effect.catch((response) => Effect.succeed(response))),
+  );
+
+  const channelsRoute = (services: Services) =>
+    HttpRouter.add(
+      "GET",
+      `${ACHAT_ROUTE}/threads/:threadId/channels`,
+      guarded(services)(
+        Effect.gen(function* () {
+          yield* authorize(AuthOrchestrationReadScope);
+          const { binding, identity } = yield* boundRoot();
+          const list = yield* callProtocol(() => protocol.channels({ identity, sessions }));
+          return ok({
+            version: ACHAT_API_VERSION,
+            identity: binding.identity,
+            channels: list.map((channel) => ({
+              ...channel,
+              name: safeText(channel.name),
+              topic: channel.topic === null ? null : safeText(channel.topic),
+            })),
+          });
+        }),
+      ),
+    );
+
+  const historyRoute = (services: Services) =>
+    HttpRouter.add(
+      "GET",
+      `${ACHAT_ROUTE}/threads/:threadId/history`,
+      guarded(services)(
+        Effect.gen(function* () {
+          yield* authorize(AuthOrchestrationReadScope);
+          const params = yield* searchParams();
+          const rawLimit = params.get("limit");
+          const limit = rawLimit === null ? DEFAULT_HISTORY_LIMIT : Number(rawLimit);
+          if ((rawLimit !== null && !/^\d+$/.test(rawLimit)) || !(limit >= 1 && limit <= 100)) {
+            return yield* Effect.fail(
+              fail(422, "bad_request", "limit must be a whole number from 1 to 100."),
+            );
+          }
+          const channel = params.get("channel") ?? undefined;
+          if (channel !== undefined && !ACHAT_TARGET_PATTERN.test(channel)) {
+            return yield* Effect.fail(
+              fail(422, "bad_request", "channel must be #channel, @login or @login/agent."),
+            );
+          }
+          const before = params.get("before") || undefined;
+          const after = params.get("after") || undefined;
+          const { binding, identity } = yield* boundRoot();
+          const page = yield* callProtocol(() =>
+            protocol.history(
+              { identity, sessions },
+              {
+                limit,
+                ...(channel === undefined ? {} : { channel }),
+                ...(before === undefined ? {} : { before }),
+                ...(after === undefined ? {} : { after }),
+              },
+            ),
+          );
+          return ok({
+            version: ACHAT_API_VERSION,
+            identity: binding.identity,
+            messages: page.messages.map(escapeMessage),
+            hasMore: page.hasMore,
+          });
+        }),
+      ),
+    );
+
+  const eventsRoute = (services: Services) =>
+    HttpRouter.add(
+      "GET",
+      `${ACHAT_ROUTE}/threads/:threadId/events`,
+      guarded(services)(
+        Effect.gen(function* () {
+          const session = yield* authorize(AuthOrchestrationReadScope);
+          const { rootThreadId, binding, identity } = yield* boundRoot();
+          const startingRevision = binding.revision;
+          const key = `${rootThreadId}:${startingRevision}`;
+          const sessionStore = yield* SessionStore.SessionStore;
+          const sessionRevoked = sessionStore
+            .awaitInvalidation(session.sessionId, session.proofKeyThumbprint)
+            .pipe(Effect.ignore);
+          const ready: AChatStreamEvent = { type: "ready" };
+          const events = Stream.unwrap(
+            Effect.gen(function* () {
+              const feed = yield* Bus.subscribe;
+              if (!(yield* stillBound(rootThreadId, startingRevision))) {
+                yield* live.stop(key);
+                return Stream.make<[AChatStreamEvent, AChatStreamEvent]>(ready, {
+                  type: "revoked",
+                  reason: "binding_changed",
+                });
+              }
+              const messages = yield* live.subscribe(key, identity);
+              const revoked = feed.pipe(
+                Stream.filter(
+                  (event) =>
+                    event.type === "achat_revoked" &&
+                    event.rootThreadId === rootThreadId &&
+                    event.revision > startingRevision,
+                ),
+                Stream.take(1),
+                Stream.mapEffect((event) =>
+                  live.stop(key).pipe(
+                    Effect.as<AChatStreamEvent>({
+                      type: "revoked",
+                      reason: event.type === "achat_revoked" ? event.reason : "binding_changed",
+                    }),
+                  ),
+                ),
+              );
+              return Stream.make(ready).pipe(
+                Stream.concat(
+                  messages.pipe(
+                    Stream.map((message): AChatStreamEvent => ({ type: "message", message })),
+                    Stream.merge(revoked, { haltStrategy: "right" }),
+                  ),
+                ),
+              );
+            }).pipe(Effect.provideContext(services)),
+          );
+          return eventStreamResponse(
+            events.pipe(Stream.interruptWhen(sessionRevoked)),
+            encodeStreamEvent,
+          );
+        }),
+      ),
+    );
+
+  const filesRoute = (services: Services) =>
+    HttpRouter.add(
+      "GET",
+      `${ACHAT_ROUTE}/threads/:threadId/files/:fileId`,
+      guarded(services)(
+        Effect.gen(function* () {
+          yield* authorize(AuthOrchestrationReadScope);
+          const fileId = yield* pathParam("fileId");
+          if (fileId.length > MAX_FILE_ID_LENGTH || /[\u0000-\u001f\u007f/\\]/.test(fileId)) {
+            return yield* Effect.fail(fail(422, "bad_request", "fileId is not valid."));
+          }
+          const name = (yield* searchParams()).get("name");
+          const { binding, identity } = yield* boundRoot();
+          const downloaded = yield* callProtocol(() =>
+            protocol.downloadFile(
+              { identity, sessions },
+              { fileId, approvedHosts: binding.storageHosts },
+            ),
+          );
+          return HttpServerResponse.uint8Array(downloaded.bytes, {
+            contentType: sniffContentType(downloaded.bytes),
+            headers: {
+              ...NO_STORE,
+              "content-disposition": `attachment; filename="${sanitizeFilename(name ?? fileId)}"`,
+              "x-content-type-options": "nosniff",
+            },
+          });
+        }),
+      ),
+    );
+
+  return Layer.unwrap(
+    Effect.gen(function* () {
+      const services = Context.make(OrchStore, yield* OrchStore).pipe(
+        Context.add(
+          ThreadManagementService.ThreadManagementService,
+          yield* ThreadManagementService.ThreadManagementService,
+        ),
+      );
+      return Layer.mergeAll(
+        identitiesRoute,
+        channelsRoute(services),
+        historyRoute(services),
+        eventsRoute(services),
+        filesRoute(services),
+      );
+    }),
+  );
+};
+
+const routesLayer = makeRoutesLayer();
+
+export const routeLayer = routesLayer.pipe(Layer.provide(storeLayer));

@@ -1,9 +1,12 @@
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 
-import { backoffMs, deliver, drain, enqueueAncestorCancel } from "./outbox.ts";
+import { backoffMs, deliver, drain, enqueueAncestorCancel, pruneAChat } from "./outbox.ts";
 import { OrchStore } from "./store.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
 
@@ -86,5 +89,133 @@ it.effect("dedupes the same cancel into one stored note", () => {
     const second = yield* queued("owner");
     expect(second.commandId).toBe(first.commandId);
     expect(fake.sent).toHaveLength(1);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+const bindRoot = (listenerEnabled = true, expectedRevision = 0) =>
+  Effect.flatMap(OrchStore, (store) =>
+    store.putAChatBinding({
+      rootThreadId: "root",
+      identity: "@umcode/main",
+      listenerEnabled,
+      storageHosts: [],
+      boundBySession: "session-1",
+      expectedRevision,
+    }),
+  );
+
+const achatRow = (key: string, bindingRevision: number) =>
+  Effect.flatMap(OrchStore, (store) =>
+    store.enqueueOutbox({
+      commandId: `cmd-${key}`,
+      messageId: `msg-${key}`,
+      threadId: "root",
+      kind: "achat",
+      dedupeKey: `achat:@umcode/main:${key}`,
+      text: `[a-chat] ${key}`,
+      createdBy: "agent",
+      bindingRevision,
+    }),
+  );
+
+const achatWorld = () => {
+  const fake = new FakeWorld();
+  fake.add("root");
+  return fake;
+};
+
+it.effect("delivers an a-chat note while binding, revision, listener and mode all match", () => {
+  const fake = achatWorld();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const bound = yield* bindRoot();
+    const row = yield* achatRow("a", bound.revision);
+    yield* deliver(row);
+    expect(fake.sent.map((sent) => sent.commandId)).toEqual(["cmd-a"]);
+    expect((yield* store.getOutbox("cmd-a"))?.state).toBe("sent");
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect.each([
+  ["the revision changed", (bound: number) => achatRow("x", bound - 1).pipe(Effect.as(null))],
+  ["the listener is off", (bound: number) => bindRoot(false, bound).pipe(Effect.as(bound + 1))],
+  [
+    "the root is switched off",
+    (bound: number) =>
+      Effect.flatMap(OrchStore, (store) =>
+        store.putMode("root", { enabled: false, source: "owner" }, null),
+      ).pipe(Effect.as(bound + 1)),
+  ],
+  [
+    "the root is unbound",
+    (bound: number) =>
+      Effect.flatMap(OrchStore, (store) => store.deleteAChatBinding("root", bound)).pipe(
+        Effect.as(bound + 1),
+      ),
+  ],
+] as const)("abandons an a-chat note unsent when %s", ([, change]) => {
+  const fake = achatWorld();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const bound = yield* bindRoot();
+    const revision = yield* change(bound.revision);
+    const row =
+      revision === null ? (yield* store.getOutbox("cmd-x"))! : yield* achatRow("x", revision);
+    yield* deliver(row);
+    expect(fake.sent).toEqual([]);
+    expect(yield* store.getOutbox("cmd-x")).toMatchObject({
+      state: "abandoned",
+      lastError: "binding changed",
+    });
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("re-checks the binding only once it holds the root's thread lock", () => {
+  const fake = achatWorld();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const bound = yield* bindRoot();
+    const row = yield* achatRow("a", bound.revision);
+    const held = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const holder = yield* store
+      .withThreadLock(
+        "root",
+        Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      )
+      .pipe(Effect.forkChild({ startImmediately: true }));
+    yield* Deferred.await(held);
+    const delivery = yield* deliver(row).pipe(Effect.forkChild({ startImmediately: true }));
+    yield* Effect.yieldNow;
+    expect(fake.sent).toEqual([]);
+    yield* store.deleteRoot("root", DateTime.formatIso(yield* DateTime.now));
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(holder);
+    yield* Fiber.join(delivery);
+    expect(fake.sent).toEqual([]);
+    expect((yield* store.getOutbox("cmd-a"))?.state).toBe("abandoned");
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("prunes seen a-chat ids after 7 days and sent ids after 14", () => {
+  const fake = achatWorld();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const bound = yield* bindRoot();
+    yield* store.commitAChatPage({
+      rootThreadId: "root",
+      expectedBindingRevision: bound.revision,
+      identity: "@umcode/main",
+      api: "https://chat.example.test",
+      nextCursor: "c-1",
+      batchId: "b-1",
+      messageIds: ["m1"],
+      outbox: null,
+    });
+    yield* store.recordAChatSent("@umcode/main", "sent-1", "root");
+    yield* TestClock.adjust("8 days");
+    expect(yield* pruneAChat()).toEqual({ seen: 1, sent: 0 });
+    yield* TestClock.adjust("7 days");
+    expect(yield* pruneAChat()).toEqual({ seen: 0, sent: 1 });
   }).pipe(Effect.provide(env(fake)));
 });

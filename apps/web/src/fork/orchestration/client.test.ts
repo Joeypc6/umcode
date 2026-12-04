@@ -829,7 +829,7 @@ describe("opsStreamAt with roles and burn", () => {
         served.client,
       );
       expect(served.snapshotUrls[0]).toBe(
-        "http://x/ops?sections=mode,summary,tree,roles,todos,holds,flags",
+        "http://x/ops?sections=mode,summary,tree,roles,todos,holds,flags,achat",
       );
       expect(served.snapshotUrls).toContain("http://x/ops?sections=roles");
       expect(served.snapshotUrls.some((url) => sectionsOf(url)?.includes("burn") === true)).toBe(
@@ -1264,29 +1264,58 @@ describe("mergeOps with todos, holds and flags", () => {
     expect("todos" in bare).toBe(false);
     expect("holds" in bare).toBe(false);
     expect("flags" in bare).toBe(false);
+    expect("achat" in bare).toBe(false);
   });
 
-  it("asks the dock for todos, holds and flags", () => {
-    expect(DOCK_SECTIONS).toEqual(["mode", "summary", "tree", "roles", "todos", "holds", "flags"]);
+  it("carries achat across unrelated partials and clears it when an explicit null arrives", () => {
+    const binding = {
+      identity: "@umceko/sunrise",
+      api: "https://chat.example.com",
+      listenerEnabled: true,
+      listenerState: "on" as const,
+      blockedDetail: null,
+      storageHosts: ["files.example.com"],
+      boundAt: "2026-12-04T12:00:00.000Z",
+      revision: 3,
+    };
+    const bound = mergeOps(current, decodeOpsPartial({ version: 1, achat: binding }));
+    expect(bound.achat).toEqual(binding);
+    expect(mergeOps(bound, { version: 1, tree: [] }).achat).toBe(bound.achat);
+    const unbound = mergeOps(bound, decodeOpsPartial({ version: 1, achat: null }));
+    expect(unbound.achat).toBeNull();
+  });
+
+  it("asks the dock for todos, holds, flags and achat", () => {
+    expect(DOCK_SECTIONS).toEqual([
+      "mode",
+      "summary",
+      "tree",
+      "roles",
+      "todos",
+      "holds",
+      "flags",
+      "achat",
+    ]);
   });
 });
 
 describe("summary holds", () => {
   const ready = readyOf(modesBody());
 
-  it("applies a summary whose only change is holds, and ignores a repeat", () => {
+  it("applies a summary whose only change is holds or listener, and ignores a repeat", () => {
     const step = applyModesEvent(ready, {
       type: "summary",
       threadId: THREAD as never,
-      summary: { active: 2, activeScripts: 1, holds: 3 },
+      summary: { active: 2, activeScripts: 1, holds: 3, listener: "on" },
     });
     expect(step.refetch).toBe(false);
     const next = step.state as ReadyModes;
     expect(next.roots.get(THREAD)?.summary.holds).toBe(3);
+    expect(next.roots.get(THREAD)?.summary.listener).toBe("on");
     const again = applyModesEvent(next, {
       type: "summary",
       threadId: THREAD as never,
-      summary: { active: 2, activeScripts: 1, holds: 3 },
+      summary: { active: 2, activeScripts: 1, holds: 3, listener: "on" },
     });
     expect(again).toEqual({ state: null, refetch: false });
   });

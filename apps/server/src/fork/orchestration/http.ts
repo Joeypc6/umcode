@@ -1,6 +1,7 @@
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthRelayConfigureScope,
   AuthSettingsWriteScope,
   ThreadId,
 } from "@t3tools/contracts";
@@ -25,6 +26,9 @@ import * as ProjectService from "../../project/ProjectService.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as ServerSettingsService from "../../serverSettings.ts";
+import { resolveIdentity } from "../achat/identities.ts";
+import { clearListenerBlockPersistent, listenerStatusOf } from "../achat/listener.ts";
+import { ACHAT_IDENTITY_PATTERN } from "../achat/wire.ts";
 import { publicNotifyError } from "../fronts/notify.ts";
 import { WorkflowsJobStore, storeLayer as workflowsStoreLayer } from "../workflows/store.ts";
 import * as Bus from "./bus.ts";
@@ -45,12 +49,19 @@ import {
   saveRole,
   setRootOverride,
 } from "./roles/store.ts";
-import { OrchStale, OrchStore, storeLayer, type ModeRow, type OutboxRow } from "./store.ts";
+import {
+  type AChatBindingRow,
+  OrchStore,
+  storeLayer,
+  type ModeRow,
+  type OutboxRow,
+} from "./store.ts";
 import type { FlagRow, TodoRow } from "./todoStore.ts";
 import { ownerTodoAction, publishTodoChange, recheckSet, todoView } from "./todos.ts";
 import { buildTree } from "./tree.ts";
 import { burnLayer, treeBurn } from "./usage/burn.ts";
 import {
+  type AChatBindingInfo,
   CooldownRequest,
   FlagKind,
   MODES_MEMBER_LIMIT,
@@ -58,6 +69,8 @@ import {
   OpsEvent,
   ORCH_API_VERSION,
   ORCH_ROUTE,
+  PutAChatBindingRequest,
+  type PutAChatBindingResponse,
   RoleOrderRequest,
   RoleSaveRequest,
   RootOverrideRequest,
@@ -111,7 +124,8 @@ type Ok =
   | { readonly version: 1; readonly overridden: boolean; readonly revision: number }
   | { readonly version: 1; readonly cooldown: CooldownView }
   | TodoActionResponse
-  | FlagDismissResponse;
+  | FlagDismissResponse
+  | PutAChatBindingResponse;
 
 const ok = (body: Ok) => HttpServerResponse.jsonUnsafe(body, { headers: NO_STORE });
 
@@ -123,11 +137,14 @@ const decodeMode = Schema.decodeUnknownEffect(SetModeRequest);
 const decodeThreadId = Schema.decodeUnknownEffect(ThreadId);
 const decodeFlagKind = Schema.decodeUnknownEffect(FlagKind);
 
+type RequiredScope =
+  | typeof AuthOrchestrationReadScope
+  | typeof AuthOrchestrationOperateScope
+  | typeof AuthRelayConfigureScope
+  | typeof AuthSettingsWriteScope;
+
 const authorize = Effect.fn("orchestration.http.authorize")(function* (
-  scope:
-    | typeof AuthOrchestrationReadScope
-    | typeof AuthOrchestrationOperateScope
-    | typeof AuthSettingsWriteScope,
+  ...scopes: ReadonlyArray<RequiredScope>
 ) {
   const request = yield* HttpServerRequest.HttpServerRequest;
   const auth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -139,8 +156,10 @@ const authorize = Effect.fn("orchestration.http.authorize")(function* (
       Effect.fail(fail(500, "internal", "Could not check the session.")),
     ),
   );
-  if (!session.scopes.includes(scope)) {
-    return yield* Effect.fail(fail(403, "forbidden", `This session lacks ${scope}.`));
+  for (const scope of scopes) {
+    if (!session.scopes.includes(scope)) {
+      return yield* Effect.fail(fail(403, "insufficient_scope", `This session lacks ${scope}.`));
+    }
   }
   return session;
 });
@@ -240,7 +259,14 @@ const summaryOf = Effect.fn("orchestration.http.summary")(function* (rootThreadI
     Effect.map((view) => view.total),
     Effect.orElseSucceed(() => undefined),
   );
-  return { active, activeScripts, ...(holds === undefined ? {} : { holds }) } satisfies Summary;
+  const binding = yield* store.getAChatBinding(rootThreadId);
+  const listener = binding === null ? undefined : listenerStatusOf(binding).state;
+  return {
+    active,
+    activeScripts,
+    ...(holds === undefined ? {} : { holds }),
+    ...(listener === undefined ? {} : { listener }),
+  } satisfies Summary;
 });
 
 const modesOf = Effect.fn("orchestration.http.modes")(function* () {
@@ -454,8 +480,33 @@ const modeRoute = (services: Services) =>
   );
 
 const OPS_SECTIONS: ReadonlyArray<
-  "mode" | "summary" | "tree" | "roles" | "burn" | "todos" | "holds" | "flags"
-> = ["mode", "summary", "tree", "roles", "burn", "todos", "holds", "flags"];
+  "mode" | "summary" | "tree" | "roles" | "burn" | "todos" | "holds" | "flags" | "achat"
+> = ["mode", "summary", "tree", "roles", "burn", "todos", "holds", "flags", "achat"];
+
+const STORAGE_HOST_PATTERN = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
+const MAX_STORAGE_HOSTS = 32;
+
+const bindingInfoOf = (binding: AChatBindingRow, api: string | null): AChatBindingInfo => {
+  const status = listenerStatusOf(binding);
+  return {
+    identity: binding.identity,
+    api,
+    listenerEnabled: binding.listenerEnabled,
+    listenerState: status.state,
+    blockedDetail: status.blockedDetail,
+    storageHosts: [...binding.storageHosts],
+    revision: binding.revision,
+    boundAt: binding.boundAt,
+  };
+};
+
+const readAChatInfo = Effect.fn("orchestration.http.achatInfo")(function* (rootThreadId: string) {
+  const store = yield* OrchStore;
+  const binding = yield* store.getAChatBinding(rootThreadId);
+  if (binding === null) return null;
+  const resolved = yield* Effect.promise(() => resolveIdentity(binding.identity).catch(() => null));
+  return bindingInfoOf(binding, resolved?.api ?? null);
+});
 
 const flagViewOf = (flag: FlagRow, nowMs: number): FlagView => {
   const since = flag.kind === "quiet" ? Number(flag.episode) : Date.parse(flag.raisedAt);
@@ -590,6 +641,11 @@ const opsRoute = (services: Services) =>
               Effect.mapError(internal("Could not read the holds.")),
             )
           : undefined;
+        const achat = wants("achat")
+          ? yield* readAChatInfo(membership.rootThreadId).pipe(
+              Effect.mapError(internal("Could not read the Agent Chat binding.")),
+            )
+          : undefined;
         return ok({
           version: ORCH_API_VERSION,
           ...(wants("mode") ? { mode: toModeView(mode) } : {}),
@@ -602,6 +658,7 @@ const opsRoute = (services: Services) =>
             : {}),
           ...(holds === undefined ? {} : { holds }),
           ...(lists !== undefined && wants("flags") ? { flags: lists.flags } : {}),
+          ...(wants("achat") ? { achat: achat ?? null } : {}),
         } as OpsPartialResponse);
       }),
     ),
@@ -798,6 +855,9 @@ const opsEventsRoute = (services: Services) =>
                 if (event.rootThreadId !== root) return Stream.empty;
                 if (event.type === "summary") return Stream.make(["summary" as const]);
                 if (event.type === "members") return Stream.make(["tree" as const]);
+                if (event.type === "achat_revoked") {
+                  return Stream.make(["achat" as const, "summary" as const]);
+                }
                 return Stream.make(event.sections);
               }),
               Stream.groupedWithin(256, OPS_COALESCE),
@@ -928,6 +988,127 @@ const cooldownClearRoute = (services: Services) =>
     ),
   );
 
+const normalizeStorageHosts = (raw: ReadonlyArray<string>): ReadonlyArray<string> | null => {
+  if (raw.length > MAX_STORAGE_HOSTS) return null;
+  const out = new Set<string>();
+  for (const entry of raw) {
+    const host = entry.trim().toLowerCase();
+    if (!STORAGE_HOST_PATTERN.test(host)) return null;
+    out.add(host);
+  }
+  return [...out];
+};
+
+const achatBindingRoute = (services: Services) =>
+  HttpRouter.add(
+    "PUT",
+    `${ORCH_ROUTE}/threads/:threadId/achat`,
+    guarded(services)(
+      Effect.gen(function* () {
+        const session = yield* authorize(AuthRelayConfigureScope, AuthOrchestrationOperateScope);
+        const threadId = yield* pathThreadId();
+        const body = yield* decodedBody(PutAChatBindingRequest);
+        const membership = yield* rootOf(threadId);
+        const root = membership.rootThreadId;
+        const store = yield* OrchStore;
+        const mode = yield* store
+          .getMode(root)
+          .pipe(Effect.mapError(internal("Could not read the mode.")));
+        if (mode?.enabled !== true) {
+          return yield* Effect.fail(
+            fail(404, "member_not_found", "That thread is not in an orchestration."),
+          );
+        }
+        if (body.identity === null) {
+          const removed = yield* store
+            .deleteAChatBinding(root, body.expectedRevision, "unbound")
+            .pipe(
+              Effect.mapError((error) =>
+                error._tag === "OrchStale"
+                  ? fail(
+                      409,
+                      "stale",
+                      "This Agent Chat binding changed since you opened it.",
+                      error.currentRevision,
+                    )
+                  : fail(500, "internal", "Could not remove the Agent Chat binding."),
+              ),
+            );
+          yield* clearListenerBlockPersistent(root).pipe(Effect.ignore);
+          Bus.publish({
+            type: "achat_revoked",
+            rootThreadId: root,
+            revision: removed.revision,
+            reason: "unbound",
+          });
+          Bus.publish({ type: "ops", rootThreadId: root, sections: ["achat", "summary"] });
+          Bus.publish({ type: "summary", rootThreadId: root });
+          return ok({ version: ORCH_API_VERSION, achat: null, revision: removed.revision });
+        }
+        if (!ACHAT_IDENTITY_PATTERN.test(body.identity)) {
+          return yield* Effect.fail(fail(422, "bad_request", "identity must match @login/agent."));
+        }
+        const storageHosts = normalizeStorageHosts(body.storageHosts);
+        if (storageHosts === null) {
+          return yield* Effect.fail(
+            fail(422, "bad_request", "storageHosts must be valid hostnames."),
+          );
+        }
+        const resolved = yield* Effect.promise(() =>
+          resolveIdentity(body.identity!).catch(() => null),
+        );
+        if (resolved === null) {
+          return yield* Effect.fail(
+            fail(
+              422,
+              "bad_request",
+              `No usable Agent Chat identity ${body.identity} on this host.`,
+            ),
+          );
+        }
+        const saved = yield* store
+          .putAChatBinding({
+            rootThreadId: root,
+            identity: body.identity,
+            listenerEnabled: body.listenerEnabled,
+            storageHosts,
+            boundBySession: session.sessionId,
+            expectedRevision: body.expectedRevision,
+          })
+          .pipe(
+            Effect.mapError((error) => {
+              if (error._tag === "OrchStale") {
+                return fail(
+                  409,
+                  "stale",
+                  "This Agent Chat binding changed since you opened it.",
+                  error.currentRevision,
+                );
+              }
+              if (error._tag === "OrchConflict") {
+                return fail(409, "conflict", error.message);
+              }
+              return fail(500, "internal", "Could not save the Agent Chat binding.");
+            }),
+          );
+        yield* clearListenerBlockPersistent(root).pipe(Effect.ignore);
+        Bus.publish({
+          type: "achat_revoked",
+          rootThreadId: root,
+          revision: saved.revision,
+          reason: "binding_changed",
+        });
+        Bus.publish({ type: "ops", rootThreadId: root, sections: ["achat", "summary"] });
+        Bus.publish({ type: "summary", rootThreadId: root });
+        return ok({
+          version: ORCH_API_VERSION,
+          achat: bindingInfoOf(saved, resolved.api),
+          revision: saved.revision,
+        });
+      }),
+    ),
+  );
+
 export const routesLayer = Layer.unwrap(
   Effect.gen(function* () {
     let services = yield* Effect.context<RouteServices>();
@@ -964,6 +1145,7 @@ export const routesLayer = Layer.unwrap(
       rootOverrideRoute(services),
       cooldownSetRoute(services),
       cooldownClearRoute(services),
+      achatBindingRoute(services),
     );
   }),
 );

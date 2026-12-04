@@ -2,7 +2,7 @@ import * as Context from "effect/Context";
 import * as Fiber from "effect/Fiber";
 
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
-import { membershipOf, rootModeOf } from "./membershipCache.ts";
+import { activeBindingOf, membershipOf, rootModeOf } from "./membershipCache.ts";
 
 const scopeNow = () => {
   const fiber = Fiber.getCurrent();
@@ -34,9 +34,18 @@ export const orchestrationScriptCallers = (): boolean => {
   );
 };
 
+export const achatBoundRoots = (): boolean => {
+  const scope = scopeNow();
+  if (scope === undefined) return true;
+  if (scope.thread === undefined) return false;
+  const membership = membershipOf(scope.thread.threadId);
+  return membership?.kind === "root" && activeBindingOf(membership.rootThreadId) !== undefined;
+};
+
 export const forkThreadOnlyPredicates: ReadonlyArray<() => boolean> = [
   orchestrationMembersOnly,
   orchestrationScriptCallers,
+  achatBoundRoots,
 ];
 
 export const refusalText = (tool: string): string =>

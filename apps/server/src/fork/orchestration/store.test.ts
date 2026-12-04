@@ -1,13 +1,24 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { KNOWN_VERSION, layerFile, layerMemory, OrchStale, OrchStore } from "./store.ts";
+import {
+  KNOWN_VERSION,
+  layerFile,
+  layerMemory,
+  OrchConflict,
+  OrchStale,
+  OrchStore,
+  OrchStoreError,
+  type AChatBindingInput,
+  type OutboxInput,
+} from "./store.ts";
 
 const inMemory = <A, E>(body: Effect.Effect<A, E, OrchStore>) =>
   body.pipe(Effect.provide(layerMemory));
@@ -33,7 +44,7 @@ const tempFile = Effect.gen(function* () {
   return path.join(directory, "orchestration.sqlite");
 });
 
-it.effect("migrates a fresh file to version 3 and reopens it", () =>
+it.effect("migrates a fresh file to version 4 and reopens it", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
@@ -49,7 +60,7 @@ it.effect("migrates a fresh file to version 3 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(3);
+    expect(KNOWN_VERSION).toBe(4);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -284,6 +295,313 @@ it.effect("dedupes an outbox note by its key and marks delivery", () =>
       expect(second.commandId).toBe(first.commandId);
       yield* store.markOutbox("cmd-1", { _tag: "Sent", delivery: "queued" });
       expect(yield* store.pendingOutbox("2999-01-01T00:00:00.000Z", 10)).toHaveLength(0);
+    }),
+  ),
+);
+
+const binding = (over: Partial<AChatBindingInput> = {}): AChatBindingInput => ({
+  rootThreadId: "root",
+  identity: "@umcode/main",
+  listenerEnabled: true,
+  storageHosts: ["files.example.test"],
+  boundBySession: "session-1",
+  expectedRevision: 0,
+  ...over,
+});
+
+const achatNote = (key: string, over: Partial<OutboxInput> = {}): OutboxInput => ({
+  commandId: `cmd-${key}`,
+  messageId: `msg-${key}`,
+  threadId: "root",
+  kind: "achat",
+  dedupeKey: `achat:@umcode/main:${key}`,
+  text: "[a-chat] note",
+  createdBy: "agent",
+  ...over,
+});
+
+it.effect("migrates a version 3 file to version 4 and keeps its notes", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      for (const statement of [
+        "DROP INDEX fork_orch_outbox_achat_pending",
+        "ALTER TABLE fork_orch_outbox DROP COLUMN binding_revision",
+        "DROP TABLE fork_orch_achat_bindings",
+        "DROP TABLE fork_orch_achat_cursors",
+        "DROP TABLE fork_orch_achat_seen",
+        "DROP TABLE fork_orch_achat_sent",
+        `INSERT INTO fork_orch_outbox (command_id, message_id, thread_id, kind, dedupe_key, text, created_by, state, next_at, created_at, updated_at)
+          VALUES ('old', 'old-m', 'root', 'quiet', 'quiet:old', 'x', 'agent', 'pending', 'x', 'x', 'x')`,
+        "PRAGMA user_version = 3",
+      ]) {
+        yield* sql.unsafe(statement);
+      }
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
+    const seen = yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const store = yield* OrchStore;
+      const [version] = yield* sql.unsafe<{ readonly user_version: number }>("PRAGMA user_version");
+      return {
+        version: version?.user_version,
+        old: yield* store.getOutbox("old"),
+        bindings: yield* store.listAChatBindings(),
+      };
+    }).pipe(
+      Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
+    );
+    expect(seen.version).toBe(4);
+    expect(seen.old).toMatchObject({ kind: "quiet", bindingRevision: null });
+    expect(seen.bindings).toEqual([]);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("enforces the a-chat CHECKs and one listener per identity", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+    const run = (statement: string) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql.unsafe(statement).pipe(Effect.result);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
+    const row = (root: string, identity: string, listener: number) =>
+      `INSERT INTO fork_orch_achat_bindings (root_thread_id, identity, listener_enabled, bound_by_session, bound_at, revision)
+        VALUES ('${root}', '${identity}', ${listener}, 's', 'x', 1)`;
+    const results = yield* Effect.all([
+      run(row("a", "no-at-sign", 0)),
+      run(row("b", "@ns/x", 2)),
+      run(row("c", "@ns/one", 1)),
+      run(row("d", "@ns/one", 1)),
+      run(row("e", "@ns/one", 0)),
+    ]);
+    expect(results.map((result) => result._tag)).toEqual([
+      "Failure",
+      "Failure",
+      "Success",
+      "Failure",
+      "Success",
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("refuses an a-chat note without the binding revision it was read under", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const missing = yield* store.enqueueOutbox(achatNote("a")).pipe(Effect.flip);
+      const nulled = yield* store
+        .enqueueOutbox(achatNote("b", { bindingRevision: null }))
+        .pipe(Effect.flip);
+      expect(missing).toBeInstanceOf(OrchStoreError);
+      expect(nulled).toBeInstanceOf(OrchStoreError);
+      expect(yield* store.pendingOutbox("2999-01-01T00:00:00.000Z", 10)).toEqual([]);
+      const stamped = yield* store.enqueueOutbox(achatNote("c", { bindingRevision: 3 }));
+      expect(stamped).toMatchObject({ kind: "achat", bindingRevision: 3, state: "pending" });
+    }),
+  ),
+);
+
+it.effect("never reuses a binding revision across unbind and rebind", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const first = yield* store.putAChatBinding(binding());
+      expect(first).toMatchObject({
+        revision: 1,
+        listenerEnabled: true,
+        storageHosts: ["files.example.test"],
+      });
+      const stale = yield* store.putAChatBinding(binding()).pipe(Effect.flip);
+      expect(stale).toBeInstanceOf(OrchStale);
+      expect(stale).toMatchObject({ currentRevision: 1 });
+      const removed = yield* store.deleteAChatBinding("root", 1);
+      expect(removed).toEqual({ removed: true, revision: 2 });
+      expect(yield* store.getAChatBinding("root")).toBeNull();
+      const again = yield* store.putAChatBinding(binding({ expectedRevision: 0 }));
+      expect(again.revision).toBe(3);
+      expect(yield* store.deleteAChatBinding("root", 1).pipe(Effect.flip)).toBeInstanceOf(
+        OrchStale,
+      );
+      const off = yield* store.disableAChatListener("root", "external listener");
+      expect(off).toMatchObject({ listenerEnabled: false, revision: 4 });
+      expect(yield* store.disableAChatListener("root", "external listener")).toMatchObject({
+        revision: 4,
+      });
+    }),
+  ),
+);
+
+it.effect("allows one listening root per identity", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putAChatBinding(binding());
+      const clash = yield* store
+        .putAChatBinding(binding({ rootThreadId: "other" }))
+        .pipe(Effect.flip);
+      expect(clash).toBeInstanceOf(OrchConflict);
+      expect(clash).toMatchObject({ rootThreadId: "root" });
+      const quiet = yield* store.putAChatBinding(
+        binding({ rootThreadId: "other", listenerEnabled: false }),
+      );
+      expect(quiet).toMatchObject({ rootThreadId: "other", listenerEnabled: false });
+    }),
+  ),
+);
+
+it.effect("abandons the root's pending a-chat notes on every binding change", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const bound = yield* store.putAChatBinding(binding());
+      yield* store.enqueueOutbox(achatNote("a", { bindingRevision: bound.revision }));
+      yield* store.enqueueOutbox(
+        achatNote("other", { threadId: "elsewhere", bindingRevision: bound.revision }),
+      );
+      yield* store.putAChatBinding(binding({ expectedRevision: 1, storageHosts: [] }));
+      expect(yield* store.getOutbox("cmd-a")).toMatchObject({
+        state: "abandoned",
+        lastError: "binding changed",
+      });
+      expect((yield* store.getOutbox("cmd-other"))?.state).toBe("pending");
+      yield* store.enqueueOutbox(achatNote("b", { bindingRevision: 2 }));
+      yield* store.disableAChatListener("root", "listener stopped");
+      expect(yield* store.getOutbox("cmd-b")).toMatchObject({
+        state: "abandoned",
+        lastError: "listener stopped",
+      });
+      yield* store.enqueueOutbox(achatNote("c", { bindingRevision: 3 }));
+      yield* store.deleteAChatBinding("root", null, "unbound");
+      expect(yield* store.getOutbox("cmd-c")).toMatchObject({
+        state: "abandoned",
+        lastError: "unbound",
+      });
+      yield* store.enqueueOutbox(achatNote("d", { bindingRevision: 4 }));
+      expect(yield* store.abandonPendingAChatOutbox("root", "manual")).toBe(1);
+    }),
+  ),
+);
+
+it.effect("switching a root off stops its listener and abandons its pending notes", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.putAChatBinding(binding());
+      yield* store.enqueueOutbox(achatNote("a", { bindingRevision: 1 }));
+      yield* store.putMode("root", { enabled: false, source: "owner" }, null);
+      expect(yield* store.getAChatBinding("root")).toMatchObject({
+        listenerEnabled: false,
+        revision: 2,
+      });
+      expect((yield* store.getOutbox("cmd-a"))?.state).toBe("abandoned");
+      yield* store.putMode("root", { enabled: false, source: "owner" }, null);
+      expect((yield* store.getAChatBinding("root"))?.revision).toBe(2);
+    }),
+  ),
+);
+
+const page = (over: Partial<Parameters<OrchStore["Service"]["commitAChatPage"]>[0]> = {}) => ({
+  rootThreadId: "root",
+  expectedBindingRevision: 1,
+  identity: "@umcode/main",
+  api: "https://chat.example.test",
+  nextCursor: "c-1",
+  batchId: "batch-1",
+  messageIds: ["m1", "m2"],
+  outbox: achatNote("batch-1"),
+  ...over,
+});
+
+it.effect("commits seen rows, cursor and note together, once per message", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.putAChatBinding(binding());
+      const first = yield* store.commitAChatPage(page());
+      expect(first).toMatchObject({
+        committed: true,
+        freshMessageIds: ["m1", "m2"],
+        outboxRow: { kind: "achat", bindingRevision: 1, threadId: "root", state: "pending" },
+      });
+      expect(yield* store.getAChatCursor("@umcode/main")).toMatchObject({ after: "c-1" });
+      const replay = yield* store.commitAChatPage(
+        page({
+          nextCursor: "c-2",
+          batchId: "batch-2",
+          messageIds: ["m2", "m1"],
+          outbox: achatNote("batch-2"),
+        }),
+      );
+      expect(replay).toMatchObject({ committed: true, freshMessageIds: [], outboxRow: null });
+      expect(yield* store.getAChatCursor("@umcode/main")).toMatchObject({ after: "c-2" });
+      expect(yield* store.getOutbox("cmd-batch-2")).toBeNull();
+    }),
+  ),
+);
+
+it.effect("writes nothing from a page whose binding changed or whose write failed", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.putAChatBinding(binding());
+      yield* store.putAChatBinding(binding({ expectedRevision: 1 }));
+      expect(yield* store.commitAChatPage(page())).toEqual({
+        committed: false,
+        reason: "binding_changed",
+      });
+      expect(yield* store.getAChatCursor("@umcode/main")).toBeNull();
+      expect(yield* store.getOutbox("cmd-batch-1")).toBeNull();
+      const broken = yield* store
+        .commitAChatPage(
+          page({
+            expectedBindingRevision: 2,
+            outbox: achatNote("batch-1", { createdBy: "nobody" as never }),
+          }),
+        )
+        .pipe(Effect.flip);
+      expect(broken).toBeInstanceOf(OrchStoreError);
+      expect(yield* store.getAChatCursor("@umcode/main")).toBeNull();
+      const retried = yield* store.commitAChatPage(page({ expectedBindingRevision: 2 }));
+      expect(retried).toMatchObject({ committed: true, freshMessageIds: ["m1", "m2"] });
+      yield* store.disableAChatListener("root", "off");
+      expect(
+        (yield* store.commitAChatPage(page({ expectedBindingRevision: 3, batchId: "b3" })))
+          .committed,
+      ).toBe(false);
+      yield* store.putAChatBinding(binding({ expectedRevision: 3 }));
+      yield* store.putMode("root", { enabled: false, source: "owner" }, null);
+      expect(
+        (yield* store.commitAChatPage(page({ expectedBindingRevision: 4, batchId: "b4" })))
+          .committed,
+      ).toBe(false);
+    }),
+  ),
+);
+
+it.effect("remembers which root sent a message for 14 days and seen ids for 7", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.putAChatBinding(binding());
+      yield* store.commitAChatPage(page());
+      yield* store.recordAChatSent("@umcode/main", "sent-1", "root");
+      expect(yield* store.lookupAChatSentRoot("@umcode/main", "sent-1")).toBe("root");
+      expect(yield* store.lookupAChatSentRoot("@umcode/other", "sent-1")).toBeNull();
+      const now = yield* DateTime.now;
+      const past = DateTime.formatIso(DateTime.subtract(now, { days: 1 }));
+      const future = DateTime.formatIso(DateTime.add(now, { days: 1 }));
+      expect(yield* store.pruneAChatSent(past)).toBe(0);
+      expect(yield* store.pruneAChatSeen(past)).toBe(0);
+      expect(yield* store.pruneAChatSent(future)).toBe(1);
+      expect(yield* store.pruneAChatSeen(future)).toBe(2);
+      expect(yield* store.lookupAChatSentRoot("@umcode/main", "sent-1")).toBeNull();
     }),
   ),
 );

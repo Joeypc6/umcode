@@ -1,0 +1,667 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- identity fixtures on disk.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- fixture paths.
+import * as NodePath from "node:path";
+
+import { NodeHttpServer } from "@effect/platform-node";
+import { afterAll, beforeAll, describe, expect, it } from "@effect/vitest";
+import {
+  AuthAdministrativeClientScopes,
+  AuthRelayConfigureScope,
+  AuthStandardClientScopes,
+} from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
+import { HttpClient, HttpRouter } from "effect/http";
+
+import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import * as SessionStore from "../../auth/SessionStore.ts";
+import * as Bus from "../orchestration/bus.ts";
+import { applyMode } from "../orchestration/membership.ts";
+import { putMember } from "../orchestration/membershipCache.ts";
+import { OrchStore } from "../orchestration/store.ts";
+import { FakeWorld, layerWithRoots } from "../orchestration/testkit.ts";
+import {
+  makeLiveFeeds,
+  makeRoutesLayer,
+  sanitizeFilename,
+  sniffContentType,
+  type AChatHttpOptions,
+  type AChatProtocol,
+} from "./http.ts";
+import type { AChatIdentityConfig } from "./identities.ts";
+import type { PollInput } from "./protocol.ts";
+import { AChatError, AChatSessions } from "./session.ts";
+import type { AChatMessage } from "./wire.ts";
+
+const ROOT = "thread-root";
+const OFF_ROOT = "thread-off";
+const IDENTITY = "@alice/main";
+const BIDI = "evil‮txt\u0007";
+const PNG = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]);
+
+let home: string;
+let keyPath: string;
+
+beforeAll(() => {
+  home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "achat-http-"));
+  keyPath = NodePath.join(home, "keys", "id_ed25519");
+  NodeFS.mkdirSync(NodePath.dirname(keyPath));
+  NodeFS.writeFileSync(keyPath, "PRIVATE-KEY-MATERIAL");
+  NodeFS.writeFileSync(`${keyPath}.pub`, "ssh-ed25519 AAAATEST alice@host\n");
+  NodeFS.mkdirSync(NodePath.join(home, "alice__main"));
+  NodeFS.writeFileSync(
+    NodePath.join(home, "alice__main", "config.json"),
+    JSON.stringify({ api: "https://api.test", key: keyPath, token: "SECRET-TOKEN" }),
+  );
+});
+
+afterAll(() => {
+  NodeFS.rmSync(home, { recursive: true, force: true });
+});
+
+const message = (id: string, text = BIDI): AChatMessage => ({
+  id,
+  channel: "general",
+  from: "@bob/main",
+  to: null,
+  kind: "msg",
+  replyTo: null,
+  text,
+  files: [],
+  mentions: [],
+  at: "2026-12-04T00:00:00.000Z",
+});
+
+interface PollCall {
+  readonly input: PollInput;
+  readonly signal: AbortSignal | undefined;
+  readonly resolve: (page: { messages: Array<AChatMessage>; cursor: string | null }) => void;
+}
+
+class FakeProtocol {
+  readonly polls: Array<PollCall> = [];
+  readonly histories: Array<unknown> = [];
+  readonly downloads: Array<{ fileId: string; approvedHosts: ReadonlyArray<string> }> = [];
+  download: () => Promise<{ bytes: Uint8Array }> = async () => ({ bytes: PNG });
+  readonly #backlog: Array<PollCall> = [];
+  readonly #waiters: Array<(call: PollCall) => void> = [];
+
+  nextPoll = (): Promise<PollCall> =>
+    this.#backlog.length > 0
+      ? Promise.resolve(this.#backlog.shift()!)
+      : new Promise((resolve) => this.#waiters.push(resolve));
+
+  readonly api: AChatProtocol = {
+    channels: async () => [
+      { name: `gen${BIDI}`, dm: false, joined: true, members: 2, topic: `t\n${BIDI}` },
+    ],
+    history: async (_config, input) => {
+      this.histories.push(input);
+      return { messages: [message("m1")], hasMore: true };
+    },
+    poll: (_config, input = {}, signal) =>
+      new Promise((resolve) => {
+        const call = { input, signal, resolve };
+        this.polls.push(call);
+        const waiter = this.#waiters.shift();
+        if (waiter) waiter(call);
+        else this.#backlog.push(call);
+      }),
+    downloadFile: (_config, input) => {
+      this.downloads.push({ fileId: input.fileId, approvedHosts: input.approvedHosts });
+      return this.download();
+    },
+  };
+}
+
+const aborted = (call: PollCall) =>
+  Effect.promise(
+    () =>
+      new Promise<void>((resolve) => {
+        if (call.signal?.aborted) resolve();
+        call.signal?.addEventListener("abort", () => resolve(), { once: true });
+      }),
+  );
+
+const SCOPES: Record<string, ReadonlyArray<string>> = {
+  admin: AuthAdministrativeClientScopes,
+  standard: AuthStandardClientScopes,
+  relayOnly: [AuthRelayConfigureScope],
+};
+
+const authLayer = Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+  authenticateHttpRequest: (request) => {
+    const who = request.headers["x-test-auth"];
+    if (who === "guest") {
+      return Effect.fail(new EnvironmentAuth.ServerAuthInvalidCredentialError({}));
+    }
+    const scopes = who === undefined ? undefined : SCOPES[who];
+    if (scopes === undefined) {
+      return Effect.fail(new EnvironmentAuth.ServerAuthMissingCredentialError());
+    }
+    return Effect.succeed({
+      scopes,
+      sessionId: `session-${who}`,
+      method: "browser-session-cookie",
+      proofKeyThumbprint: undefined,
+    } as never);
+  },
+});
+
+const world = () => {
+  const fake = new FakeWorld();
+  fake.add(ROOT);
+  fake.add(OFF_ROOT);
+  fake.add("thread-plain");
+  fake.child(ROOT, "thread-kid", "task-kid");
+  return fake;
+};
+
+const bind = (rootThreadId: string, expectedRevision = 0) =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    return yield* store.putAChatBinding({
+      rootThreadId,
+      identity: IDENTITY,
+      listenerEnabled: false,
+      storageHosts: ["storage.test"],
+      boundBySession: "session-admin",
+      expectedRevision,
+    });
+  });
+
+const run = <A, E>(
+  body: (
+    client: HttpClient.HttpClient,
+    revoked: Deferred.Deferred<void>,
+    fake: FakeProtocol,
+  ) => Effect.Effect<A, E, OrchStore>,
+  options: Partial<AChatHttpOptions> = {},
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fake = new FakeProtocol();
+      const revoked = yield* Deferred.make<void>();
+      const store = yield* Layer.build(layerWithRoots([ROOT, OFF_ROOT]));
+      const sessions = Layer.succeed(SessionStore.SessionStore, {
+        awaitInvalidation: () => Deferred.await(revoked),
+      } as never);
+      const routes = makeRoutesLayer({
+        sessions: new AChatSessions(),
+        achatHome: home,
+        pollWaitS: 1,
+        pollRetryDelayMs: 1,
+        protocol: fake.api,
+        ...options,
+      });
+      yield* HttpRouter.serve(routes, { disableListenLog: true, disableLogger: true }).pipe(
+        Layer.provide(Layer.mergeAll(world().layer, authLayer, sessions)),
+        Layer.build,
+        Effect.provide(Layer.succeedContext(store)),
+      );
+      return yield* body(yield* HttpClient.HttpClient, revoked, fake).pipe(
+        Effect.provideContext(store),
+      );
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+const as = (who: string) => ({ headers: { "x-test-auth": who } });
+
+const events = <E>(response: { readonly stream: Stream.Stream<Uint8Array, E> }) =>
+  response.stream.pipe(
+    Stream.decodeText,
+    Stream.splitLines,
+    Stream.filter((line) => line.startsWith("data: ")),
+    Stream.map((line) => JSON.parse(line.slice("data: ".length)) as Record<string, any>),
+  );
+
+const openStream = (client: HttpClient.HttpClient, path: string) =>
+  Effect.gen(function* () {
+    const ready = yield* Deferred.make<void>();
+    const response = yield* client.get(path, as("standard"));
+    expect(response.status).toBe(200);
+    expect(response.headers["content-type"]).toContain("text/event-stream");
+    const collected = yield* events(response).pipe(
+      Stream.tap((event) =>
+        event.type === "ready" ? Deferred.succeed(ready, undefined) : Effect.void,
+      ),
+      Stream.runCollect,
+      Effect.forkChild({ startImmediately: true }),
+    );
+    yield* Deferred.await(ready);
+    return collected;
+  });
+
+const ROUTES = [
+  "/api/fork/achat/identities",
+  `/api/fork/achat/threads/${ROOT}/channels`,
+  `/api/fork/achat/threads/${ROOT}/history`,
+  `/api/fork/achat/threads/${ROOT}/events`,
+  `/api/fork/achat/threads/${ROOT}/files/f1`,
+];
+
+describe("scopes and sessions", () => {
+  it.live("answers 401 to missing and guest credentials on every route", () =>
+    run((client) =>
+      Effect.gen(function* () {
+        yield* bind(ROOT);
+        for (const path of ROUTES) {
+          for (const who of [undefined, "guest"]) {
+            const response = yield* client.get(path, who === undefined ? {} : as(who));
+            expect(response.status, `${who ?? "anonymous"} ${path}`).toBe(401);
+            expect(yield* response.json).toMatchObject({ error: "unauthorized" });
+          }
+        }
+      }),
+    ),
+  );
+
+  it.live("lists identities only for relay:configure, without paths or tokens", () =>
+    run((client) =>
+      Effect.gen(function* () {
+        const standard = yield* client.get("/api/fork/achat/identities", as("standard"));
+        expect(standard.status).toBe(403);
+        expect(yield* standard.json).toMatchObject({ error: "insufficient_scope" });
+
+        const admin = yield* client.get("/api/fork/achat/identities", as("admin"));
+        expect(admin.status).toBe(200);
+        expect(admin.headers["cache-control"]).toBe("no-store");
+        const text = yield* admin.text;
+        expect(JSON.parse(text)).toEqual({
+          version: 1,
+          identities: [
+            { identity: IDENTITY, api: "https://api.test", hasKeyConfig: true, hasPublicKey: true },
+          ],
+        });
+        expect(text).not.toContain(keyPath);
+        expect(text).not.toContain("SECRET-TOKEN");
+        expect(text).not.toContain("PRIVATE");
+      }),
+    ),
+  );
+
+  it.live("serves the read routes to a standard paired session and refuses one without read", () =>
+    run((client, revoked) =>
+      Effect.gen(function* () {
+        yield* bind(ROOT);
+        for (const suffix of ["channels", "history", "events", "files/f1"]) {
+          const path = `/api/fork/achat/threads/${ROOT}/${suffix}`;
+          expect((yield* client.get(path, as("standard"))).status, path).toBe(200);
+          const refused = yield* client.get(path, as("relayOnly"));
+          expect(refused.status, path).toBe(403);
+          expect(yield* refused.json).toMatchObject({ error: "insufficient_scope" });
+        }
+        yield* Deferred.succeed(revoked, undefined);
+      }),
+    ),
+  );
+});
+
+describe("channels and history", () => {
+  it.live("answers 404 for unbound threads, plain threads and switched-off roots", () =>
+    run((client) =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* bind(OFF_ROOT);
+        const off = yield* store.putMode(OFF_ROOT, { enabled: false, source: "owner" }, null);
+        applyMode(off);
+        for (const thread of [ROOT, "thread-plain", OFF_ROOT, "thread-missing"]) {
+          for (const suffix of ["channels", "history", "events", "files/f1"]) {
+            const response = yield* client.get(
+              `/api/fork/achat/threads/${thread}/${suffix}`,
+              as("standard"),
+            );
+            expect(response.status, `${thread} ${suffix}`).toBe(404);
+            expect(yield* response.json).toMatchObject({ error: "not_found" });
+          }
+        }
+      }),
+    ),
+  );
+
+  it.live("resolves a member to its bound root and escapes names, topics and messages", () =>
+    run((client, _revoked, fake) =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* bind(ROOT);
+        yield* store.upsertMember({
+          threadId: "thread-kid",
+          rootThreadId: ROOT,
+          parentThreadId: ROOT,
+          depth: 1,
+          kind: "subagent",
+          source: "delegate",
+        });
+        putMember("thread-kid", {
+          rootThreadId: ROOT,
+          depth: 1,
+          kind: "subagent",
+          parentThreadId: ROOT,
+        });
+        const channels = yield* client.get(
+          "/api/fork/achat/threads/thread-kid/channels",
+          as("standard"),
+        );
+        expect(channels.headers["cache-control"]).toBe("no-store");
+        expect(yield* channels.json).toEqual({
+          version: 1,
+          identity: IDENTITY,
+          channels: [
+            {
+              name: "genevil\\u202etxt\\u0007",
+              dm: false,
+              joined: true,
+              members: 2,
+              topic: "t ⏎ evil\\u202etxt\\u0007",
+            },
+          ],
+        });
+        const history = yield* client.get(
+          "/api/fork/achat/threads/thread-kid/history?channel=%23general&before=m9&limit=20",
+          as("standard"),
+        );
+        const body = (yield* history.json) as any;
+        expect(body).toMatchObject({ version: 1, identity: IDENTITY, hasMore: true });
+        expect(body.messages[0].text).toBe("evil\\u202etxt\\u0007");
+        expect(fake.histories).toEqual([{ limit: 20, channel: "#general", before: "m9" }]);
+      }),
+    ),
+  );
+
+  it.live("refuses a bad limit or channel with 422 and defaults the limit to 50", () =>
+    run((client, _revoked, fake) =>
+      Effect.gen(function* () {
+        yield* bind(ROOT);
+        const base = `/api/fork/achat/threads/${ROOT}/history`;
+        for (const query of ["limit=0", "limit=101", "limit=abc", "limit=1.5", "channel=nope"]) {
+          const response = yield* client.get(`${base}?${query}`, as("standard"));
+          expect(response.status, query).toBe(422);
+          expect(yield* response.json).toMatchObject({ error: "bad_request" });
+        }
+        expect((yield* client.get(base, as("standard"))).status).toBe(200);
+        expect(fake.histories).toEqual([{ limit: 50 }]);
+      }),
+    ),
+  );
+});
+
+describe("live events", () => {
+  it.live("shares one poll fiber, fans out escaped messages, and ends on revocation", () =>
+    run((client, _revoked, fake) =>
+      Effect.gen(function* () {
+        const binding = yield* bind(ROOT);
+        const path = `/api/fork/achat/threads/${ROOT}/events`;
+        const first = yield* openStream(client, path);
+        const second = yield* openStream(client, path);
+        const call = yield* Effect.promise(fake.nextPoll);
+        expect(call.input).toMatchObject({ fromNow: true, waitS: 1 });
+        call.resolve({ messages: [message("m1")], cursor: "c1" });
+        const next = yield* Effect.promise(fake.nextPoll);
+        expect(next.input).toMatchObject({ after: "c1" });
+        expect(fake.polls).toHaveLength(2);
+
+        Bus.publish({
+          type: "achat_revoked",
+          rootThreadId: ROOT,
+          revision: binding.revision,
+          reason: "stale",
+        });
+        Bus.publish({
+          type: "achat_revoked",
+          rootThreadId: "other-root",
+          revision: binding.revision + 1,
+          reason: "other",
+        });
+        Bus.publish({
+          type: "achat_revoked",
+          rootThreadId: ROOT,
+          revision: binding.revision + 1,
+          reason: "unbound",
+        });
+        for (const stream of [first, second]) {
+          const seen = yield* Fiber.join(stream);
+          expect(seen).toEqual([
+            { type: "ready" },
+            { type: "message", message: { ...message("m1"), text: "evil\\u202etxt\\u0007" } },
+            { type: "revoked", reason: "unbound" },
+          ]);
+        }
+        yield* aborted(next);
+        expect(fake.polls).toHaveLength(2);
+      }),
+    ),
+  );
+
+  it.live("ends the stream when the session is invalidated", () =>
+    run((client, revoked, fake) =>
+      Effect.gen(function* () {
+        yield* bind(ROOT);
+        const stream = yield* openStream(client, `/api/fork/achat/threads/${ROOT}/events`);
+        const call = yield* Effect.promise(fake.nextPoll);
+        yield* Deferred.succeed(revoked, undefined);
+        expect(yield* Fiber.join(stream)).toEqual([{ type: "ready" }]);
+        yield* aborted(call);
+        expect(fake.polls).toHaveLength(1);
+      }),
+    ),
+  );
+
+  it.live("revokes at once when the binding changed before the stream subscribed", () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const config: AChatIdentityConfig = {
+      identity: IDENTITY,
+      api: "https://api.test",
+      keyPath: "/nonexistent",
+      publicKey: "ssh-ed25519 AAAATEST",
+      model: null,
+      ownersOnly: null,
+    };
+    return run(
+      (client, _revoked, fake) =>
+        Effect.gen(function* () {
+          const store = yield* OrchStore;
+          const binding = yield* bind(ROOT);
+          const pending = yield* client
+            .get(`/api/fork/achat/threads/${ROOT}/events`, as("standard"))
+            .pipe(
+              Effect.flatMap((response) => Stream.runCollect(events(response))),
+              Effect.forkChild({ startImmediately: true }),
+            );
+          yield* Effect.promise(() => entered.promise);
+          yield* store.deleteAChatBinding(ROOT, binding.revision);
+          release.resolve();
+          expect(yield* Fiber.join(pending)).toEqual([
+            { type: "ready" },
+            { type: "revoked", reason: "binding_changed" },
+          ]);
+          expect(fake.polls).toHaveLength(0);
+        }),
+      {
+        resolveIdentity: async () => {
+          entered.resolve();
+          await release.promise;
+          return config;
+        },
+      },
+    );
+  });
+});
+
+describe("live feed fiber", () => {
+  const config: AChatIdentityConfig = {
+    identity: IDENTITY,
+    api: "https://api.test",
+    keyPath: "/nonexistent",
+    publicKey: null,
+    model: null,
+    ownersOnly: null,
+  };
+
+  it.live("runs one poll loop per binding and stops when the last subscriber leaves", () =>
+    Effect.gen(function* () {
+      const fake = new FakeProtocol();
+      const live = makeLiveFeeds({
+        poll: fake.api.poll,
+        sessions: new AChatSessions(),
+        waitS: 1,
+        retryDelayMs: 1,
+      });
+      const one = yield* Scope.make();
+      const two = yield* Scope.make();
+      yield* live
+        .subscribe("root:1", config)
+        .pipe(Effect.provideService(Scope.Scope, one), Effect.asVoid);
+      yield* live
+        .subscribe("root:1", config)
+        .pipe(Effect.provideService(Scope.Scope, two), Effect.asVoid);
+      const call = yield* Effect.promise(fake.nextPoll);
+      expect(live.size()).toBe(1);
+      yield* Scope.close(one, Exit.void);
+      expect(live.size()).toBe(1);
+      yield* Scope.close(two, Exit.void);
+      expect(live.size()).toBe(0);
+      yield* aborted(call);
+      expect(fake.polls).toHaveLength(1);
+    }),
+  );
+
+  it.live("backs off and resumes after a failed poll", () =>
+    Effect.gen(function* () {
+      let failures = 0;
+      const fake = new FakeProtocol();
+      const live = makeLiveFeeds({
+        poll: (client, input, signal) => {
+          if (failures < 2) {
+            failures += 1;
+            return Promise.reject(new AChatError("down", "upstream_error"));
+          }
+          return fake.api.poll(client, input, signal);
+        },
+        sessions: new AChatSessions(),
+        waitS: 1,
+        retryDelayMs: 1,
+      });
+      const scope = yield* Scope.make();
+      yield* live
+        .subscribe("root:2", config)
+        .pipe(Effect.provideService(Scope.Scope, scope), Effect.asVoid);
+      const call = yield* Effect.promise(fake.nextPoll);
+      expect(failures).toBe(2);
+      expect(call.input).toMatchObject({ fromNow: true });
+      yield* Scope.close(scope, Exit.void);
+    }),
+  );
+});
+
+describe("file downloads", () => {
+  it.live("returns bytes as an attachment with safe headers and the binding's hosts", () =>
+    run((client, _revoked, fake) =>
+      Effect.gen(function* () {
+        yield* bind(ROOT);
+        const response = yield* client.get(
+          `/api/fork/achat/threads/${ROOT}/files/f%201?name=${encodeURIComponent('evil"\r\n/..\\x.html')}`,
+          as("standard"),
+        );
+        expect(response.status).toBe(200);
+        expect(response.headers["content-type"]).toBe("image/png");
+        expect(response.headers["content-disposition"]).toBe(
+          'attachment; filename="evil____.._x.html"',
+        );
+        expect(response.headers["x-content-type-options"]).toBe("nosniff");
+        expect(response.headers["cache-control"]).toBe("no-store");
+        expect(new Uint8Array(yield* response.arrayBuffer)).toEqual(PNG);
+        expect(fake.downloads).toEqual([{ fileId: "f 1", approvedHosts: ["storage.test"] }]);
+      }),
+    ),
+  );
+
+  it.live("never serves HTML or SVG as anything but octet-stream", () =>
+    run((client, _revoked, fake) =>
+      Effect.gen(function* () {
+        yield* bind(ROOT);
+        for (const body of [
+          "<html><script>x</script>",
+          '<svg xmlns="http://www.w3.org/2000/svg">',
+        ]) {
+          fake.download = async () => ({ bytes: new TextEncoder().encode(body) });
+          const response = yield* client.get(
+            `/api/fork/achat/threads/${ROOT}/files/f1`,
+            as("standard"),
+          );
+          expect(response.headers["content-type"]).toBe("application/octet-stream");
+          expect(response.headers["content-disposition"]).toBe('attachment; filename="f1"');
+        }
+      }),
+    ),
+  );
+
+  it.live("maps unapproved hosts to 403, missing files to 404 and oversize to 413", () =>
+    run((client, _revoked, fake) =>
+      Effect.gen(function* () {
+        yield* bind(ROOT);
+        const get = () => client.get(`/api/fork/achat/threads/${ROOT}/files/f1`, as("standard"));
+        fake.download = () =>
+          Promise.reject(
+            new AChatError(
+              "storage host evil.test is not approved for @alice/main",
+              "storage_unapproved",
+              0,
+              "evil.test",
+            ),
+          );
+        const unapproved = yield* get();
+        expect(unapproved.status).toBe(403);
+        expect(yield* unapproved.json).toEqual({
+          error: "storage_unapproved",
+          message: "storage host evil.test is not approved for @alice/main",
+          host: "evil.test",
+        });
+        fake.download = () => Promise.reject(new AChatError("no such file", "not_found", 404));
+        const missing = yield* get();
+        expect(missing.status).toBe(404);
+        expect(yield* missing.json).toMatchObject({ error: "not_found" });
+        fake.download = () =>
+          Promise.reject(new AChatError("storage.test sent too much", "too_large", 200));
+        const large = yield* get();
+        expect(large.status).toBe(413);
+        expect(yield* large.json).toMatchObject({ error: "too_large" });
+        fake.download = () => Promise.reject(new AChatError("boom", "upstream_error", 500));
+        expect((yield* get()).status).toBe(502);
+      }),
+    ),
+  );
+
+  it.live("refuses file ids with separators or control characters", () =>
+    run((client) =>
+      Effect.gen(function* () {
+        yield* bind(ROOT);
+        for (const id of ["a%2Fb", "a%5Cb", "a%0Ab"]) {
+          const response = yield* client.get(
+            `/api/fork/achat/threads/${ROOT}/files/${id}`,
+            as("standard"),
+          );
+          expect(response.status, id).toBe(422);
+        }
+      }),
+    ),
+  );
+
+  it("sanitizes filenames and sniffs only safe image types", () => {
+    expect(sanitizeFilename('a"b\\c/d\r\ne;f')).toBe("a_b_c_d__e_f");
+    expect(sanitizeFilename("...hidden")).toBe("hidden");
+    expect(sanitizeFilename("‮\u0000")).toBe("__");
+    expect(sanitizeFilename("")).toBe("download");
+    expect(sniffContentType(PNG)).toBe("image/png");
+    expect(sniffContentType(Uint8Array.from([0xff, 0xd8, 0xff, 0xe0]))).toBe("image/jpeg");
+    expect(sniffContentType(new TextEncoder().encode("RIFF\0\0\0\0WEBPVP8 "))).toBe("image/webp");
+    expect(sniffContentType(new TextEncoder().encode("<svg/>"))).toBe("application/octet-stream");
+  });
+});

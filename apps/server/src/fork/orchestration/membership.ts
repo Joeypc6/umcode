@@ -61,6 +61,7 @@ import {
   readThreadFacts,
   readWorkerOrigin,
   registerWorkerRow,
+  replaceBoundRoots,
   replaceCache,
   setEnvironmentId,
   type Membership,
@@ -190,7 +191,45 @@ export const refreshCache = Effect.fn("OrchMembership.refreshCache")(function* (
     ),
     workers,
   );
+  const enabled = new Set(modes.map((mode) => mode.threadId));
+  const bindings = yield* store.listAChatBindings();
+  replaceBoundRoots(
+    bindings
+      .filter((binding) => enabled.has(binding.rootThreadId))
+      .map(
+        (binding) =>
+          [
+            binding.rootThreadId,
+            { identity: binding.identity, revision: binding.revision },
+          ] as const,
+      ),
+  );
 });
+
+/** Removes a deleted root's a-chat binding under its thread lock and ends its streams; never fails the caller. */
+export const revokeDeletedRootAChat = Effect.fn("OrchMembership.revokeDeletedRootAChat")(
+  function* (rootThreadId: string) {
+    const store = yield* OrchStore;
+    const result = yield* store.deleteAChatBinding(rootThreadId, null);
+    if (!result.removed) return;
+    Bus.publish({
+      type: "achat_revoked",
+      rootThreadId,
+      revision: result.revision,
+      reason: "thread_deleted",
+    });
+    Bus.publish({ type: "ops", rootThreadId, sections: ["achat", "summary"] });
+  },
+  (effect, rootThreadId) =>
+    effect.pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Could not remove a deleted root's a-chat binding.", {
+          rootThreadId,
+          message: error._tag === "OrchStale" ? "stale" : error.message,
+        }),
+      ),
+    ),
+);
 
 /** Applies one mode change to the cache; enabling clears the negative cache, disabling evicts the tree. */
 export const applyMode = (mode: ModeRow): ReadonlyArray<string> => {
@@ -899,6 +938,8 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
           Bus.publish({ type: "members", rootThreadId: id, threadIds: evicted });
         }),
       );
+      // The thread lock is taken only after the event's transaction, in lock-then-transaction order.
+      defer(revokeDeletedRootAChat(id));
     }
     const row = yield* store.softDeleteMember(id, at);
     yield* dropDeletedThread(store, id);
@@ -1039,6 +1080,7 @@ const rootIsLive = Effect.fn("OrchMembership.rootIsLive")(function* (rootThreadI
     Bus.publish({ type: "mode", threadId: rootThreadId, enabled: false });
     Bus.publish({ type: "members", rootThreadId, threadIds: evicted });
   }
+  yield* revokeDeletedRootAChat(rootThreadId);
   return false;
 });
 

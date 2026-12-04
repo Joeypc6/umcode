@@ -38,8 +38,14 @@ export interface FallbackUpsert {
 const NEGATIVE_CACHE_LIMIT = 10_000;
 export const MAX_WALK_HOPS = 64;
 
+export interface BoundRoot {
+  readonly identity: string;
+  readonly revision: number;
+}
+
 const members = new Map<string, Membership>();
 const roots = new Map<string, RootMode>();
+const boundRoots = new Map<string, BoundRoot>();
 const negative = new Map<string, true>();
 const admittedWorkers = new Map<string, WorkerOrigin>();
 const workerRows = new Map<string, WorkerOrigin>();
@@ -69,6 +75,22 @@ export const setEnvironmentId = (id: string | undefined): void => {
 export const environmentIdOf = (): string | undefined => environmentId;
 
 export const rootModeOf = (rootThreadId: string): RootMode | undefined => roots.get(rootThreadId);
+
+export const activeBindingOf = (rootThreadId: string): BoundRoot | undefined =>
+  boundRoots.get(rootThreadId);
+
+export const setBoundRoot = (rootThreadId: string, binding: BoundRoot): void => {
+  boundRoots.set(rootThreadId, binding);
+};
+
+export const deleteBoundRoot = (rootThreadId: string): void => {
+  boundRoots.delete(rootThreadId);
+};
+
+export const replaceBoundRoots = (next: ReadonlyArray<readonly [string, BoundRoot]>): void => {
+  boundRoots.clear();
+  for (const [rootThreadId, binding] of next) boundRoots.set(rootThreadId, binding);
+};
 
 export const replaceCache = (
   nextRoots: ReadonlyArray<readonly [string, RootMode]>,
@@ -112,6 +134,7 @@ export const evictTree = (rootThreadId: string): ReadonlyArray<string> => {
     }
   }
   roots.delete(rootThreadId);
+  boundRoots.delete(rootThreadId);
   return evicted;
 };
 
@@ -462,6 +485,7 @@ export const readStopReceipt = (commandId: string): StopReceiptInfo | null => {
 export const resetForTests = (): void => {
   members.clear();
   roots.clear();
+  boundRoots.clear();
   negative.clear();
   admittedWorkers.clear();
   workerRows.clear();

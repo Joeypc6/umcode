@@ -1,4 +1,5 @@
 import { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -8,7 +9,7 @@ import * as Layer from "effect/Layer";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../../serverActivation.ts";
-import { OrchStore, type OrchStoreError, type OutboxRow } from "./store.ts";
+import { ACHAT_BINDING_CHANGED, OrchStore, type OrchStoreError, type OutboxRow } from "./store.ts";
 
 const GONE = "thread is gone";
 const SEND_FAILED = "Could not send the note to the thread.";
@@ -16,6 +17,9 @@ const POLL_EVERY = Duration.seconds(5);
 const BACKOFF_BASE_MS = 5_000;
 const BACKOFF_CAP_MS = 5 * 60_000;
 const BATCH = 50;
+const PRUNE_EVERY_MS = 60 * 60_000;
+const ACHAT_SEEN_KEEP_MS = 7 * 24 * 60 * 60_000;
+const ACHAT_SENT_KEEP_MS = 14 * 24 * 60 * 60_000;
 
 export const backoffMs = (attempts: number): number =>
   Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, attempts));
@@ -47,9 +51,26 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
       ),
     );
   const abandon = () => store.markOutbox(row.commandId, { _tag: "Abandoned", reason: GONE });
+  const bindingHolds = Effect.gen(function* () {
+    if (row.kind !== "achat") return true;
+    const binding = yield* store.getAChatBinding(row.threadId);
+    const mode = yield* store.getMode(row.threadId);
+    return (
+      binding !== null &&
+      binding.revision === row.bindingRevision &&
+      (row.subjectId === "reply_affinity" || binding.listenerEnabled) &&
+      mode?.enabled === true
+    );
+  });
   const critical = Effect.gen(function* () {
     const current = yield* store.getOutbox(row.commandId);
     if (current === null || current.state !== "pending") return current;
+    if (!(yield* bindingHolds)) {
+      return yield* store.markOutbox(row.commandId, {
+        _tag: "Abandoned",
+        reason: ACHAT_BINDING_CHANGED,
+      });
+    }
     if (shell._tag === "Failure") return yield* failed(shell.failure);
     if (shell.success === null || shell.success.deletedAt !== null) return yield* abandon();
     const sent = yield* threads
@@ -79,9 +100,11 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
     return yield* gone ? abandon() : failed(sent.failure);
   });
   // Todo writes that supersede an unpark note take this lock, so check, send and record are one step for them.
-  return yield* row.kind === "unpark" && row.subjectId !== null
-    ? store.withTodoLock(row.threadId, row.subjectId, critical)
-    : critical;
+  if (row.kind === "unpark" && row.subjectId !== null) {
+    return yield* store.withTodoLock(row.threadId, row.subjectId, critical);
+  }
+  // Binding changes take the root's thread lock, so none can commit between the re-check and the send.
+  return yield* row.kind === "achat" ? store.withThreadLock(row.threadId, critical) : critical;
 });
 
 /** The one deliverer for every outbox note; ids are stable, so a retry is a receipt replay, and concurrent callers share one send. */
@@ -161,15 +184,37 @@ export const drain = Effect.fn("OrchOutbox.drain")(function* () {
   return due.length;
 });
 
+/** Drops a-chat seen rows after 7 days and sent rows (reply affinity) after 14. */
+export const pruneAChat = Effect.fn("OrchOutbox.pruneAChat")(function* () {
+  const store = yield* OrchStore;
+  const now = yield* DateTime.now;
+  const before = (ms: number) => DateTime.formatIso(DateTime.subtract(now, { milliseconds: ms }));
+  const seen = yield* store.pruneAChatSeen(before(ACHAT_SEEN_KEEP_MS));
+  const sent = yield* store.pruneAChatSent(before(ACHAT_SENT_KEEP_MS));
+  return { seen, sent };
+});
+
 export const outboxLayer = Layer.effectDiscard(
   forkParked(
-    Effect.forever(
-      drain().pipe(
-        Effect.catch((error) =>
-          Effect.logWarning("The orchestration outbox pass failed.", { message: messageOf(error) }),
+    Effect.gen(function* () {
+      let prunedAt = -Infinity;
+      const pruneIfDue = Effect.gen(function* () {
+        const at = yield* Clock.currentTimeMillis;
+        if (at - prunedAt < PRUNE_EVERY_MS) return;
+        prunedAt = at;
+        yield* pruneAChat();
+      });
+      return yield* Effect.forever(
+        drain().pipe(
+          Effect.andThen(pruneIfDue),
+          Effect.catch((error) =>
+            Effect.logWarning("The orchestration outbox pass failed.", {
+              message: messageOf(error),
+            }),
+          ),
+          Effect.andThen(Effect.sleep(POLL_EVERY)),
         ),
-        Effect.andThen(Effect.sleep(POLL_EVERY)),
-      ),
-    ),
+      );
+    }),
   ),
 );

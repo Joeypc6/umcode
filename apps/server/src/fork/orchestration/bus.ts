@@ -16,7 +16,13 @@ export type BusEvent =
       readonly sections: ReadonlyArray<string>;
     }
   | { readonly type: "summary"; readonly rootThreadId: string }
-  | { readonly type: "roles"; readonly rootThreadId?: string };
+  | { readonly type: "roles"; readonly rootThreadId?: string }
+  | {
+      readonly type: "achat_revoked";
+      readonly rootThreadId: string;
+      readonly revision: number;
+      readonly reason: string;
+    };
 
 // Process-wide, so the follower, the handlers and every route share one feed whichever layer built them.
 const subscribers = new Set<Queue.Queue<BusEvent>>();
