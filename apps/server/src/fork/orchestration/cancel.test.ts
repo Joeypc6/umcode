@@ -1317,6 +1317,86 @@ it.effect(
   },
 );
 
+it.effect(
+  "serializes concurrent same-root cancels sharing a clientRequestId so the second refuses before upstream stops any descendants",
+  () => {
+    const fake = workerWorld();
+    fake.child("lead", "other", "task-other");
+    fake.child("other", "other-child", "task-other-child");
+    fake.threads.get("other")!.runtimeMode = "auto-accept-edits";
+    fake.threads.get("other-child")!.runtimeMode = "auto-accept-edits";
+    const stopped: Array<string> = [];
+    const enteredFirst = Deferred.makeUnsafe<void>();
+    const releaseFirst = Deferred.makeUnsafe<void>();
+    const upstreamDescendantsStopped: Array<string> = [];
+    return withSw(
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* seedWorker(stopped);
+        yield* member(store, "other", "lead", 2, "task-other");
+        yield* member(store, "other-child", "other", 3, "task-other-child");
+        const receiptById = new Map<string, object>();
+        const receipts = Layer.mock(CommandReceiptStoreV2)({
+          getByCommandId: (id) =>
+            Effect.succeed(
+              receiptById.has(id) ? Option.some(receiptById.get(id)! as never) : Option.none(),
+            ),
+        });
+        const run = (
+          _scope: McpInvocationContext.McpInvocationScope,
+          req: OrchestratorMcpTaskCancelInput,
+        ) =>
+          Effect.gen(function* () {
+            if (req.taskId === "task-worker") {
+              yield* Deferred.succeed(enteredFirst, undefined);
+              yield* Deferred.await(releaseFirst);
+              const id = `command:mcp:ns:cancel-task:${encodeURIComponent(req.clientRequestId!)}`;
+              receiptById.set(id, {
+                commandId: id,
+                threadId: "worker",
+                commandType: "thread.stop",
+                acceptedAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+                resultSequence: 1,
+                status: "accepted",
+                error: null,
+              });
+              return cancelled;
+            }
+            if (req.taskId === "task-other") {
+              upstreamDescendantsStopped.push("other-child");
+            }
+            return cancelled;
+          });
+        const first = yield* Effect.forkChild(
+          forkCancelTask(
+            scopeOf("root"),
+            { ...cancelInput("task-worker"), clientRequestId: "shared-key" } as never,
+            run,
+          ).pipe(Effect.provide(receipts)),
+        );
+        yield* Deferred.await(enteredFirst);
+        const second = yield* Effect.forkChild(
+          forkCancelTask(
+            scopeOf("root"),
+            { ...cancelInput("task-other"), clientRequestId: "shared-key" } as never,
+            run,
+          ).pipe(Effect.provide(receipts), Effect.flip),
+        );
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(releaseFirst, undefined);
+        yield* Fiber.join(first);
+        const secondError = yield* Fiber.join(second);
+        expect(secondError.code).toBe("invalid_request");
+        expect(upstreamDescendantsStopped).toEqual([]);
+        expect(stopped).toEqual(["run-leaf"]);
+      }).pipe(
+        Effect.provide(workerEnv(fake, stopped)),
+        Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),
+      ),
+    );
+  },
+);
+
 it.effect("readStopReceipt returns receipt metadata from statev2.sqlite for Stop validation", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

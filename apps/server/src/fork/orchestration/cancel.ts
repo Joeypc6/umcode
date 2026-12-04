@@ -13,6 +13,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
+import * as Semaphore from "effect/Semaphore";
 
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import { interactionModeRank, runtimeModeRank } from "../../mcp/delegatedTaskModes.ts";
@@ -380,6 +381,50 @@ const isAcceptedStopFor = (
   receipt.commandType === "thread.stop" &&
   receipt.threadId === childThreadId;
 
+const commandLocks = new Map<string, { readonly semaphore: Semaphore.Semaphore; users: number }>();
+
+const withCommandLock = <A, E, R>(
+  commandId: string,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const entry = commandLocks.get(commandId) ?? {
+        semaphore: Semaphore.makeUnsafe(1),
+        users: 0,
+      };
+      commandLocks.set(commandId, entry);
+      entry.users++;
+      return entry;
+    }),
+    (entry) => entry.semaphore.withPermits(1)(effect),
+    (entry) =>
+      Effect.sync(() => {
+        if (--entry.users === 0) commandLocks.delete(commandId);
+      }),
+  );
+
+const assertNoReceiptCollision = Effect.fn("OrchCancel.assertNoReceiptCollision")(function* (
+  services: Services,
+  stopCommandId: string,
+  targetThreadId: string,
+  cancelKey: string,
+) {
+  const prior = yield* lookupStopReceipt(services, stopCommandId).pipe(Effect.mapError(unexpected));
+  if (
+    prior !== null &&
+    (prior.aggregateKind !== "thread" ||
+      prior.commandType !== "thread.stop" ||
+      prior.threadId !== targetThreadId ||
+      prior.status === "rejected")
+  ) {
+    return yield* failure(
+      "invalid_request",
+      `Cancel request key ${cancelKey} collides with an existing ${prior.status} ${prior.commandType} receipt. Nothing was stopped.`,
+    );
+  }
+});
+
 const taskStopCommitted = Effect.fn("OrchCancel.taskStopCommitted")(function* (
   services: Services,
   ownerId: string,
@@ -703,7 +748,22 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
   const own = yield* services.threads
     .getThreadRecords(callerId, ["subagents"], { subagentIds: [input.taskId] })
     .pipe(Effect.mapError(unexpected));
-  if (own.subagents.some((task) => task.id === input.taskId && task.origin === "app_owned")) {
+  const ownTask = own.subagents.find(
+    (task) => task.id === input.taskId && task.origin === "app_owned",
+  );
+  if (ownTask !== undefined) {
+    if (ownTask.childThreadId !== null && input.clientRequestId !== undefined) {
+      const stopCommandId = cancelCommandId(caller.requestNamespace, input.clientRequestId);
+      return yield* withCommandLock(
+        stopCommandId,
+        assertNoReceiptCollision(
+          services,
+          stopCommandId,
+          ownTask.childThreadId,
+          input.clientRequestId,
+        ).pipe(Effect.andThen(run(scope, input))),
+      );
+    }
     return yield* run(scope, input);
   }
   const target = yield* services.store.memberByTask(input.taskId).pipe(Effect.mapError(unexpected));
@@ -759,190 +819,180 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
   const cancelRequest =
     input.clientRequestId === undefined ? { ...input, clientRequestId: cancelKey } : input;
   const stopCommandId = cancelCommandId(caller.requestNamespace, cancelKey);
-  const priorReceipt = yield* lookupStopReceipt(services, stopCommandId).pipe(
-    Effect.mapError(unexpected),
-  );
-  if (
-    priorReceipt !== null &&
-    (priorReceipt.aggregateKind !== "thread" ||
-      priorReceipt.commandType !== "thread.stop" ||
-      priorReceipt.threadId !== target.threadId)
-  ) {
-    return yield* failure(
-      "invalid_request",
-      `Cancel request key ${cancelKey} collides with an existing ${priorReceipt.commandType} receipt. Nothing was stopped.`,
-    );
-  }
   const barrierIds = new Set<string>(initial.collected.threads.keys());
   const reason = input.reason ?? "stopped by ancestor cancel";
   const execution: ExecuteInput = { scope: caller, run, reason, stopped: new Set([input.taskId]) };
   let handoffPending = false;
-  const result = yield* Effect.gen(function* () {
-    raiseBarrier(barrierIds, token);
-    return yield* services.store.withRootLock(
-      membership.rootThreadId,
-      Effect.gen(function* () {
-        const live = yield* services.store
-          .liveReservations(membership.rootThreadId)
-          .pipe(Effect.mapError(unexpected));
-        for (const row of live) {
-          if (initial.collected.threads.has(row.parentThreadId)) {
-            yield* services.store
-              .releaseReservation(row.id, "cancelling")
-              .pipe(Effect.mapError(unexpected));
+  const result = yield* withCommandLock(
+    stopCommandId,
+    Effect.gen(function* () {
+      raiseBarrier(barrierIds, token);
+      return yield* services.store.withRootLock(
+        membership.rootThreadId,
+        Effect.gen(function* () {
+          yield* assertNoReceiptCollision(services, stopCommandId, target.threadId, cancelKey);
+          const live = yield* services.store
+            .liveReservations(membership.rootThreadId)
+            .pipe(Effect.mapError(unexpected));
+          for (const row of live) {
+            if (initial.collected.threads.has(row.parentThreadId)) {
+              yield* services.store
+                .releaseReservation(row.id, "cancelling")
+                .pipe(Effect.mapError(unexpected));
+            }
           }
-        }
-        const ownerScope = ownerScopeOf(caller, ownerId, ownerShell.providerInstanceId);
-        let journalKey: string | undefined;
-        const persistActions = (actions: ReadonlyArray<PlanAction>, alwaysCommit = false) =>
-          !alwaysCommit && actions.length === 0
-            ? Effect.succeed(true)
-            : recordCascadeIntent(services.store, {
-                ownerThreadId: ownerId,
-                childThreadId: target.threadId,
-                taskId: input.taskId,
-                plan: { effectiveCeiling, actions },
-                sweepPending: true,
-              }).pipe(
-                Effect.tap((recorded) =>
-                  Effect.sync(() => {
-                    journalKey = recorded.key;
-                    handoffPending = true;
-                  }),
-                ),
-                Effect.as(true),
-                Effect.catch((error) =>
-                  Effect.logWarning("Could not journal cancel actions before stopping.", {
-                    taskId: input.taskId,
-                    message: String(error),
-                  }).pipe(Effect.as(false)),
-                ),
-              );
-        const acknowledge = (
-          resolved: ReadonlyArray<PlanAction>,
-          deleteIfEmpty: boolean,
-          clearSweep = false,
-        ) =>
-          journalKey === undefined
-            ? Effect.succeed(0)
-            : acknowledgeCascadeActions(
-                services.store,
-                journalKey,
-                new Set(resolved.map(actionKey)),
-                deleteIfEmpty,
-                clearSweep,
-              ).pipe(
-                Effect.catch((error) =>
-                  Effect.logWarning("Could not acknowledge resolved cancel actions.", {
-                    taskId: input.taskId,
-                    message: String(error),
-                  }).pipe(Effect.as(1)),
-                ),
-              );
-        const recorded = yield* recordCascadeIntent(services.store, {
-          ownerThreadId: ownerId,
-          childThreadId: target.threadId,
-          taskId: input.taskId,
-          plan: { effectiveCeiling, actions: initial.actions },
-          sweepPending: true,
-          state: "prepared",
-          stopCommandId,
-        }).pipe(Effect.mapError(unexpected));
-        journalKey = recorded.key;
-        const outcome = yield* run(ownerScope, cancelRequest).pipe(
-          Effect.onExit((exit) => {
-            if (Exit.isSuccess(exit)) return Effect.void;
-            return exitUnlessInterrupted(
-              taskStopCommitted(services, ownerId, target.threadId, input.taskId, stopCommandId),
-            ).pipe(
-              Effect.flatMap((checked) => {
-                if (Exit.isFailure(checked)) {
-                  handoffPending = true;
-                  return Effect.void;
-                }
-                if (checked.value) {
-                  handoffPending = true;
-                  return activatePreparedCascade(services.store, recorded.key).pipe(
-                    Effect.asVoid,
-                    Effect.catch(() => Effect.void),
-                  );
-                }
-                return discardPreparedCascade(services.store, recorded.key).pipe(
-                  Effect.asVoid,
-                  Effect.catch(() => Effect.sync(() => void (handoffPending = true))),
+          const ownerScope = ownerScopeOf(caller, ownerId, ownerShell.providerInstanceId);
+          let journalKey: string | undefined;
+          const persistActions = (actions: ReadonlyArray<PlanAction>, alwaysCommit = false) =>
+            !alwaysCommit && actions.length === 0
+              ? Effect.succeed(true)
+              : recordCascadeIntent(services.store, {
+                  ownerThreadId: ownerId,
+                  childThreadId: target.threadId,
+                  taskId: input.taskId,
+                  plan: { effectiveCeiling, actions },
+                  sweepPending: true,
+                }).pipe(
+                  Effect.tap((recorded) =>
+                    Effect.sync(() => {
+                      journalKey = recorded.key;
+                      handoffPending = true;
+                    }),
+                  ),
+                  Effect.as(true),
+                  Effect.catch((error) =>
+                    Effect.logWarning("Could not journal cancel actions before stopping.", {
+                      taskId: input.taskId,
+                      message: String(error),
+                    }).pipe(Effect.as(false)),
+                  ),
                 );
-              }),
-            );
-          }),
-        );
-        const afterReceipt = yield* lookupStopReceipt(services, stopCommandId).pipe(
-          Effect.mapError(unexpected),
-        );
-        if (afterReceipt !== null && !isAcceptedStopFor(afterReceipt, target.threadId)) {
-          yield* discardPreparedCascade(services.store, recorded.key).pipe(
-            Effect.asVoid,
-            Effect.catch(() => Effect.sync(() => void (handoffPending = true))),
-          );
-          return yield* failure(
-            "invalid_request",
-            `Cancel request key ${cancelKey} matched a ${afterReceipt.status} ${afterReceipt.commandType} receipt instead of an accepted thread.stop for the target. Nothing was stopped.`,
-          );
-        }
-        handoffPending = true;
-        yield* activatePreparedCascade(services.store, recorded.key).pipe(
-          Effect.asVoid,
-          Effect.catch((error) =>
-            Effect.logWarning("Could not activate prepared cancel anchor.", {
-              taskId: input.taskId,
-              message: String(error),
+          const acknowledge = (
+            resolved: ReadonlyArray<PlanAction>,
+            deleteIfEmpty: boolean,
+            clearSweep = false,
+          ) =>
+            journalKey === undefined
+              ? Effect.succeed(0)
+              : acknowledgeCascadeActions(
+                  services.store,
+                  journalKey,
+                  new Set(resolved.map(actionKey)),
+                  deleteIfEmpty,
+                  clearSweep,
+                ).pipe(
+                  Effect.catch((error) =>
+                    Effect.logWarning("Could not acknowledge resolved cancel actions.", {
+                      taskId: input.taskId,
+                      message: String(error),
+                    }).pipe(Effect.as(1)),
+                  ),
+                );
+          const recorded = yield* recordCascadeIntent(services.store, {
+            ownerThreadId: ownerId,
+            childThreadId: target.threadId,
+            taskId: input.taskId,
+            plan: { effectiveCeiling, actions: initial.actions },
+            sweepPending: true,
+            state: "prepared",
+            stopCommandId,
+          }).pipe(Effect.mapError(unexpected));
+          journalKey = recorded.key;
+          const outcome = yield* run(ownerScope, cancelRequest).pipe(
+            Effect.onExit((exit) => {
+              if (Exit.isSuccess(exit)) return Effect.void;
+              return exitUnlessInterrupted(
+                taskStopCommitted(services, ownerId, target.threadId, input.taskId, stopCommandId),
+              ).pipe(
+                Effect.flatMap((checked) => {
+                  if (Exit.isFailure(checked)) {
+                    handoffPending = true;
+                    return Effect.void;
+                  }
+                  if (checked.value) {
+                    handoffPending = true;
+                    return activatePreparedCascade(services.store, recorded.key).pipe(
+                      Effect.asVoid,
+                      Effect.catch(() => Effect.void),
+                    );
+                  }
+                  return discardPreparedCascade(services.store, recorded.key).pipe(
+                    Effect.asVoid,
+                    Effect.catch(() => Effect.sync(() => void (handoffPending = true))),
+                  );
+                }),
+              );
             }),
-          ),
-        );
-        const unresolved: Array<PlanAction> = [];
-        const first = yield* executeCancellationPlan(services, initial, execution);
-        unresolved.push(...first.unresolved);
-        yield* acknowledge(first.resolved, false, false);
-        const sweep = yield* collect(services, target.threadId);
-        for (const id of sweep.threads.keys()) {
-          barrierIds.add(id);
-          raiseBarrier([id], token);
-        }
-        const late = sweep.overflow ? undefined : refusalOf(sweep, effectiveCeiling);
-        let remaining = 0;
-        if (sweep.overflow || late !== undefined) {
-          const clear = unresolved.length === 0;
-          remaining = yield* acknowledge([], clear, clear);
-          yield* Effect.logWarning("Late children of a cancelled subtree were left running.", {
-            message: late?.message ?? "the subtree grew beyond the check limit",
-          });
-        } else {
-          const sweepPlan = planCancellation(sweep, effectiveCeiling, initial.collected);
-          if (yield* persistActions(sweepPlan.actions)) {
-            const second = yield* executeCancellationPlan(services, sweepPlan, execution);
-            unresolved.push(...second.unresolved);
-            const clear = unresolved.length === 0;
-            remaining = yield* acknowledge(second.resolved, clear, clear);
-          } else {
-            unresolved.push(...sweepPlan.actions);
-            remaining = yield* acknowledge([], false, false);
-          }
-        }
-        if (unresolved.length > 0 || remaining > 0) {
-          handoffPending = true;
-          yield* Effect.logWarning(
-            "Parts of a cancelled subtree could not be stopped yet; the task's cascade retries them.",
-            { taskId: input.taskId, unresolved: unresolved.map(actionKey), remaining },
           );
-        } else {
-          handoffPending = false;
-        }
-        return outcome;
-      }),
-    );
-  }).pipe(
-    Effect.ensuring(
-      Effect.sync(() => lowerBarrier(barrierIds, token)).pipe(
-        Effect.andThen(Effect.suspend(() => (handoffPending ? wakeCascades : Effect.void))),
+          const afterReceipt = yield* lookupStopReceipt(services, stopCommandId).pipe(
+            Effect.mapError(unexpected),
+          );
+          if (afterReceipt !== null && !isAcceptedStopFor(afterReceipt, target.threadId)) {
+            yield* discardPreparedCascade(services.store, recorded.key).pipe(
+              Effect.asVoid,
+              Effect.catch(() => Effect.sync(() => void (handoffPending = true))),
+            );
+            return yield* failure(
+              "invalid_request",
+              `Cancel request key ${cancelKey} matched a ${afterReceipt.status} ${afterReceipt.commandType} receipt instead of an accepted thread.stop for the target. Nothing was stopped.`,
+            );
+          }
+          handoffPending = true;
+          yield* activatePreparedCascade(services.store, recorded.key).pipe(
+            Effect.asVoid,
+            Effect.catch((error) =>
+              Effect.logWarning("Could not activate prepared cancel anchor.", {
+                taskId: input.taskId,
+                message: String(error),
+              }),
+            ),
+          );
+          const unresolved: Array<PlanAction> = [];
+          const first = yield* executeCancellationPlan(services, initial, execution);
+          unresolved.push(...first.unresolved);
+          yield* acknowledge(first.resolved, false, false);
+          const sweep = yield* collect(services, target.threadId);
+          for (const id of sweep.threads.keys()) {
+            barrierIds.add(id);
+            raiseBarrier([id], token);
+          }
+          const late = sweep.overflow ? undefined : refusalOf(sweep, effectiveCeiling);
+          let remaining = 0;
+          if (sweep.overflow || late !== undefined) {
+            const clear = unresolved.length === 0;
+            remaining = yield* acknowledge([], clear, clear);
+            yield* Effect.logWarning("Late children of a cancelled subtree were left running.", {
+              message: late?.message ?? "the subtree grew beyond the check limit",
+            });
+          } else {
+            const sweepPlan = planCancellation(sweep, effectiveCeiling, initial.collected);
+            if (yield* persistActions(sweepPlan.actions)) {
+              const second = yield* executeCancellationPlan(services, sweepPlan, execution);
+              unresolved.push(...second.unresolved);
+              const clear = unresolved.length === 0;
+              remaining = yield* acknowledge(second.resolved, clear, clear);
+            } else {
+              unresolved.push(...sweepPlan.actions);
+              remaining = yield* acknowledge([], false, false);
+            }
+          }
+          if (unresolved.length > 0 || remaining > 0) {
+            handoffPending = true;
+            yield* Effect.logWarning(
+              "Parts of a cancelled subtree could not be stopped yet; the task's cascade retries them.",
+              { taskId: input.taskId, unresolved: unresolved.map(actionKey), remaining },
+            );
+          } else {
+            handoffPending = false;
+          }
+          return outcome;
+        }),
+      );
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => lowerBarrier(barrierIds, token)).pipe(
+          Effect.andThen(Effect.suspend(() => (handoffPending ? wakeCascades : Effect.void))),
+        ),
       ),
     ),
   );
