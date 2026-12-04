@@ -7,11 +7,64 @@ export interface ScriptAttempt {
   readonly callerThreadId: string;
   readonly scriptRunId: string;
   readonly attemptKey: string;
+  readonly attemptIndex?: number | undefined;
+  readonly roleSlug?: string | null | undefined;
+  readonly routeJson?: string | null | undefined;
 }
 
 export type ScriptAdmission =
   | { readonly ok: true; readonly reservationId?: string }
-  | { readonly ok: false; readonly reason: string };
+  | { readonly ok: false; readonly reason: string; readonly hold?: "capacity" };
+
+export interface ScriptTarget {
+  readonly instanceId: string;
+  readonly model: string;
+  readonly options?: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>;
+}
+
+export interface ScriptFailedTarget {
+  readonly providerInstanceId: string;
+  readonly model: string;
+  readonly reason: "start_refused" | "usage_exhausted" | "cooldown";
+  readonly detail?: string | undefined;
+}
+
+export interface ScriptRouteRequest {
+  readonly callerThreadId: string;
+  readonly projectId: string;
+  readonly runtimeMode: string;
+  readonly roleSlug: string;
+  readonly excludeModels?: ReadonlyArray<string> | undefined;
+  readonly failed?: ReadonlyArray<ScriptFailedTarget> | undefined;
+}
+
+export type ScriptRoute =
+  | { readonly kind: "unrouted" }
+  | { readonly kind: "refused"; readonly message: string }
+  | {
+      readonly kind: "routed";
+      readonly routeJson: string;
+      readonly chainLength: number;
+      readonly target: ScriptTarget | null;
+    };
+
+/** Why a worker failed, as far as it proves the prompt never reached the provider. */
+export interface ScriptFailureClass {
+  readonly preExecution: boolean;
+  readonly detail?: string | undefined;
+}
+
+const capacityListeners = new Set<() => void>();
+
+/** A running script waits here for a slot to free in its tree; returns the unsubscribe. */
+export const onCapacityFreed = (listener: () => void): (() => void) => {
+  capacityListeners.add(listener);
+  return () => void capacityListeners.delete(listener);
+};
+
+export const capacityFreed = (): void => {
+  for (const listener of capacityListeners) listener();
+};
 
 export interface ScriptHooks {
   readonly admit: (attempt: ScriptAttempt) => Effect.Effect<ScriptAdmission>;
@@ -23,8 +76,10 @@ export interface ScriptHooks {
   readonly bind: (attempt: ScriptAttempt, childRunId: string) => Effect.Effect<void>;
   readonly release: (
     attempt: Pick<ScriptAttempt, "scriptRunId" | "attemptKey">,
-    reason: "terminal" | "refused" | "stopped" | "cancelling",
+    reason: "terminal" | "refused" | "stopped" | "cancelling" | "held",
   ) => Effect.Effect<void>;
+  readonly route?: (request: ScriptRouteRequest) => Effect.Effect<ScriptRoute>;
+  readonly classify?: (workerThreadId: string | null) => Effect.Effect<ScriptFailureClass>;
 }
 
 const open: ScriptAdmission = { ok: true };
@@ -114,7 +169,7 @@ export const awaitScriptHooks: Effect.Effect<void> = Effect.suspend(() => {
   });
 });
 
-export const scriptHooks: ScriptHooks = {
+export const scriptHooks: Required<ScriptHooks> = {
   admit: (attempt) => (installed === undefined ? Effect.succeed(open) : installed.admit(attempt)),
   fence: (attempt, reservationId) =>
     installed === undefined ? Effect.succeed(open) : installed.fence(attempt, reservationId),
@@ -122,4 +177,12 @@ export const scriptHooks: ScriptHooks = {
     installed === undefined ? Effect.void : installed.bind(attempt, childRunId),
   release: (attempt, reason) =>
     installed === undefined ? Effect.void : installed.release(attempt, reason),
+  route: (request) =>
+    installed?.route === undefined
+      ? Effect.succeed({ kind: "unrouted" })
+      : installed.route(request),
+  classify: (workerThreadId) =>
+    installed?.classify === undefined
+      ? Effect.succeed({ preExecution: workerThreadId === null })
+      : installed.classify(workerThreadId),
 };

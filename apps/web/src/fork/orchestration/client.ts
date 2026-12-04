@@ -11,6 +11,9 @@ import { HttpClient, HttpClientError, HttpClientRequest } from "effect/http";
 import {
   type MemberEntry,
   MemberResponse,
+  CooldownClearResponse,
+  type CooldownRequest,
+  CooldownResponse,
   type ModeRequest,
   ModeResponse,
   ModesEvent,
@@ -20,7 +23,13 @@ import {
   OpsResponse,
   type OpsSection,
   OrchestrationErrorResponse,
+  RoleDeleteResponse,
+  RoleOrderResponse,
+  type RoleSaveRequest,
+  RoleSaveResponse,
   type RootEntry,
+  type RootOverrideRequest,
+  RootOverrideResponse,
   type RoleView,
   type Summary,
   type Mode,
@@ -293,29 +302,52 @@ export const modesStreamAt = (
 
 export type OpsState = Exclude<Fetched<OpsResponse>, { readonly _tag: "Failed" }>;
 
-const SNAPSHOT_SECTIONS: ReadonlyArray<OpsSection> = ["mode", "summary", "tree"];
+export const SNAPSHOT_SECTIONS: ReadonlyArray<OpsSection> = [
+  "mode",
+  "summary",
+  "tree",
+  "roles",
+  "burn",
+];
+
+const CORE_SECTIONS: ReadonlyArray<OpsSection> = ["mode", "summary", "tree"];
+
+/** The dock reads roles for cooldown badges and the Roles view. */
+export const DOCK_SECTIONS: ReadonlyArray<OpsSection> = [...CORE_SECTIONS, "roles"];
+
+/** Burn is costly, so only the mounted Burn view asks for it. */
+export const BURN_SECTIONS: ReadonlyArray<OpsSection> = [...CORE_SECTIONS, "burn"];
 
 const sectionsUrl = (url: string, sections: ReadonlyArray<OpsSection>) =>
   `${url}${url.includes("?") ? "&" : "?"}sections=${sections.join(",")}`;
 
 /** The sections a partial read named, laid over the snapshot already held. */
-const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): OpsResponse => ({
-  version: current.version,
-  mode: partial.mode ?? current.mode,
-  summary: partial.summary ?? current.summary,
-  tree: partial.tree ?? current.tree,
-});
+export const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): OpsResponse => {
+  const roles = partial.roles ?? current.roles;
+  const burn = partial.burn ?? current.burn;
+  return {
+    version: current.version,
+    mode: partial.mode ?? current.mode,
+    summary: partial.summary ?? current.summary,
+    tree: partial.tree ?? current.tree,
+    ...(roles === undefined ? {} : { roles }),
+    ...(burn === undefined ? {} : { burn }),
+  };
+};
 
-/** One shown thread's ops snapshot; an announced change reads only the sections it names. */
+/** One shown thread's ops snapshot; an announced change reads only the wanted sections it names. */
 export const opsStreamAt = (
   urls: { readonly snapshot: string; readonly events: string },
   timing: Timing = DEFAULT_TIMING,
+  wanted: ReadonlyArray<OpsSection> = CORE_SECTIONS,
 ): Stream.Stream<OpsState, never, HttpClient.HttpClient> =>
   Stream.unwrap(
     Effect.sync(() => {
+      const snapshotUrl =
+        wanted === CORE_SECTIONS ? urls.snapshot : sectionsUrl(urls.snapshot, wanted);
       let last: OpsState | null = null;
       const load = Effect.fn("orchestration.ops.load")(function* () {
-        const result = yield* readWithRetry(fetchOpsAt(urls.snapshot), timing.read);
+        const result = yield* readWithRetry(fetchOpsAt(snapshotUrl), timing.read);
         if (result._tag === "Failed") return last;
         return (last = result);
       });
@@ -335,7 +367,7 @@ export const opsStreamAt = (
       const events = eventsAt(urls.events, OpsEvent).pipe(
         Stream.mapEffect((event) => {
           if (event.type === "ready") return load();
-          const named = SNAPSHOT_SECTIONS.filter((section) => event.sections.includes(section));
+          const named = wanted.filter((section) => event.sections.includes(section));
           return named.length === 0 ? Effect.succeed(null) : loadSections(named);
         }),
         Stream.filterMap((state) => (state === null ? Result.failVoid : Result.succeed(state))),
@@ -393,6 +425,70 @@ export const putModeWithRetry = Effect.fn("orchestration.mode.putWithRetry")(fun
   const first = yield* putModeAt(url, body);
   if (first._tag !== "Stale" || first.currentRevision === undefined) return first;
   return yield* putModeAt(url, { ...body, expectedRevision: first.currentRevision });
+});
+
+export type Mutated<A> =
+  | { readonly _tag: "Done"; readonly value: A; readonly retried?: true }
+  | { readonly _tag: "Stale"; readonly currentRevision: number | undefined }
+  | { readonly _tag: "Failed"; readonly message: string };
+
+const mutateAt = Effect.fn("orchestration.mutate")(
+  function* <S extends Schema.Top>(request: HttpClientRequest.HttpClientRequest, schema: S) {
+    const client = yield* HttpClient.HttpClient;
+    const response = yield* client.execute(request);
+    const text = yield* response.text;
+    if (response.status === 200) {
+      const value = yield* Schema.decodeEffect(Schema.fromJsonString(schema))(text);
+      return { _tag: "Done", value } as Mutated<S["Type"]>;
+    }
+    const error = yield* decodeError(text).pipe(Effect.option);
+    if (response.status === 409) {
+      return {
+        _tag: "Stale",
+        currentRevision: Option.isSome(error) ? error.value.currentRevision : undefined,
+      } as Mutated<S["Type"]>;
+    }
+    return {
+      _tag: "Failed",
+      message: Option.isSome(error)
+        ? error.value.message
+        : `The server answered ${response.status}.`,
+    } as Mutated<S["Type"]>;
+  },
+  Effect.catch((error) =>
+    Effect.succeed<Mutated<never>>({ _tag: "Failed", message: String(error.message) }),
+  ),
+);
+
+const del = HttpClientRequest.make("DELETE");
+
+const withBody = <B>(request: HttpClientRequest.HttpClientRequest, body: B) =>
+  request.pipe(HttpClientRequest.bodyJsonUnsafe(body));
+
+export const putRoleAt = (url: string, body: RoleSaveRequest) =>
+  mutateAt(withBody(HttpClientRequest.put(url), body), RoleSaveResponse);
+
+export const deleteRoleAt = (url: string) => mutateAt(del(url), RoleDeleteResponse);
+
+export const putRoleOrderAt = (url: string, slugs: ReadonlyArray<string>) =>
+  mutateAt(withBody(HttpClientRequest.post(url), { slugs }), RoleOrderResponse);
+
+export const putRootOverrideAt = (url: string, body: RootOverrideRequest) =>
+  mutateAt(withBody(HttpClientRequest.put(url), body), RootOverrideResponse);
+
+export const putCooldownAt = (url: string, body: CooldownRequest) =>
+  mutateAt(withBody(HttpClientRequest.put(url), body), CooldownResponse);
+
+export const deleteCooldownAt = (url: string) => mutateAt(del(url), CooldownClearResponse);
+
+/** A stale revision is read from the 409 and the edit is sent once more on it. */
+export const retryStale = Effect.fn("orchestration.retryStale")(function* <A, R>(
+  attempt: (revision: number | null) => Effect.Effect<Mutated<A>, never, R>,
+) {
+  const first = yield* attempt(null);
+  if (first._tag !== "Stale" || first.currentRevision === undefined) return first;
+  const second = yield* attempt(first.currentRevision);
+  return second._tag === "Done" ? { ...second, retried: true as const } : second;
 });
 
 const sameSummary = (a: Summary | null, b: Summary | null) =>

@@ -1,7 +1,7 @@
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 
@@ -114,6 +114,7 @@ const mode = (threadId: string) => ({
 interface Stub {
   modes: ModesFixture;
   tree: ReadonlyArray<object>;
+  roles: object | undefined;
   modeOverride: Partial<ReturnType<typeof mode>>;
   opsFetches: number;
   remoteMembers: Map<string, object>;
@@ -142,6 +143,7 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
   const stub: Stub = {
     modes: { roots: [], members: [], truncated: false, ...modes },
     tree: [],
+    roles: undefined,
     modeOverride: {},
     opsFetches: 0,
     remoteMembers: new Map(),
@@ -255,6 +257,7 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
         mode: { ...mode(id), ...active.modeOverride },
         summary: { active: 0, activeScripts: 0 },
         tree: active.tree,
+        ...(active.roles === undefined ? {} : { roles: active.roles }),
       });
     }
     return new Response("not found", { status: 404 });
@@ -490,7 +493,7 @@ describe("dock layout", () => {
     await expect.poll(layoutOf).toBe("rail");
   });
 
-  it("has Tree, Todos and Scripts tabs and remembers the chosen one", async () => {
+  it("has Tree, Todos, Scripts and Usage tabs and remembers the chosen one", async () => {
     using stub = installStub({ roots: [root("root-1")] });
     await publishModes(stub);
     await page.viewport(1440, 900);
@@ -498,7 +501,8 @@ describe("dock layout", () => {
     await expect.element(tab(/^Tree$/)).toBeVisible();
     await expect.element(tab(/^Todos$/)).toBeVisible();
     await expect.element(tab(/^Scripts$/)).toBeVisible();
-    expect(page.getByRole("tab").elements()).toHaveLength(3);
+    await expect.element(tab(/^Usage$/)).toBeVisible();
+    expect(page.getByRole("tab").elements()).toHaveLength(4);
     await act(() => (tab(/^Scripts$/).element() as HTMLElement).click());
     await expect
       .element(
@@ -512,6 +516,42 @@ describe("dock layout", () => {
     await screen.unmount();
     await using _again = await render(harness("root-1"));
     await expect.element(page.getByRole("tab", { name: /^Scripts/, selected: true })).toBeVisible();
+  });
+
+  it("badges the Usage tab with the active cooldown count and opens the usage view", async () => {
+    using stub = installStub({ roots: [root("root-badge")] });
+    stub.roles = {
+      roles: [],
+      routes: {},
+      cooldowns: ["codex", "claude"].map((providerInstanceId) => ({
+        providerInstanceId,
+        model: "*",
+        reason: "usage_limit",
+        sourceThreadId: null,
+        detail: null,
+        startedAt: "2026-12-04T10:00:00.000Z",
+        until: "2099-01-01T00:00:00.000Z",
+      })),
+    };
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    await using _screen = await render(harness("root-badge"));
+    await expect.element(tab(/^Usage 2$/)).toBeVisible();
+    expect(document.querySelector("[data-umcode-tab-badge='usage']")?.textContent).toBe("2");
+    expect(document.querySelector("[data-umcode-tab-badge='tree']")).toBeNull();
+    await act(() => (tab(/^Usage/).element() as HTMLElement).click());
+    await expect.element(page.getByRole("group", { name: "Usage view" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Limits", exact: true })).toBeVisible();
+  });
+
+  it("shows no Usage badge without cooldowns", async () => {
+    using stub = installStub({ roots: [root("root-nobadge")] });
+    stub.roles = { roles: [], routes: {}, cooldowns: [] };
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    await using _screen = await render(harness("root-nobadge"));
+    await expect.element(tab(/^Usage$/)).toBeVisible();
+    expect(document.querySelector("[data-umcode-tab-badge='usage']")).toBeNull();
   });
 
   it("never covers an open dialog", async () => {
@@ -796,6 +836,20 @@ describe("tree tab", () => {
       model: "opus",
       tokens: { total: 0, unknown: true },
       flags: [{ kind: "quiet", sinceMs: 720_000 }],
+      route: {
+        roleSlug: "reviewer",
+        via: "reviewer",
+        entryIndex: 1,
+        target: { providerInstanceId: "codex", model: "opus", effort: "high" },
+        skipped: [
+          {
+            entry: { providerInstanceId: "claude", model: "opus-5" },
+            from: "reviewer",
+            reason: "usage_exhausted",
+            until: "2099-01-01T14:20:00.000Z",
+          },
+        ],
+      },
     }),
     node("worker-a", "lead-a", 2, { title: "Worker A", role: IMPLEMENTER, failedOver: true }),
   ];
@@ -830,6 +884,18 @@ describe("tree tab", () => {
     expect(rootRow.textContent).toContain("12.4k");
     expect(rootRow.querySelector('[role="img"][aria-label^="Coordinator"]')).not.toBeNull();
     expect(lead.textContent).not.toContain("codex");
+  });
+
+  it("explains a node's route on hover: the target and what was skipped", async () => {
+    const { stub, screen } = await mountTree();
+    using _stub = stub;
+    await using _screen = screen;
+    await expect.element(page.getByText("Lead A")).toBeVisible();
+    await userEvent.hover(page.getByText("Lead A").element());
+    const detail = () => document.querySelector("[data-umcode-route-detail]")?.textContent ?? "";
+    await expect.poll(detail).toContain("→ codex opus (high)");
+    expect(detail()).toContain("Reviewer");
+    expect(detail()).toContain("skipped claude opus-5: limit reached until");
   });
 
   it("shows Root focus first, then Leads and All, and remembers the choice", async () => {

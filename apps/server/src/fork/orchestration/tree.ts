@@ -2,10 +2,11 @@ import { NodeId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
-import { turnsUsage } from "../workflows/driver.ts";
 import { linkOf } from "./context.ts";
-import { roleView } from "./roles/catalog.ts";
+import { routeOf } from "./roles/intake.ts";
+import { liveRoleView } from "./roles/store.ts";
 import { OrchStore, type MemberRow } from "./store.ts";
+import { threadBurn } from "./usage/burn.ts";
 import { TREE_NODE_LIMIT, type NodeStatus, type TreeNode } from "./wire.ts";
 
 const MEMBER_READ_LIMIT = 1_000;
@@ -42,16 +43,6 @@ export interface TreeRequest {
 }
 
 type Threads = ThreadManagementService.ThreadManagementService["Service"];
-
-const entryIndexOf = (routeJson: string | null): number => {
-  if (routeJson === null) return 0;
-  try {
-    const parsed = JSON.parse(routeJson) as { readonly entryIndex?: unknown };
-    return typeof parsed.entryIndex === "number" ? parsed.entryIndex : 0;
-  } catch {
-    return 0;
-  }
-};
 
 const memberDepth = (row: MemberRow | null) => (row === null ? 0 : row.depth);
 
@@ -130,10 +121,7 @@ const nodeOf = Effect.fn("OrchTree.node")(function* (
   const id = ThreadId.make(threadId);
   const shell = yield* threads.getThreadShell(id).pipe(Effect.orElseSucceed(() => null));
   if (shell === null) return null;
-  const usage = yield* threads.getThreadRecords(id, ["providerTurns"]).pipe(
-    Effect.map(({ providerTurns }) => turnsUsage(providerTurns ?? [])),
-    Effect.orElseSucceed(() => ({ tokens: 0, unknown: true })),
-  );
+  const usage = yield* threadBurn(threadId);
   const taskStatus = row?.taskId == null ? undefined : taskStatuses.get(row.taskId);
   const ended = row?.endedAt != null;
   const status: NodeStatus =
@@ -144,8 +132,8 @@ const nodeOf = Effect.fn("OrchTree.node")(function* (
         : ended
           ? (RUN_STATUS[shell.status] ?? "completed")
           : (RUN_STATUS[shell.activityRunStatus ?? shell.status] ?? "idle");
-  const role = roleView(row?.roleSlug ?? null);
-  const routeEntry = entryIndexOf(row?.routeJson ?? null);
+  const role = liveRoleView(row?.roleSlug ?? null);
+  const route = routeOf(row?.routeJson ?? null) ?? null;
   const node: TreeNode = {
     threadId: id,
     taskId: row?.taskId ?? null,
@@ -157,13 +145,14 @@ const nodeOf = Effect.fn("OrchTree.node")(function* (
     status,
     providerInstanceId: shell.providerInstanceId,
     model: shell.modelSelection.model ?? null,
-    effort: null,
+    effort: route?.target?.effort ?? null,
     tokens: { total: usage.tokens, unknown: usage.unknown },
     role:
       role === null
         ? null
         : { slug: role.slug, label: role.label, glyph: role.glyph, tint: role.tint },
-    failedOver: (row?.attempt ?? 0) > 0 || routeEntry > 0,
+    failedOver: (row?.attempt ?? 0) > 0 || (route?.entryIndex ?? 0) > 0,
+    route,
     todo: null,
     flags: [],
     activeBackground: shell.pendingBackgroundTasks?.length ?? 0,

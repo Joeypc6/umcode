@@ -1,0 +1,532 @@
+/* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import type { EnvironmentId, ProviderInstanceId, ServerProvider } from "@t3tools/contracts";
+import { ArrowDownIcon, ArrowUpIcon, EllipsisIcon, GripVerticalIcon, LockIcon } from "lucide-react";
+import { type KeyboardEvent, type PointerEvent, useRef, useState } from "react";
+
+import { EffortGlyph, resolveEffortGlyph } from "~/components/chat/EffortGlyph";
+import { ProviderInstanceIcon } from "~/components/chat/ProviderInstanceIcon";
+import type { ModelEsque } from "~/components/chat/providerIconUtils";
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import { Input } from "~/components/ui/input";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "~/components/ui/menu";
+import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
+import { Switch } from "~/components/ui/switch";
+import { cn } from "~/lib/utils";
+import type { ProviderInstanceEntry } from "~/providerInstances";
+import { cooldownFor } from "../usage/limits";
+import type {
+  CooldownDuration,
+  CooldownView,
+  RoleChainEntry,
+  RoleConfigView,
+  RoleRoute,
+} from "../wire";
+import { AddFallback } from "./AddFallback";
+import { RoleGlyph } from "./RoleGlyph";
+import {
+  type ChainScope,
+  type ChipTone,
+  chainView,
+  effortOf,
+  entryState,
+  inheritsLabel,
+  moveEntry,
+  parseConcurrency,
+  POOL_PATTERN,
+  reasoningDescriptor,
+  removeEntry,
+  routeSummary,
+  rowLabel,
+  toggleDisabled,
+} from "./rolesLogic";
+
+const CHIP_VARIANT = {
+  ok: "success",
+  warn: "warning",
+  bad: "error",
+  muted: "outline",
+} as const satisfies Record<ChipTone, string>;
+
+export interface RoleCardActions {
+  readonly setChain: (
+    role: RoleConfigView,
+    chain: ReadonlyArray<RoleChainEntry>,
+  ) => Promise<boolean>;
+  readonly setOverride: (role: RoleConfigView, on: boolean) => Promise<boolean>;
+  readonly setLimits: (
+    role: RoleConfigView,
+    limits: { maxConcurrent: number | null; poolName: string | null },
+  ) => Promise<boolean>;
+  readonly remove: (role: RoleConfigView) => Promise<boolean>;
+  readonly move: (role: RoleConfigView, direction: -1 | 1) => void;
+  readonly cooldown: (entry: RoleChainEntry, duration: CooldownDuration) => void;
+  readonly clearCooldown: (entry: RoleChainEntry) => void;
+}
+
+interface CardProps {
+  readonly role: RoleConfigView;
+  readonly roles: ReadonlyArray<RoleConfigView>;
+  readonly scope: ChainScope;
+  readonly route: RoleRoute | undefined;
+  readonly cooldowns: ReadonlyArray<CooldownView>;
+  readonly now: number;
+  readonly environmentId: EnvironmentId;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly entries: ReadonlyArray<ProviderInstanceEntry>;
+  readonly modelOptions: ReadonlyMap<ProviderInstanceId, ReadonlyArray<ModelEsque>>;
+  readonly canEdit: boolean;
+  readonly canCool: boolean;
+  readonly actions: RoleCardActions;
+}
+
+function stableKeys(chain: ReadonlyArray<RoleChainEntry>) {
+  const seen = new Map<string, number>();
+  return chain.map((entry) => {
+    const base = `${entry.providerInstanceId}/${entry.model}/${JSON.stringify(entry.options ?? [])}`;
+    const count = seen.get(base) ?? 0;
+    seen.set(base, count + 1);
+    return `${base}#${count}`;
+  });
+}
+
+function EntryIdentity({
+  entry,
+  provider,
+  instance,
+}: {
+  readonly entry: RoleChainEntry;
+  readonly provider: ServerProvider | undefined;
+  readonly instance: ProviderInstanceEntry | undefined;
+}) {
+  const descriptor = reasoningDescriptor(provider, entry.model);
+  const effort = effortOf(entry, descriptor);
+  const glyph =
+    descriptor === null || effort === null ? null : resolveEffortGlyph(descriptor, effort.value);
+  const modelName =
+    provider?.models.find((model) => model.slug === entry.model)?.name ?? entry.model;
+  return (
+    <>
+      {instance === undefined ? null : (
+        <ProviderInstanceIcon
+          driverKind={instance.driverKind}
+          displayName={instance.displayName}
+          accentColor={instance.accentColor}
+          acpRegistryAgentId={instance.acpRegistryAgentId}
+          acpRegistryIconUrl={instance.acpRegistryIconUrl}
+          size="compact"
+        />
+      )}
+      <span className="min-w-0 flex-1 truncate text-sm">
+        <span className="text-muted-foreground">
+          {instance?.displayName ?? entry.providerInstanceId}
+        </span>{" "}
+        {modelName}
+      </span>
+      {effort === null ? null : (
+        <span
+          data-umcode-effort={effort.value}
+          className="inline-flex shrink-0 items-center gap-1 rounded-sm border px-1 text-2xs text-muted-foreground"
+        >
+          {glyph === null || glyph.special !== null ? null : (
+            <EffortGlyph count={glyph.count} filled={glyph.filled} size="xs" />
+          )}
+          {effort.label}
+        </span>
+      )}
+    </>
+  );
+}
+
+function RowMenu({
+  entry,
+  index,
+  cooling,
+  canEdit,
+  canCool,
+  onToggle,
+  onRemove,
+  actions,
+}: {
+  readonly entry: RoleChainEntry;
+  readonly index: number;
+  readonly cooling: boolean;
+  readonly canEdit: boolean;
+  readonly canCool: boolean;
+  readonly onToggle: () => void;
+  readonly onRemove: () => void;
+  readonly actions: RoleCardActions;
+}) {
+  if (!canEdit && !canCool) return null;
+  return (
+    <Menu>
+      <MenuTrigger
+        render={
+          <Button
+            variant="ghost"
+            size="icon-micro"
+            aria-label={`Actions for ${rowLabel(index)} ${entry.model}`}
+          />
+        }
+      >
+        <EllipsisIcon aria-hidden />
+      </MenuTrigger>
+      <MenuPopup align="end">
+        {canEdit ? (
+          <>
+            <MenuItem onClick={onToggle}>{entry.disabled === true ? "Enable" : "Disable"}</MenuItem>
+            <MenuItem onClick={onRemove}>Remove</MenuItem>
+          </>
+        ) : null}
+        {canEdit && canCool ? <MenuSeparator /> : null}
+        {canCool ? (
+          <>
+            <MenuItem onClick={() => actions.cooldown(entry, "15m")}>Cool down 15m</MenuItem>
+            <MenuItem onClick={() => actions.cooldown(entry, "1h")}>Cool down 1h</MenuItem>
+            <MenuItem onClick={() => actions.cooldown(entry, "until_reset")}>
+              Cool down until reset
+            </MenuItem>
+            {cooling ? (
+              <MenuItem onClick={() => actions.clearCooldown(entry)}>Clear cooldown</MenuItem>
+            ) : null}
+          </>
+        ) : null}
+      </MenuPopup>
+    </Menu>
+  );
+}
+
+function LimitFields({
+  role,
+  disabled,
+  onSave,
+}: {
+  readonly role: RoleConfigView;
+  readonly disabled: boolean;
+  readonly onSave: RoleCardActions["setLimits"];
+}) {
+  const [cap, setCap] = useState(role.maxConcurrent === null ? "" : String(role.maxConcurrent));
+  const [pool, setPool] = useState(role.poolName ?? "");
+  const parsedCap = parseConcurrency(cap);
+  const poolValid = pool === "" || POOL_PATTERN.test(pool);
+  const commit = () => {
+    if (!parsedCap.ok || !poolValid) return;
+    const nextPool = pool === "" ? null : pool;
+    if (parsedCap.value === role.maxConcurrent && nextPool === role.poolName) return;
+    void onSave(role, { maxConcurrent: parsedCap.value, poolName: nextPool });
+  };
+  return (
+    <div className="flex flex-wrap items-end gap-2 text-xs">
+      <label className="flex flex-col gap-0.5">
+        Max concurrent
+        <Input
+          size="compact"
+          type="number"
+          min={1}
+          max={64}
+          placeholder="Unlimited"
+          className="w-24"
+          disabled={disabled}
+          aria-invalid={!parsedCap.ok}
+          value={cap}
+          onChange={(event) => setCap(event.target.value)}
+          onBlur={commit}
+        />
+      </label>
+      <label className="flex flex-col gap-0.5">
+        Pool name
+        <Input
+          size="compact"
+          className="w-28"
+          placeholder="None"
+          maxLength={32}
+          disabled={disabled}
+          aria-invalid={!poolValid}
+          value={pool}
+          onChange={(event) => setPool(event.target.value)}
+          onBlur={commit}
+        />
+      </label>
+    </div>
+  );
+}
+
+export function RoleCard(props: CardProps) {
+  const { role, roles, scope, route, cooldowns, now, providers, entries, actions } = props;
+  const view = chainView(role, scope);
+  const baseRevision = scope === "global" ? role.revision : role.rootRevision;
+  const [pending, setPending] = useState<{
+    readonly base: number;
+    readonly chain: ReadonlyArray<RoleChainEntry>;
+  } | null>(null);
+  const [drag, setDrag] = useState<{ readonly from: number; readonly over: number } | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const listRef = useRef<HTMLOListElement>(null);
+
+  const editable =
+    view.editable === null
+      ? null
+      : pending !== null && pending.base === baseRevision
+        ? pending.chain
+        : view.editable;
+  const rows = editable ?? view.shown;
+  const keys = stableKeys(rows);
+  const inheritedKeys = stableKeys(view.inherited.map(({ entry }) => entry));
+  const canEditChain = props.canEdit && editable !== null;
+  const nameOf = (instanceId: string) =>
+    entries.find((entry) => entry.instanceId === instanceId)?.displayName ?? instanceId;
+  const summary = routeSummary(route, nameOf);
+  const inherits = inheritsLabel(role, roles);
+
+  const commit = async (chain: ReadonlyArray<RoleChainEntry>) => {
+    setPending({ base: baseRevision, chain });
+    const ok = await actions.setChain(role, chain);
+    if (!ok) setPending(null);
+  };
+  const move = (from: number, to: number) => {
+    if (editable === null) return;
+    const next = moveEntry(editable, from, to);
+    if (next !== editable) void commit(next);
+  };
+  const onHandleKey = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (!event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+    event.preventDefault();
+    move(index, index + (event.key === "ArrowUp" ? -1 : 1));
+  };
+  const overIndex = (clientY: number) => {
+    const items = [...(listRef.current?.querySelectorAll<HTMLElement>("[data-chain-row]") ?? [])];
+    let best = 0;
+    let distance = Number.POSITIVE_INFINITY;
+    items.forEach((item, position) => {
+      const rect = item.getBoundingClientRect();
+      const gap =
+        clientY < rect.top ? rect.top - clientY : clientY > rect.bottom ? clientY - rect.bottom : 0;
+      if (gap < distance) {
+        distance = gap;
+        best = position;
+      }
+    });
+    return best;
+  };
+  const onPointerDown = (event: PointerEvent<HTMLElement>, index: number) => {
+    if (!canEditChain) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setDrag({ from: index, over: index });
+  };
+  const onPointerMove = (event: PointerEvent<HTMLElement>) => {
+    if (drag === null) return;
+    const over = overIndex(event.clientY);
+    if (over !== drag.over) setDrag({ from: drag.from, over });
+  };
+  const onPointerUp = () => {
+    if (drag === null) return;
+    const { from, over } = drag;
+    setDrag(null);
+    move(from, over);
+  };
+
+  const hasLimit = role.maxConcurrent !== null || role.poolName !== null;
+  return (
+    <article
+      aria-label={role.label}
+      data-umcode-role={role.slug}
+      className="flex flex-col gap-2 rounded-lg border bg-background p-3"
+    >
+      <header className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <RoleGlyph role={role} />
+        <h3 className="min-w-0 flex-1 truncate font-medium text-sm">{role.label}</h3>
+        {inherits === null ? null : (
+          <Badge size="sm" variant="outline">
+            {inherits}
+          </Badge>
+        )}
+        {role.maxConcurrent === null ? null : (
+          <Badge size="sm" variant="secondary">
+            max {role.maxConcurrent}
+          </Badge>
+        )}
+        {role.poolName === null ? null : (
+          <Badge size="sm" variant="secondary">
+            pool: {role.poolName}
+          </Badge>
+        )}
+        {role.kind !== "core" && scope === "global" && props.canEdit ? (
+          <span className="inline-flex">
+            <Button
+              variant="ghost"
+              size="icon-micro"
+              aria-label={`Move ${role.label} up`}
+              onClick={() => actions.move(role, -1)}
+            >
+              <ArrowUpIcon aria-hidden />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon-micro"
+              aria-label={`Move ${role.label} down`}
+              onClick={() => actions.move(role, 1)}
+            >
+              <ArrowDownIcon aria-hidden />
+            </Button>
+          </span>
+        ) : null}
+      </header>
+      {summary === null ? null : (
+        <p
+          data-umcode-route={summary.ok ? "ok" : "none"}
+          className={cn(
+            "text-xs",
+            summary.ok ? "text-muted-foreground" : "text-destructive-foreground",
+          )}
+        >
+          {summary.text}
+        </p>
+      )}
+      {scope === "root" ? (
+        <label className="flex items-center gap-2 text-xs">
+          <Switch
+            size="sm"
+            checked={role.overridden}
+            disabled={!props.canEdit}
+            aria-label={`Override for this root, ${role.label}`}
+            onCheckedChange={(on) => void actions.setOverride(role, on)}
+          />
+          Override for this root
+        </label>
+      ) : null}
+      {rows.length === 0 && view.inherited.length === 0 ? (
+        <p className="text-muted-foreground text-xs">No models yet.</p>
+      ) : null}
+      <ol ref={listRef} className="flex flex-col gap-1">
+        {rows.map((entry, index) => {
+          const provider = providers.find(
+            (candidate) => candidate.instanceId === entry.providerInstanceId,
+          );
+          const instance = entries.find(
+            (candidate) => candidate.instanceId === entry.providerInstanceId,
+          );
+          const missing =
+            providers.length > 0 &&
+            (provider === undefined ||
+              !provider.models.some((model) => model.slug === entry.model));
+          const state = entryState({ entry, route, cooldowns, now, missing });
+          const cooling =
+            cooldownFor(cooldowns, entry.providerInstanceId, entry.model, now) !== undefined;
+          return (
+            <li
+              key={keys[index]}
+              data-chain-row={index}
+              className={cn(
+                "flex items-center gap-1.5 rounded-md border px-1.5 py-1",
+                drag?.over === index && drag.from !== index && "border-primary",
+                entry.disabled === true && "opacity-60",
+              )}
+            >
+              {canEditChain ? (
+                <button
+                  type="button"
+                  aria-label={`Reorder ${rowLabel(index)}`}
+                  className="inline-flex size-5 shrink-0 cursor-grab touch-none items-center justify-center rounded-sm text-muted-foreground hover:bg-accent/50"
+                  onPointerDown={(event) => onPointerDown(event, index)}
+                  onPointerMove={onPointerMove}
+                  onPointerUp={onPointerUp}
+                  onPointerCancel={() => setDrag(null)}
+                  onKeyDown={(event) => onHandleKey(event, index)}
+                >
+                  <GripVerticalIcon aria-hidden className="size-3.5" />
+                </button>
+              ) : (
+                <LockIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+              )}
+              <span className="w-16 shrink-0 text-2xs text-muted-foreground">
+                {rowLabel(index)}
+              </span>
+              <EntryIdentity entry={entry} provider={provider} instance={instance} />
+              <SharedTooltipTrigger
+                render={<Badge size="sm" variant={CHIP_VARIANT[state.tone]} tabIndex={0} />}
+                label={state.detail ?? state.text}
+              >
+                {state.text}
+              </SharedTooltipTrigger>
+              <RowMenu
+                entry={entry}
+                index={index}
+                cooling={cooling}
+                canEdit={canEditChain}
+                canCool={props.canCool}
+                onToggle={() => void commit(toggleDisabled(rows, index))}
+                onRemove={() => void commit(removeEntry(rows, index))}
+                actions={actions}
+              />
+            </li>
+          );
+        })}
+        {view.inherited.map(({ entry, from }, index) => {
+          const inheritedKey = inheritedKeys[index];
+          const provider = providers.find(
+            (candidate) => candidate.instanceId === entry.providerInstanceId,
+          );
+          const instance = entries.find(
+            (candidate) => candidate.instanceId === entry.providerInstanceId,
+          );
+          return (
+            <li
+              key={`inherited:${from}:${inheritedKey}`}
+              data-chain-inherited={from}
+              className="flex items-center gap-1.5 rounded-md border border-dashed px-1.5 py-1 opacity-70"
+            >
+              <LockIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+              <span className="w-16 shrink-0 text-2xs text-muted-foreground">
+                {rowLabel(rows.length + index)}
+              </span>
+              <EntryIdentity entry={entry} provider={provider} instance={instance} />
+              <Badge size="sm" variant="outline">
+                from {roles.find((candidate) => candidate.slug === from)?.label ?? from}
+              </Badge>
+            </li>
+          );
+        })}
+      </ol>
+      {canEditChain ? (
+        <AddFallback
+          environmentId={props.environmentId}
+          providers={providers}
+          entries={entries}
+          modelOptions={props.modelOptions}
+          label={role.label}
+          onAdd={(entry) => void commit([...rows, entry])}
+        />
+      ) : null}
+      {scope === "global" && (props.canEdit || hasLimit) ? (
+        <LimitFields
+          key={role.revision}
+          role={role}
+          disabled={!props.canEdit}
+          onSave={actions.setLimits}
+        />
+      ) : null}
+      {role.kind === "custom" && scope === "global" && props.canEdit ? (
+        confirmDelete ? (
+          <div className="flex items-center gap-2 text-xs">
+            Delete {role.label}?
+            <Button size="compact" variant="destructive" onClick={() => void actions.remove(role)}>
+              Confirm delete
+            </Button>
+            <Button size="compact" variant="ghost" onClick={() => setConfirmDelete(false)}>
+              Cancel
+            </Button>
+          </div>
+        ) : (
+          <Button
+            size="compact"
+            variant="ghost-destructive"
+            className="self-start"
+            onClick={() => setConfirmDelete(true)}
+          >
+            Delete role
+          </Button>
+        )
+      ) : null}
+    </article>
+  );
+}

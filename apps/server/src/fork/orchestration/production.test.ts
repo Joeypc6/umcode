@@ -47,7 +47,9 @@ import {
   resetForTests,
 } from "./membershipCache.ts";
 import { layerFile, OrchStore, storeLayer as orchStoreLayer } from "./store.ts";
-import { FakeWorld, layerWithRoots } from "./testkit.ts";
+import { resetLiveRolesForTests } from "./roles/cache.ts";
+import { resetRolesSnapshotForTests, saveRole } from "./roles/store.ts";
+import { FakeRouting, FakeWorld, fakeProvider, layerWithRoots } from "./testkit.ts";
 import { layerFile as workflowsLayerFile, WorkflowsJobStore } from "../workflows/store.ts";
 
 const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
@@ -480,6 +482,7 @@ it.effect("keeps every Phase 1 seam wired into the fork and listed in SEAMS.md",
 
 const GUEST_CALLS = [
   ["t3_orch_tree", {}],
+  ["t3_orch_roles", {}],
   ["t3_fronts", { action: "list" }],
   ["t3_workflow_script", { action: "status", runId: "script-run" }],
 ] as const;
@@ -487,7 +490,7 @@ const GUEST_CALLS = [
 const ORCH = "/api/fork/orchestration";
 
 const FORK_ROUTES: ReadonlyArray<
-  readonly [method: "GET" | "PUT" | "POST", path: string, owner: number]
+  readonly [method: "GET" | "PUT" | "POST" | "DELETE", path: string, owner: number]
 > = [
   ["GET", `${ORCH}/modes`, 200],
   ["GET", `${ORCH}/modes/events`, 200],
@@ -495,6 +498,12 @@ const FORK_ROUTES: ReadonlyArray<
   ["GET", `${ORCH}/threads/thread-lead/ops`, 200],
   ["GET", `${ORCH}/threads/thread-lead/ops/events`, 200],
   ["PUT", `${ORCH}/threads/thread-lead/mode`, 400],
+  ["PUT", `${ORCH}/roles/db-expert`, 400],
+  ["DELETE", `${ORCH}/roles/db-expert`, 404],
+  ["POST", `${ORCH}/roles/order`, 400],
+  ["PUT", `${ORCH}/threads/thread-lead/roles/reviewer`, 400],
+  ["PUT", `${ORCH}/cooldowns`, 400],
+  ["DELETE", `${ORCH}/cooldowns/codex/gpt-5`, 200],
   ["GET", "/api/fork/fronts?threadId=thread-lead", 200],
   ["GET", "/api/fork/fronts/events?threadId=thread-lead", 200],
   ["POST", "/api/fork/fronts/retire", 400],
@@ -550,7 +559,7 @@ const rawMcp = (httpClient: HttpClient.HttpClient, token: string, method: string
 
 const sendRoute = (
   httpClient: HttpClient.HttpClient,
-  method: "GET" | "PUT" | "POST",
+  method: "GET" | "PUT" | "POST" | "DELETE",
   path: string,
   authorization: string | undefined,
 ) =>
@@ -558,7 +567,9 @@ const sendRoute = (
     .execute(
       HttpClientRequest.make(method)(path).pipe(
         HttpClientRequest.setHeaders(authorization === undefined ? {} : { authorization }),
-        method === "GET" ? (request) => request : HttpClientRequest.bodyJsonUnsafe({}),
+        method === "GET" || method === "DELETE"
+          ? (request) => request
+          : HttpClientRequest.bodyJsonUnsafe({}),
       ),
     )
     .pipe(
@@ -815,4 +826,152 @@ it.effect(
       }).pipe(Effect.provide(Layer.mergeAll(layerFile(filename), fake.layer)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
   },
+);
+
+it.live("t3_orch_delegate starts a task that upstream task_status reads through one service", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      resetForTests();
+      resetRolesSnapshotForTests();
+      resetLiveRolesForTests();
+      const lead = ThreadId.make("thread-lead");
+      const child = ThreadId.make("thread-reviewer");
+      const commands: Array<{ readonly modelSelection?: { readonly model: string } }> = [];
+      const task = () => ({
+        id: "node:review-task",
+        threadId: lead,
+        origin: "app_owned",
+        childThreadId: child,
+        providerInstanceId: "codex",
+        model: "gpt-5",
+        status: "running",
+        result: null,
+      });
+      const delegating = Layer.mock(ThreadManagement.ThreadManagementService)({
+        hasReceipt: () => Effect.succeed(false),
+        getThreadShell: (id) =>
+          Effect.succeed({
+            ...McpToolAccessTestkit.liveThreadShell(id as never),
+            modelSelection: { instanceId: "codex", model: "gpt-5" },
+          } as never),
+        getThreadRecords: (id) =>
+          Effect.sync(
+            () =>
+              (id === lead
+                ? {
+                    thread: {
+                      id: lead,
+                      projectId: "project-lead",
+                      modelSelection: { instanceId: "codex", model: "gpt-5" },
+                      runtimeMode: "full-access",
+                      interactionMode: "default",
+                    },
+                    runs: [
+                      {
+                        id: "run-lead",
+                        ordinal: 1,
+                        status: "running",
+                        rootNodeId: "node-lead",
+                        providerInstanceId: "codex",
+                        modelSelection: { instanceId: "codex", model: "gpt-5" },
+                      },
+                    ],
+                    contextTransfers: [],
+                    subagents: commands.length > 0 ? [task()] : [],
+                  }
+                : {
+                    thread: { id, title: "Reviewer" },
+                    runs: [],
+                    contextTransfers: [],
+                    messages: [],
+                    subagents: [],
+                    providerThreads: [],
+                    providerTurns: [],
+                    runtimeRequests: [],
+                    turnItems: [],
+                  }) as never,
+          ),
+        dispatch: (command) =>
+          Effect.sync(() => {
+            commands.push(command as never);
+            return {
+              sequence: commands.length,
+              storedEvents: [{ event: { type: "subagent.updated", payload: task() } }],
+            } as never;
+          }),
+      });
+      const routing = new FakeRouting([
+        fakeProvider({ instanceId: "codex", driver: "codex", models: ["gpt-5"] }),
+      ]);
+      yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        applyMode(yield* store.putMode("thread-lead", { enabled: true, source: "owner" }, null));
+        yield* saveRole("reviewer", {
+          chain: [{ providerInstanceId: "codex", model: "gpt-5" }],
+          expectedRevision: 1,
+        });
+      }).pipe(Effect.provide(orchStoreLayer));
+      yield* HttpRouter.serve(Layer.mergeAll(McpHttpServer.layer, routeLayer), {
+        disableListenLog: true,
+        disableLogger: true,
+      }).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            handlerServices,
+            MilestoneHub.layer,
+            delegating,
+            routing.layer(),
+            auth,
+            Layer.succeed(SessionStore.SessionStore, {} as never),
+            sessions,
+          ),
+        ),
+        Layer.build,
+      );
+      const httpClient = yield* HttpClient.HttpClient;
+      const session = yield* mcpSession(httpClient, "lead");
+      expect(yield* session.tools).toEqual(
+        expect.arrayContaining(["t3_orch_delegate", "t3_orch_roles", "task_status"]),
+      );
+      const roles = yield* session.call("t3_orch_roles", {});
+      expect(roles.result.structuredContent.roles).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            slug: "reviewer",
+            route: expect.objectContaining({
+              via: "reviewer",
+              target: { providerInstanceId: "codex", model: "gpt-5", effort: null },
+            }),
+          }),
+        ]),
+      );
+      const unknown = yield* session.call("t3_orch_delegate", { role: "nobody", task: "Review" });
+      expect(unknown.result.isError).toBe(true);
+      expect(JSON.stringify(unknown)).toContain("Unknown role nobody");
+      const delegated = yield* session.call("t3_orch_delegate", {
+        role: "reviewer",
+        task: "Review the change.",
+      });
+      expect(delegated.result.isError).not.toBe(true);
+      const started = delegated.result.structuredContent;
+      expect(started).toMatchObject({
+        taskId: "node:review-task",
+        childThreadId: child,
+        route: { roleSlug: "reviewer", via: "reviewer", entryIndex: 0 },
+      });
+      expect(commands[0]?.modelSelection).toMatchObject({ model: "gpt-5" });
+      const status = yield* session.call("task_status", { taskId: started.taskId });
+      expect(status.result.structuredContent).toMatchObject({
+        taskId: "node:review-task",
+        childThreadId: child,
+      });
+      yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        expect(yield* store.getMember(child)).toMatchObject({
+          roleSlug: "reviewer",
+          roleSource: "orch_delegate",
+        });
+      }).pipe(Effect.provide(orchStoreLayer));
+    }).pipe(Effect.provide(environment)),
+  ),
 );

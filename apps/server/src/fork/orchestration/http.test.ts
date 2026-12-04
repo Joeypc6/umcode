@@ -1,6 +1,10 @@
 import { NodeHttpServer } from "@effect/platform-node";
 import { expect, it } from "@effect/vitest";
-import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSettingsWriteScope,
+} from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -14,7 +18,9 @@ import * as Bus from "./bus.ts";
 import { putMember } from "./membershipCache.ts";
 import { routesLayer } from "./http.ts";
 import { OrchStore } from "./store.ts";
-import { FakeWorld, layerWithRoots } from "./testkit.ts";
+import { resetLiveRolesForTests } from "./roles/cache.ts";
+import { resetRolesSnapshotForTests } from "./roles/store.ts";
+import { FakeRouting, FakeWorld, fakeProvider, layerWithRoots } from "./testkit.ts";
 
 const ROOT = "thread-root";
 
@@ -22,6 +28,7 @@ const harness = (
   scopes: ReadonlyArray<string>,
   revoked: Deferred.Deferred<void>,
   fake: FakeWorld,
+  routing: FakeRouting,
 ) => {
   const auth = Layer.mock(EnvironmentAuth.EnvironmentAuth)({
     authenticateHttpRequest: () =>
@@ -31,7 +38,7 @@ const harness = (
     awaitInvalidation: () => Deferred.await(revoked),
   } as never);
   return HttpRouter.serve(routesLayer, { disableListenLog: true, disableLogger: true }).pipe(
-    Layer.provide(Layer.mergeAll(fake.layer, auth, sessions)),
+    Layer.provide(Layer.mergeAll(fake.layer, auth, sessions, routing.layer())),
     Layer.build,
   );
 };
@@ -53,12 +60,17 @@ const run = <A, E>(
     revoked: Deferred.Deferred<void>,
   ) => Effect.Effect<A, E, OrchStore>,
   scopes: ReadonlyArray<string> = [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+  routing: FakeRouting = new FakeRouting(),
 ) =>
   Effect.scoped(
     Effect.gen(function* () {
+      resetRolesSnapshotForTests();
+      resetLiveRolesForTests();
       const revoked = yield* Deferred.make<void>();
       const store = yield* Layer.build(layerWithRoots([ROOT]));
-      yield* harness(scopes, revoked, fake).pipe(Effect.provide(Layer.succeedContext(store)));
+      yield* harness(scopes, revoked, fake, routing).pipe(
+        Effect.provide(Layer.succeedContext(store)),
+      );
       return yield* body(yield* HttpClient.HttpClient, revoked).pipe(Effect.provideContext(store));
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
@@ -337,7 +349,16 @@ it.live("narrows the ops reply to the requested sections and refuses unknown nam
       const summaryOnly = (yield* (yield* client.get(`${url}?sections=summary`)).json) as any;
       expect(Object.keys(summaryOnly).sort()).toEqual(["summary", "version"]);
       const full = (yield* (yield* client.get(url)).json) as any;
-      expect(Object.keys(full).sort()).toEqual(["mode", "summary", "tree", "version"]);
+      expect(Object.keys(full).sort()).toEqual([
+        "burn",
+        "mode",
+        "roles",
+        "summary",
+        "tree",
+        "version",
+      ]);
+      const rolesOnly = (yield* (yield* client.get(`${url}?sections=roles,burn`)).json) as any;
+      expect(Object.keys(rolesOnly).sort()).toEqual(["burn", "roles", "version"]);
       expect((yield* client.get(`${url}?sections=tree,bogus`)).status).toBe(400);
       expect((yield* client.get(`${url}?sections=`)).status).toBe(400);
     }),
@@ -362,5 +383,192 @@ it.live("answers 404 for a root deleted in the projection and for its members", 
       expect((yield* client.get(`/api/fork/orchestration/members/${ROOT}`)).status).toBe(404);
       expect((yield* client.get("/api/fork/orchestration/members/thread-kid")).status).toBe(404);
     }),
+  );
+});
+
+const OWNER = [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthSettingsWriteScope];
+
+it.live(
+  "saves, reorders and deletes roles behind settings:write with stale and field errors",
+  () => {
+    const fake = world();
+    return run(
+      fake,
+      (client) =>
+        Effect.gen(function* () {
+          const put = (slug: string, body: unknown) =>
+            client.put(`/api/fork/orchestration/roles/${slug}`, { body: json(body) });
+          const chain = [{ providerInstanceId: "codex", model: "gpt-5" }];
+          const created = yield* put("db-expert", {
+            label: "DB expert",
+            inheritsFrom: "implementer",
+            chain,
+            maxConcurrent: 2,
+            expectedRevision: 0,
+          });
+          expect(created.status).toBe(200);
+          expect(((yield* created.json) as any).role).toMatchObject({
+            slug: "db-expert",
+            kind: "custom",
+            inheritsFrom: "implementer",
+            upstreamRole: "implementation",
+            chain,
+            maxConcurrent: 2,
+            revision: 1,
+          });
+          const stale = yield* put("db-expert", { chain, expectedRevision: 0 });
+          expect(stale.status).toBe(409);
+          expect(yield* stale.json).toMatchObject({ error: "stale", currentRevision: 1 });
+          const tooLong = yield* put("db-expert", {
+            chain: Array.from({ length: 7 }, (_, index) => ({
+              providerInstanceId: "codex",
+              model: `m${index}`,
+            })),
+            expectedRevision: 1,
+          });
+          expect(tooLong.status).toBe(422);
+          expect(((yield* tooLong.json) as any).message).toContain("chain");
+          const renamedCore = yield* put("reviewer", {
+            label: "Critic",
+            chain,
+            expectedRevision: 1,
+          });
+          expect(renamedCore.status).toBe(422);
+          expect(((yield* renamedCore.json) as any).message).toContain("label");
+          const coreChain = yield* put("reviewer", {
+            label: "Reviewer",
+            chain,
+            expectedRevision: 1,
+          });
+          expect(coreChain.status).toBe(200);
+          expect((yield* put("implementer", { chain, expectedRevision: 0 })).status).toBe(409);
+          const modes = (yield* (yield* client.get("/api/fork/orchestration/modes")).json) as any;
+          expect(modes.roles.map((role: any) => role.slug)).toContain("db-expert");
+          const order = yield* client.post("/api/fork/orchestration/roles/order", {
+            body: json({ slugs: ["db-expert", "reviewer"] }),
+          });
+          expect(yield* order.json).toEqual({ version: 1, ok: true });
+          const unknownOrder = yield* client.post("/api/fork/orchestration/roles/order", {
+            body: json({ slugs: ["nobody"] }),
+          });
+          expect(unknownOrder.status).toBe(422);
+          expect((yield* client.del("/api/fork/orchestration/roles/reviewer")).status).toBe(422);
+          expect((yield* client.del("/api/fork/orchestration/roles/nobody")).status).toBe(404);
+          const deleted = yield* client.del("/api/fork/orchestration/roles/db-expert");
+          expect(yield* deleted.json).toEqual({ version: 1, deleted: true });
+        }),
+      OWNER,
+    ).pipe(
+      Effect.andThen(
+        run(fake, (client) =>
+          Effect.gen(function* () {
+            const write = yield* client.put("/api/fork/orchestration/roles/db-expert", {
+              body: json({ chain: [], expectedRevision: 0 }),
+            });
+            expect(write.status).toBe(403);
+            const order = yield* client.post("/api/fork/orchestration/roles/order", {
+              body: json({ slugs: [] }),
+            });
+            expect(order.status).toBe(403);
+          }),
+        ),
+      ),
+    );
+  },
+);
+
+it.live("routes a role in the ops roles section, with root overrides and owner cooldowns", () => {
+  const fake = world();
+  const routing = new FakeRouting([
+    fakeProvider({
+      instanceId: "claudeAgent",
+      models: ["claude-opus"],
+      exhausted: { resetsAt: "2099-01-01T00:00:00.000Z" },
+    }),
+    fakeProvider({ instanceId: "codex", driver: "codex", models: ["gpt-5", "gpt-5-mini"] }),
+  ]);
+  return run(
+    fake,
+    (client) =>
+      Effect.gen(function* () {
+        const save = yield* client.put("/api/fork/orchestration/roles/reviewer", {
+          body: json({
+            chain: [
+              { providerInstanceId: "claudeAgent", model: "claude-opus" },
+              { providerInstanceId: "codex", model: "gpt-5" },
+            ],
+            expectedRevision: 1,
+          }),
+        });
+        expect(save.status).toBe(200);
+        const ops = () =>
+          client.get(`/api/fork/orchestration/threads/${ROOT}/ops?sections=roles`).pipe(
+            Effect.flatMap((response) => response.json),
+            Effect.orDie,
+          ) as Effect.Effect<any>;
+        const first = (yield* ops()).roles;
+        expect(first.routes.reviewer).toMatchObject({
+          via: "reviewer",
+          entryIndex: 1,
+          target: { providerInstanceId: "codex", model: "gpt-5" },
+          skipped: [
+            {
+              entry: { providerInstanceId: "claudeAgent", model: "claude-opus" },
+              reason: "usage_exhausted",
+              until: "2099-01-01T00:00:00.000Z",
+            },
+          ],
+        });
+        expect(first.routes.implementer).toMatchObject({ via: "unconfigured", target: null });
+
+        const viaMember = yield* client.put(
+          `/api/fork/orchestration/threads/thread-kid/roles/reviewer`,
+          {
+            body: json({
+              chain: [{ providerInstanceId: "codex", model: "gpt-5-mini" }],
+              expectedRevision: 0,
+            }),
+          },
+        );
+        expect(yield* viaMember.json).toEqual({ version: 1, overridden: true, revision: 1 });
+        const overridden = (yield* ops()).roles;
+        const reviewer = overridden.roles.find((role: any) => role.slug === "reviewer");
+        expect(reviewer).toMatchObject({ overridden: true, rootRevision: 1 });
+        expect(overridden.routes.reviewer.target).toMatchObject({ model: "gpt-5-mini" });
+
+        const cooled = yield* client.put("/api/fork/orchestration/cooldowns", {
+          body: json({ providerInstanceId: "codex", model: "*", for: "15m" }),
+        });
+        const cooldown = ((yield* cooled.json) as any).cooldown;
+        expect(cooldown).toMatchObject({
+          providerInstanceId: "codex",
+          model: "*",
+          reason: "owner",
+        });
+        const minutes = (Date.parse(cooldown.until) - Date.parse(cooldown.startedAt)) / 60_000;
+        expect(minutes).toBe(15);
+        const blocked = (yield* ops()).roles;
+        expect(blocked.cooldowns).toHaveLength(1);
+        expect(blocked.routes.reviewer).toMatchObject({
+          target: null,
+          skipped: [{ reason: "cooldown", until: cooldown.until }],
+        });
+        const cleared = yield* client.del("/api/fork/orchestration/cooldowns/codex/%2A");
+        expect(yield* cleared.json).toEqual({ version: 1, deleted: true });
+        const again = yield* client.del("/api/fork/orchestration/cooldowns/codex/%2A");
+        expect(yield* again.json).toEqual({ version: 1, deleted: false });
+
+        const reset = yield* client.put(`/api/fork/orchestration/threads/${ROOT}/roles/reviewer`, {
+          body: json({ chain: null, expectedRevision: 0 }),
+        });
+        expect(reset.status).toBe(409);
+        const removed = yield* client.put(
+          `/api/fork/orchestration/threads/${ROOT}/roles/reviewer`,
+          { body: json({ chain: null, expectedRevision: 1 }) },
+        );
+        expect(yield* removed.json).toEqual({ version: 1, overridden: false, revision: 0 });
+      }),
+    OWNER,
+    routing,
   );
 });

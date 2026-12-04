@@ -8,12 +8,14 @@ import type * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
 import * as OrchestratorMcpService from "../../mcp/OrchestratorMcpService.ts";
+import * as ThreadMetadataMcpService from "../../mcp/ThreadMetadataMcpService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { admissionLayer } from "./admission.ts";
 import { rememberCancelRunner } from "./cancel.ts";
 import { requireMember } from "./gate.ts";
 import { membershipLayer } from "./membership.ts";
 import { outboxLayer } from "./outbox.ts";
+import { OrchRolesToolkit, rolesHandlersLayer } from "./roles/mcp.ts";
 import { OrchStore, storeLayer } from "./store.ts";
 import { buildTree } from "./tree.ts";
 import { orchestrationMembersOnly } from "./visibility.ts";
@@ -110,6 +112,12 @@ const cancelRunnerLayer = Layer.effectDiscard(
 export const withForkTools =
   (register: typeof McpHttpServer.toolkitRegistration) =>
   <A, E, R>(upstream: Layer.Layer<A, E, R>) =>
-    Layer.mergeAll(upstream, register(OrchToolkit, handlersLayer), cancelRunnerLayer).pipe(
-      Layer.provide(storeLayer),
-    );
+    Layer.mergeAll(
+      upstream,
+      register(OrchToolkit, handlersLayer),
+      register(OrchRolesToolkit, rolesHandlersLayer).pipe(
+        Layer.provide(OrchestratorMcpService.layer),
+        Layer.provide(ThreadMetadataMcpService.layer),
+      ),
+      cancelRunnerLayer,
+    ).pipe(Layer.provide(storeLayer));

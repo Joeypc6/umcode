@@ -126,10 +126,13 @@ export const makeDefinitions = (store: WorkflowsJobStore["Service"]) => {
           "admitted",
           { returns: Admission, retry: { times: 3 } },
           Effect.gen(function* () {
+            const key = call.attemptKey ?? call.name;
+            const retry = call.attemptKey !== undefined;
             const job = yield* store.jobByRun(call.scriptRunId);
             const event = yield* store.call(call.scriptRunId, call.name);
-            const attempt = yield* store.attempt(call.scriptRunId, call.name);
+            const attempt = yield* store.attempt(call.scriptRunId, key);
             if (job === null || event === null) return refuse("no recorded call");
+            if (retry && attempt === null) return refuse("no journaled attempt");
             const body = event.body as {
               readonly refused?: unknown;
               readonly startRefused?: unknown;
@@ -139,12 +142,14 @@ export const makeDefinitions = (store: WorkflowsJobStore["Service"]) => {
               return refuse("the call was refused");
             }
             const own = yield* run.store.run(run.runId);
-            if (own?.idempotency_key !== `${call.scriptRunId}/${call.name}`) {
+            if (own?.idempotency_key !== `${call.scriptRunId}/${key}`) {
               return refuse("the run key is not the call's");
             }
             if (own.parent_run_id !== call.scriptRunId)
               return refuse("the parent is not the script");
-            if (hashOf(input) !== body.callHash) return refuse("the call is not the one recorded");
+            if (!retry && hashOf(input) !== body.callHash) {
+              return refuse("the call is not the one recorded");
+            }
             if (attempt !== null) {
               if (attempt.payloadHash !== hashOf(input)) {
                 return refuse("the call is not the attempt journaled");
@@ -162,20 +167,22 @@ export const makeDefinitions = (store: WorkflowsJobStore["Service"]) => {
             }
             if (
               attempt !== null &&
-              !(yield* store.bindAttemptChild(call.scriptRunId, call.name, run.runId))
+              !(yield* store.bindAttemptChild(call.scriptRunId, key, run.runId))
             ) {
               if (attempt.childRunId !== run.runId) return refuse("the attempt is no longer open");
             }
-            yield* store.setChild(call.scriptRunId, call.name, run.runId);
+            if (!retry) yield* store.setChild(call.scriptRunId, call.name, run.runId);
             return OK;
           }),
         );
         if (!admitted.ok) return yield* stop(`${DIRECT}: ${admitted.reason}`);
+        const attemptKey = call.attemptKey ?? call.name;
         yield* scriptHooks.bind(
           {
             callerThreadId: call.callerThreadId,
             scriptRunId: call.scriptRunId,
-            attemptKey: call.name,
+            attemptKey,
+            attemptIndex: Number(/~a(\d+)$/.exec(attemptKey)?.[1] ?? 0),
           },
           run.runId,
         );
@@ -184,6 +191,7 @@ export const makeDefinitions = (store: WorkflowsJobStore["Service"]) => {
         yield* tags([
           `script:${call.scriptRunId}`,
           `call:${call.name}`,
+          ...(call.attemptKey === undefined ? [] : [`attempt:${call.attemptKey}`]),
           `phase:${call.phase ?? ""}`,
         ]);
         const codec =

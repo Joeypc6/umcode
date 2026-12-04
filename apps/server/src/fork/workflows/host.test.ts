@@ -17,7 +17,7 @@ import * as Workflows from "../../workflows/Workflows.ts";
 import { kickDrivers, needsPerson, realmHooks, turnsUsage, whileAdmitting } from "./driver.ts";
 import { reservedNotes } from "./host.ts";
 import { doneWait, hashOf, jsonText } from "./names.ts";
-import { installScriptHooks, type ScriptHooks } from "./scriptHooks.ts";
+import { installScriptHooks, type ScriptHooks, type ScriptRouteRequest } from "./scriptHooks.ts";
 import * as Schemas from "./schema.ts";
 import * as Store from "./store.ts";
 import { fakeThreads, type FakeThreads, makeKit, type Kit, type SendMode } from "./testkit.ts";
@@ -2193,5 +2193,164 @@ it.effect("adopts a start-key child that binds while the drain's fence refuses, 
       }),
     );
     expect(kit.agents.countFor("x")).toBe(0);
+  }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+const PRIMARY = { instanceId: "claudeAgent", model: "claude-opus" };
+const FALLBACK = { instanceId: "codex", model: "gpt-5" };
+
+const routedHooks = (kit: Kit, onRetry: () => void = () => {}) => {
+  const routes: Array<ScriptRouteRequest> = [];
+  const seen = recordingHooks({
+    admit: (attempt) =>
+      Effect.sync(() => {
+        seen.log.push(`admit:${attempt.attemptKey}`);
+        return { ok: true, reservationId: `res:${attempt.attemptKey}` } as const;
+      }),
+    route: (request) =>
+      Effect.sync(() => {
+        routes.push(request);
+        const retry = (request.failed?.length ?? 0) > 0;
+        if (retry) onRetry();
+        return {
+          kind: "routed",
+          routeJson: jsonText({ entryIndex: retry ? 1 : 0 }),
+          chainLength: 2,
+          target: retry ? FALLBACK : PRIMARY,
+        } as const;
+      }),
+    classify: (threadId) =>
+      Effect.succeed({
+        preExecution:
+          threadId !== null && (kit.threads.state.turnsFor(threadId) ?? []).length === 0,
+      }),
+  });
+  return { ...seen, routes };
+};
+
+const callEvents = (kit: Kit, runId: string, name: string) =>
+  Effect.map(eventsOf(kit, runId), (events) => {
+    const of = (kind: string) =>
+      events.filter((event) => event.kind === kind && event.callName === name);
+    return { calls: of("call"), settles: of("settle"), budgets: of("budget") };
+  });
+
+const attemptsOf = (kit: Kit, runId: string, name: string) =>
+  kit.inspect((store) => store.attemptsOf(runId, name)).pipe(Effect.orDie);
+
+it.effect(
+  "retries a routed start refusal on the next target, admitting and charging each attempt once",
+  () =>
+    Effect.gen(function* () {
+      const { kit } = yield* setup();
+      kit.faults.failAgentStart = 1;
+      const seen = routedHooks(kit);
+      installScriptHooks(seen.hooks);
+      yield* serve(
+        kit,
+        Effect.gen(function* () {
+          const { runId } = yield* kit.submit(
+            `return await agent("x", { label: "x", role: "reviewer" });`,
+          );
+          expect(yield* finished(runId)).toMatchObject({ status: "completed", result: "PONG" });
+          const name = (yield* callOf(kit, runId)).callName!;
+          yield* until(() => seen.log.filter((line) => line === "release:terminal").length === 2);
+          const rows = yield* attemptsOf(kit, runId, name);
+          expect(rows.map((row) => [row.attemptKey, row.reservationId, row.charged])).toEqual([
+            [name, `res:${name}`, true],
+            [`${name}~a1`, `res:${name}~a1`, false],
+          ]);
+          for (const row of rows) expect(row.payloadHash).toBe(hashOf(JSON.parse(row.payloadJson)));
+          expect(JSON.parse(rows[1]!.decisionJson!)).toMatchObject({
+            failedAttempt: 0,
+            reason: "start_refused",
+          });
+          expect(rows[1]!.status).toBe("settled");
+          expect(seen.routes[1]!.failed).toEqual([
+            { providerInstanceId: "claudeAgent", model: "claude-opus", reason: "start_refused" },
+          ]);
+          expect(seen.log.filter((line) => line.startsWith("admit:"))).toEqual([
+            `admit:${name}`,
+            `admit:${name}~a1`,
+          ]);
+          const events = yield* callEvents(kit, runId, name);
+          expect([events.calls.length, events.settles.length, events.budgets.length]).toEqual([
+            1, 1, 1,
+          ]);
+        }),
+      );
+      expect(kit.agents.starts.map((start) => start.model?.model)).toEqual(["gpt-5"]);
+    }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect.each([
+  ["retries a quota failure with no provider turn", [], ["claude-opus", "gpt-5"], "PONG"],
+  ["keeps a failure after a provider turn", [usageTurn(4, 3)], ["claude-opus"], null],
+] as const)("%s", ([, turns, models, result]) =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.agents.answer("x", { ending: "failed", detail: "usage limit reached" });
+    kit.usage.set("x", turns);
+    const seen = routedHooks(kit, () => kit.agents.answer("x", {}));
+    installScriptHooks(seen.hooks);
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(
+          `return await agent("x", { label: "x", role: "reviewer" });`,
+        );
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result });
+        const name = (yield* callOf(kit, runId)).callName!;
+        const rows = yield* attemptsOf(kit, runId, name);
+        expect(rows).toHaveLength(models.length);
+        expect(rows.every((row) => row.childRunId !== null)).toBe(true);
+        const events = yield* callEvents(kit, runId, name);
+        expect([events.calls.length, events.settles.length, events.budgets.length]).toEqual([
+          1, 1, 1,
+        ]);
+      }),
+    );
+    expect([...new Set(kit.agents.starts.map((start) => start.model?.model))]).toEqual(models);
+  }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect("replays a retried call after a restart without routing or starting it again", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.faults.failAgentStart = 1;
+    const gate = kit.agents.hold("x");
+    const seen = routedHooks(kit);
+    installScriptHooks(seen.hooks);
+    const first = yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const submitted = yield* kit.submit(
+          `return await agent("x", { label: "x", role: "reviewer" });`,
+        );
+        yield* until(() => kit.agents.countFor("x") === 1);
+        return submitted;
+      }),
+    );
+    const name = (yield* callOf(kit, first.runId)).callName!;
+    const before = yield* attemptsOf(kit, first.runId, name);
+    const routed = seen.routes.length;
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        yield* gate.release({ reply: "reviewed" });
+        expect(yield* finished(first.runId)).toMatchObject({
+          status: "completed",
+          result: "reviewed",
+        });
+      }),
+    );
+    const after = yield* attemptsOf(kit, first.runId, name);
+    expect(after.map((row) => [row.attemptKey, row.childRunId, row.payloadHash])).toEqual(
+      before.map((row) => [row.attemptKey, row.childRunId, row.payloadHash]),
+    );
+    expect(seen.routes).toHaveLength(routed);
+    expect(kit.agents.starts.map((start) => start.model?.model)).toEqual(["gpt-5"]);
+    const events = yield* callEvents(kit, first.runId, name);
+    expect([events.calls.length, events.settles.length, events.budgets.length]).toEqual([1, 1, 1]);
   }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
 );

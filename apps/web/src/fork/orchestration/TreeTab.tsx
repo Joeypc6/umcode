@@ -14,6 +14,7 @@ import { cn } from "~/lib/utils";
 import { useEnvironmentProviders } from "~/state/environments";
 import { buildThreadRouteParams } from "~/threadRoutes";
 import { statusDotClass, RoleGlyph } from "./roles/RoleGlyph";
+import { routeDetail } from "./roles/rolesLogic";
 import {
   filterFocus,
   formatTokens,
@@ -50,6 +51,12 @@ function NodeTooltip({
 }) {
   const providers = useEnvironmentProviders().get(shown.environmentId);
   const provider = providers?.find((candidate) => candidate.instanceId === node.providerInstanceId);
+  const route = routeDetail(
+    node.route,
+    (instanceId) =>
+      providers?.find((candidate) => candidate.instanceId === instanceId)?.displayName ??
+      instanceId,
+  );
   return (
     <div className="flex max-w-64 flex-col gap-1 text-xs">
       <span className="font-medium">{node.title}</span>
@@ -72,6 +79,12 @@ function NodeTooltip({
       <span>
         {node.role?.label ?? "Unassigned"} · {STATUS_LABEL[node.status]}
       </span>
+      {route === null ? null : (
+        <span data-umcode-route-detail>
+          {node.role === null ? "" : `${node.role.label} `}
+          {route}
+        </span>
+      )}
     </div>
   );
 }

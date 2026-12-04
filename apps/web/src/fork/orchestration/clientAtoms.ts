@@ -10,18 +10,36 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import * as PrimaryEnvironmentHttpLayer from "../../environments/primary/httpLayer";
 import { resolvePrimaryEnvironmentHttpUrl } from "../../environments/primary/target";
 import {
+  BURN_SECTIONS,
+  deleteCooldownAt,
+  deleteRoleAt,
+  DOCK_SECTIONS,
   fetchMemberAt,
+  type Mutated,
   type ModeMutation,
   modesStreamAt,
   opsStreamAt,
+  putCooldownAt,
   putModeWithRetry,
+  putRoleAt,
+  putRoleOrderAt,
+  putRootOverrideAt,
+  retryStale,
   UNSUPPORTED_STATE,
   type ModesState,
   type OpsState,
 } from "./client";
 import { frontsAtomFamily } from "../fronts/clientAtoms";
 import type { FrontItem } from "../fronts/wire";
-import type { ModeRequest, RoleView, RootEntry } from "./wire";
+import type {
+  CooldownRequest,
+  ModeRequest,
+  OpsSection,
+  RoleChainEntry,
+  RoleSaveRequest,
+  RoleView,
+  RootEntry,
+} from "./wire";
 
 const API = "/api/fork/orchestration";
 
@@ -114,8 +132,7 @@ export const memberRoleAtomFamily = Atom.family((key: string) => {
   }).pipe(Atom.withLabel(`fork-orchestration:member:${key}`));
 });
 
-/** A thread's ops snapshot, read again on each announced change. The server resolves a member to its root. */
-export const opsAtomFamily = Atom.family((key: string) => {
+const opsAtomFor = (key: string, label: string, sections: ReadonlyArray<OpsSection>) => {
   const { threadId } = parseThreadKey(key);
   const stream = Effect.try({
     try: () => ({
@@ -124,12 +141,22 @@ export const opsAtomFamily = Atom.family((key: string) => {
     }),
     catch: () => NOT_FOUND_URL,
   }).pipe(
-    Effect.map(opsStreamAt),
+    Effect.map((urls) => opsStreamAt(urls, undefined, sections)),
     Effect.orElseSucceed(() => Stream.make(UNSUPPORTED_OPS)),
     Stream.unwrap,
   );
-  return orchestrationRuntime.atom(stream).pipe(Atom.withLabel(`fork-orchestration:ops:${key}`));
-});
+  return orchestrationRuntime
+    .atom(stream)
+    .pipe(Atom.withLabel(`fork-orchestration:${label}:${key}`));
+};
+
+/** A thread's ops snapshot with roles, read again on each announced change. The server resolves a member to its root. */
+export const opsAtomFamily = Atom.family((key: string) => opsAtomFor(key, "ops", DOCK_SECTIONS));
+
+/** Adds burn, so it is subscribed only while the Burn view is mounted. */
+export const burnOpsAtomFamily = Atom.family((key: string) =>
+  opsAtomFor(key, "ops-burn", BURN_SECTIONS),
+);
 
 const decodeKeys = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 
@@ -173,3 +200,88 @@ export const setModeAtom = orchestrationRuntime.fn<SetModeInput>()(setModeEffect
 /** For handlers outside React, such as the thread context menu. */
 export const setModeNow = (input: SetModeInput): Promise<ModeMutation> =>
   Effect.runPromise(setModeEffect(input).pipe(Effect.provide(PrimaryEnvironmentHttpLayer.layer)));
+
+const urlOrOff = <A, R>(
+  build: () => string,
+  run: (url: string) => Effect.Effect<Mutated<A>, never, R>,
+) =>
+  Effect.try({ try: build, catch: () => NOT_FOUND_URL }).pipe(
+    Effect.flatMap(run),
+    Effect.orElseSucceed((): Mutated<A> => ({
+      _tag: "Failed",
+      message: "The primary environment is off.",
+    })),
+  );
+
+const roleUrl = (slug: string) =>
+  resolvePrimaryEnvironmentHttpUrl(`${API}/roles/${encodeURIComponent(slug)}`);
+
+export interface RoleSaveInput {
+  readonly slug: string;
+  /** Applied on the revision the server holds; re-run once when it moved. */
+  readonly request: Omit<RoleSaveRequest, "expectedRevision">;
+  readonly expectedRevision: number;
+}
+
+export const roleSaveAtom = orchestrationRuntime.fn<RoleSaveInput>()(
+  ({ slug, request, expectedRevision }) =>
+    urlOrOff(
+      () => roleUrl(slug),
+      (url) =>
+        retryStale((revision) =>
+          putRoleAt(url, { ...request, expectedRevision: revision ?? expectedRevision }),
+        ),
+    ),
+);
+
+export const roleDeleteAtom = orchestrationRuntime.fn<string>()((slug) =>
+  urlOrOff(() => roleUrl(slug), deleteRoleAt),
+);
+
+export const roleOrderAtom = orchestrationRuntime.fn<ReadonlyArray<string>>()((slugs) =>
+  urlOrOff(
+    () => resolvePrimaryEnvironmentHttpUrl(`${API}/roles/order`),
+    (url) => putRoleOrderAt(url, slugs),
+  ),
+);
+
+export interface RootOverrideInput {
+  readonly threadId: string;
+  readonly slug: string;
+  readonly chain: ReadonlyArray<RoleChainEntry> | null;
+  readonly expectedRevision: number;
+}
+
+export const rootRoleOverrideAtom = orchestrationRuntime.fn<RootOverrideInput>()(
+  ({ threadId, slug, chain, expectedRevision }) =>
+    urlOrOff(
+      () => threadUrl(threadId, `roles/${encodeURIComponent(slug)}`),
+      (url) =>
+        retryStale((revision) =>
+          putRootOverrideAt(url, { chain, expectedRevision: revision ?? expectedRevision }),
+        ),
+    ),
+);
+
+export const cooldownSetAtom = orchestrationRuntime.fn<CooldownRequest>()((request) =>
+  urlOrOff(
+    () => resolvePrimaryEnvironmentHttpUrl(`${API}/cooldowns`),
+    (url) => putCooldownAt(url, request),
+  ),
+);
+
+export interface CooldownClearInput {
+  readonly providerInstanceId: string;
+  readonly model: string;
+}
+
+export const cooldownClearAtom = orchestrationRuntime.fn<CooldownClearInput>()(
+  ({ providerInstanceId, model }) =>
+    urlOrOff(
+      () =>
+        resolvePrimaryEnvironmentHttpUrl(
+          `${API}/cooldowns/${encodeURIComponent(providerInstanceId)}/${encodeURIComponent(model)}`,
+        ),
+      deleteCooldownAt,
+    ),
+);

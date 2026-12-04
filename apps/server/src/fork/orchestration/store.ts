@@ -11,7 +11,13 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { SqlError } from "effect/sql/SqlError";
 
 import * as ServerConfig from "../../config.ts";
-import { MAX_ACTIVE_DEFAULT, MAX_DEPTH_DEFAULT, QUIET_AFTER_DEFAULT_MS } from "./wire.ts";
+import { ROLE_CATALOG } from "./roles/catalog.ts";
+import {
+  type CooldownReason,
+  MAX_ACTIVE_DEFAULT,
+  MAX_DEPTH_DEFAULT,
+  QUIET_AFTER_DEFAULT_MS,
+} from "./wire.ts";
 
 export class OrchStoreError extends Schema.TaggedError<OrchStoreError>()("OrchStoreError", {
   message: Schema.String,
@@ -193,6 +199,47 @@ export type OutboxOutcome =
   | { readonly _tag: "Failed"; readonly error: string; readonly nextAt: string }
   | { readonly _tag: "Abandoned"; readonly reason: string };
 
+export interface RoleRow {
+  readonly slug: string;
+  readonly label: string;
+  readonly kind: "core" | "preset" | "custom";
+  readonly glyph: string;
+  readonly tint: string;
+  readonly inheritsFrom: string | null;
+  readonly upstreamRole: string;
+  readonly chainJson: string;
+  readonly maxConcurrent: number | null;
+  readonly poolName: string | null;
+  readonly sortKey: number;
+  readonly revision: number;
+  readonly updatedAt: string;
+}
+
+export type RoleWrite = Omit<RoleRow, "sortKey" | "revision" | "updatedAt">;
+
+export interface RootRoleRow {
+  readonly rootThreadId: string;
+  readonly slug: string;
+  readonly chainJson: string;
+  readonly revision: number;
+}
+
+export interface CooldownRow {
+  readonly providerInstanceId: string;
+  readonly model: string;
+  readonly reason: CooldownReason;
+  readonly sourceThreadId: string | null;
+  readonly detail: string | null;
+  readonly startedAt: string;
+  readonly untilAt: string;
+}
+
+/** A role or pool cap: live members and reservations of any of `slugs` count toward `limit`. */
+export interface RoleCap {
+  readonly slugs: ReadonlyArray<string>;
+  readonly limit: number;
+}
+
 type StoreResult<A> = Effect.Effect<A, OrchStoreError>;
 
 export class OrchStore extends Context.Service<
@@ -248,7 +295,10 @@ export class OrchStore extends Context.Service<
     readonly reserve: (
       input: ReservationInput,
       limit: number,
-    ) => StoreResult<{ readonly row: ReservationRow; readonly created: boolean } | "full">;
+      cap?: RoleCap | null,
+    ) => StoreResult<
+      { readonly row: ReservationRow; readonly created: boolean } | "full" | "role_full"
+    >;
     readonly getReservation: (id: string) => StoreResult<ReservationRow | null>;
     readonly reservationByKey: (
       kind: ReservationKind,
@@ -295,8 +345,31 @@ export class OrchStore extends Context.Service<
       commandId: string,
       outcome: OutboxOutcome,
     ) => StoreResult<OutboxRow | null>;
+    readonly listRoles: () => StoreResult<ReadonlyArray<RoleRow>>;
+    readonly putRole: (
+      write: RoleWrite,
+      expectedRevision: number,
+    ) => Effect.Effect<RoleRow, OrchStoreError | OrchStale>;
+    readonly deleteRole: (slug: string) => StoreResult<boolean>;
+    readonly reorderRoles: (slugs: ReadonlyArray<string>) => StoreResult<void>;
+    readonly listRootRoles: (rootThreadId: string) => StoreResult<ReadonlyArray<RootRoleRow>>;
+    readonly putRootRole: (
+      rootThreadId: string,
+      slug: string,
+      chainJson: string | null,
+      expectedRevision: number,
+    ) => Effect.Effect<RootRoleRow | null, OrchStoreError | OrchStale>;
+    readonly listCooldowns: (nowIso: string) => StoreResult<ReadonlyArray<CooldownRow>>;
+    /** Extends an existing row to the later `untilAt`; returns the stored row. */
+    readonly putCooldown: (row: CooldownRow) => StoreResult<CooldownRow>;
+    readonly deleteCooldown: (providerInstanceId: string, model: string) => StoreResult<boolean>;
+    readonly pruneCooldowns: (nowIso: string) => StoreResult<number>;
   }
 >()("t3/fork/orchestration/store/OrchStore") {}
+
+const slugList = (slugs: ReadonlyArray<string>): string => JSON.stringify(slugs);
+
+const sqlText = (value: string) => `'${value.replaceAll("'", "''")}'`;
 
 const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [
@@ -404,6 +477,51 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
       )`,
       `CREATE INDEX fork_orch_outbox_pending ON fork_orch_outbox (next_at) WHERE state = 'pending'`,
       `CREATE UNIQUE INDEX fork_orch_outbox_unpark ON fork_orch_outbox (thread_id, subject_id, from_revision) WHERE kind = 'unpark'`,
+    ],
+  ],
+  [
+    2,
+    [
+      `CREATE TABLE fork_orch_roles (
+        slug           TEXT PRIMARY KEY CHECK (length(slug) BETWEEN 2 AND 40 AND slug GLOB '[a-z]*' AND slug NOT GLOB '*[^a-z0-9-]*'),
+        label          TEXT NOT NULL CHECK (length(label) BETWEEN 1 AND 40),
+        kind           TEXT NOT NULL CHECK (kind IN ('core','preset','custom')),
+        glyph          TEXT NOT NULL,
+        tint           TEXT NOT NULL,
+        inherits_from  TEXT CHECK (inherits_from IN ('implementer','speccer','reviewer')),
+        upstream_role  TEXT NOT NULL CHECK (upstream_role IN ('implementation','research','review','design','test','general')),
+        chain_json     TEXT NOT NULL DEFAULT '[]',
+        max_concurrent INTEGER CHECK (max_concurrent IS NULL OR max_concurrent BETWEEN 1 AND 64),
+        pool_name      TEXT CHECK (pool_name IS NULL OR (length(pool_name) BETWEEN 1 AND 32 AND pool_name GLOB '[a-z0-9_-]*' AND pool_name NOT GLOB '*[^a-z0-9_-]*')),
+        sort_key       INTEGER NOT NULL,
+        revision       INTEGER NOT NULL,
+        updated_at     TEXT NOT NULL,
+        CHECK (kind = 'custom' OR ((kind = 'core') = (inherits_from IS NULL)))
+      )`,
+      `CREATE TABLE fork_orch_root_roles (
+        root_thread_id TEXT NOT NULL,
+        slug           TEXT NOT NULL REFERENCES fork_orch_roles (slug) ON DELETE CASCADE,
+        chain_json     TEXT NOT NULL,
+        revision       INTEGER NOT NULL,
+        updated_at     TEXT NOT NULL,
+        PRIMARY KEY (root_thread_id, slug)
+      )`,
+      `CREATE TABLE fork_orch_cooldowns (
+        provider_instance_id TEXT NOT NULL,
+        model                TEXT NOT NULL,
+        reason               TEXT NOT NULL CHECK (reason IN ('usage_limit','rate_limit','capacity','owner')),
+        source_thread_id     TEXT,
+        detail               TEXT CHECK (detail IS NULL OR length(detail) <= 300),
+        started_at           TEXT NOT NULL,
+        until_at             TEXT NOT NULL,
+        PRIMARY KEY (provider_instance_id, model)
+      )`,
+      ...ROLE_CATALOG.map(
+        (role, index) =>
+          `INSERT INTO fork_orch_roles (slug, label, kind, glyph, tint, inherits_from, upstream_role, chain_json, sort_key, revision, updated_at)
+          VALUES (${sqlText(role.slug)}, ${sqlText(role.label)}, '${role.kind}', ${sqlText(role.glyph)}, ${sqlText(role.tint)},
+            ${role.base === null ? "NULL" : sqlText(role.base)}, '${role.upstreamRole}', '[]', ${index}, 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
+      ),
     ],
   ],
 ];
@@ -579,6 +697,58 @@ interface RouteDb {
   readonly route_json: string;
 }
 
+interface RoleDb {
+  readonly slug: string;
+  readonly label: string;
+  readonly kind: RoleRow["kind"];
+  readonly glyph: string;
+  readonly tint: string;
+  readonly inherits_from: string | null;
+  readonly upstream_role: string;
+  readonly chain_json: string;
+  readonly max_concurrent: number | null;
+  readonly pool_name: string | null;
+  readonly sort_key: number;
+  readonly revision: number;
+  readonly updated_at: string;
+}
+
+const toRole = (row: RoleDb): RoleRow => ({
+  slug: row.slug,
+  label: row.label,
+  kind: row.kind,
+  glyph: row.glyph,
+  tint: row.tint,
+  inheritsFrom: row.inherits_from,
+  upstreamRole: row.upstream_role,
+  chainJson: row.chain_json,
+  maxConcurrent: row.max_concurrent,
+  poolName: row.pool_name,
+  sortKey: row.sort_key,
+  revision: row.revision,
+  updatedAt: row.updated_at,
+});
+
+interface CooldownDb {
+  readonly provider_instance_id: string;
+  readonly model: string;
+  readonly reason: CooldownReason;
+  readonly source_thread_id: string | null;
+  readonly detail: string | null;
+  readonly started_at: string;
+  readonly until_at: string;
+}
+
+const toCooldown = (row: CooldownDb): CooldownRow => ({
+  providerInstanceId: row.provider_instance_id,
+  model: row.model,
+  reason: row.reason,
+  sourceThreadId: row.source_thread_id,
+  detail: row.detail,
+  startedAt: row.started_at,
+  untilAt: row.until_at,
+});
+
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const locks = new Map<string, { readonly semaphore: Semaphore.Semaphore; users: number }>();
@@ -689,6 +859,42 @@ const make = Effect.gen(function* () {
             WHERE r.root_thread_id = ${rootThreadId} AND r.state = 'bound' AND r.kind = 'script_attempt'
               AND NOT EXISTS (SELECT 1 FROM fork_orch_members m WHERE m.child_run_id = r.child_run_id))
         AS n`.pipe(Effect.map((rows) => rows[0]!.n));
+
+  const countRole = (slugs: ReadonlyArray<string>) => {
+    const set = slugList(slugs);
+    return sql<{ readonly n: number }>`
+      SELECT
+        (SELECT count(*) FROM fork_orch_members
+          WHERE ended_at IS NULL AND deleted_at IS NULL
+            AND role_slug IN (SELECT value FROM json_each(${set})))
+        + (SELECT count(*) FROM fork_orch_reservations r
+            WHERE r.role_slug IN (SELECT value FROM json_each(${set})) AND (
+              r.state = 'reserved'
+              OR (r.state = 'bound' AND r.kind = 'remote_delegate')
+              OR (r.state = 'bound' AND r.kind = 'local_delegate'
+                AND NOT EXISTS (SELECT 1 FROM fork_orch_members m WHERE m.thread_id = r.child_thread_id))
+              OR (r.state = 'bound' AND r.kind = 'script_attempt'
+                AND NOT EXISTS (SELECT 1 FROM fork_orch_members m WHERE m.child_run_id = r.child_run_id))))
+        AS n`.pipe(Effect.map((rows) => rows[0]!.n));
+  };
+
+  const readRole = (slug: string) =>
+    sql<RoleDb>`SELECT * FROM fork_orch_roles WHERE slug = ${slug}`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toRole(rows[0]))),
+    );
+
+  const readRootRole = (rootThreadId: string, slug: string) =>
+    sql<{
+      readonly chain_json: string;
+      readonly revision: number;
+    }>`SELECT chain_json, revision FROM fork_orch_root_roles
+      WHERE root_thread_id = ${rootThreadId} AND slug = ${slug}`.pipe(
+      Effect.map((rows) =>
+        rows[0] === undefined
+          ? null
+          : { rootThreadId, slug, chainJson: rows[0].chain_json, revision: rows[0].revision },
+      ),
+    );
 
   const getMeta: OrchStore["Service"]["getMeta"] = (key) =>
     query(
@@ -920,7 +1126,7 @@ const make = Effect.gen(function* () {
         WHERE thread_id = ${threadId}`.pipe(Effect.asVoid),
     );
 
-  const reserve: OrchStore["Service"]["reserve"] = (input, limit) =>
+  const reserve: OrchStore["Service"]["reserve"] = (input, limit, cap) =>
     query(
       "Could not reserve a slot.",
       sql.withTransaction(
@@ -931,6 +1137,9 @@ const make = Effect.gen(function* () {
             return { row: toReservation(existing[0]), created: false } as const;
           }
           if ((yield* countActive(input.rootThreadId)) >= limit) return "full" as const;
+          if (cap != null && (yield* countRole(cap.slugs)) >= cap.limit) {
+            return "role_full" as const;
+          }
           const at = yield* now;
           yield* sql`INSERT INTO fork_orch_reservations (
               id, root_thread_id, parent_thread_id, kind, request_key, request_namespace,
@@ -1151,6 +1360,179 @@ const make = Effect.gen(function* () {
       }),
     );
 
+  const listRoles: OrchStore["Service"]["listRoles"] = () =>
+    query(
+      "Could not list roles.",
+      sql<RoleDb>`SELECT * FROM fork_orch_roles ORDER BY sort_key, slug`.pipe(
+        Effect.map((rows) => rows.map(toRole)),
+      ),
+    );
+
+  const putRole: OrchStore["Service"]["putRole"] = (write, expectedRevision) =>
+    guard(
+      "Could not save the role.",
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const current = yield* readRole(write.slug);
+          const revision = current?.revision ?? 0;
+          if (revision !== expectedRevision) {
+            return yield* new OrchStale({ currentRevision: revision });
+          }
+          const at = yield* now;
+          if (current === null) {
+            yield* sql`INSERT INTO fork_orch_roles (
+                slug, label, kind, glyph, tint, inherits_from, upstream_role, chain_json,
+                max_concurrent, pool_name, sort_key, revision, updated_at
+              ) VALUES (
+                ${write.slug}, ${write.label}, ${write.kind}, ${write.glyph}, ${write.tint},
+                ${write.inheritsFrom}, ${write.upstreamRole}, ${write.chainJson},
+                ${write.maxConcurrent}, ${write.poolName},
+                (SELECT COALESCE(max(sort_key), -1) + 1 FROM fork_orch_roles), 1, ${at}
+              )`;
+          } else {
+            yield* sql`UPDATE fork_orch_roles SET label = ${write.label}, glyph = ${write.glyph},
+                tint = ${write.tint}, inherits_from = ${write.inheritsFrom},
+                upstream_role = ${write.upstreamRole}, chain_json = ${write.chainJson},
+                max_concurrent = ${write.maxConcurrent}, pool_name = ${write.poolName},
+                revision = revision + 1, updated_at = ${at}
+              WHERE slug = ${write.slug}`;
+          }
+          return (yield* readRole(write.slug))!;
+        }),
+      ),
+    );
+
+  const deleteRole: OrchStore["Service"]["deleteRole"] = (slug) =>
+    query(
+      "Could not delete the role.",
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<{
+            readonly slug: string;
+          }>`DELETE FROM fork_orch_roles WHERE slug = ${slug} AND kind = 'custom' RETURNING slug`;
+          if (rows.length === 0) return false;
+          yield* sql`DELETE FROM fork_orch_root_roles WHERE slug = ${slug}`;
+          return true;
+        }),
+      ),
+    );
+
+  const reorderRoles: OrchStore["Service"]["reorderRoles"] = (slugs) =>
+    query(
+      "Could not reorder roles.",
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const order = slugList(slugs);
+          yield* sql`UPDATE fork_orch_roles SET sort_key = COALESCE(
+              (SELECT CAST(key AS INTEGER) FROM json_each(${order}) WHERE value = slug),
+              ${slugs.length} + sort_key)`;
+          const rows = yield* sql<{
+            readonly slug: string;
+          }>`SELECT slug FROM fork_orch_roles ORDER BY sort_key, slug`;
+          for (const [index, row] of rows.entries()) {
+            yield* sql`UPDATE fork_orch_roles SET sort_key = ${index} WHERE slug = ${row.slug}`;
+          }
+        }),
+      ),
+    );
+
+  const listRootRoles: OrchStore["Service"]["listRootRoles"] = (rootThreadId) =>
+    query(
+      "Could not list role overrides.",
+      sql<{
+        readonly slug: string;
+        readonly chain_json: string;
+        readonly revision: number;
+      }>`SELECT slug, chain_json, revision FROM fork_orch_root_roles
+        WHERE root_thread_id = ${rootThreadId}`.pipe(
+        Effect.map((rows) =>
+          rows.map((row) => ({
+            rootThreadId,
+            slug: row.slug,
+            chainJson: row.chain_json,
+            revision: row.revision,
+          })),
+        ),
+      ),
+    );
+
+  const putRootRole: OrchStore["Service"]["putRootRole"] = (
+    rootThreadId,
+    slug,
+    chainJson,
+    expectedRevision,
+  ) =>
+    guard(
+      "Could not save the role override.",
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const current = yield* readRootRole(rootThreadId, slug);
+          const revision = current?.revision ?? 0;
+          if (revision !== expectedRevision) {
+            return yield* new OrchStale({ currentRevision: revision });
+          }
+          if (chainJson === null) {
+            yield* sql`DELETE FROM fork_orch_root_roles
+              WHERE root_thread_id = ${rootThreadId} AND slug = ${slug}`;
+            return null;
+          }
+          const at = yield* now;
+          yield* sql`INSERT INTO fork_orch_root_roles (root_thread_id, slug, chain_json, revision, updated_at)
+            VALUES (${rootThreadId}, ${slug}, ${chainJson}, ${revision + 1}, ${at})
+            ON CONFLICT (root_thread_id, slug) DO UPDATE SET chain_json = excluded.chain_json,
+              revision = excluded.revision, updated_at = excluded.updated_at`;
+          return yield* readRootRole(rootThreadId, slug);
+        }),
+      ),
+    );
+
+  const listCooldowns: OrchStore["Service"]["listCooldowns"] = (nowIso) =>
+    query(
+      "Could not list cooldowns.",
+      sql<CooldownDb>`SELECT * FROM fork_orch_cooldowns WHERE until_at > ${nowIso}
+        ORDER BY provider_instance_id, model`.pipe(Effect.map((rows) => rows.map(toCooldown))),
+    );
+
+  const putCooldown: OrchStore["Service"]["putCooldown"] = (row) =>
+    query(
+      "Could not save the cooldown.",
+      Effect.gen(function* () {
+        const rows = yield* sql<CooldownDb>`INSERT INTO fork_orch_cooldowns (
+            provider_instance_id, model, reason, source_thread_id, detail, started_at, until_at
+          ) VALUES (
+            ${row.providerInstanceId}, ${row.model}, ${row.reason}, ${row.sourceThreadId},
+            ${row.detail === null ? null : row.detail.slice(0, 300)}, ${row.startedAt}, ${row.untilAt}
+          ) ON CONFLICT (provider_instance_id, model) DO UPDATE SET
+            reason = CASE WHEN excluded.until_at >= until_at OR until_at <= excluded.started_at
+              THEN excluded.reason ELSE reason END,
+            source_thread_id = CASE WHEN excluded.until_at >= until_at OR until_at <= excluded.started_at
+              THEN excluded.source_thread_id ELSE source_thread_id END,
+            detail = CASE WHEN excluded.until_at >= until_at OR until_at <= excluded.started_at
+              THEN excluded.detail ELSE detail END,
+            started_at = CASE WHEN until_at <= excluded.started_at THEN excluded.started_at ELSE started_at END,
+            until_at = CASE WHEN until_at <= excluded.started_at THEN excluded.until_at
+              ELSE max(until_at, excluded.until_at) END
+          RETURNING *`;
+        return toCooldown(rows[0]!);
+      }),
+    );
+
+  const deleteCooldown: OrchStore["Service"]["deleteCooldown"] = (providerInstanceId, model) =>
+    query(
+      "Could not clear the cooldown.",
+      sql<{ readonly model: string }>`DELETE FROM fork_orch_cooldowns
+        WHERE provider_instance_id = ${providerInstanceId} AND model = ${model} RETURNING model`.pipe(
+        Effect.map((rows) => rows.length > 0),
+      ),
+    );
+
+  const pruneCooldowns: OrchStore["Service"]["pruneCooldowns"] = (nowIso) =>
+    query(
+      "Could not prune cooldowns.",
+      sql<{ readonly model: string }>`DELETE FROM fork_orch_cooldowns WHERE until_at <= ${nowIso}
+        RETURNING model`.pipe(Effect.map((rows) => rows.length)),
+    );
+
   return OrchStore.of({
     getMeta,
     setMeta,
@@ -1191,6 +1573,16 @@ const make = Effect.gen(function* () {
     getOutbox,
     pendingOutbox,
     markOutbox,
+    listRoles,
+    putRole,
+    deleteRole,
+    reorderRoles,
+    listRootRoles,
+    putRootRole,
+    listCooldowns,
+    putCooldown,
+    deleteCooldown,
+    pruneCooldowns,
   });
 });
 

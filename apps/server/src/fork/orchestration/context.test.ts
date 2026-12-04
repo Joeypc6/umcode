@@ -10,9 +10,13 @@ import {
   NOTE_KEY,
   NOTE_MAX_BYTES,
   PHASE_TOOLS,
+  ROLES_NOTE_KEY,
+  ROLES_NOTE_MAX_BYTES,
   rootNote,
 } from "./instructions.ts";
 import { putMember, putRoot, resetForTests } from "./membershipCache.ts";
+import { cacheRootRoles, resetLiveRolesForTests } from "./roles/cache.ts";
+import type { RootRoles } from "./wire.ts";
 
 const mode = {
   enabledAt: "2026-01-01T00:00:00.000Z",
@@ -63,5 +67,61 @@ it.effect("adds one note for a root and a member, none for anyone else", () =>
     expect(kid).toHaveLength(1);
     expect(kid[0]!.text).toContain("You are depth 1 of 3");
     expect(yield* forkOrchestrationNotes("nobody")).toEqual([]);
+  }),
+);
+
+const routedRoles = (count: number, cooldowns: ReadonlyArray<object> = []): RootRoles =>
+  ({
+    roles: Array.from({ length: count }, (_, index) => ({
+      slug: `role-${index}`,
+      label: `Role ${index}`,
+    })),
+    routes: Object.fromEntries(
+      Array.from({ length: count }, (_, index) => [
+        `role-${index}`,
+        index === 0
+          ? { roleSlug: "role-0", via: "unconfigured", entryIndex: -1, target: null, skipped: [] }
+          : {
+              roleSlug: `role-${index}`,
+              via: `role-${index}`,
+              entryIndex: 1,
+              target: { providerInstanceId: "codex", model: "m".repeat(120), effort: "high" },
+              skipped: [{ reason: "cooldown" }, { reason: "cooldown" }],
+            },
+      ]),
+    ),
+    cooldowns,
+  }) as never;
+
+it.effect("adds a capped roles note below maxDepth whose text only follows the routes", () =>
+  Effect.gen(function* () {
+    resetForTests();
+    resetLiveRolesForTests();
+    putRoot("root", mode);
+    putMember("kid", { rootThreadId: "root", depth: 1, kind: "subagent", parentThreadId: "root" });
+    putMember("leaf", { rootThreadId: "root", depth: 3, kind: "subagent", parentThreadId: "kid" });
+    cacheRootRoles("root", routedRoles(30));
+    const [, roles] = yield* forkOrchestrationNotes("root");
+    expect(roles!.key).toBe(ROLES_NOTE_KEY);
+    expect(new TextEncoder().encode(roles!.text).length).toBeLessThanOrEqual(ROLES_NOTE_MAX_BYTES);
+    expect(roles!.text).not.toContain("role-0 |");
+    expect(roles!.text).toContain("role-1 | Role 1 | ");
+    expect(roles!.text).toContain("| skipped: cooldown\n");
+    expect(roles!.text.endsWith("t3_orch_roles shows the full chains.")).toBe(true);
+    for (const tool of toolsIn(roles!.text)) expect(PHASE_TOOLS).toContain(tool);
+    expect((yield* forkOrchestrationNotes("kid")).map((note) => note.key)).toEqual([
+      NOTE_KEY,
+      ROLES_NOTE_KEY,
+    ]);
+    expect(yield* forkOrchestrationNotes("leaf")).toHaveLength(1);
+    cacheRootRoles(
+      "root",
+      routedRoles(30, [
+        { providerInstanceId: "x", model: "y", startedAt: "2026-02-01T00:00:00.000Z" },
+      ]),
+    );
+    const [, again] = yield* forkOrchestrationNotes("root");
+    expect(again!.text).toBe(roles!.text);
+    expect(again!.updatedAt).toBe("2026-02-01T00:00:00.000Z");
   }),
 );

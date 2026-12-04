@@ -1,0 +1,165 @@
+import { describe, expect, it } from "vite-plus/test";
+
+import type { CooldownView, RoleChainEntry, RoleRoute } from "../wire";
+import {
+  entryState,
+  moveEntry,
+  parseConcurrency,
+  routeDetail,
+  routeSummary,
+  toggleDisabled,
+  validateSlug,
+} from "./rolesLogic";
+
+const entry = (providerInstanceId: string, model = "m", over: object = {}): RoleChainEntry => ({
+  providerInstanceId,
+  model,
+  ...over,
+});
+
+const NOW = Date.parse("2026-12-04T12:00:00.000Z");
+const nameOf = (id: string) => id.toUpperCase();
+
+describe("validateSlug", () => {
+  it("accepts the closed pattern and names the failure", () => {
+    expect(validateSlug("", [])).toBeNull();
+    expect(validateSlug("docs-writer", [])).toBeNull();
+    for (const bad of ["a", "Docs", "1docs", "docs_writer", "x".repeat(41)]) {
+      expect(validateSlug(bad, [])).toMatch(/Use 2–40/);
+    }
+    expect(validateSlug("tester", ["tester"])).toBe("That slug is already used.");
+  });
+});
+
+describe("parseConcurrency", () => {
+  it("treats empty as unlimited and bounds 1 to 64", () => {
+    expect(parseConcurrency("")).toEqual({ ok: true, value: null });
+    expect(parseConcurrency("64")).toEqual({ ok: true, value: 64 });
+    for (const bad of ["0", "65", "1.5", "x"]) expect(parseConcurrency(bad)).toEqual({ ok: false });
+  });
+});
+
+describe("chain edits", () => {
+  const chain = [entry("a"), entry("b"), entry("c")];
+
+  it("moves within bounds and returns the same array when nothing moves", () => {
+    expect(moveEntry(chain, 0, 1).map((row) => row.providerInstanceId)).toEqual(["b", "a", "c"]);
+    expect(moveEntry(chain, 2, 0).map((row) => row.providerInstanceId)).toEqual(["c", "a", "b"]);
+    expect(moveEntry(chain, 0, -1)).toBe(chain);
+    expect(moveEntry(chain, 2, 3)).toBe(chain);
+  });
+
+  it("toggles disabled on one entry only", () => {
+    const off = toggleDisabled(chain, 1);
+    expect(off[1]).toEqual({ ...entry("b"), disabled: true });
+    expect(off[0]).toBe(chain[0]);
+    expect(toggleDisabled(off, 1)[1]).toEqual(entry("b"));
+  });
+});
+
+describe("entryState", () => {
+  const route: RoleRoute = {
+    roleSlug: "reviewer",
+    via: "reviewer",
+    entryIndex: 1,
+    target: null,
+    skipped: [
+      {
+        entry: { providerInstanceId: "a", model: "m" },
+        from: "reviewer",
+        reason: "usage_exhausted",
+      },
+      { entry: { providerInstanceId: "b", model: "m" }, from: "reviewer", reason: "model_missing" },
+    ],
+  };
+  const cooldown = (providerInstanceId: string, model: string, minutes: number): CooldownView => ({
+    providerInstanceId,
+    model,
+    reason: "usage_limit",
+    sourceThreadId: null,
+    detail: null,
+    startedAt: "2026-12-04T11:00:00.000Z",
+    until: new Date(NOW + minutes * 60_000).toISOString(),
+  });
+  const state = (e: RoleChainEntry, cooldowns: ReadonlyArray<CooldownView> = [], missing = false) =>
+    entryState({ entry: e, route, cooldowns, now: NOW, missing });
+
+  it("ranks disabled, live cooldown, route skip, missing, then ready", () => {
+    expect(state(entry("a", "m", { disabled: true }), [cooldown("a", "m", 5)])).toEqual({
+      text: "disabled",
+      tone: "muted",
+    });
+    expect(state(entry("a"), [cooldown("a", "*", 12)])).toMatchObject({
+      text: "cooling down · 12m",
+      tone: "warn",
+    });
+    expect(state(entry("a"))).toMatchObject({ text: "limit reached", tone: "warn" });
+    expect(state(entry("b"))).toMatchObject({ text: "missing", tone: "bad" });
+    expect(state(entry("c"))).toEqual({ text: "ready", tone: "ok" });
+    expect(state(entry("c"), [], true)).toEqual({ text: "missing", tone: "bad" });
+  });
+
+  it("ignores an expired cooldown", () => {
+    expect(state(entry("c"), [cooldown("c", "m", -3)])).toEqual({ text: "ready", tone: "ok" });
+  });
+});
+
+describe("route text", () => {
+  const target = { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "high" };
+  const base: RoleRoute = {
+    roleSlug: "reviewer",
+    via: "reviewer",
+    entryIndex: 0,
+    target,
+    skipped: [],
+  };
+
+  it("summarises a target with its effort", () => {
+    expect(routeSummary(base, nameOf)).toEqual({ ok: true, text: "→ CODEX gpt-6.2-sol · high" });
+    expect(routeSummary(undefined, nameOf)).toBeNull();
+  });
+
+  it("lists every skip reason when nothing is usable", () => {
+    const none: RoleRoute = {
+      ...base,
+      target: null,
+      skipped: [
+        { entry: { providerInstanceId: "a", model: "m" }, from: "reviewer", reason: "cooldown" },
+        {
+          entry: { providerInstanceId: "b", model: "n" },
+          from: "reviewer",
+          reason: "instance_disabled",
+        },
+      ],
+    };
+    expect(routeSummary(none, nameOf)).toEqual({
+      ok: false,
+      text: "No usable target · A m: cooling down; B n: disabled",
+    });
+  });
+
+  it("describes where a role resolved and what was skipped", () => {
+    const detail = routeDetail(
+      {
+        ...base,
+        via: "implementer",
+        roleSlug: "tester",
+        skipped: [
+          {
+            entry: { providerInstanceId: "claude", model: "opus" },
+            from: "implementer",
+            reason: "excluded_by_caller",
+          },
+        ],
+      },
+      nameOf,
+    );
+    expect(detail).toBe(
+      "via implementer → CODEX gpt-6.2-sol (high); skipped CLAUDE opus: excluded by the requester",
+    );
+    expect(routeDetail({ ...base, via: "unconfigured", target: null }, nameOf)).toBe(
+      "Not configured",
+    );
+    expect(routeDetail(null, nameOf)).toBeNull();
+  });
+});

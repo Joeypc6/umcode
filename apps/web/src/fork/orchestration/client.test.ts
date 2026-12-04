@@ -1,23 +1,49 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import {
   applyModesEvent,
+  BURN_SECTIONS,
+  deleteCooldownAt,
+  DOCK_SECTIONS,
   fetchMemberAt,
   fetchModesAt,
+  mergeOps,
   modesStreamAt,
   type ModesState,
   opsStreamAt,
   type OpsState,
   putModeAt,
   putModeWithRetry,
+  putRoleAt,
+  putRootOverrideAt,
   readyModes,
   type ReadyModes,
+  retryStale,
+  SNAPSHOT_SECTIONS,
 } from "./client";
-import type { ModesResponse } from "./wire";
+import {
+  cooldownFor,
+  formatRemaining,
+  orderInstances,
+  usedByInstance,
+  usedByText,
+} from "./usage/limits";
+import {
+  CooldownView,
+  OpsPartialResponse,
+  OpsResponse,
+  RoleConfigView,
+  RoleRoute,
+  RootRoles,
+  TreeBurn,
+  TreeNode,
+  type ModesResponse,
+} from "./wire";
 
 const THREAD = "thread-1";
 
@@ -630,4 +656,397 @@ describe("putModeWithRetry", () => {
       expect(result._tag).toBe("Stale");
     }),
   );
+});
+
+const decodeOps = Schema.decodeUnknownSync(OpsResponse);
+const decodeOpsPartial = Schema.decodeUnknownSync(OpsPartialResponse);
+const decodeRole = Schema.decodeUnknownSync(RoleConfigView);
+const decodeCooldown = Schema.decodeUnknownSync(CooldownView);
+
+const ENTRY = { providerInstanceId: "codex", model: "gpt-6.2-sol" };
+
+const ROLE_CONFIG = {
+  slug: "reviewer",
+  label: "Reviewer",
+  kind: "core",
+  glyph: "scan-eye",
+  tint: "amber",
+  inheritsFrom: null,
+  upstreamRole: "review",
+  chain: [
+    { ...ENTRY, options: [{ id: "effort", value: "high" }] },
+    { ...ENTRY, disabled: true },
+  ],
+  effectiveChain: [{ entry: ENTRY, from: "reviewer", inherited: false }],
+  overridden: false,
+  rootChain: null,
+  rootRevision: 0,
+  maxConcurrent: null,
+  poolName: null,
+  sortKey: 0,
+  revision: 3,
+};
+
+const ROUTE = {
+  roleSlug: "reviewer",
+  via: "reviewer",
+  entryIndex: 1,
+  target: { ...ENTRY, effort: "high" },
+  skipped: [
+    {
+      entry: { providerInstanceId: "claude", model: "opus" },
+      from: "reviewer",
+      reason: "usage_exhausted",
+      until: "2026-12-04T14:20:00.000Z",
+    },
+  ],
+};
+
+const COOLDOWN = {
+  providerInstanceId: "claude",
+  model: "*",
+  reason: "usage_limit",
+  sourceThreadId: null,
+  detail: null,
+  startedAt: "2026-12-04T10:00:00.000Z",
+  until: "2026-12-04T15:00:00.000Z",
+};
+
+const ROOT_ROLES = { roles: [ROLE_CONFIG], routes: { reviewer: ROUTE }, cooldowns: [COOLDOWN] };
+
+const BURN = {
+  version: 1,
+  computedAt: "2026-12-04T10:00:00.000Z",
+  total: { tokens: 100, unknownThreads: 1, threads: 3 },
+  byModel: [
+    { providerInstanceId: null, driver: null, model: null, tokens: 0, threads: 1, unknown: true },
+  ],
+  byRole: [{ roleSlug: null, isRoot: true, tokens: 100, threads: 1, unknown: false }],
+  scripts: { tokens: 0, unknown: false, threads: 0 },
+};
+
+describe("phase 2 wire schemas", () => {
+  const decodes = <S extends Schema.Top>(schema: S, value: unknown) =>
+    Schema.decodeUnknownOption(schema as never)(value)._tag === "Some";
+
+  it("accepts the locked role, route, cooldown and burn shapes", () => {
+    expect(decodes(RoleConfigView, ROLE_CONFIG)).toBe(true);
+    expect(decodes(RoleRoute, ROUTE)).toBe(true);
+    expect(decodes(CooldownView, COOLDOWN)).toBe(true);
+    expect(decodes(RootRoles, ROOT_ROLES)).toBe(true);
+    expect(decodes(TreeBurn, BURN)).toBe(true);
+  });
+
+  it("refuses values outside the closed sets", () => {
+    expect(decodes(RoleConfigView, { ...ROLE_CONFIG, glyph: "rocket-x" })).toBe(false);
+    expect(decodes(RoleConfigView, { ...ROLE_CONFIG, inheritsFrom: "lead" })).toBe(false);
+    expect(
+      decodes(RoleRoute, { ...ROUTE, skipped: [{ ...ROUTE.skipped[0], reason: "nope" }] }),
+    ).toBe(false);
+    expect(decodes(CooldownView, { ...COOLDOWN, reason: "bored" })).toBe(false);
+    expect(
+      decodes(RoleConfigView, {
+        ...ROLE_CONFIG,
+        chain: [{ ...ENTRY, options: [{ id: "x", value: { nested: true } }] }],
+      }),
+    ).toBe(false);
+  });
+
+  it("reads roles and burn as optional ops sections and route as an optional node field", () => {
+    const base = { version: 1, mode: MODE, summary: { active: 0, activeScripts: 0 }, tree: [NODE] };
+    expect(decodes(OpsResponse, base)).toBe(true);
+    expect(decodes(OpsResponse, { ...base, roles: ROOT_ROLES, burn: BURN })).toBe(true);
+    expect(decodes(OpsPartialResponse, { version: 1, burn: BURN })).toBe(true);
+    expect(decodes(TreeNode, { ...NODE, route: ROUTE })).toBe(true);
+    expect(decodes(TreeNode, { ...NODE, route: null })).toBe(true);
+    expect(decodes(TreeNode, { ...NODE, route: { ...ROUTE, entryIndex: 1.5 } })).toBe(false);
+  });
+});
+
+describe("mergeOps with roles and burn", () => {
+  const current = decodeOps({
+    version: 1,
+    mode: MODE,
+    summary: { active: 1, activeScripts: 0 },
+    tree: [NODE],
+    roles: ROOT_ROLES,
+  });
+
+  it("keeps held roles when a partial names only the tree, and adds burn when it arrives", () => {
+    const withTree = mergeOps(current, { version: 1, tree: [] });
+    expect(withTree.roles).toBe(current.roles);
+    expect(withTree.burn).toBeUndefined();
+    const withBurn = mergeOps(withTree, decodeOpsPartial({ version: 1, burn: BURN }));
+    expect(withBurn.burn?.total.tokens).toBe(100);
+    expect(withBurn.roles).toBe(current.roles);
+    expect(withBurn.tree).toEqual([]);
+  });
+
+  it("replaces roles from a roles-only partial and omits absent sections", () => {
+    const next = mergeOps(
+      current,
+      decodeOpsPartial({
+        version: 1,
+        roles: { ...ROOT_ROLES, cooldowns: [] },
+      }),
+    );
+    expect(next.roles?.cooldowns).toEqual([]);
+    expect("burn" in next).toBe(false);
+    const bare = mergeOps({ ...current, roles: undefined } as never, { version: 1 });
+    expect("roles" in bare).toBe(false);
+  });
+});
+
+describe("opsStreamAt with roles and burn", () => {
+  const OPS_URLS = { snapshot: "http://x/ops", events: "http://x/events" };
+  const sectionsOf = (url: string) => new URL(url).searchParams.get("sections")?.split(",") ?? null;
+  const body = (url: string) => {
+    const sections = sectionsOf(url);
+    const wants = (name: string) => sections === null || sections.includes(name);
+    return JSON.stringify({
+      version: 1,
+      ...(wants("mode") ? { mode: MODE } : {}),
+      ...(wants("summary") ? { summary: { active: 0, activeScripts: 0 } } : {}),
+      ...(wants("tree") ? { tree: [NODE] } : {}),
+      ...(wants("roles") ? { roles: ROOT_ROLES } : {}),
+      ...(wants("burn") ? { burn: BURN } : {}),
+    });
+  };
+
+  it("names every wanted section on the snapshot and refetches only wanted ones on an event", () =>
+    Effect.gen(function* () {
+      const served = serve({
+        snapshot: (_call, url) => ({ status: 200, body: body(url) }),
+        streams: [sse({ type: "ready" }, { type: "changed", sections: ["roles", "burn"] })],
+      });
+      const seen: Array<OpsState> = yield* collect(
+        opsStreamAt(OPS_URLS, NO_RETRY, DOCK_SECTIONS),
+        served.client,
+      );
+      expect(served.snapshotUrls[0]).toBe("http://x/ops?sections=mode,summary,tree,roles");
+      expect(served.snapshotUrls).toContain("http://x/ops?sections=roles");
+      expect(served.snapshotUrls.some((url) => sectionsOf(url)?.includes("burn") === true)).toBe(
+        false,
+      );
+      const first = seen[0];
+      expect(first?._tag === "Ok" && first.data.roles?.cooldowns).toHaveLength(1);
+    }).pipe(Effect.runPromise));
+
+  it("adds burn only when asked for it", () =>
+    Effect.gen(function* () {
+      const served = serve({
+        snapshot: (_call, url) => ({ status: 200, body: body(url) }),
+        streams: [sse({ type: "ready" }, { type: "changed", sections: ["burn", "roles"] })],
+      });
+      const seen: Array<OpsState> = yield* collect(
+        opsStreamAt(OPS_URLS, NO_RETRY, BURN_SECTIONS),
+        served.client,
+      );
+      expect(served.snapshotUrls[0]).toBe("http://x/ops?sections=mode,summary,tree,burn");
+      expect(served.snapshotUrls).toContain("http://x/ops?sections=burn");
+      const last = seen.at(-1);
+      expect(last?._tag === "Ok" && last.data.burn?.total.threads).toBe(3);
+      expect(last?._tag === "Ok" && last.data.roles).toBeUndefined();
+    }).pipe(Effect.runPromise));
+
+  it("lists every mergeable section", () => {
+    expect([...SNAPSHOT_SECTIONS]).toEqual(["mode", "summary", "tree", "roles", "burn"]);
+  });
+});
+
+describe("role mutations", () => {
+  const request = (status: number, body: unknown) => {
+    const seen: Array<{ method: string; url: string; body: string }> = [];
+    const client = HttpClient.make((req) =>
+      Effect.sync(() => {
+        const text = req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "";
+        seen.push({ method: req.method, url: req.url, body: text });
+        return HttpClientResponse.fromWeb(
+          req,
+          new Response(JSON.stringify(body), {
+            status,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }),
+    );
+    return { seen, client };
+  };
+
+  it.effect("puts a role and decodes the saved view", () =>
+    Effect.gen(function* () {
+      const { seen, client } = request(200, { version: 1, role: ROLE_CONFIG });
+      const result = yield* putRoleAt("http://x/roles/reviewer", {
+        chain: [ENTRY],
+        expectedRevision: 3,
+      }).pipe(Effect.provideService(HttpClient.HttpClient, client));
+      expect(result._tag).toBe("Done");
+      expect(seen[0]?.method).toBe("PUT");
+      expect(JSON.parse(seen[0]!.body)).toEqual({ chain: [ENTRY], expectedRevision: 3 });
+    }),
+  );
+
+  it.effect("reads a 409 as Stale with the current revision and a 422 as Failed", () =>
+    Effect.gen(function* () {
+      const stale = request(409, { error: "stale", message: "Stale.", currentRevision: 8 });
+      expect(
+        yield* putRoleAt("http://x/r", { chain: [], expectedRevision: 1 }).pipe(
+          Effect.provideService(HttpClient.HttpClient, stale.client),
+        ),
+      ).toEqual({ _tag: "Stale", currentRevision: 8 });
+      const bad = request(422, { error: "bad_request", message: "chain: too long" });
+      expect(
+        yield* putRoleAt("http://x/r", { chain: [], expectedRevision: 1 }).pipe(
+          Effect.provideService(HttpClient.HttpClient, bad.client),
+        ),
+      ).toEqual({ _tag: "Failed", message: "chain: too long" });
+    }),
+  );
+
+  it.effect("sends a null chain to remove a root override and DELETEs a cooldown", () =>
+    Effect.gen(function* () {
+      const override = request(200, { version: 1, overridden: false, revision: 5 });
+      yield* putRootOverrideAt("http://x/threads/t/roles/reviewer", {
+        chain: null,
+        expectedRevision: 4,
+      }).pipe(Effect.provideService(HttpClient.HttpClient, override.client));
+      expect(JSON.parse(override.seen[0]!.body)).toEqual({ chain: null, expectedRevision: 4 });
+      const cooldown = request(200, { version: 1, deleted: true });
+      const result = yield* deleteCooldownAt("http://x/cooldowns/codex/gpt%2F6").pipe(
+        Effect.provideService(HttpClient.HttpClient, cooldown.client),
+      );
+      expect(result).toEqual({ _tag: "Done", value: { version: 1, deleted: true } });
+      expect(cooldown.seen[0]).toMatchObject({
+        method: "DELETE",
+        url: "http://x/cooldowns/codex/gpt%2F6",
+      });
+    }),
+  );
+
+  it.effect("retries a stale edit once on the revision the 409 named and marks it", () =>
+    Effect.gen(function* () {
+      const revisions: Array<number | null> = [];
+      const result = yield* retryStale((revision) => {
+        revisions.push(revision);
+        return Effect.succeed(
+          revision === null
+            ? ({ _tag: "Stale", currentRevision: 9 } as const)
+            : ({ _tag: "Done", value: "ok" } as const),
+        );
+      });
+      expect(revisions).toEqual([null, 9]);
+      expect(result).toEqual({ _tag: "Done", value: "ok", retried: true });
+      const again = yield* retryStale(() =>
+        Effect.succeed({ _tag: "Stale", currentRevision: 2 } as const),
+      );
+      expect(again._tag).toBe("Stale");
+    }),
+  );
+});
+
+describe("limits ordering and used-by", () => {
+  const role = (
+    slug: string,
+    kind: "core" | "preset",
+    chain: ReadonlyArray<string>,
+    label = slug,
+  ) =>
+    decodeRole({
+      ...ROLE_CONFIG,
+      slug,
+      label,
+      kind,
+      chain: [],
+      effectiveChain: chain.map((id) => ({
+        entry: { providerInstanceId: id, model: "m" },
+        from: slug,
+        inherited: false,
+      })),
+    });
+  const instance = (instanceId: string, displayName: string, enabled = true) => ({
+    instanceId,
+    displayName,
+    enabled,
+  });
+  const instances = [
+    instance("zeta", "Zeta"),
+    instance("claude", "Claude"),
+    instance("alpha", "Alpha"),
+    instance("codex", "Codex"),
+    instance("old", "Old", false),
+  ];
+
+  it("puts core chain instances first in chain order, then the rest by name, disabled apart", () => {
+    const roles = [
+      role("implementer", "core", ["codex", "claude"]),
+      role("reviewer", "core", ["claude", "zeta"]),
+      role("tester", "preset", ["alpha"]),
+    ];
+    const ordered = orderInstances(instances, roles);
+    expect(ordered.enabled.map((entry) => entry.instanceId)).toEqual([
+      "codex",
+      "claude",
+      "zeta",
+      "alpha",
+    ]);
+    expect(ordered.disabled.map((entry) => entry.instanceId)).toEqual(["old"]);
+  });
+
+  it("falls back to name order without roles", () => {
+    expect(orderInstances(instances, []).enabled.map((entry) => entry.displayName)).toEqual([
+      "Alpha",
+      "Claude",
+      "Codex",
+      "Zeta",
+    ]);
+  });
+
+  it("derives the used-by line from effective chains, skipping disabled entries", () => {
+    const disabledFirst = decodeRole({
+      ...ROLE_CONFIG,
+      slug: "tester",
+      label: "Tester",
+      kind: "preset",
+      effectiveChain: [
+        {
+          entry: { providerInstanceId: "codex", model: "m", disabled: true },
+          from: "tester",
+          inherited: false,
+        },
+        { entry: { providerInstanceId: "claude", model: "m" }, from: "tester", inherited: false },
+      ],
+    });
+    const roles = [
+      role("reviewer", "core", ["claude", "codex"], "Reviewer"),
+      role("implementer", "core", ["x", "y", "codex"], "Implementer"),
+      disabledFirst,
+    ];
+    expect(usedByText(usedByInstance("codex", roles))).toBe(
+      "Reviewer (fallback 1), Implementer (fallback 2)",
+    );
+    expect(usedByText(usedByInstance("claude", roles))).toBe(
+      "Reviewer (primary), Tester (fallback 1)",
+    );
+    expect(usedByInstance("nobody", roles)).toEqual([]);
+  });
+});
+
+describe("cooldown timing", () => {
+  const NOW = Date.parse("2026-12-04T12:00:00.000Z");
+  const at = (minutes: number) => new Date(NOW + minutes * 60_000).toISOString();
+  const cooldown = (model: string, until: string) => decodeCooldown({ ...COOLDOWN, model, until });
+
+  it("formats the remaining time with a one minute floor", () => {
+    expect(formatRemaining(at(38), NOW)).toBe("38m");
+    expect(formatRemaining(at(0.2), NOW)).toBe("1m");
+    expect(formatRemaining(at(60), NOW)).toBe("1h");
+    expect(formatRemaining(at(125), NOW)).toBe("2h 5m");
+  });
+
+  it("matches a model's cooldown or a whole-instance one, and drops expired ones", () => {
+    const list = [cooldown("*", at(5)), cooldown("opus", at(-1))];
+    expect(cooldownFor(list, "claude", "anything", NOW)?.model).toBe("*");
+    expect(cooldownFor([cooldown("opus", at(-1))], "claude", "opus", NOW)).toBeUndefined();
+    expect(cooldownFor(list, "codex", "anything", NOW)).toBeUndefined();
+  });
 });

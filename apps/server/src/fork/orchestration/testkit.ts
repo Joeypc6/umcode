@@ -1,6 +1,13 @@
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { ProviderInteractionMode, RuntimeMode, ThreadId } from "@t3tools/contracts";
+import {
+  ProviderInstanceId,
+  ProviderInteractionMode,
+  RuntimeMode,
+  ThreadId,
+  type ServerProvider,
+  type ServerSettings as ServerSettingsShape,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -8,7 +15,11 @@ import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 
 import * as McpToolAccessTestkit from "../../mcp/McpToolAccess.testkit.ts";
+import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../../project/ProjectService.ts";
+import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import { applyMode } from "./membership.ts";
 import { openFallback, resetForTests } from "./membershipCache.ts";
 import { resetBarriers } from "./admission.ts";
@@ -209,3 +220,105 @@ export const withProjection = Effect.fn("withProjection")(
   Effect.provide(NodeServices.layer),
   Effect.scoped,
 );
+
+export interface FakeProviderInput {
+  readonly instanceId: string;
+  readonly driver?: string;
+  readonly models?: ReadonlyArray<
+    string | { readonly slug: string; readonly capabilities: unknown }
+  >;
+  readonly enabled?: boolean;
+  readonly exhausted?: { readonly resetsAt: string; readonly modelIds?: ReadonlyArray<string> };
+}
+
+export const fakeProvider = (input: FakeProviderInput): ServerProvider =>
+  ({
+    instanceId: ProviderInstanceId.make(input.instanceId),
+    driver: input.driver ?? "claudeAgent",
+    enabled: input.enabled ?? true,
+    installed: true,
+    version: "test",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-12-01T00:00:00.000Z",
+    models: (input.models ?? []).map((model) =>
+      typeof model === "string"
+        ? { slug: model, name: model, isCustom: false, capabilities: null }
+        : { slug: model.slug, name: model.slug, isCustom: false, capabilities: model.capabilities },
+    ),
+    slashCommands: [],
+    skills: [],
+    ...(input.exhausted === undefined
+      ? {}
+      : {
+          usageLimits: {
+            windows: [
+              {
+                id: "five-hour",
+                kind: "session",
+                label: "5h",
+                usedPercent: 100,
+                resetsAt: input.exhausted.resetsAt,
+                ...(input.exhausted.modelIds === undefined
+                  ? {}
+                  : { modelIds: input.exhausted.modelIds }),
+              },
+            ],
+          },
+        }),
+  }) as never;
+
+/** Providers, orchestration adapters, project and settings for role routing, with refreshes recorded. */
+export class FakeRouting {
+  providers: Array<ServerProvider> = [];
+  capable: Array<string> = [];
+  /** What a refresh of an instance returns instead of the current list. */
+  readonly onRefresh = new Map<string, () => Array<ServerProvider>>();
+  readonly refreshed: Array<string> = [];
+
+  constructor(providers: ReadonlyArray<ServerProvider> = []) {
+    this.providers = [...providers];
+    this.capable = providers.map((provider) => provider.instanceId);
+  }
+
+  layer(
+    settings: Parameters<typeof ServerSettings.layerTest>[0] = {},
+    changes: {
+      readonly providers?: Stream.Stream<ReadonlyArray<ServerProvider>>;
+      readonly settings?: Stream.Stream<ServerSettingsShape>;
+    } = {},
+  ) {
+    const routing = this;
+    const refresh = (instanceId: string) =>
+      Effect.sync(() => {
+        routing.refreshed.push(instanceId);
+        const next = routing.onRefresh.get(instanceId);
+        if (next !== undefined) routing.providers = next();
+        return routing.providers;
+      });
+    return Layer.mergeAll(
+      Layer.mock(ProviderRegistry.ProviderRegistry)({
+        getProviders: Effect.sync(() => routing.providers),
+        refreshInstance: (instanceId) => refresh(instanceId),
+        refreshWorkspaceSnapshot: () => Effect.sync(() => routing.providers),
+        streamChanges: changes.providers ?? Stream.never,
+      }),
+      Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+        list: () => Effect.sync(() => routing.capable.map((id) => ProviderInstanceId.make(id))),
+      }),
+      Layer.mock(ProjectService.ProjectService)({
+        getById: () => Effect.succeedNone,
+        workspaceScanDirectory: (cwd) => Effect.succeed(cwd),
+      }),
+      changes.settings === undefined
+        ? ServerSettings.layerTest(settings)
+        : Layer.effect(
+            ServerSettings.ServerSettingsService,
+            Effect.gen(function* () {
+              const service = yield* ServerSettings.ServerSettingsService;
+              return { ...service, streamChanges: changes.settings! };
+            }),
+          ).pipe(Layer.provide(ServerSettings.layerTest(settings))),
+    );
+  }
+}

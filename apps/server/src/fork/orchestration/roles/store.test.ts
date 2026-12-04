@@ -1,0 +1,236 @@
+import { expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+
+import { layerMemory, OrchStale, OrchStore, type CooldownRow } from "../store.ts";
+import { ROLE_CATALOG } from "./catalog.ts";
+import {
+  deleteRole,
+  effectiveChain,
+  reorderRoles,
+  resetRolesSnapshotForTests,
+  roleRow,
+  saveRole,
+  setRootOverride,
+} from "./store.ts";
+
+const inMemory = <A, E>(body: Effect.Effect<A, E, OrchStore>) =>
+  Effect.sync(resetRolesSnapshotForTests).pipe(Effect.andThen(body), Effect.provide(layerMemory));
+
+const opus = { providerInstanceId: "claudeAgent", model: "claude-opus" };
+const gpt = { providerInstanceId: "codex", model: "gpt-5" };
+
+it.effect("seeds the catalog at revision 1 in catalog order", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const roles = yield* store.listRoles();
+      expect(roles.map((role) => role.slug)).toEqual(ROLE_CATALOG.map((role) => role.slug));
+      expect(roles.every((role) => role.revision === 1 && role.chainJson === "[]")).toBe(true);
+      expect(roles.find((role) => role.slug === "implementer")).toMatchObject({
+        kind: "core",
+        inheritsFrom: null,
+        upstreamRole: "implementation",
+      });
+    }),
+  ),
+);
+
+it.effect("creates, updates and deletes a custom role with stale and identity checks", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const created = yield* saveRole("db-expert", {
+        label: "DB expert",
+        inheritsFrom: "reviewer",
+        chain: [gpt],
+        expectedRevision: 0,
+      });
+      expect(created).toMatchObject({ kind: "custom", revision: 1, upstreamRole: "review" });
+      expect(roleRow("db-expert")?.label).toBe("DB expert");
+      const stale = yield* Effect.flip(saveRole("db-expert", { chain: [], expectedRevision: 0 }));
+      expect(stale).toBeInstanceOf(OrchStale);
+      expect(stale).toMatchObject({ currentRevision: 1 });
+      const duplicate = yield* Effect.flip(
+        saveRole("db-expert", { chain: [gpt, { ...gpt, model: " gpt-5 " }], expectedRevision: 1 }),
+      );
+      expect(duplicate).toMatchObject({ _tag: "RoleInvalid", field: "chain[1]" });
+      const badInstance = yield* Effect.flip(
+        saveRole("db-expert", {
+          chain: [{ providerInstanceId: "Not An Id", model: "x" }],
+          expectedRevision: 1,
+        }),
+      );
+      expect(badInstance).toMatchObject({ field: "chain[0].providerInstanceId" });
+      const badCap = yield* Effect.flip(
+        saveRole("db-expert", { chain: [], maxConcurrent: 65, expectedRevision: 1 }),
+      );
+      expect(badCap).toMatchObject({ field: "maxConcurrent" });
+      const badPool = yield* Effect.flip(
+        saveRole("db-expert", { chain: [], poolName: "Big Pool", expectedRevision: 1 }),
+      );
+      expect(badPool).toMatchObject({ field: "poolName" });
+      expect(
+        yield* Effect.flip(saveRole("reviewer", { chain: [], expectedRevision: 0 })),
+      ).toMatchObject({
+        _tag: "OrchStale",
+      });
+      expect(
+        yield* Effect.flip(
+          saveRole("implementer", { chain: [], inheritsFrom: "reviewer", expectedRevision: 1 }),
+        ),
+      ).toMatchObject({ field: "inheritsFrom" });
+      const preset = ROLE_CATALOG.find((role) => role.kind === "preset")!;
+      const moved = yield* saveRole(preset.slug, {
+        chain: [],
+        inheritsFrom: "reviewer",
+        expectedRevision: 1,
+      });
+      expect(moved).toMatchObject({ inheritsFrom: "reviewer", upstreamRole: preset.upstreamRole });
+      expect(
+        yield* Effect.flip(
+          saveRole("speccer2", { label: "Speccer 2", chain: [], expectedRevision: 1 }),
+        ),
+      ).toMatchObject({ _tag: "OrchStale" });
+      yield* setRootOverride("root", "db-expert", [opus], 0);
+      expect(yield* deleteRole("db-expert")).toBe(true);
+      expect(yield* store.listRootRoles("root")).toEqual([]);
+      expect(yield* Effect.flip(deleteRole("reviewer"))).toMatchObject({ _tag: "RoleInvalid" });
+      expect(yield* Effect.flip(deleteRole("nobody"))).toMatchObject({ _tag: "RoleNotFound" });
+    }),
+  ),
+);
+
+it.effect("orders roles, overrides a root's chain and inherits the base without repeats", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* saveRole("reviewer", { chain: [opus, gpt], expectedRevision: 1 });
+      yield* saveRole("critic", {
+        label: "Critic",
+        inheritsFrom: "reviewer",
+        chain: [gpt],
+        expectedRevision: 0,
+      });
+      expect(
+        (yield* effectiveChain(null, "critic")).map(({ entry, from, inherited }) => [
+          entry.model,
+          from,
+          inherited,
+        ]),
+      ).toEqual([
+        ["gpt-5", "critic", false],
+        ["claude-opus", "reviewer", true],
+      ]);
+      const override = yield* setRootOverride(
+        "root",
+        "reviewer",
+        [{ ...gpt, model: "gpt-5-mini" }],
+        0,
+      );
+      expect(override).toEqual({ overridden: true, revision: 1 });
+      expect((yield* effectiveChain("root", "critic")).map(({ entry }) => entry.model)).toEqual([
+        "gpt-5",
+        "gpt-5-mini",
+      ]);
+      expect(
+        (yield* effectiveChain("other-root", "critic")).map(({ entry }) => entry.model),
+      ).toEqual(["gpt-5", "claude-opus"]);
+      expect(yield* Effect.flip(setRootOverride("root", "reviewer", null, 0))).toBeInstanceOf(
+        OrchStale,
+      );
+      expect(yield* setRootOverride("root", "reviewer", null, 1)).toEqual({
+        overridden: false,
+        revision: 0,
+      });
+      expect(yield* Effect.flip(setRootOverride("root", "nobody", [], 0))).toMatchObject({
+        _tag: "RoleNotFound",
+      });
+      yield* reorderRoles(["critic", "reviewer"]);
+      const sorted = yield* store.listRoles();
+      expect(sorted.findIndex((role) => role.slug === "critic")).toBeLessThan(
+        sorted.findIndex((role) => role.slug === "reviewer"),
+      );
+      expect(yield* Effect.flip(reorderRoles(["critic", "critic"]))).toMatchObject({
+        field: "slugs",
+      });
+    }),
+  ),
+);
+
+const reservation = (key: string, roleSlug: string) => ({
+  id: `id-${key}`,
+  rootThreadId: `root-${key}`,
+  parentThreadId: `root-${key}`,
+  kind: "local_delegate" as const,
+  requestKey: key,
+  requestNamespace: "ns",
+  clientRequestId: key,
+  roleSlug,
+});
+
+it.effect("caps a role or pool across trees inside the reservation transaction", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const cap = { slugs: ["reviewer", "critic"], limit: 2 };
+      const first = yield* store.reserve(reservation("a", "reviewer"), 24, cap);
+      const second = yield* store.reserve(reservation("b", "critic"), 24, cap);
+      expect(first).not.toBe("role_full");
+      expect(second).not.toBe("role_full");
+      expect(yield* store.reserve(reservation("c", "reviewer"), 24, cap)).toBe("role_full");
+      expect(yield* store.reserve(reservation("d", "implementer"), 24, null)).not.toBe("role_full");
+      expect(yield* store.reserve(reservation("a", "reviewer"), 24, cap)).toMatchObject({
+        created: false,
+      });
+      if (first !== "full" && first !== "role_full")
+        yield* store.releaseReservation(first.row.id, "terminal");
+      expect(yield* store.reserve(reservation("c", "reviewer"), 24, cap)).toMatchObject({
+        created: true,
+      });
+    }),
+  ),
+);
+
+const cooldown = (over: Partial<CooldownRow>): CooldownRow => ({
+  providerInstanceId: "claudeAgent",
+  model: "claude-opus",
+  reason: "rate_limit",
+  sourceThreadId: "thread-a",
+  detail: "429",
+  startedAt: "2026-12-04T12:00:00.000Z",
+  untilAt: "2026-12-04T12:05:00.000Z",
+  ...over,
+});
+
+it.effect("extends a cooldown to the later until, replaces an expired one and prunes", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putCooldown(cooldown({}));
+      const shorter = yield* store.putCooldown(
+        cooldown({ untilAt: "2026-12-04T12:03:00.000Z", startedAt: "2026-12-04T12:01:00.000Z" }),
+      );
+      expect(shorter.untilAt).toBe("2026-12-04T12:05:00.000Z");
+      const longer = yield* store.putCooldown(
+        cooldown({ untilAt: "2026-12-04T13:00:00.000Z", reason: "usage_limit" }),
+      );
+      expect(longer).toMatchObject({ untilAt: "2026-12-04T13:00:00.000Z", reason: "usage_limit" });
+      yield* store.putCooldown(cooldown({ model: "*", untilAt: "2026-12-04T12:10:00.000Z" }));
+      expect(
+        (yield* store.listCooldowns("2026-12-04T12:30:00.000Z")).map((row) => row.model),
+      ).toEqual(["claude-opus"]);
+      const renewed = yield* store.putCooldown(
+        cooldown({
+          model: "*",
+          reason: "owner",
+          startedAt: "2026-12-04T14:00:00.000Z",
+          untilAt: "2026-12-04T14:15:00.000Z",
+        }),
+      );
+      expect(renewed).toMatchObject({ reason: "owner", startedAt: "2026-12-04T14:00:00.000Z" });
+      expect(yield* store.pruneCooldowns("2026-12-04T13:30:00.000Z")).toBe(1);
+      expect(yield* store.deleteCooldown("claudeAgent", "*")).toBe(true);
+      expect(yield* store.deleteCooldown("claudeAgent", "*")).toBe(false);
+    }),
+  ),
+);

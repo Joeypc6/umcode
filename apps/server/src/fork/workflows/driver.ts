@@ -16,7 +16,12 @@ import type * as Workflows from "../../workflows/Workflows.ts";
 import type { WorkflowRun } from "../../workflows/WorkflowStore.ts";
 import { callName, canonicalJson, doneWait, hashOf, jsonText, parseJson } from "./names.ts";
 import { runWorkflowScript } from "./realm.ts";
-import { awaitScriptHooks, scriptHooks } from "./scriptHooks.ts";
+import {
+  awaitScriptHooks,
+  onCapacityFreed,
+  type ScriptFailedTarget,
+  scriptHooks,
+} from "./scriptHooks.ts";
 import { type JsonObject, schemaHooks } from "./schema.ts";
 import type {
   AttemptRow,
@@ -106,7 +111,17 @@ export interface BudgetBody {
   readonly threadId?: string;
 }
 
+/** How a routed call picks its targets; recorded with the call so a replay never re-routes. */
+export interface CallRouting {
+  readonly roleSlug: string;
+  readonly chainLength: number;
+  readonly retryOnLimit: boolean;
+  readonly excludeModels?: ReadonlyArray<string> | undefined;
+  readonly routeJson: string;
+}
+
 export interface CallBody {
+  readonly routing?: CallRouting;
   readonly hash: string;
   readonly label: string | undefined;
   readonly phase: string | undefined;
@@ -135,35 +150,47 @@ export interface UsageTurn {
     | undefined;
 }
 
-// Counts main-agent input plus output per delivered turn; a turn with no counts marks the total unknown.
+// Main-agent input plus output of one delivered turn; a dropped prompt counts nothing, a turn with no counts is unknown.
+export const turnUsage = (
+  turn: UsageTurn,
+): { readonly tokens: number; readonly unknown: boolean } => {
+  if (turn.promptDropped === true) return { tokens: 0, unknown: false };
+  if (turn.status === "pending" || turn.status === "running") return { tokens: 0, unknown: true };
+  const exact = turn.turnTokenUsage;
+  if (
+    exact !== undefined &&
+    exact.usageStatus !== "unavailable" &&
+    (exact.inputTokens !== undefined || exact.outputTokens !== undefined)
+  ) {
+    return {
+      tokens:
+        (exact.inputTokens ?? 0) +
+        (exact.outputTokens ?? 0) +
+        (exact.otherUsage?.inputTokens ?? 0) +
+        (exact.otherUsage?.outputTokens ?? 0),
+      unknown: exact.usageStatus !== "complete",
+    };
+  }
+  const snapshot = turn.tokenUsage;
+  if (
+    snapshot !== undefined &&
+    (snapshot.inputTokens !== undefined || snapshot.outputTokens !== undefined)
+  ) {
+    return {
+      tokens: (snapshot.inputTokens ?? 0) + (snapshot.outputTokens ?? 0),
+      unknown: snapshot.inputTokens === undefined || snapshot.outputTokens === undefined,
+    };
+  }
+  return { tokens: 0, unknown: true };
+};
+
 export const turnsUsage = (turns: ReadonlyArray<UsageTurn>) => {
   let tokens = 0;
   let unknown = turns.length === 0;
   for (const turn of turns) {
-    if (turn.promptDropped === true) continue;
-    if (turn.status === "pending" || turn.status === "running") {
-      unknown = true;
-      continue;
-    }
-    const exact = turn.turnTokenUsage;
-    if (
-      exact !== undefined &&
-      exact.usageStatus !== "unavailable" &&
-      (exact.inputTokens !== undefined || exact.outputTokens !== undefined)
-    ) {
-      tokens += (exact.inputTokens ?? 0) + (exact.outputTokens ?? 0);
-      tokens += (exact.otherUsage?.inputTokens ?? 0) + (exact.otherUsage?.outputTokens ?? 0);
-      unknown ||= exact.usageStatus !== "complete";
-      continue;
-    }
-    const snapshot = turn.tokenUsage;
-    if (
-      snapshot !== undefined &&
-      (snapshot.inputTokens !== undefined || snapshot.outputTokens !== undefined)
-    ) {
-      tokens += (snapshot.inputTokens ?? 0) + (snapshot.outputTokens ?? 0);
-      unknown ||= snapshot.inputTokens === undefined || snapshot.outputTokens === undefined;
-    } else unknown = true;
+    const usage = turnUsage(turn);
+    tokens += usage.tokens;
+    unknown ||= usage.unknown;
   }
   return { tokens, unknown };
 };
@@ -176,7 +203,23 @@ const isChildless = (body: CallBody): boolean =>
   body.refused !== undefined || body.startRefused !== undefined || body.reused !== undefined;
 
 type CallMessage = Extract<FromRealm, { readonly t: "call" }>;
-type Inbox = FromRealm | { readonly t: "settleReady" };
+type Inbox =
+  | FromRealm
+  | { readonly t: "settleReady" }
+  | { readonly t: "admitHeld" }
+  | {
+      readonly t: "attemptEnded";
+      readonly name: string;
+      readonly child: string;
+      readonly outcome: AgentOutcome;
+    };
+
+const MAX_ATTEMPTS = 4;
+
+const attemptKeyOf = (name: string, index: number): string =>
+  index === 0 ? name : `${name}~a${index}`;
+
+const indexOfKey = (key: string): number => Number(/~a(\d+)$/.exec(key)?.[1] ?? 0);
 
 const isOutcome = Schema.is(AgentOutcome);
 
@@ -229,9 +272,18 @@ const openCalls = (events: ReadonlyArray<EventRow>) => {
 
 const ended = (run: WorkflowRun) => run.endedAt !== null;
 
-type Launched = Result.Result<{ readonly runId: string }, { readonly message: string }>;
+interface LaunchFailure {
+  readonly message: string;
+  readonly held?: boolean;
+  readonly startRefused?: boolean;
+}
 
-type Recovered = { readonly child: string } | { readonly closed: string };
+type Launched = Result.Result<{ readonly runId: string }, LaunchFailure>;
+
+type Recovered =
+  | { readonly child: string }
+  | { readonly closed: string; readonly startRefused: boolean }
+  | { readonly held: true };
 
 const refusedClose = (reason: string): UnboundClose => ({
   status: "refused",
@@ -245,11 +297,16 @@ const stoppingClose = (reason: string): UnboundClose => ({
   settle: { error: { name: "ScriptStopping", message: reason } },
 });
 
-const attemptFor = (runId: string, name: string, call: AgentCall) => ({
-  callerThreadId: call.callerThreadId,
-  scriptRunId: runId,
-  attemptKey: name,
-});
+const attemptFor = (runId: string, name: string, call: AgentCall, routing?: CallRouting) => {
+  const attemptKey = call.attemptKey ?? name;
+  return {
+    callerThreadId: call.callerThreadId,
+    scriptRunId: runId,
+    attemptKey,
+    attemptIndex: indexOfKey(attemptKey),
+    ...(routing === undefined ? {} : { roleSlug: routing.roleSlug, routeJson: routing.routeJson }),
+  };
+};
 
 const closedAttempt = (attempt: AttemptRow) =>
   attempt.status === "settled" || attempt.status === "refused" || attempt.status === "stopped";
@@ -302,6 +359,42 @@ const modelRefOf = (
 const isModelRef = (value: unknown): value is ModelRef =>
   isRecord(value) && typeof value.instanceId === "string" && typeof value.model === "string";
 
+const optionList = (value: unknown) =>
+  Array.isArray(value)
+    ? value.flatMap((entry) =>
+        isRecord(entry) &&
+        typeof entry.id === "string" &&
+        (typeof entry.value === "string" || typeof entry.value === "boolean")
+          ? [{ id: entry.id, value: entry.value }]
+          : [],
+      )
+    : undefined;
+
+const explicitModelOf = (opts: Record<string, unknown>): AgentCall["model"] => {
+  if (
+    !isRecord(opts.model) ||
+    typeof opts.model.instanceId !== "string" ||
+    typeof opts.model.model !== "string"
+  ) {
+    return undefined;
+  }
+  const options = optionList(opts.model.options);
+  return {
+    instanceId: opts.model.instanceId,
+    model: opts.model.model,
+    ...(options === undefined || options.length === 0 ? {} : { options }),
+  };
+};
+
+const EXCLUDE_LIMIT = 8;
+
+const excludeModelsOf = (opts: Record<string, unknown>): ReadonlyArray<string> | undefined =>
+  Array.isArray(opts.excludeModels)
+    ? opts.excludeModels
+        .filter((entry): entry is string => typeof entry === "string")
+        .slice(0, EXCLUDE_LIMIT)
+    : undefined;
+
 const chargeOf = (usage: Usage): BudgetCharge => ({
   delta: usage.tokens,
   usageUnknown: usage.unknown,
@@ -311,6 +404,12 @@ const chargeOf = (usage: Usage): BudgetCharge => ({
 export const makeDriver = (env: DriverEnv) => {
   const { store, workflows, wakes, threads, defaultModel, scope } = env;
   const driving = new Set<string>();
+
+  const workerThreadOf = Effect.fn("forkWorkflows.workerThreadOf")(function* (childRunId: string) {
+    const detail = yield* workflows.get(childRunId).pipe(Effect.result);
+    if (Result.isFailure(detail)) return null;
+    return detail.success.steps.find((step) => step.threadId !== null)?.threadId ?? null;
+  });
 
   const usageOf = Effect.fn("forkWorkflows.usageOf")(function* (
     childRunId: string,
@@ -375,7 +474,7 @@ export const makeDriver = (env: DriverEnv) => {
   const startAgent = (call: AgentCall) =>
     workflows
       .start(HOST_AGENT, call, {
-        idempotencyKey: `${call.scriptRunId}/${call.name}`,
+        idempotencyKey: `${call.scriptRunId}/${call.attemptKey ?? call.name}`,
         version: HOST_AGENT_VERSION,
         parent: { runId: call.scriptRunId, wait: "agents" },
         subject: subjectReference("subject", { threadId: call.callerThreadId }),
@@ -389,27 +488,40 @@ export const makeDriver = (env: DriverEnv) => {
     reservationId: string | null,
   ) {
     const fenced = yield* scriptHooks.fence(attemptFor(runId, name, call), reservationId);
-    return fenced.ok ? yield* startAgent(call) : Result.fail({ message: fenced.reason });
+    if (!fenced.ok) return Result.fail({ message: fenced.reason }) as Launched;
+    const started = yield* startAgent(call);
+    return Result.isSuccess(started)
+      ? (started as Launched)
+      : (Result.fail({ message: started.failure.message, startRefused: true }) as Launched);
   });
 
   const admitAttempt = Effect.fn("forkWorkflows.admitAttempt")(function* (
     runId: string,
     name: string,
     call: AgentCall,
-  ) {
-    const verdict = yield* scriptHooks.admit(attemptFor(runId, name, call));
-    if (!verdict.ok) return Result.fail({ message: verdict.reason });
-    return Result.succeed(
-      yield* db(
-        store.journalAttempt({
-          runId,
-          callName: name,
-          payloadJson: jsonText(call),
-          payloadHash: hashOf(call),
-          reservationId: verdict.reservationId ?? null,
-        }),
-      ),
-    );
+    routing: CallRouting | undefined,
+  ): Effect.fn.Return<Result.Result<AttemptRow, LaunchFailure>> {
+    const attempt = attemptFor(runId, name, call, routing);
+    const verdict = yield* scriptHooks.admit(attempt);
+    const input = {
+      runId,
+      callName: name,
+      attemptKey: attempt.attemptKey,
+      attemptIndex: attempt.attemptIndex,
+      payloadJson: jsonText(call),
+      payloadHash: hashOf(call),
+      modelJson: call.model === undefined ? null : jsonText(call.model),
+      routeJson: routing?.routeJson ?? null,
+      reservationId: verdict.ok ? (verdict.reservationId ?? null) : null,
+    };
+    if (!verdict.ok) {
+      if (verdict.hold === "capacity") {
+        yield* db(store.holdAttempt(input));
+        return Result.fail({ message: verdict.reason, held: true });
+      }
+      return Result.fail({ message: verdict.reason });
+    }
+    return Result.succeed(yield* db(store.journalAttempt(input)));
   });
 
   const admitAndStart = Effect.fn("forkWorkflows.admitAndStart")(function* (
@@ -417,12 +529,13 @@ export const makeDriver = (env: DriverEnv) => {
     name: string,
     call: AgentCall,
     prior: AttemptRow | null,
+    routing?: CallRouting,
   ) {
     if (prior?.status === "admitted") {
       return yield* fencedStart(runId, name, call, prior.reservationId);
     }
-    const admitted = yield* admitAttempt(runId, name, call);
-    if (Result.isFailure(admitted)) return admitted;
+    const admitted = yield* admitAttempt(runId, name, call, routing);
+    if (Result.isFailure(admitted)) return Result.fail(admitted.failure) as Launched;
     return yield* fencedStart(runId, name, call, admitted.success.reservationId);
   });
 
@@ -433,7 +546,11 @@ export const makeDriver = (env: DriverEnv) => {
     childRunId: string,
   ) {
     const name = event.callName!;
-    if (event.childRunId !== childRunId) yield* db(store.setChild(runId, name, childRunId));
+    if (call.attemptKey === undefined) {
+      if (event.childRunId !== childRunId) yield* db(store.setChild(runId, name, childRunId));
+    } else {
+      yield* db(store.bindAttemptChild(runId, call.attemptKey, childRunId));
+    }
     yield* scriptHooks.bind(attemptFor(runId, name, call), childRunId);
     return { child: childRunId } satisfies Recovered;
   });
@@ -448,21 +565,27 @@ export const makeDriver = (env: DriverEnv) => {
     close: (reason: string) => UnboundClose,
   ) {
     const name = event.callName!;
-    const known = event.childRunId ?? prior?.childRunId ?? null;
+    const key = call.attemptKey ?? name;
+    const known =
+      (call.attemptKey === undefined ? event.childRunId : null) ?? prior?.childRunId ?? null;
     if (known !== null) return yield* adoptChild(runId, event, call, known);
     const started = yield* launch;
     if (Result.isSuccess(started)) {
       return yield* adoptChild(runId, event, call, started.success.runId);
     }
+    if (started.failure.held === true) return { held: true } satisfies Recovered;
     const closing = close(started.failure.message);
-    const raced = yield* db(store.closeUnboundAttempt(runId, name, closing));
+    const raced = yield* db(store.closeUnboundAttempt(runId, name, closing, key));
     if (raced !== null) return yield* adoptChild(runId, event, call, raced);
     yield* Effect.logWarning("A workflow agent run was not started.", {
-      call: name,
+      call: key,
       message: started.failure.message,
     });
     yield* scriptHooks.release(attemptFor(runId, name, call), closing.status);
-    return { closed: started.failure.message } satisfies Recovered;
+    return {
+      closed: started.failure.message,
+      startRefused: started.failure.startRefused === true,
+    } satisfies Recovered;
   });
 
   const startScript = (job: JobRow) =>
@@ -492,20 +615,29 @@ export const makeDriver = (env: DriverEnv) => {
     const settledNames = new Set(
       recorded.filter((event) => event.kind === "settle").map((event) => event.callName),
     );
+    const replayedNames = new Set(
+      recorded.filter((event) => event.kind === "call").map((event) => event.callName),
+    );
     const phase = yield* Effect.scope;
     const lock = yield* Semaphore.make(1);
     const inbox = yield* Queue.unbounded<Inbox>();
     const stopped = yield* Deferred.make<void>();
     const settleQ: Array<SettleEntry> = [];
+    const current = new Map<string, AgentCall>();
+    const routingOf = new Map<string, CallRouting>();
+    const held = new Set<string>();
+    const keyOf = (name: string) => current.get(name)?.attemptKey ?? name;
     const settleWithCharge = Effect.fn("forkWorkflows.settleWithCharge")(function* (
       entry: SettleEntry,
       body: SettleBody,
     ) {
       const known = budgetOf.get(entry.name);
-      yield* scriptHooks.release({ scriptRunId: runId, attemptKey: entry.name }, "terminal");
+      const key = keyOf(entry.name);
+      held.delete(entry.name);
+      yield* scriptHooks.release({ scriptRunId: runId, attemptKey: key }, "terminal");
       if (entry.child === undefined || known !== undefined) {
         yield* db(store.appendSettle(runId, entry.name, body));
-        yield* db(store.closeAttempt(runId, entry.name, "settled"));
+        yield* db(store.closeAttempt(runId, key, "settled"));
         if (known !== undefined) state.spent = Math.max(state.spent, known.spent);
         return body;
       }
@@ -513,7 +645,7 @@ export const makeDriver = (env: DriverEnv) => {
       const recorded: SettleBody =
         "outcome" in body && usage.model !== undefined ? { ...body, model: usage.model } : body;
       const saved = yield* db(store.settleCharged(runId, entry.name, recorded, chargeOf(usage)));
-      yield* db(store.closeAttempt(runId, entry.name, "settled"));
+      yield* db(store.closeAttempt(runId, key, "settled"));
       const budget = saved.budget.body as BudgetBody;
       budgetOf.set(entry.name, budget);
       state.spent = Math.max(state.spent, budget.spent);
@@ -547,6 +679,11 @@ export const makeDriver = (env: DriverEnv) => {
     const diverge = (message: string) =>
       stopRunning("failed", { ok: false, error: `script is not deterministic: ${message}` });
 
+    yield* Effect.acquireRelease(
+      Effect.sync(() => onCapacityFreed(() => void Queue.offerUnsafe(inbox, { t: "admitHeld" }))),
+      (stop) => Effect.sync(stop),
+    );
+
     const realm = yield* Effect.acquireRelease(
       Effect.sync(() =>
         realmHooks.open({
@@ -560,7 +697,7 @@ export const makeDriver = (env: DriverEnv) => {
       (session) => Effect.promise(() => session.terminate()),
     );
 
-    const wakeInbox = Queue.offer(inbox, { t: "settleReady" });
+    const wakeInbox = Queue.offer(inbox, { t: "settleReady" }).pipe(Effect.asVoid);
     const tellPause = Effect.fn("forkWorkflows.tellPause")(function* (
       name: string,
       childRunId: string,
@@ -625,10 +762,14 @@ export const makeDriver = (env: DriverEnv) => {
     ) {
       yield* Effect.forkIn(
         workflows.waitFor(childRunId, ended).pipe(
-          Effect.flatMap((run) => {
-            settleQ.push({ name, body: { outcome: outcomeOf(run) }, child: childRunId });
-            return wakeInbox;
-          }),
+          Effect.flatMap((run) =>
+            Queue.offer(inbox, {
+              t: "attemptEnded",
+              name,
+              child: childRunId,
+              outcome: outcomeOf(run),
+            }),
+          ),
         ),
         phase,
       );
@@ -650,12 +791,7 @@ export const makeDriver = (env: DriverEnv) => {
       opts: Record<string, unknown>,
       label: string | undefined,
     ): AgentCall => {
-      const model =
-        isRecord(opts.model) &&
-        typeof opts.model.instanceId === "string" &&
-        typeof opts.model.model === "string"
-          ? { instanceId: opts.model.instanceId, model: opts.model.model }
-          : payload.target?.model;
+      const model = explicitModelOf(opts) ?? payload.target?.model;
       const phaseTitle = typeof opts.phase === "string" ? opts.phase : message.phase;
       return {
         scriptRunId: runId,
@@ -672,12 +808,57 @@ export const makeDriver = (env: DriverEnv) => {
       };
     };
 
-    const bodyOf = (call: AgentCall, message: CallMessage): CallBody => ({
+    const bodyOf = (call: AgentCall, message: CallMessage, routing?: CallRouting): CallBody => ({
+      ...(routing === undefined ? {} : { routing }),
       hash: hashOf([message.prompt, message.opts]),
       label: call.label,
       phase: call.phase,
       callHash: hashOf(call),
       call,
+    });
+
+    // `opts.model` wins over `role`; the role then names the agent without choosing its target.
+    const routeOf = Effect.fn("forkWorkflows.routeOf")(function* (
+      call: AgentCall,
+      opts: Record<string, unknown>,
+    ) {
+      const roleSlug = typeof opts.role === "string" ? opts.role : undefined;
+      if (roleSlug === undefined) return { call } as const;
+      const excludeModels = excludeModelsOf(opts);
+      const explicit = explicitModelOf(opts);
+      if (explicit !== undefined) {
+        const routeJson = jsonText({
+          roleSlug,
+          via: "explicit",
+          entryIndex: -1,
+          target: { providerInstanceId: explicit.instanceId, model: explicit.model },
+          skipped: [],
+        });
+        return {
+          call,
+          routing: { roleSlug, chainLength: 0, retryOnLimit: false, routeJson },
+        } as const;
+      }
+      const routed = yield* scriptHooks.route({
+        callerThreadId: job.callerThreadId,
+        projectId: call.projectId,
+        runtimeMode: call.runtimeMode,
+        roleSlug,
+        excludeModels,
+      });
+      if (routed.kind === "refused") return { call, refused: routed.message } as const;
+      if (routed.kind === "unrouted") return { call } as const;
+      const routing: CallRouting = {
+        roleSlug,
+        chainLength: routed.chainLength,
+        retryOnLimit: opts.retryOnLimit !== false,
+        ...(excludeModels === undefined ? {} : { excludeModels }),
+        routeJson: routed.routeJson,
+      };
+      return {
+        call: routed.target === null ? call : { ...call, model: routed.target },
+        routing,
+      } as const;
     });
 
     const refuse = Effect.fn("forkWorkflows.refuse")(function* (
@@ -691,25 +872,166 @@ export const makeDriver = (env: DriverEnv) => {
       yield* wakeInbox;
     });
 
-    const startChild = Effect.fn("forkWorkflows.startChild")(function* (
+    const retryable = (name: string) => {
+      const routing = routingOf.get(name);
+      return routing !== undefined && routing.retryOnLimit && routing.chainLength > 1;
+    };
+
+    // One decision per attempt: admitted and started, held for capacity, or closed; a routed start refusal goes to the next target.
+    const launchAttempt = Effect.fn("forkWorkflows.launchAttempt")(function* (
       event: EventRow,
       call: AgentCall,
-    ) {
+      prior: AttemptRow | null,
+    ): Effect.fn.Return<void> {
       const name = event.callName!;
+      current.set(name, call);
+      const routed = retryable(name);
       const recovered = yield* recoverAttempt(
         runId,
         event,
         call,
-        null,
-        admitAndStart(runId, name, call, null),
-        refusedClose,
+        prior,
+        admitAndStart(runId, name, call, prior, routingOf.get(name)),
+        routed ? () => ({ status: "refused" }) : refusedClose,
       );
+      if ("held" in recovered) {
+        held.add(name);
+        return;
+      }
       if ("closed" in recovered) {
+        if (routed && recovered.startRefused) {
+          return yield* retryCall(name, null, recovered.closed, "start_refused");
+        }
         settleQ.push({ name, body: { outcome: { ok: false, reason: recovered.closed } } });
         return yield* wakeInbox;
       }
       childOf.set(name, recovered.child);
-      if (!settledNames.has(name)) yield* watchChild(name, recovered.child);
+      // Before startLive, a recorded call's child is watched by startLive itself.
+      const watch = state.live || !replayedNames.has(name);
+      if (watch && !settledNames.has(name)) yield* watchChild(name, recovered.child);
+    });
+
+    const failedTargets = (rows: ReadonlyArray<AttemptRow>, last: "start_refused" | "cooldown") =>
+      rows.flatMap((row, index): ReadonlyArray<ScriptFailedTarget> => {
+        const model = (parseJson(row.payloadJson) as AgentCall).model;
+        if (model === undefined) return [];
+        const decided = rows[index + 1]?.decisionJson;
+        const reason =
+          decided == null ? last : (parseJson(decided) as { readonly reason?: unknown }).reason;
+        return [
+          {
+            providerInstanceId: model.instanceId,
+            model: model.model,
+            reason: reason === "start_refused" ? "start_refused" : "cooldown",
+          },
+        ];
+      });
+
+    const exhausted = (name: string, child: string | null, reason: string) => {
+      settleQ.push({
+        name,
+        body: { outcome: { ok: false, reason } },
+        ...(child === null ? {} : { child }),
+      });
+      return wakeInbox;
+    };
+
+    // Journals the next attempt before it is admitted; the failed one is settled and charged in the same write.
+    const retryCall = Effect.fn("forkWorkflows.retryCall")(function* (
+      name: string,
+      failedChild: string | null,
+      reason: string,
+      kind: "start_refused" | "cooldown",
+    ): Effect.fn.Return<void> {
+      const routing = routingOf.get(name)!;
+      const call = current.get(name)!;
+      const index = indexOfKey(call.attemptKey ?? name);
+      const next = index + 1;
+      if (
+        state.closed ||
+        next >= Math.min(routing.chainLength, MAX_ATTEMPTS) ||
+        state.calls >= MAX_CALLS ||
+        (total !== undefined && state.spent >= total)
+      ) {
+        return yield* exhausted(name, failedChild, reason);
+      }
+      const rows = yield* db(store.attemptsOf(runId, name));
+      const routed = yield* scriptHooks.route({
+        callerThreadId: job.callerThreadId,
+        projectId: call.projectId,
+        runtimeMode: call.runtimeMode,
+        roleSlug: routing.roleSlug,
+        excludeModels: routing.excludeModels,
+        failed: failedTargets(rows, kind),
+      });
+      if (routed.kind !== "routed" || routed.target === null) {
+        const why = routed.kind === "refused" ? routed.message : "no other target is configured";
+        return yield* exhausted(name, failedChild, `${reason} (${why})`);
+      }
+      const key = attemptKeyOf(name, next);
+      const nextCall: AgentCall = { ...call, model: routed.target, attemptKey: key };
+      const usage =
+        failedChild === null ? { tokens: 0, unknown: false } : yield* usageOf(failedChild);
+      const row = yield* db(
+        store.appendAttempt({
+          runId,
+          callName: name,
+          attemptIndex: next,
+          attemptKey: key,
+          payloadJson: jsonText(nextCall),
+          payloadHash: hashOf(nextCall),
+          modelJson: jsonText(routed.target),
+          routeJson: routed.routeJson,
+          decisionJson: jsonText({
+            failedAttempt: index,
+            reason: kind,
+            detail: reason.slice(0, 300),
+          }),
+          failed: {
+            attemptKey: call.attemptKey ?? name,
+            tokenDelta: usage.tokens,
+            tokenUnknown: usage.unknown,
+          },
+        }),
+      );
+      state.spent += usage.tokens;
+      state.calls += 1;
+      yield* scriptHooks.release(attemptFor(runId, name, call), "terminal");
+      routingOf.set(name, { ...routing, routeJson: routed.routeJson });
+      const event = yield* db(store.call(runId, name));
+      if (event === null) return yield* exhausted(name, null, reason);
+      yield* launchAttempt(event, nextCall, row);
+    });
+
+    const attemptEnded = Effect.fn("forkWorkflows.attemptEnded")(function* (
+      name: string,
+      child: string,
+      outcome: AgentOutcome,
+    ) {
+      if (childOf.get(name) !== child) return;
+      if (outcome.ok || state.closed || !retryable(name)) {
+        settleQ.push({ name, body: { outcome }, child });
+        return yield* wakeInbox;
+      }
+      const verdict = yield* scriptHooks.classify(yield* workerThreadOf(child));
+      if (!verdict.preExecution) {
+        settleQ.push({ name, body: { outcome }, child });
+        return yield* wakeInbox;
+      }
+      const reason = outcome.reason;
+      yield* retryCall(name, child, reason, "cooldown");
+    });
+
+    const admitHeld = Effect.fn("forkWorkflows.admitHeld")(function* () {
+      for (const name of Array.from(held)) {
+        if (state.closed) return;
+        held.delete(name);
+        const call = current.get(name);
+        const event = yield* db(store.call(runId, name));
+        if (call === undefined || event === null) continue;
+        const prior = yield* db(store.attempt(runId, call.attemptKey ?? name));
+        yield* launchAttempt(event, call, prior);
+      }
     });
 
     const sameModel = Effect.fn("forkWorkflows.sameModel")(function* (
@@ -786,28 +1108,42 @@ export const makeDriver = (env: DriverEnv) => {
               `BudgetExceeded: the token budget of ${total} is spent (${state.spent} used).`,
             );
           }
-          const event = yield* db(store.appendCall(runId, name, bodyOf(admitted, message)));
-          yield* startChild(event, admitted);
+          const routed = yield* routeOf(admitted, opts);
+          if ("refused" in routed)
+            return yield* refuse(name, body, "AgentRoleError", routed.refused);
+          if (routed.routing !== undefined) routingOf.set(name, routed.routing);
+          const event = yield* db(
+            store.appendCall(runId, name, bodyOf(routed.call, message, routed.routing)),
+          );
+          yield* launchAttempt(event, routed.call, null);
         }),
       );
 
+    // Follows the recorded attempts in order: the latest one is adopted, re-decided or retried, never re-routed.
     const repair = Effect.fn("forkWorkflows.repair")(function* (event: EventRow, body: CallBody) {
       const name = event.callName!;
-      const prior = yield* db(store.attempt(runId, name));
-      if (prior !== null && closedAttempt(prior)) return;
-      const recovered = yield* recoverAttempt(
-        runId,
-        event,
-        body.call,
-        prior,
-        admitAndStart(runId, name, body.call, prior),
-        refusedClose,
-      );
-      if ("closed" in recovered) {
-        settleQ.push({ name, body: { outcome: { ok: false, reason: recovered.closed } } });
+      const rows = yield* db(store.attemptsOf(runId, name));
+      const latest = rows.at(-1) ?? null;
+      if (body.routing !== undefined) {
+        routingOf.set(
+          name,
+          latest?.routeJson == null
+            ? body.routing
+            : { ...body.routing, routeJson: latest.routeJson },
+        );
+      }
+      const call =
+        latest === null || latest.attemptIndex === 0
+          ? body.call
+          : (parseJson(latest.payloadJson) as AgentCall);
+      current.set(name, call);
+      if (latest !== null && closedAttempt(latest)) {
+        if (latest.status === "refused" && retryable(name)) {
+          yield* retryCall(name, null, "the agent was not started", "start_refused");
+        }
         return;
       }
-      childOf.set(name, recovered.child);
+      yield* launchAttempt(event, call, latest);
     });
 
     const replayCall = (message: CallMessage) =>
@@ -857,7 +1193,7 @@ export const makeDriver = (env: DriverEnv) => {
 
     const startLive = Effect.gen(function* () {
       state.live = true;
-      for (const known of budgetOf.values()) state.spent = Math.max(state.spent, known.spent);
+      state.spent = Math.max(state.spent, yield* db(store.spentTotal(runId)));
       for (const event of recorded) {
         const name = event.callName;
         if (event.kind !== "call" || name === null || settledNames.has(name)) continue;
@@ -884,8 +1220,13 @@ export const makeDriver = (env: DriverEnv) => {
           });
           continue;
         }
-        const child = childOf.get(name) ?? event.childRunId;
-        if (child !== null && child !== undefined) yield* watchChild(name, child);
+        const child =
+          childOf.get(name) ??
+          (current.get(name)?.attemptKey === undefined ? event.childRunId : null);
+        if (child !== null && child !== undefined) {
+          childOf.set(name, child);
+          yield* watchChild(name, child);
+        }
       }
     });
 
@@ -931,6 +1272,12 @@ export const makeDriver = (env: DriverEnv) => {
           return maybeDeliver;
         case "settleReady":
           return maybeDeliver;
+        case "attemptEnded":
+          return lock
+            .withPermits(1)(attemptEnded(message.name, message.child, message.outcome))
+            .pipe(Effect.andThen(maybeDeliver));
+        case "admitHeld":
+          return held.size === 0 ? Effect.void : lock.withPermits(1)(admitHeld());
         case "done":
           if (state.cursor < recorded.length) {
             return diverge("the script finished before its recorded events were replayed");
@@ -950,37 +1297,41 @@ export const makeDriver = (env: DriverEnv) => {
     yield* Effect.raceFirst(Deferred.await(stopped), Effect.raceFirst(pump, runEnded));
   }, Effect.scoped);
 
+  // The latest attempt of an open call, with the call it runs and its child, if any.
+  const latestOf = Effect.fn("forkWorkflows.latestOf")(function* (runId: string, event: EventRow) {
+    const latest = (yield* db(store.attemptsOf(runId, event.callName!))).at(-1) ?? null;
+    const body = event.body as CallBody;
+    const first = latest === null || latest.attemptIndex === 0;
+    return {
+      latest,
+      call: first ? body.call : (parseJson(latest.payloadJson) as AgentCall),
+      child: latest?.childRunId ?? (first ? event.childRunId : null),
+    };
+  });
+
   const drain = Effect.fn("forkWorkflows.drain")(function* (job: JobRow) {
     const runId = job.runId!;
-    const lost = openCalls(yield* db(store.events(runId))).filter(
-      (event) => event.childRunId === null,
+    for (const event of openCalls(yield* db(store.events(runId)))) {
+      const name = event.callName!;
+      const { latest, call, child } = yield* latestOf(runId, event);
+      if (child !== null || latest === null || closedAttempt(latest)) continue;
+      const admitted = latest.status === "admitted";
+      yield* recoverAttempt(
+        runId,
+        event,
+        call,
+        latest,
+        admitted
+          ? fencedStart(runId, name, call, latest.reservationId)
+          : Effect.succeed(Result.fail({ message: STOPPING_REASON }) as Launched),
+        admitted ? refusedClose : stoppingClose,
+      );
+    }
+    const open = yield* Effect.forEach(openCalls(yield* db(store.events(runId))), (event) =>
+      latestOf(runId, event).pipe(Effect.map((found) => ({ event, ...found }))),
     );
     yield* Effect.forEach(
-      lost,
-      Effect.fn("forkWorkflows.reconcile")(function* (event: EventRow) {
-        const name = event.callName!;
-        const prior = yield* db(store.attempt(runId, name));
-        if (prior === null || closedAttempt(prior)) return;
-        const call = (event.body as CallBody).call;
-        const admitted = prior.status === "admitted";
-        yield* recoverAttempt(
-          runId,
-          event,
-          call,
-          prior,
-          admitted
-            ? fencedStart(runId, name, call, prior.reservationId)
-            : Effect.succeed(Result.fail({ message: STOPPING_REASON })),
-          admitted ? refusedClose : stoppingClose,
-        );
-      }),
-      { discard: true },
-    );
-    const children = openCalls(yield* db(store.events(runId)))
-      .map((event) => event.childRunId)
-      .filter((child): child is string => child !== null);
-    yield* Effect.forEach(
-      children,
+      open.flatMap(({ child }) => (child === null ? [] : [child])),
       (child) =>
         workflows.cancel(child, "script ended").pipe(
           Effect.ignore,
@@ -997,18 +1348,19 @@ export const makeDriver = (env: DriverEnv) => {
         ),
       { concurrency: 8, discard: true },
     );
-    for (const event of openCalls(yield* db(store.events(runId)))) {
-      yield* scriptHooks.release({ scriptRunId: runId, attemptKey: event.callName! }, "stopped");
-      yield* db(store.closeAttempt(runId, event.callName!, "stopped"));
+    for (const { event, call } of open) {
+      const key = call.attemptKey ?? event.callName!;
+      yield* scriptHooks.release({ scriptRunId: runId, attemptKey: key }, "stopped");
+      yield* db(store.closeAttempt(runId, key, "stopped"));
     }
     const charged = new Set(
       (yield* db(store.budgets(runId))).flatMap((event) =>
         event.callName === null ? [] : [event.callName],
       ),
     );
-    for (const event of openCalls(yield* db(store.events(runId)))) {
-      if (event.childRunId === null || charged.has(event.callName!)) continue;
-      const usage = yield* usageOf(event.childRunId);
+    for (const { event, child } of open) {
+      if (child === null || charged.has(event.callName!)) continue;
+      const usage = yield* usageOf(child);
       yield* db(store.appendBudget(runId, event.callName!, chargeOf(usage)));
     }
   });

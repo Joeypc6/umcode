@@ -1,10 +1,12 @@
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthSettingsWriteScope,
   ThreadId,
 } from "@t3tools/contracts";
 import * as ByteSize from "effect/ByteSize";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -17,22 +19,43 @@ import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
 import { eventStreamResponse } from "../../eventStreamResponse.ts";
+import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../../project/ProjectService.ts";
+import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
+import * as ServerSettingsService from "../../serverSettings.ts";
 import { WorkflowsJobStore, storeLayer as workflowsStoreLayer } from "../workflows/store.ts";
 import * as Bus from "./bus.ts";
 import { daemonsLayer } from "./mcp.ts";
 import { applyMode, bootScan, resolveMembership, shellFacts } from "./membership.ts";
 import { cachedMembership, isTopLevel } from "./membershipCache.ts";
-import { roleView, roleViews } from "./roles/catalog.ts";
+import { clearCooldown, cooldownView, ownerCooldown, putCooldown } from "./roles/cooldowns.ts";
+import { providerSnapshot } from "./roles/cache.ts";
+import { computeRootRoles, liveRolesLayer } from "./roles/live.ts";
+import {
+  deleteRole,
+  liveRoleView,
+  loadRoles,
+  reorderRoles,
+  roleViewOf,
+  saveRole,
+  setRootOverride,
+} from "./roles/store.ts";
 import { OrchStale, OrchStore, storeLayer, type ModeRow } from "./store.ts";
 import { buildTree } from "./tree.ts";
+import { burnLayer, treeBurn } from "./usage/burn.ts";
 import {
+  CooldownRequest,
   MODES_MEMBER_LIMIT,
   ModesEvent,
   OpsEvent,
   ORCH_API_VERSION,
   ORCH_ROUTE,
+  RoleOrderRequest,
+  RoleSaveRequest,
+  RootOverrideRequest,
   SetModeRequest,
+  type CooldownView,
   type MemberResponse,
   type ModeResponse,
   type ModesResponse,
@@ -40,6 +63,7 @@ import {
   type OpsPartialResponse,
   type OpsResponse,
   type OrchErrorResponse,
+  type RoleConfigView,
   type Summary,
 } from "./wire.ts";
 
@@ -59,9 +83,19 @@ const fail = (
     { status, headers: NO_STORE },
   );
 
-const ok = (
-  body: ModesResponse | MemberResponse | ModeResponse | OpsResponse | OpsPartialResponse,
-) => HttpServerResponse.jsonUnsafe(body, { headers: NO_STORE });
+type Ok =
+  | ModesResponse
+  | MemberResponse
+  | ModeResponse
+  | OpsResponse
+  | OpsPartialResponse
+  | { readonly version: 1; readonly role: RoleConfigView }
+  | { readonly version: 1; readonly deleted: boolean }
+  | { readonly version: 1; readonly ok: true }
+  | { readonly version: 1; readonly overridden: boolean; readonly revision: number }
+  | { readonly version: 1; readonly cooldown: CooldownView };
+
+const ok = (body: Ok) => HttpServerResponse.jsonUnsafe(body, { headers: NO_STORE });
 
 const internal = (message: string) => () => fail(500, "internal", message);
 
@@ -71,7 +105,10 @@ const decodeMode = Schema.decodeUnknownEffect(SetModeRequest);
 const decodeThreadId = Schema.decodeUnknownEffect(ThreadId);
 
 const authorize = Effect.fn("orchestration.http.authorize")(function* (
-  scope: typeof AuthOrchestrationReadScope | typeof AuthOrchestrationOperateScope,
+  scope:
+    | typeof AuthOrchestrationReadScope
+    | typeof AuthOrchestrationOperateScope
+    | typeof AuthSettingsWriteScope,
 ) {
   const request = yield* HttpServerRequest.HttpServerRequest;
   const auth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -117,6 +154,47 @@ const readBody = Effect.fn("orchestration.http.readBody")(function* () {
   );
 });
 
+const decodedBody = <S extends Schema.Top & { readonly DecodingServices: never }>(schema: S) => {
+  const decode = Schema.decodeUnknownEffect(schema);
+  return readBody().pipe(
+    Effect.flatMap((raw) =>
+      decode(raw).pipe(
+        Effect.mapError(() => fail(400, "bad_request", "The body does not match the request.")),
+      ),
+    ),
+  );
+};
+
+const pathParam = Effect.fn("orchestration.http.pathParam")(function* (name: string) {
+  const raw = (yield* HttpRouter.params)[name];
+  if (raw === undefined || raw.length === 0) {
+    return yield* Effect.fail(fail(400, "bad_request", `${name} is required.`));
+  }
+  return yield* Effect.try({
+    try: () => decodeURIComponent(raw),
+    catch: () => fail(400, "bad_request", `${name} is not valid.`),
+  });
+});
+
+type RoleFailure =
+  | { readonly _tag: "RoleInvalid"; readonly field: string; readonly message: string }
+  | { readonly _tag: "RoleNotFound"; readonly slug: string }
+  | { readonly _tag: "OrchStale"; readonly currentRevision: number }
+  | { readonly _tag: "OrchStoreError" };
+
+const roleFailure = (action: string) => (error: RoleFailure) => {
+  switch (error._tag) {
+    case "RoleInvalid":
+      return fail(422, "bad_request", `${error.field}: ${error.message}`);
+    case "RoleNotFound":
+      return fail(404, "not_found", `There is no role ${error.slug}.`);
+    case "OrchStale":
+      return fail(409, "stale", "This role changed since you opened it.", error.currentRevision);
+    case "OrchStoreError":
+      return fail(500, "internal", `Could not ${action}.`);
+  }
+};
+
 const toModeView = (mode: ModeRow): ModeView => ({
   threadId: ThreadId.make(mode.threadId),
   enabled: mode.enabled,
@@ -153,6 +231,7 @@ const modesOf = Effect.fn("orchestration.http.modes")(function* () {
   rows.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
   const members = rows.slice(0, MODES_MEMBER_LIMIT);
   const summaries = yield* Effect.forEach(roots, (root) => summaryOf(root.threadId));
+  const roles = yield* loadRoles();
   return {
     version: ORCH_API_VERSION,
     roots: roots.map((root, index) => ({
@@ -167,12 +246,20 @@ const modesOf = Effect.fn("orchestration.http.modes")(function* () {
       rootThreadId: ThreadId.make(row.rootThreadId),
       roleSlug: row.roleSlug,
     })),
-    roles: roleViews(),
+    roles: roles.map(roleViewOf),
     truncated: rows.length > MODES_MEMBER_LIMIT,
   } satisfies ModesResponse;
 });
 
-type Services = Context.Context<OrchStore | ThreadManagementService.ThreadManagementService>;
+type RouteServices =
+  | OrchStore
+  | ThreadManagementService.ThreadManagementService
+  | ProviderRegistry.ProviderRegistry
+  | ProviderAdapterRegistry.ProviderAdapterRegistryV2
+  | ProjectService.ProjectService
+  | ServerSettingsService.ServerSettingsService;
+
+type Services = Context.Context<RouteServices>;
 
 const guarded =
   (services: Services) =>
@@ -265,7 +352,7 @@ const memberRoute = (services: Services) =>
           rootThreadId: ThreadId.make(row.rootThreadId),
           depth: row.depth,
           kind: row.kind,
-          role: roleView(row.roleSlug),
+          role: liveRoleView(row.roleSlug),
         });
       }),
     ),
@@ -344,7 +431,13 @@ const modeRoute = (services: Services) =>
     ),
   );
 
-const OPS_SECTIONS: ReadonlyArray<"mode" | "summary" | "tree"> = ["mode", "summary", "tree"];
+const OPS_SECTIONS: ReadonlyArray<"mode" | "summary" | "tree" | "roles" | "burn"> = [
+  "mode",
+  "summary",
+  "tree",
+  "roles",
+  "burn",
+];
 
 const requestedSections = Effect.fn("orchestration.http.sections")(function* () {
   const request = yield* HttpServerRequest.HttpServerRequest;
@@ -395,11 +488,23 @@ const opsRoute = (services: Services) =>
               Effect.mapError(internal("Could not read the summary.")),
             )
           : undefined;
+        const roles = wants("roles")
+          ? yield* computeRootRoles(membership.rootThreadId).pipe(
+              Effect.mapError(internal("Could not read the roles.")),
+            )
+          : undefined;
+        const burn = wants("burn")
+          ? yield* treeBurn(membership.rootThreadId).pipe(
+              Effect.mapError(internal("Could not read the burn.")),
+            )
+          : undefined;
         return ok({
           version: ORCH_API_VERSION,
           ...(wants("mode") ? { mode: toModeView(mode) } : {}),
           ...(summary === undefined ? {} : { summary }),
           ...(tree === undefined ? {} : { tree: tree.nodes }),
+          ...(roles === undefined ? {} : { roles }),
+          ...(burn === undefined ? {} : { burn }),
         } as OpsPartialResponse);
       }),
     ),
@@ -435,6 +540,9 @@ const modesEventsRoute = (services: Services) =>
                     rootThreadId: ThreadId.make(event.rootThreadId),
                     threadIds: event.threadIds.map((id) => ThreadId.make(id)),
                   });
+                }
+                if (event.type === "roles" && event.rootThreadId === undefined) {
+                  return Stream.make<[ModesEvent]>({ type: "roles" });
                 }
                 return Stream.empty;
               }),
@@ -491,6 +599,11 @@ const opsEventsRoute = (services: Services) =>
                 if (event.type === "mode") {
                   return event.threadId === root ? Stream.make(["mode" as const]) : Stream.empty;
                 }
+                if (event.type === "roles") {
+                  return event.rootThreadId === undefined || event.rootThreadId === root
+                    ? Stream.make(["roles" as const])
+                    : Stream.empty;
+                }
                 if (event.rootThreadId !== root) return Stream.empty;
                 if (event.type === "summary") return Stream.make(["summary" as const]);
                 if (event.type === "members") return Stream.make(["tree" as const]);
@@ -510,11 +623,123 @@ const opsEventsRoute = (services: Services) =>
     ),
   );
 
+const roleSaveRoute = (services: Services) =>
+  HttpRouter.add(
+    "PUT",
+    `${ORCH_ROUTE}/roles/:slug`,
+    guarded(services)(
+      Effect.gen(function* () {
+        yield* authorize(AuthSettingsWriteScope);
+        const slug = yield* pathParam("slug");
+        const body = yield* decodedBody(RoleSaveRequest);
+        const role = yield* saveRole(slug, body).pipe(
+          Effect.mapError(roleFailure("save the role")),
+        );
+        return ok({ version: ORCH_API_VERSION, role });
+      }),
+    ),
+  );
+
+const roleDeleteRoute = (services: Services) =>
+  HttpRouter.add(
+    "DELETE",
+    `${ORCH_ROUTE}/roles/:slug`,
+    guarded(services)(
+      Effect.gen(function* () {
+        yield* authorize(AuthSettingsWriteScope);
+        const slug = yield* pathParam("slug");
+        yield* deleteRole(slug).pipe(Effect.mapError(roleFailure("delete the role")));
+        return ok({ version: ORCH_API_VERSION, deleted: true });
+      }),
+    ),
+  );
+
+const roleOrderRoute = (services: Services) =>
+  HttpRouter.add(
+    "POST",
+    `${ORCH_ROUTE}/roles/order`,
+    guarded(services)(
+      Effect.gen(function* () {
+        yield* authorize(AuthSettingsWriteScope);
+        const body = yield* decodedBody(RoleOrderRequest);
+        yield* reorderRoles(body.slugs).pipe(Effect.mapError(roleFailure("reorder the roles")));
+        return ok({ version: ORCH_API_VERSION, ok: true });
+      }),
+    ),
+  );
+
+const rootOverrideRoute = (services: Services) =>
+  HttpRouter.add(
+    "PUT",
+    `${ORCH_ROUTE}/threads/:threadId/roles/:slug`,
+    guarded(services)(
+      Effect.gen(function* () {
+        yield* authorize(AuthOrchestrationOperateScope);
+        const threadId = yield* pathThreadId();
+        const slug = yield* pathParam("slug");
+        const body = yield* decodedBody(RootOverrideRequest);
+        const membership = yield* rootOf(threadId);
+        const saved = yield* setRootOverride(
+          membership.rootThreadId,
+          slug,
+          body.chain,
+          body.expectedRevision,
+        ).pipe(Effect.mapError(roleFailure("save the override")));
+        return ok({ version: ORCH_API_VERSION, ...saved });
+      }),
+    ),
+  );
+
+const cooldownSetRoute = (services: Services) =>
+  HttpRouter.add(
+    "PUT",
+    `${ORCH_ROUTE}/cooldowns`,
+    guarded(services)(
+      Effect.gen(function* () {
+        yield* authorize(AuthOrchestrationOperateScope);
+        const body = yield* decodedBody(CooldownRequest);
+        const instanceId = body.providerInstanceId.trim();
+        const model = body.model.trim();
+        if (instanceId.length === 0 || model.length === 0 || model.length > 200) {
+          return yield* Effect.fail(
+            fail(422, "bad_request", "providerInstanceId and model are required."),
+          );
+        }
+        const row = ownerCooldown({
+          providerInstanceId: instanceId,
+          model,
+          duration: body.for,
+          provider: providerSnapshot(instanceId),
+          now: (yield* DateTime.now).epochMilliseconds,
+        });
+        const saved = yield* putCooldown(row).pipe(
+          Effect.mapError(internal("Could not save the cooldown.")),
+        );
+        return ok({ version: ORCH_API_VERSION, cooldown: cooldownView(saved) });
+      }),
+    ),
+  );
+
+const cooldownClearRoute = (services: Services) =>
+  HttpRouter.add(
+    "DELETE",
+    `${ORCH_ROUTE}/cooldowns/:providerInstanceId/:model`,
+    guarded(services)(
+      Effect.gen(function* () {
+        yield* authorize(AuthOrchestrationOperateScope);
+        const instanceId = yield* pathParam("providerInstanceId");
+        const model = yield* pathParam("model");
+        const deleted = yield* clearCooldown(instanceId, model).pipe(
+          Effect.mapError(internal("Could not clear the cooldown.")),
+        );
+        return ok({ version: ORCH_API_VERSION, deleted });
+      }),
+    ),
+  );
+
 export const routesLayer = Layer.unwrap(
   Effect.gen(function* () {
-    const services = yield* Effect.context<
-      OrchStore | ThreadManagementService.ThreadManagementService
-    >();
+    const services = yield* Effect.context<RouteServices>();
     return Layer.mergeAll(
       modesRoute(services),
       memberRoute(services),
@@ -522,10 +747,16 @@ export const routesLayer = Layer.unwrap(
       opsRoute(services),
       modesEventsRoute(services),
       opsEventsRoute(services),
+      roleOrderRoute(services),
+      roleSaveRoute(services),
+      roleDeleteRoute(services),
+      rootOverrideRoute(services),
+      cooldownSetRoute(services),
+      cooldownClearRoute(services),
     );
   }),
 );
 
-export const routeLayer = Layer.merge(routesLayer, daemonsLayer).pipe(
+export const routeLayer = Layer.mergeAll(routesLayer, daemonsLayer, liveRolesLayer, burnLayer).pipe(
   Layer.provide(Layer.mergeAll(storeLayer, workflowsStoreLayer)),
 );

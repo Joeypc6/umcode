@@ -100,6 +100,158 @@ export const TreeNodeRole = Schema.Struct({
 });
 export type TreeNodeRole = typeof TreeNodeRole.Type;
 
+export const RoleOption = Schema.Struct({
+  id: Schema.String,
+  value: Schema.Union([Schema.String, Schema.Number, Schema.Boolean]),
+});
+export type RoleOption = typeof RoleOption.Type;
+
+export const RoleChainEntry = Schema.Struct({
+  providerInstanceId: Schema.String,
+  model: Schema.String,
+  options: Schema.optionalKey(Schema.Array(RoleOption)),
+  disabled: Schema.optionalKey(Schema.Literal(true)),
+});
+export type RoleChainEntry = typeof RoleChainEntry.Type;
+
+const SKIP_REASONS = [
+  "disabled_entry",
+  "instance_missing",
+  "not_orchestration_capable",
+  "instance_disabled",
+  "project_disabled",
+  "not_ready",
+  "model_missing",
+  "options_invalid",
+  "usage_exhausted",
+  "cooldown",
+  "excluded_by_caller",
+  "start_refused",
+] as const;
+export const SkipReason = Schema.Literals(SKIP_REASONS);
+export type SkipReason = typeof SkipReason.Type;
+
+export const RoleTarget = Schema.Struct({
+  providerInstanceId: Schema.String,
+  model: Schema.String,
+  options: Schema.optionalKey(Schema.Array(RoleOption)),
+  effort: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+export type RoleTarget = typeof RoleTarget.Type;
+
+export const RoleSkip = Schema.Struct({
+  entry: RoleTarget,
+  from: Schema.String,
+  reason: SkipReason,
+  until: Schema.optionalKey(Schema.String),
+  detail: Schema.optionalKey(Schema.String),
+});
+export type RoleSkip = typeof RoleSkip.Type;
+
+export const RoleRoute = Schema.Struct({
+  roleSlug: Schema.String,
+  via: Schema.String,
+  entryIndex: Schema.Int,
+  target: Schema.NullOr(RoleTarget),
+  skipped: Schema.Array(RoleSkip),
+});
+export type RoleRoute = typeof RoleRoute.Type;
+
+export const EffectiveChainEntry = Schema.Struct({
+  entry: RoleChainEntry,
+  from: Schema.String,
+  inherited: Schema.Boolean,
+});
+export type EffectiveChainEntry = typeof EffectiveChainEntry.Type;
+
+export const BASE_ROLE_SLUGS = ["implementer", "speccer", "reviewer"] as const;
+export type BaseRoleSlug = (typeof BASE_ROLE_SLUGS)[number];
+
+const UPSTREAM_ROLES = [
+  "implementation",
+  "research",
+  "review",
+  "design",
+  "test",
+  "general",
+] as const;
+export type UpstreamRole = (typeof UPSTREAM_ROLES)[number];
+
+export const RoleConfigView = Schema.Struct({
+  slug: Schema.String,
+  label: Schema.String,
+  kind: Schema.Literals(["core", "preset", "custom"]),
+  glyph: Schema.Literals(ROLE_GLYPH_KEYS),
+  tint: Schema.Literals(ROLE_TINT_KEYS),
+  inheritsFrom: Schema.NullOr(Schema.Literals(BASE_ROLE_SLUGS)),
+  upstreamRole: Schema.Literals(UPSTREAM_ROLES),
+  chain: Schema.Array(RoleChainEntry),
+  effectiveChain: Schema.Array(EffectiveChainEntry),
+  overridden: Schema.Boolean,
+  rootChain: Schema.NullOr(Schema.Array(RoleChainEntry)),
+  rootRevision: Schema.Int,
+  maxConcurrent: Schema.NullOr(Schema.Int),
+  poolName: Schema.NullOr(Schema.String),
+  sortKey: Schema.Number,
+  revision: Schema.Int,
+});
+export type RoleConfigView = typeof RoleConfigView.Type;
+
+const COOLDOWN_REASONS = ["usage_limit", "rate_limit", "capacity", "owner"] as const;
+
+export const CooldownView = Schema.Struct({
+  providerInstanceId: Schema.String,
+  model: Schema.String,
+  reason: Schema.Literals(COOLDOWN_REASONS),
+  sourceThreadId: Schema.NullOr(Schema.String),
+  detail: Schema.NullOr(Schema.String),
+  startedAt: Schema.String,
+  until: Schema.String,
+});
+export type CooldownView = typeof CooldownView.Type;
+
+export const RootRoles = Schema.Struct({
+  roles: Schema.Array(RoleConfigView),
+  routes: Schema.Record(Schema.String, RoleRoute),
+  cooldowns: Schema.Array(CooldownView),
+});
+export type RootRoles = typeof RootRoles.Type;
+
+export const TreeBurn = Schema.Struct({
+  version: Schema.Literal(1),
+  computedAt: Schema.String,
+  total: Schema.Struct({
+    tokens: Schema.Number,
+    unknownThreads: Schema.Number,
+    threads: Schema.Number,
+  }),
+  byModel: Schema.Array(
+    Schema.Struct({
+      providerInstanceId: Schema.NullOr(Schema.String),
+      driver: Schema.NullOr(Schema.String),
+      model: Schema.NullOr(Schema.String),
+      tokens: Schema.Number,
+      threads: Schema.Number,
+      unknown: Schema.Boolean,
+    }),
+  ),
+  byRole: Schema.Array(
+    Schema.Struct({
+      roleSlug: Schema.NullOr(Schema.String),
+      isRoot: Schema.Boolean,
+      tokens: Schema.Number,
+      threads: Schema.Number,
+      unknown: Schema.Boolean,
+    }),
+  ),
+  scripts: Schema.Struct({
+    tokens: Schema.Number,
+    unknown: Schema.Boolean,
+    threads: Schema.Number,
+  }),
+});
+export type TreeBurn = typeof TreeBurn.Type;
+
 export const TreeNode = Schema.Struct({
   threadId: ThreadId,
   taskId: Schema.NullOr(Schema.String),
@@ -115,6 +267,7 @@ export const TreeNode = Schema.Struct({
   tokens: Schema.Struct({ total: Schema.Number, unknown: Schema.Boolean }),
   role: Schema.NullOr(TreeNodeRole),
   failedOver: Schema.Boolean,
+  route: Schema.optionalKey(Schema.NullOr(RoleRoute)),
   todo: Schema.NullOr(
     Schema.Struct({ id: Schema.String, title: Schema.String, status: Schema.String }),
   ),
@@ -135,6 +288,8 @@ export const OpsResponse = Schema.Struct({
   mode: Mode,
   summary: Summary,
   tree: Schema.Array(TreeNode),
+  roles: Schema.optionalKey(RootRoles),
+  burn: Schema.optionalKey(TreeBurn),
 });
 export type OpsResponse = typeof OpsResponse.Type;
 
@@ -143,8 +298,71 @@ export const OpsPartialResponse = Schema.Struct({
   mode: Schema.optionalKey(Mode),
   summary: Schema.optionalKey(Summary),
   tree: Schema.optionalKey(Schema.Array(TreeNode)),
+  roles: Schema.optionalKey(RootRoles),
+  burn: Schema.optionalKey(TreeBurn),
 });
 export type OpsPartialResponse = typeof OpsPartialResponse.Type;
+
+export const RoleSaveRequest = Schema.Struct({
+  label: Schema.optionalKey(Schema.String),
+  glyph: Schema.optionalKey(Schema.Literals(ROLE_GLYPH_KEYS)),
+  tint: Schema.optionalKey(Schema.Literals(ROLE_TINT_KEYS)),
+  inheritsFrom: Schema.optionalKey(Schema.NullOr(Schema.Literals(BASE_ROLE_SLUGS))),
+  upstreamRole: Schema.optionalKey(Schema.Literals(UPSTREAM_ROLES)),
+  chain: Schema.Array(RoleChainEntry),
+  maxConcurrent: Schema.optionalKey(Schema.NullOr(Schema.Int)),
+  poolName: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  expectedRevision: Schema.Int,
+});
+export type RoleSaveRequest = typeof RoleSaveRequest.Type;
+
+export const RoleSaveResponse = Schema.Struct({
+  version: Schema.Literal(ORCHESTRATION_API_VERSION),
+  role: RoleConfigView,
+});
+export type RoleSaveResponse = typeof RoleSaveResponse.Type;
+
+export const RoleDeleteResponse = Schema.Struct({
+  version: Schema.Literal(ORCHESTRATION_API_VERSION),
+  deleted: Schema.Literal(true),
+});
+
+export const RoleOrderResponse = Schema.Struct({
+  version: Schema.Literal(ORCHESTRATION_API_VERSION),
+  ok: Schema.Literal(true),
+});
+
+export const RootOverrideRequest = Schema.Struct({
+  chain: Schema.NullOr(Schema.Array(RoleChainEntry)),
+  expectedRevision: Schema.Int,
+});
+export type RootOverrideRequest = typeof RootOverrideRequest.Type;
+
+export const RootOverrideResponse = Schema.Struct({
+  version: Schema.Literal(ORCHESTRATION_API_VERSION),
+  overridden: Schema.Boolean,
+  revision: Schema.Int,
+});
+
+const COOLDOWN_DURATIONS = ["15m", "1h", "until_reset"] as const;
+export type CooldownDuration = (typeof COOLDOWN_DURATIONS)[number];
+
+export const CooldownRequest = Schema.Struct({
+  providerInstanceId: Schema.String,
+  model: Schema.String,
+  for: Schema.Literals(COOLDOWN_DURATIONS),
+});
+export type CooldownRequest = typeof CooldownRequest.Type;
+
+export const CooldownResponse = Schema.Struct({
+  version: Schema.Literal(ORCHESTRATION_API_VERSION),
+  cooldown: CooldownView,
+});
+
+export const CooldownClearResponse = Schema.Struct({
+  version: Schema.Literal(ORCHESTRATION_API_VERSION),
+  deleted: Schema.Boolean,
+});
 
 export const ModeRequest = Schema.Struct({
   enabled: Schema.Boolean,
@@ -171,6 +389,7 @@ export const OrchErrorCode = Schema.Literals([
   "member_not_found",
   "not_top_level",
   "stale",
+  "not_found",
   "bad_request",
   "too_large",
   "unsupported_media_type",

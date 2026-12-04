@@ -1,0 +1,255 @@
+/* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import type { ProviderOptionDescriptor, ServerProvider } from "@t3tools/contracts";
+
+import { cooldownFor, formatRemaining } from "../usage/limits";
+import type {
+  CooldownView,
+  RoleChainEntry,
+  RoleConfigView,
+  RoleOption,
+  RoleRoute,
+  RoleSkip,
+  SkipReason,
+} from "../wire";
+
+const SLUG_PATTERN = /^[a-z][a-z0-9-]{1,39}$/;
+
+export function validateSlug(slug: string, existing: ReadonlyArray<string>): string | null {
+  if (slug === "") return null;
+  if (!SLUG_PATTERN.test(slug)) {
+    return "Use 2–40 characters: start with a letter, then lowercase letters, digits or hyphens.";
+  }
+  return existing.includes(slug) ? "That slug is already used." : null;
+}
+
+const CONCURRENCY_MIN = 1;
+const CONCURRENCY_MAX = 64;
+
+/** Empty means unlimited; anything else must be a whole number in range. */
+export function parseConcurrency(text: string): { ok: true; value: number | null } | { ok: false } {
+  const trimmed = text.trim();
+  if (trimmed === "") return { ok: true, value: null };
+  const value = Number(trimmed);
+  return Number.isInteger(value) && value >= CONCURRENCY_MIN && value <= CONCURRENCY_MAX
+    ? { ok: true, value }
+    : { ok: false };
+}
+
+export const POOL_PATTERN = /^[a-z0-9_-]{1,32}$/;
+
+export function moveEntry<A>(chain: ReadonlyArray<A>, from: number, to: number): ReadonlyArray<A> {
+  if (from === to || from < 0 || to < 0 || from >= chain.length || to >= chain.length) return chain;
+  const next = [...chain];
+  const [moved] = next.splice(from, 1);
+  next.splice(to, 0, moved!);
+  return next;
+}
+
+export const removeEntry = <A>(chain: ReadonlyArray<A>, index: number): ReadonlyArray<A> =>
+  chain.filter((_, position) => position !== index);
+
+export function toggleDisabled(
+  chain: ReadonlyArray<RoleChainEntry>,
+  index: number,
+): ReadonlyArray<RoleChainEntry> {
+  return chain.map((entry, position) => {
+    if (position !== index) return entry;
+    const { disabled: _disabled, ...rest } = entry;
+    return entry.disabled === true ? rest : { ...rest, disabled: true as const };
+  });
+}
+
+export const rowLabel = (index: number) => (index === 0 ? "Primary" : `Fallback ${index}`);
+
+export type ChainScope = "global" | "root";
+
+export interface ChainView {
+  /** The chain the user can edit in this scope, or null when the scope shows it read-only. */
+  readonly editable: ReadonlyArray<RoleChainEntry> | null;
+  readonly inherited: ReadonlyArray<{ readonly entry: RoleChainEntry; readonly from: string }>;
+  readonly shown: ReadonlyArray<RoleChainEntry>;
+}
+
+/** Global edits the role's own chain; a root edits only an override it has switched on. */
+export function chainView(role: RoleConfigView, scope: ChainScope): ChainView {
+  const editable =
+    scope === "global" ? role.chain : role.overridden ? (role.rootChain ?? role.chain) : null;
+  const inherited = role.effectiveChain.flatMap((row) =>
+    row.inherited ? [{ entry: row.entry, from: row.from }] : [],
+  );
+  const shown =
+    scope === "root" && !role.overridden
+      ? role.effectiveChain.map((row) => row.entry)
+      : (editable ?? []);
+  return { editable, inherited: scope === "root" && !role.overridden ? [] : inherited, shown };
+}
+
+const matchesSkip = (skip: RoleSkip, entry: RoleChainEntry) =>
+  skip.entry.providerInstanceId === entry.providerInstanceId && skip.entry.model === entry.model;
+
+const hhmm = (iso: string) => {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime())
+    ? ""
+    : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+};
+
+const SKIP_REASON_TEXT: Record<SkipReason, string> = {
+  disabled_entry: "disabled",
+  instance_missing: "missing",
+  not_orchestration_capable: "not available for orchestration",
+  instance_disabled: "disabled",
+  project_disabled: "disabled for this project",
+  not_ready: "not ready",
+  model_missing: "missing",
+  options_invalid: "options no longer valid",
+  usage_exhausted: "limit reached",
+  cooldown: "cooling down",
+  excluded_by_caller: "excluded by the requester",
+  start_refused: "refused to start",
+};
+
+export type ChipTone = "ok" | "warn" | "bad" | "muted";
+
+export interface EntryState {
+  readonly text: string;
+  readonly tone: ChipTone;
+  readonly detail?: string;
+}
+
+/** What a chain row shows: the live cooldown first, then the route's own skip reason, else ready. */
+export function entryState(input: {
+  readonly entry: RoleChainEntry;
+  readonly route: RoleRoute | undefined;
+  readonly cooldowns: ReadonlyArray<CooldownView>;
+  readonly now: number;
+  readonly missing?: boolean;
+}): EntryState {
+  const { entry, route, cooldowns, now } = input;
+  if (entry.disabled === true) return { text: "disabled", tone: "muted" };
+  const cooling = cooldownFor(cooldowns, entry.providerInstanceId, entry.model, now);
+  if (cooling !== undefined) {
+    return {
+      text: `cooling down · ${formatRemaining(cooling.until, now)}`,
+      tone: "warn",
+      detail: cooling.detail ?? cooling.reason,
+    };
+  }
+  const skip = route?.skipped.find((candidate) => matchesSkip(candidate, entry));
+  if (skip === undefined) {
+    return input.missing === true
+      ? { text: "missing", tone: "bad" }
+      : { text: "ready", tone: "ok" };
+  }
+  const base = SKIP_REASON_TEXT[skip.reason];
+  const until = skip.until === undefined ? "" : hhmm(skip.until);
+  const text = until === "" ? base : `${base} · resets ${until}`;
+  const tone: ChipTone =
+    skip.reason === "usage_exhausted" || skip.reason === "cooldown" ? "warn" : "bad";
+  return { text, tone, ...(skip.detail === undefined ? {} : { detail: skip.detail }) };
+}
+
+export interface RouteSummary {
+  readonly ok: boolean;
+  readonly text: string;
+}
+
+export function routeSummary(
+  route: RoleRoute | undefined,
+  nameOf: (instanceId: string) => string,
+): RouteSummary | null {
+  if (route === undefined) return null;
+  if (route.target === null) {
+    const reasons = route.skipped.map(
+      (skip) =>
+        `${nameOf(skip.entry.providerInstanceId)} ${skip.entry.model}: ${SKIP_REASON_TEXT[skip.reason]}`,
+    );
+    return {
+      ok: false,
+      text: reasons.length === 0 ? "No usable target" : `No usable target · ${reasons.join("; ")}`,
+    };
+  }
+  const { target } = route;
+  const effort = target.effort === undefined || target.effort === null ? "" : ` · ${target.effort}`;
+  return { ok: true, text: `→ ${nameOf(target.providerInstanceId)} ${target.model}${effort}` };
+}
+
+type SelectDescriptor = Extract<ProviderOptionDescriptor, { type: "select" }>;
+
+const isReasoningSelect = (descriptor: ProviderOptionDescriptor): descriptor is SelectDescriptor =>
+  descriptor.type === "select" && descriptor.role === "reasoning";
+
+export function reasoningDescriptor(
+  provider: ServerProvider | undefined,
+  model: string,
+): SelectDescriptor | null {
+  const found = provider?.models.find((candidate) => candidate.slug === model);
+  return found?.capabilities?.optionDescriptors?.find(isReasoningSelect) ?? null;
+}
+
+export function effortOf(
+  entry: RoleChainEntry,
+  descriptor: SelectDescriptor | null,
+): { readonly value: string; readonly label: string } | null {
+  if (descriptor === null) return null;
+  const chosen = entry.options?.find((option) => option.id === descriptor.id)?.value;
+  if (typeof chosen !== "string") return null;
+  const label = descriptor.options.find((option) => option.id === chosen)?.label ?? chosen;
+  return { value: chosen, label };
+}
+
+export const withEffort = (
+  descriptor: SelectDescriptor,
+  value: string | null,
+): ReadonlyArray<RoleOption> | undefined =>
+  value === null ? undefined : [{ id: descriptor.id, value }];
+
+export const newEntry = (
+  providerInstanceId: string,
+  model: string,
+  options: ReadonlyArray<RoleOption> | undefined,
+): RoleChainEntry => ({
+  providerInstanceId,
+  model,
+  ...(options === undefined || options.length === 0 ? {} : { options }),
+});
+
+export function splitRoles(roles: ReadonlyArray<RoleConfigView>) {
+  const core = roles.filter((role) => role.kind === "core");
+  const other = roles
+    .filter((role) => role.kind !== "core")
+    .toSorted((a, b) => a.sortKey - b.sortKey);
+  return { core, other };
+}
+
+export function inheritsLabel(
+  role: RoleConfigView,
+  roles: ReadonlyArray<RoleConfigView>,
+): string | null {
+  if (role.inheritsFrom === null) return null;
+  const base = roles.find((candidate) => candidate.slug === role.inheritsFrom);
+  return `inherits ${base?.label ?? role.inheritsFrom}`;
+}
+
+/** The hover-card line: where the role resolved, and what was passed over on the way. */
+export function routeDetail(
+  route: RoleRoute | null | undefined,
+  nameOf: (instanceId: string) => string,
+): string | null {
+  if (route === null || route === undefined) return null;
+  if (route.via === "unconfigured") return "Not configured";
+  const via = route.via === route.roleSlug ? "" : `via ${route.via} `;
+  const target =
+    route.target === null
+      ? "no usable target"
+      : `→ ${nameOf(route.target.providerInstanceId)} ${route.target.model}${
+          route.target.effort === undefined || route.target.effort === null
+            ? ""
+            : ` (${route.target.effort})`
+        }`;
+  const skipped = route.skipped.map((skip) => {
+    const until = skip.until === undefined ? "" : ` until ${hhmm(skip.until)}`;
+    return `skipped ${nameOf(skip.entry.providerInstanceId)} ${skip.entry.model}: ${SKIP_REASON_TEXT[skip.reason]}${until}`;
+  });
+  return [`${via}${target}`.trim(), ...skipped].join("; ");
+}

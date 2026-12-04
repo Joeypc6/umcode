@@ -6,24 +6,37 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
+import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../../project/ProjectService.ts";
+import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
+import * as ServerSettingsService from "../../serverSettings.ts";
 import { forkParked } from "../../serverActivation.ts";
 import { onJobChange } from "../workflows/changes.ts";
+import { jsonText } from "../workflows/names.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import {
+  capacityFreed,
   expectScriptHooks,
   holdScriptHooks,
   installScriptHooks,
   openScriptHooksAfter,
   type ScriptAttempt,
   type ScriptHooks,
+  type ScriptRoute,
 } from "../workflows/scriptHooks.ts";
 import * as Bus from "./bus.ts";
 import { cachedMembership, registerAdmittedWorker, rootModeOf } from "./membershipCache.ts";
+import { putCooldown } from "./roles/cooldowns.ts";
 import { OrchStore, OrchStoreError, type ReservationKind, type ReservationRow } from "./store.ts";
+import { isPreExecutionFailure, limitReasonOf, cooldownFromFailure } from "./roles/cooldowns.ts";
+import { providerSnapshot } from "./roles/cache.ts";
+import { noTargetText, resolveRoleTarget } from "./roles/resolve.ts";
+import { effectiveChain, loadRoles, roleRow, rolesSnapshot } from "./roles/store.ts";
 import { resolveWorkerTerminalState, terminalSourcesFromContext } from "./workerTerminal.ts";
-import { CommandId } from "@t3tools/contracts";
+import { CommandId, ThreadId } from "@t3tools/contracts";
 
 const LEASE_MS = 2 * 60 * 60 * 1000;
 const ABANDON_AFTER_MS = 2 * 60 * 1000;
@@ -78,7 +91,14 @@ export const resetBarriers = (): void => cancelling.clear();
 export type Slot =
   | { readonly _tag: "Reserved"; readonly row: ReservationRow; readonly replay: boolean }
   | { readonly _tag: "Terminal"; readonly row: ReservationRow }
-  | { readonly _tag: "Full"; readonly active: number; readonly limit: number };
+  | { readonly _tag: "Full"; readonly active: number; readonly limit: number }
+  | { readonly _tag: "RoleFull"; readonly cap: RoleCapView };
+
+export interface RoleCapView {
+  readonly name: string;
+  readonly pool: boolean;
+  readonly limit: number;
+}
 
 export interface SlotRequest {
   readonly rootThreadId: string;
@@ -100,6 +120,30 @@ const publishSummary = (rootThreadId: string) => {
   Bus.publish({ type: "ops", rootThreadId, sections: ["summary"] });
 };
 
+/** The cap a role launches under: its pool (every role sharing the name) or the role alone. */
+const roleCapOf = (slug: string | null) => {
+  const row = roleRow(slug);
+  if (row === undefined) return undefined;
+  if (row.poolName !== null) {
+    const pooled = rolesSnapshot().filter((role) => role.poolName === row.poolName);
+    const limits = pooled.flatMap((role) =>
+      role.maxConcurrent === null ? [] : [role.maxConcurrent],
+    );
+    if (limits.length === 0) return undefined;
+    return {
+      slugs: pooled.map((role) => role.slug),
+      view: { name: row.poolName, pool: true, limit: Math.min(...limits) },
+    };
+  }
+  if (row.maxConcurrent === null) return undefined;
+  return { slugs: [row.slug], view: { name: row.slug, pool: false, limit: row.maxConcurrent } };
+};
+
+export const roleFullText = (cap: RoleCapView): string =>
+  cap.pool
+    ? `Pool ${cap.name} already runs ${cap.limit} agents (its limit); wait for one to finish or cancel one.`
+    : `Role ${cap.name} already runs ${cap.limit} agents (its limit); wait for one to finish or cancel one.`;
+
 /** Takes the root lock only for the count and one insert; the launch runs after it is released. */
 export const reserveSlot = Effect.fn("OrchAdmission.reserve")(function* (input: SlotRequest) {
   const store = yield* OrchStore;
@@ -112,7 +156,13 @@ export const reserveSlot = Effect.fn("OrchAdmission.reserve")(function* (input: 
   const slot = yield* store.withRootLock(
     input.rootThreadId,
     Effect.gen(function* () {
-      const reserved = yield* store.reserve({ ...input, id, leaseUntil }, limit);
+      const cap = roleCapOf(input.roleSlug ?? null);
+      const reserved = yield* store.reserve(
+        { ...input, id, leaseUntil },
+        limit,
+        cap === undefined ? null : { slugs: cap.slugs, limit: cap.view.limit },
+      );
+      if (reserved === "role_full") return { _tag: "RoleFull", cap: cap!.view } as Slot;
       if (reserved === "full") {
         return {
           _tag: "Full",
@@ -332,12 +382,22 @@ const makeScriptHooks = Effect.gen(function* () {
         parentThreadId: attempt.callerThreadId,
         kind: "script_attempt",
         requestKey: scriptRequestKey(attempt.scriptRunId, attempt.attemptKey),
+        roleSlug: attempt.roleSlug ?? null,
+        roleSource: attempt.roleSlug == null ? null : "script_opt",
+        routeJson: attempt.roleSlug == null ? null : (attempt.routeJson ?? null),
       });
       if (slot._tag === "Full") {
         return {
           ok: false,
-          reason: `This orchestration tree already runs ${slot.active} agents (limit ${slot.limit}); wait for one to finish or cancel one.`,
+          hold: "capacity",
+          reason: `This orchestration tree already runs ${slot.active} agents (limit ${slot.limit}); the agent waits for a slot.`,
         } as const;
+      }
+      if (slot._tag === "RoleFull") {
+        return { ok: false, hold: "capacity", reason: roleFullText(slot.cap) } as const;
+      }
+      if (slot._tag === "Terminal") {
+        return { ok: false, reason: "this attempt already ran." } as const;
       }
       if (barrierOver(attempt.callerThreadId) !== undefined) {
         if (yield* store.releaseReservation(slot.row.id, "cancelling")) publishSummary(root);
@@ -362,8 +422,8 @@ const makeScriptHooks = Effect.gen(function* () {
       registerAdmittedWorker(childRunId, {
         callerThreadId: attempt.callerThreadId,
         scriptRunId: attempt.scriptRunId,
-        callName: attempt.attemptKey,
-        attempt: 0,
+        callName: attempt.attemptKey.replace(/~a\d+$/, ""),
+        attempt: attempt.attemptIndex ?? 0,
       }),
     ).pipe(
       Effect.andThen(
@@ -404,7 +464,139 @@ const makeScriptHooks = Effect.gen(function* () {
     Effect.provideService(OrchStore, store),
     Effect.orElseSucceed(() => undefined),
   );
-  return { admit, fence, bind, release } satisfies ScriptHooks;
+  const threads = Option.getOrUndefined(
+    yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService),
+  );
+  const routing = yield* scriptRouting;
+  const route: ScriptHooks["route"] =
+    routing === undefined
+      ? undefined
+      : Effect.fn("OrchAdmission.route")(
+          function* (request: Parameters<NonNullable<ScriptHooks["route"]>>[0]) {
+            const roles = yield* loadRoles();
+            if (!roles.some((role) => role.slug === request.roleSlug)) {
+              return {
+                kind: "refused",
+                message: `Unknown role ${request.roleSlug}; roles: ${roles.map((role) => role.slug).join(", ")}.`,
+              } satisfies ScriptRoute;
+            }
+            const root = rootOfCaller(request.callerThreadId) ?? null;
+            const projects = yield* ProjectService.ProjectService;
+            const project = yield* projects.getById(request.projectId as never).pipe(
+              Effect.map(Option.getOrUndefined),
+              Effect.orElseSucceed(() => undefined),
+            );
+            const chain = yield* effectiveChain(root, request.roleSlug);
+            const resolved = yield* resolveRoleTarget(root, request.roleSlug, {
+              projectId: request.projectId,
+              cwd: project?.workspaceRoot ?? null,
+              callerRuntimeMode: request.runtimeMode as never,
+              excludeModels: request.excludeModels,
+              failed: request.failed,
+              refresh: true,
+            });
+            if (resolved.target === null && resolved.via !== "unconfigured") {
+              return { kind: "refused", message: noTargetText(resolved) } satisfies ScriptRoute;
+            }
+            const target = resolved.target;
+            return {
+              kind: "routed",
+              routeJson: jsonText(resolved),
+              chainLength: chain.length,
+              target:
+                target === null
+                  ? null
+                  : {
+                      instanceId: target.providerInstanceId,
+                      model: target.model,
+                      ...(target.options === undefined
+                        ? {}
+                        : {
+                            options: target.options.map((option) => ({
+                              id: option.id,
+                              value:
+                                typeof option.value === "number"
+                                  ? String(option.value)
+                                  : option.value,
+                            })),
+                          }),
+                    },
+            } satisfies ScriptRoute;
+          },
+          (effect) => routing(effect),
+          Effect.provideService(OrchStore, store),
+          Effect.catch((error) =>
+            Effect.succeed({ kind: "refused", message: error.message } satisfies ScriptRoute),
+          ),
+        );
+  const classify: ScriptHooks["classify"] =
+    threads === undefined
+      ? undefined
+      : Effect.fn("OrchAdmission.classify")(
+          function* (workerThreadId: string | null) {
+            if (workerThreadId === null) return { preExecution: true };
+            const id = ThreadId.make(workerThreadId);
+            const records = yield* threads.getThreadRecords(id, ["turnItems", "providerTurns"]);
+            const last = records.turnItems?.findLast((item) => item.type === "error");
+            if (last?.type !== "error") return { preExecution: false };
+            const shell = yield* threads.getThreadShell(id).pipe(Effect.orElseSucceed(() => null));
+            const instanceId = shell?.modelSelection.instanceId ?? null;
+            const provider = instanceId === null ? undefined : providerSnapshot(instanceId);
+            if (shell != null && limitReasonOf(last.failure) !== undefined) {
+              const now = (yield* DateTime.now).epochMilliseconds;
+              const row = cooldownFromFailure({
+                failure: last.failure,
+                providerInstanceId: shell.modelSelection.instanceId,
+                model: shell.modelSelection.model,
+                provider,
+                sourceThreadId: workerThreadId,
+                now,
+              });
+              if (row !== undefined) yield* putCooldown(row);
+            }
+            return {
+              preExecution: isPreExecutionFailure(
+                last.failure,
+                records.providerTurns?.length ?? 0,
+                provider?.driver ?? null,
+              ),
+              detail: last.failure.message.slice(0, 300),
+            };
+          },
+          Effect.provideService(OrchStore, store),
+          Effect.orElseSucceed(() => ({ preExecution: false })),
+        );
+  return {
+    admit,
+    fence,
+    bind,
+    release,
+    ...(route === undefined ? {} : { route }),
+    ...(classify === undefined ? {} : { classify }),
+  } satisfies ScriptHooks;
+});
+
+/** Routing needs the provider, project and settings services; a layer built without them leaves scripts unrouted. */
+const scriptRouting = Effect.gen(function* () {
+  const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+  const adapters = yield* Effect.serviceOption(ProviderAdapterRegistry.ProviderAdapterRegistryV2);
+  const projects = yield* Effect.serviceOption(ProjectService.ProjectService);
+  const settings = yield* Effect.serviceOption(ServerSettingsService.ServerSettingsService);
+  if (
+    Option.isNone(registry) ||
+    Option.isNone(adapters) ||
+    Option.isNone(projects) ||
+    Option.isNone(settings)
+  ) {
+    return undefined;
+  }
+  return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    effect.pipe(
+      Effect.provideService(ProviderRegistry.ProviderRegistry, registry.value),
+      Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters.value),
+      Effect.provideService(ProjectService.ProjectService, projects.value),
+      Effect.provideService(ServerSettingsService.ServerSettingsService, settings.value),
+    );
 });
 
 const onJobChanged = (callerThreadId: string) => {
@@ -423,6 +615,12 @@ export const admissionLayer = Layer.effectDiscard(
     holdScriptHooks("admission");
     installScriptHooks(hooks);
     const stopListening = onJobChange(onJobChanged);
+    const feed = yield* Bus.subscribe;
+    yield* Effect.forkScoped(
+      Stream.runForEach(feed.pipe(Stream.filter((event) => event.type === "summary")), () =>
+        Effect.sync(capacityFreed),
+      ),
+    );
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         stopListening();

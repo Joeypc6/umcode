@@ -79,15 +79,46 @@ export interface AttemptInput {
   readonly payloadJson: string;
   readonly payloadHash: string;
   readonly reservationId: string | null;
+  readonly attemptKey?: string | undefined;
+  readonly attemptIndex?: number | undefined;
+  readonly modelJson?: string | null | undefined;
+  readonly routeJson?: string | null | undefined;
 }
 
 export interface AttemptRow {
   readonly runId: string;
   readonly callName: string;
+  readonly attemptIndex: number;
+  readonly attemptKey: string;
   readonly childRunId: string | null;
+  readonly payloadJson: string;
   readonly payloadHash: string;
   readonly status: AttemptStatus;
+  readonly holdReason: "paused" | "capacity" | null;
   readonly reservationId: string | null;
+  readonly routeJson: string | null;
+  readonly decisionJson: string | null;
+  readonly tokenDelta: number | null;
+  readonly tokenUnknown: boolean;
+  readonly charged: boolean;
+}
+
+/** The next attempt of a call, journaled in the same write that settles and charges the failed one. */
+export interface NextAttempt {
+  readonly runId: string;
+  readonly callName: string;
+  readonly attemptIndex: number;
+  readonly attemptKey: string;
+  readonly payloadJson: string;
+  readonly payloadHash: string;
+  readonly modelJson: string | null;
+  readonly routeJson: string | null;
+  readonly decisionJson: string;
+  readonly failed: {
+    readonly attemptKey: string;
+    readonly tokenDelta: number;
+    readonly tokenUnknown: boolean;
+  };
 }
 
 export interface UnboundClose {
@@ -197,6 +228,16 @@ export class WorkflowsJobStore extends Context.Service<
     /** Writes the attempt before its agent starts; a reservation id makes it `admitted`, none leaves it `journaled`. */
     readonly journalAttempt: (input: AttemptInput) => Effect.Effect<AttemptRow, Failure>;
     readonly attempt: (runId: string, name: string) => Effect.Effect<AttemptRow | null, Failure>;
+    /** Every attempt of one logical call, in attempt order. */
+    readonly attemptsOf: (
+      runId: string,
+      callName: string,
+    ) => Effect.Effect<ReadonlyArray<AttemptRow>, Failure>;
+    readonly appendAttempt: (next: NextAttempt) => Effect.Effect<AttemptRow, Failure>;
+    /** Records an attempt that found no slot; a later decision admits it. */
+    readonly holdAttempt: (input: AttemptInput) => Effect.Effect<AttemptRow, Failure>;
+    /** What `budget.spent()` is after every charge so far: budget events plus charged attempts not yet in one. */
+    readonly spentTotal: (runId: string) => Effect.Effect<number, Failure>;
     /** Binds the child run once; false when the attempt is missing, closed or bound to another run. */
     readonly bindAttemptChild: (
       runId: string,
@@ -213,6 +254,7 @@ export class WorkflowsJobStore extends Context.Service<
       runId: string,
       name: string,
       close: UnboundClose,
+      attemptKey?: string,
     ) => Effect.Effect<string | null, Failure>;
     readonly events: (runId: string) => Effect.Effect<ReadonlyArray<EventRow>, Failure>;
     readonly call: (runId: string, name: string) => Effect.Effect<EventRow | null, Failure>;
@@ -457,10 +499,19 @@ interface JobDbRow {
 interface AttemptDbRow {
   readonly run_id: string;
   readonly call_name: string;
+  readonly attempt_index: number;
+  readonly attempt_key: string;
   readonly child_run_id: string | null;
+  readonly payload_json: string;
   readonly payload_hash: string;
   readonly status: AttemptStatus;
+  readonly hold_reason: "paused" | "capacity" | null;
   readonly reservation_id: string | null;
+  readonly route_json: string | null;
+  readonly decision_json: string | null;
+  readonly token_delta: number | null;
+  readonly token_unknown: number;
+  readonly charged: number;
 }
 
 interface EventDbRow {
@@ -722,40 +773,103 @@ const make = Effect.gen(function* () {
   const toAttempt = (row: AttemptDbRow): AttemptRow => ({
     runId: row.run_id,
     callName: row.call_name,
+    attemptIndex: row.attempt_index,
+    attemptKey: row.attempt_key,
     childRunId: row.child_run_id,
+    payloadJson: row.payload_json,
     payloadHash: row.payload_hash,
     status: row.status,
+    holdReason: row.hold_reason,
     reservationId: row.reservation_id,
+    routeJson: row.route_json,
+    decisionJson: row.decision_json,
+    tokenDelta: row.token_delta,
+    tokenUnknown: row.token_unknown === 1,
+    charged: row.charged === 1,
   });
 
   const attemptRow = (runId: string, name: string) =>
-    sql<AttemptDbRow>`SELECT run_id, call_name, child_run_id, payload_hash, status, reservation_id
-      FROM fork_wf_attempts WHERE run_id = ${runId} AND attempt_key = ${name}`.pipe(
+    sql<AttemptDbRow>`SELECT * FROM fork_wf_attempts
+      WHERE run_id = ${runId} AND attempt_key = ${name}`.pipe(
       Effect.map((rows) => (rows[0] === undefined ? null : toAttempt(rows[0]))),
     );
 
   const attempt = read("Could not read a workflow attempt.", attemptRow);
 
+  const attemptsOf = read("Could not read workflow attempts.", (runId: string, callName: string) =>
+    sql<AttemptDbRow>`SELECT * FROM fork_wf_attempts
+      WHERE run_id = ${runId} AND call_name = ${callName} ORDER BY attempt_index`.pipe(
+      Effect.map((rows) => rows.map(toAttempt)),
+    ),
+  );
+
+  const writeAttempt = Effect.fn("forkWorkflows.writeAttempt")(function* (
+    input: AttemptInput,
+    status: "journaled" | "admitted" | "held",
+  ) {
+    const at = yield* now;
+    const key = input.attemptKey ?? input.callName;
+    const hold = status === "held" ? "capacity" : null;
+    yield* sql`INSERT INTO fork_wf_attempts (run_id, call_name, attempt_index, attempt_key,
+          payload_json, payload_hash, model_json, route_json, status, hold_reason, reservation_id,
+          created_at, updated_at)
+        VALUES (${input.runId}, ${input.callName}, ${input.attemptIndex ?? 0}, ${key},
+          ${input.payloadJson}, ${input.payloadHash}, ${input.modelJson ?? null},
+          ${input.routeJson ?? null}, ${status}, ${hold}, ${input.reservationId}, ${at}, ${at})
+        ON CONFLICT (run_id, attempt_key) DO UPDATE SET
+          reservation_id = CASE WHEN fork_wf_attempts.status IN ('journaled', 'held')
+            THEN excluded.reservation_id ELSE fork_wf_attempts.reservation_id END,
+          status = CASE WHEN fork_wf_attempts.status IN ('journaled', 'held')
+            THEN excluded.status ELSE fork_wf_attempts.status END,
+          hold_reason = CASE WHEN fork_wf_attempts.status IN ('journaled', 'held')
+            THEN excluded.hold_reason ELSE fork_wf_attempts.hold_reason END,
+          updated_at = excluded.updated_at`;
+    return (yield* attemptRow(input.runId, key))!;
+  });
+
   const journalAttempt: WorkflowsJobStore["Service"]["journalAttempt"] = (input) =>
     tx(
       "Could not record a workflow attempt.",
+      writeAttempt(input, input.reservationId === null ? "journaled" : "admitted"),
+    );
+
+  const holdAttempt: WorkflowsJobStore["Service"]["holdAttempt"] = (input) =>
+    tx(
+      "Could not hold a workflow attempt.",
+      writeAttempt({ ...input, reservationId: null }, "held"),
+    );
+
+  const appendAttempt: WorkflowsJobStore["Service"]["appendAttempt"] = (next) =>
+    tx(
+      "Could not record a workflow retry.",
       Effect.gen(function* () {
         const at = yield* now;
-        const status = input.reservationId === null ? "journaled" : "admitted";
+        yield* sql`UPDATE fork_wf_attempts SET status = 'settled', token_delta = ${next.failed.tokenDelta},
+            token_unknown = ${next.failed.tokenUnknown ? 1 : 0}, charged = 1, updated_at = ${at}
+          WHERE run_id = ${next.runId} AND attempt_key = ${next.failed.attemptKey} AND charged = 0`;
         yield* sql`INSERT INTO fork_wf_attempts (run_id, call_name, attempt_index, attempt_key,
-            payload_json, payload_hash, status, reservation_id, created_at, updated_at)
-          VALUES (${input.runId}, ${input.callName}, 0, ${input.callName}, ${input.payloadJson},
-            ${input.payloadHash}, ${status}, ${input.reservationId}, ${at}, ${at})
-          ON CONFLICT (run_id, attempt_key) DO UPDATE SET
-            reservation_id = COALESCE(fork_wf_attempts.reservation_id, excluded.reservation_id),
-            status = CASE
-              WHEN fork_wf_attempts.status = 'journaled' AND excluded.reservation_id IS NOT NULL
-                THEN 'admitted'
-              ELSE fork_wf_attempts.status END,
-            updated_at = excluded.updated_at`;
-        return (yield* attemptRow(input.runId, input.callName))!;
+            payload_json, payload_hash, model_json, route_json, decision_json, status, created_at, updated_at)
+          VALUES (${next.runId}, ${next.callName}, ${next.attemptIndex}, ${next.attemptKey},
+            ${next.payloadJson}, ${next.payloadHash}, ${next.modelJson}, ${next.routeJson},
+            ${next.decisionJson}, 'journaled', ${at}, ${at})
+          ON CONFLICT (run_id, attempt_key) DO NOTHING`;
+        return (yield* attemptRow(next.runId, next.attemptKey))!;
       }),
     );
+
+  const spentIn = (runId: string, excludeCall: string | null) =>
+    sql<{ readonly spent: number }>`SELECT
+        COALESCE((SELECT sum(json_extract(body_json, '$.delta')) FROM fork_wf_events
+          WHERE run_id = ${runId} AND kind = 'budget'), 0)
+        + COALESCE((SELECT sum(a.token_delta) FROM fork_wf_attempts a
+          WHERE a.run_id = ${runId} AND a.charged = 1
+            AND (${excludeCall} IS NULL OR a.call_name <> ${excludeCall})
+            AND NOT EXISTS (SELECT 1 FROM fork_wf_events e
+              WHERE e.run_id = a.run_id AND e.call_name = a.call_name AND e.kind = 'budget')), 0)
+        AS spent`.pipe(Effect.map((rows) => rows[0]?.spent ?? 0));
+
+  const spentTotal: WorkflowsJobStore["Service"]["spentTotal"] = (runId) =>
+    tx("Could not read the workflow spend.", spentIn(runId, null));
 
   const bindAttemptChild: WorkflowsJobStore["Service"]["bindAttemptChild"] = (
     runId,
@@ -778,8 +892,8 @@ const make = Effect.gen(function* () {
     "forkWorkflows.closeAttempt",
   )(
     function* (runId: string, name: string, status: "settled" | "refused" | "stopped") {
-      yield* sql`UPDATE fork_wf_attempts SET status = ${status}, updated_at = ${yield* now}
-      WHERE run_id = ${runId} AND attempt_key = ${name} AND status IN ('journaled', 'admitted')`;
+      yield* sql`UPDATE fork_wf_attempts SET status = ${status}, hold_reason = NULL, updated_at = ${yield* now}
+      WHERE run_id = ${runId} AND attempt_key = ${name} AND status IN ('journaled', 'admitted', 'held')`;
     },
     Effect.mapError(storeError("Could not close a workflow attempt.")),
   );
@@ -788,17 +902,21 @@ const make = Effect.gen(function* () {
     runId,
     name,
     close,
+    attemptKey = name,
   ) =>
     tx(
       "Could not close a workflow attempt.",
       Effect.gen(function* () {
-        const bound = (yield* attemptRow(runId, name))?.childRunId ?? null;
-        const recorded = bound ?? (yield* callRow(runId, name))?.childRunId ?? null;
+        const first = attemptKey === name;
+        const bound = (yield* attemptRow(runId, attemptKey))?.childRunId ?? null;
+        const recorded =
+          bound ?? (first ? (yield* callRow(runId, name))?.childRunId : null) ?? null;
         if (recorded !== null) return recorded;
-        yield* sql`UPDATE fork_wf_attempts SET status = ${close.status}, updated_at = ${yield* now}
-          WHERE run_id = ${runId} AND attempt_key = ${name} AND status IN ('journaled', 'admitted')
+        yield* sql`UPDATE fork_wf_attempts SET status = ${close.status}, hold_reason = NULL,
+            updated_at = ${yield* now}
+          WHERE run_id = ${runId} AND attempt_key = ${attemptKey} AND status IN ('journaled', 'admitted', 'held')
             AND child_run_id IS NULL`;
-        if (close.startRefused !== undefined) {
+        if (first && close.startRefused !== undefined) {
           yield* sql`UPDATE fork_wf_events
             SET body_json = json_patch(body_json, ${jsonText({ startRefused: { reason: close.startRefused } })})
             WHERE run_id = ${runId} AND call_name = ${name} AND kind = 'call'`;
@@ -936,14 +1054,17 @@ const make = Effect.gen(function* () {
     const [existing] = yield* sql<EventDbRow>`SELECT * FROM fork_wf_events
       WHERE run_id = ${runId} AND call_name = ${name} AND kind = 'budget'`;
     if (existing !== undefined) return toEvent(existing);
-    const [last] = yield* sql<EventDbRow>`SELECT * FROM fork_wf_events
-      WHERE run_id = ${runId} AND kind = 'budget' ORDER BY seq DESC LIMIT 1`;
-    const before =
-      last === undefined ? 0 : (toEvent(last).body as { readonly spent: number }).spent;
+    const [prior] = yield* sql<{
+      readonly delta: number | null;
+      readonly unknown: number | null;
+    }>`SELECT sum(token_delta) AS delta, max(token_unknown) AS unknown FROM fork_wf_attempts
+      WHERE run_id = ${runId} AND call_name = ${name} AND charged = 1`;
+    const delta = charge.delta + (prior?.delta ?? 0);
+    const before = yield* spentIn(runId, name);
     return yield* insertEvent(runId, "budget", name, {
-      delta: charge.delta,
-      spent: before + charge.delta,
-      usageUnknown: charge.usageUnknown,
+      delta,
+      spent: before + delta,
+      usageUnknown: charge.usageUnknown || prior?.unknown === 1,
       ...(charge.threadId === undefined ? {} : { threadId: charge.threadId }),
     });
   });
@@ -1237,6 +1358,10 @@ const make = Effect.gen(function* () {
     liveWorkersOfRun,
     journalAttempt,
     attempt,
+    attemptsOf,
+    appendAttempt,
+    holdAttempt,
+    spentTotal,
     bindAttemptChild,
     closeAttempt,
     closeUnboundAttempt: announcing(closeUnboundAttempt),

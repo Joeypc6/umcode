@@ -8,6 +8,7 @@ import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 import {
   EllipsisIcon,
+  GaugeIcon,
   ListTodoIcon,
   type LucideIcon,
   NetworkIcon,
@@ -40,6 +41,7 @@ import { useQuietThreadShell } from "~/state/entities";
 import { FrontsList, useFrontsBadgeCount } from "../fronts/FrontsDrawer";
 import { frontsLiveAtomFamily } from "../fronts/liveAtom";
 import { ScriptRunsList, useScriptRunsSummary } from "../workflows/ScriptRunsPanel";
+import { UsageTab } from "./UsageTab";
 import { opsAtomFamily, rootEntryAtomFamily, setModeAtom } from "./clientAtoms";
 import {
   chooseDockLayout,
@@ -56,7 +58,7 @@ import { buildForest, type TreeFocus, TREE_FOCUSES } from "./tree";
 import { TreeTab } from "./TreeTab";
 import type { Mode } from "./wire";
 
-export type DockTab = "tree" | "todos" | "scripts";
+export type DockTab = "tree" | "todos" | "scripts" | "usage";
 
 const TABS: ReadonlyArray<{
   readonly id: DockTab;
@@ -66,6 +68,7 @@ const TABS: ReadonlyArray<{
   { id: "tree", label: "Tree", Icon: NetworkIcon },
   { id: "todos", label: "Todos", Icon: ListTodoIcon },
   { id: "scripts", label: "Scripts", Icon: WorkflowIcon },
+  { id: "usage", label: "Usage", Icon: GaugeIcon },
 ];
 
 const TAB_STORAGE_KEY = "umcode:orch:tab";
@@ -73,7 +76,7 @@ const FOCUS_STORAGE_KEY = "umcode:orch:tree-focus";
 const WIDTH_STORAGE_KEY = "umcode:orch:dock-width";
 const NARROW_LABELS_BELOW = 340;
 
-const TabSchema = Schema.Literals(["tree", "todos", "scripts"]);
+const TabSchema = Schema.Literals(["tree", "todos", "scripts", "usage"]);
 const FocusSchema = Schema.Literals(TREE_FOCUSES);
 
 function readStored<A>(key: string, schema: Schema.Codec<A, unknown>, fallback: A): A {
@@ -193,10 +196,15 @@ export function OrchestrationDock({ variant, shown, root }: DockProps) {
   const live = useAtomValue(frontsLiveAtomFamily(threadKey(shown)));
   const todoCount = useFrontsBadgeCount(shown, live);
   const scripts = useScriptRunsSummary(shown);
+  const opsValue = Option.getOrUndefined(
+    AsyncResult.value(useAtomValue(opsAtomFamily(threadKey(shown)))),
+  );
+  const cooldownCount = opsValue?._tag === "Ok" ? (opsValue.data.roles?.cooldowns.length ?? 0) : 0;
   const counts: Record<DockTab, number> = {
     tree: 0,
     todos: todoCount,
     scripts: scripts.running,
+    usage: cooldownCount,
   };
 
   const panel = (inSheet: boolean) => (
@@ -399,12 +407,14 @@ function DockPanel({
             <FrontsList threadRef={shown} live={live} />
             <SideChatFronts root={root} {...(onNavigate ? { onNavigate } : {})} />
           </div>
-        ) : (
+        ) : tab === "scripts" ? (
           <ScriptRunsList
             threadRef={shown}
             scripts={scripts}
             {...(onNavigate ? { onNavigate } : {})}
           />
+        ) : (
+          <UsageTab shown={shown} root={root} />
         )}
       </div>
     </div>

@@ -25,6 +25,7 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import { holdScriptHooks, openScriptHooksAfter } from "../workflows/scriptHooks.ts";
 import * as Bus from "./bus.ts";
+import { enqueueFailoverNote, intakeTurnError } from "./roles/intake.ts";
 import {
   actionKey,
   awaitCancelRunner,
@@ -64,6 +65,7 @@ import {
   type ModeRow,
   OrchStoreError,
 } from "./store.ts";
+import { invalidateThreadBurn } from "./usage/burn.ts";
 import { resolveWorkerTerminalState, terminalSourcesFromContext } from "./workerTerminal.ts";
 
 export { membershipOf, type Membership } from "./membershipCache.ts";
@@ -758,6 +760,19 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         source: "follower",
         defer,
       });
+      const key = origin.attempt === 0 ? origin.callName : `${origin.callName}~a${origin.attempt}`;
+      const reservation = yield* store.reservationByKey(
+        "script_attempt",
+        `${origin.scriptRunId}/${key}`,
+      );
+      if (reservation !== null && reservation.roleSlug !== null) {
+        yield* store.setMemberIdentity(thread.id, {
+          roleSlug: reservation.roleSlug,
+          roleSource: "script_opt",
+          routeJson: reservation.routeJson,
+          reservationId: reservation.id,
+        });
+      }
       if (yield* workerTerminal({ ...origin, childRunId: runId })) {
         yield* store.markEnded(thread.id, at);
       }
@@ -785,6 +800,10 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
       });
     }
     if (terminal) {
+      if (task.status === "failed" && task.childThreadId !== null) {
+        const child = yield* store.getMember(task.childThreadId);
+        if (child !== null) yield* enqueueFailoverNote(child, task.id, at);
+      }
       if (task.childThreadId !== null) yield* store.markEnded(task.childThreadId, at);
       yield* store.releaseByChild(
         {
@@ -806,6 +825,14 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
     publish({ type: "ops", rootThreadId, sections: ["tree", "summary"] });
     return true;
   }
+  if (event.type === "turn-item.updated" && event.payload.type === "error") {
+    yield* intakeTurnError(
+      event.threadId,
+      event.payload.failure,
+      event.occurredAt.epochMilliseconds,
+      defer,
+    );
+  }
   if (
     event.type === "run.updated" ||
     event.type === "provider-turn.updated" ||
@@ -814,6 +841,9 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
       (event.payload.type === "user_input_request" || event.payload.type === "approval_request"))
   ) {
     const member = cachedMembership(event.threadId);
+    if (event.type === "provider-turn.updated") {
+      invalidateThreadBurn(event.threadId, member?.rootThreadId);
+    }
     if (member !== undefined) pingTree(member.rootThreadId, event.type === "run.updated");
     return false;
   }
@@ -849,11 +879,13 @@ const commitStoredEvent = Effect.fn("OrchMembership.commitEvent")(function* (
   cursor: boolean,
 ) {
   const store = yield* OrchStore;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
   const after: Array<Deferred> = [];
   const relevant = yield* store.transaction(
     Effect.gen(function* () {
       const handled = yield* applyStoredEvent(stored, (effect) => void after.push(effect)).pipe(
         Effect.provideService(OrchStore, store),
+        Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
       );
       if (handled && cursor) yield* store.setMeta(WATERMARK_KEY, String(stored.sequence));
       return handled;

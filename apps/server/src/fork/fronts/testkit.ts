@@ -2,6 +2,7 @@ import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts"
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
 import * as Layer from "effect/Layer";
 
 import { AssetSigner } from "../../assets/AssetSigner.ts";
@@ -88,10 +89,10 @@ export const handlerServices = Layer.mergeAll(
   Layer.mock(PreviewManager)({}),
   Layer.mock(Workflows)({}),
   Layer.mock(ProjectCloneTracker)({}),
-  Layer.mock(ProjectService)({}),
+  Layer.mock(ProjectService)({ getById: () => Effect.succeedNone }),
   Layer.mock(ProjectSetupScriptRunner)({}),
-  Layer.mock(ProviderAdapterRegistryV2)({}),
-  Layer.mock(ProviderRegistry)({}),
+  Layer.mock(ProviderAdapterRegistryV2)({ list: () => Effect.succeed([]) }),
+  Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([]), streamChanges: Stream.never }),
   Layer.mock(PullRequestReviewGuideService)({}),
   Layer.mock(PullRequestService)({}),
   Layer.mock(GitManager)({}),

@@ -1,8 +1,12 @@
 export const NOTE_KEY = "umcode_orchestration";
+export const ROLES_NOTE_KEY = "umcode_orchestration_roles";
+export const ROLES_NOTE_MAX_BYTES = 1200;
 export const NOTE_MAX_BYTES = 4000;
 
 export const PHASE_TOOLS: ReadonlyArray<string> = [
   "delegate_task",
+  "t3_orch_delegate",
+  "t3_orch_roles",
   "t3_fronts",
   "t3_orch_tree",
   "t3_thread_read",
@@ -16,7 +20,7 @@ export const rootNote = (input: {
 }): string =>
   [
     "Umcode Orchestration Mode is on for this thread; the owner switched it on in the app. You coordinate.",
-    `- Delegate with delegate_task; set role (implementation, design, review, research, test) so the tree shows what each child is for. A child may delegate further, up to depth ${input.maxDepth}; the tree runs at most ${input.maxActive} agents at once.`,
+    `- Delegate by role with t3_orch_delegate (role slug from the roles note); it picks the owner's model for that role and skips limited targets. Use delegate_task only when you need a specific model. A child may delegate further, up to depth ${input.maxDepth}; the tree runs at most ${input.maxActive} agents at once.`,
     "- Track parked or needs-owner work with t3_fronts. Never add running delegates, watched PRs or linked issues; they are tracked already.",
     "- Inspect any descendant with t3_orch_tree and t3_thread_read. Stop any descendant with task_cancel and its taskId from t3_orch_tree; cancelling a parent stops everything under it, including its scripts.",
     "- Before ending a turn with work open, make sure each line of work has a running delegate or a front.",
@@ -30,7 +34,7 @@ export const memberNote = (input: {
   [
     `You are depth ${input.depth} of ${input.maxDepth} in an Umcode orchestration tree rooted at ${input.rootLink}. ${
       input.depth < input.maxDepth
-        ? "You may split your task with delegate_task when parts are independent; each child counts toward the tree's limit."
+        ? "You may split your task with t3_orch_delegate (by role) or delegate_task when parts are independent; each child counts toward the tree's limit."
         : "You are at the depth limit: do the work yourself; delegation will be refused."
     }`,
     "End with a summary of what you did and what is still open.",
@@ -53,3 +57,31 @@ export const hasBriefLine = (task: string): boolean => task.includes(BRIEF_PREFI
 export const BRIEF_LINE_BUDGET = 256;
 const TASK_LIMIT = 120_000;
 export const MEMBER_TASK_LIMIT = TASK_LIMIT - BRIEF_LINE_BUDGET;
+
+export interface RolesNoteLine {
+  readonly slug: string;
+  readonly label: string;
+  readonly next: string;
+  readonly skipped: string | null;
+}
+
+const ROLES_NOTE_TAIL =
+  "Delegate by role with t3_orch_delegate; t3_orch_roles shows the full chains.";
+const encoder = new TextEncoder();
+
+/** One line per routable role, cut to fit 1,200 bytes with the closing line kept. */
+export const rolesNote = (lines: ReadonlyArray<RolesNoteLine>): string => {
+  const budget = ROLES_NOTE_MAX_BYTES - encoder.encode(`\n${ROLES_NOTE_TAIL}`).length;
+  const kept: Array<string> = [];
+  let used = 0;
+  for (const line of lines) {
+    const text = `${line.slug} | ${line.label} | ${line.next}${line.skipped === null ? "" : ` | skipped: ${line.skipped}`}`;
+    const size = encoder.encode(`${text}\n`).length;
+    if (used + size > budget) break;
+    kept.push(text);
+    used += size;
+  }
+  if (kept.length === 0)
+    kept.push("No role has a model chain yet; t3_orch_delegate keeps your own model.");
+  return [...kept, ROLES_NOTE_TAIL].join("\n");
+};

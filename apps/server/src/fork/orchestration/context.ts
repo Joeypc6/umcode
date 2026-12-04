@@ -3,7 +3,17 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import { environmentIdOf, membershipOf, rootModeOf } from "./membershipCache.ts";
-import { memberNote, NOTE_KEY, rootNote } from "./instructions.ts";
+import {
+  memberNote,
+  NOTE_KEY,
+  ROLES_NOTE_KEY,
+  rolesNote,
+  type RolesNoteLine,
+  rootNote,
+} from "./instructions.ts";
+import { cachedRootRoles } from "./roles/cache.ts";
+import { rolesSnapshot } from "./roles/store.ts";
+import type { RootRoles } from "./wire.ts";
 
 export interface ContextNote {
   readonly key: string;
@@ -21,6 +31,36 @@ export const linkOf = (threadId: string): string => {
       });
 };
 
+const rolesNoteOf = (roles: RootRoles, enabledAt: string): ContextNote => {
+  const lines: Array<RolesNoteLine> = roles.roles.flatMap((role) => {
+    const route = roles.routes[role.slug];
+    if (route === undefined || route.via === "unconfigured") return [];
+    const target = route.target;
+    const skipped = [...new Set(route.skipped.map((skip) => skip.reason))].join(", ");
+    return [
+      {
+        slug: role.slug,
+        label: role.label,
+        next:
+          target === null
+            ? "no usable target"
+            : `${target.model} (${target.effort ?? "default effort"})`,
+        skipped: skipped === "" ? null : skipped,
+      },
+    ];
+  });
+  const times = [
+    enabledAt,
+    ...rolesSnapshot().map((row) => row.updatedAt),
+    ...roles.cooldowns.map((cooldown) => cooldown.startedAt),
+  ].filter((at) => at !== "");
+  return {
+    key: ROLES_NOTE_KEY,
+    text: rolesNote(lines),
+    updatedAt: times.reduce((latest, at) => (at > latest ? at : latest), enabledAt),
+  };
+};
+
 /** Never fails the turn: a non-member, a missing cache or any error yields no notes. */
 export const forkOrchestrationNotes = Effect.fn("OrchContext.notes")(function* (threadId: string) {
   return yield* Effect.sync((): ReadonlyArray<ContextNote> => {
@@ -36,7 +76,12 @@ export const forkOrchestrationNotes = Effect.fn("OrchContext.notes")(function* (
             maxDepth: mode.maxDepth,
             rootLink: linkOf(membership.rootThreadId),
           });
-    return [{ key: NOTE_KEY, text, updatedAt: mode.enabledAt }];
+    const notes: Array<ContextNote> = [{ key: NOTE_KEY, text, updatedAt: mode.enabledAt }];
+    const roles = cachedRootRoles(membership.rootThreadId);
+    if (roles !== undefined && membership.depth < mode.maxDepth) {
+      notes.push(rolesNoteOf(roles, mode.enabledAt));
+    }
+    return notes;
   }).pipe(
     Effect.catchCause((cause) =>
       Effect.logWarning("Orchestration notes failed; sending none.", { cause }).pipe(

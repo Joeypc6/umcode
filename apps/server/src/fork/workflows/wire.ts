@@ -86,10 +86,24 @@ export const AgentCall = Schema.Struct({
   label: Schema.optional(Schema.String),
   phase: Schema.optional(Schema.String),
   schema: Schema.optional(Schema.Json),
-  model: Schema.optional(Schema.Struct({ instanceId: Schema.String, model: Schema.String })),
+  model: Schema.optional(
+    Schema.Struct({
+      instanceId: Schema.String,
+      model: Schema.String,
+      options: Schema.optional(
+        Schema.Array(
+          Schema.Struct({
+            id: Schema.String,
+            value: Schema.Union([Schema.String, Schema.Boolean]),
+          }),
+        ),
+      ),
+    }),
+  ),
   workspace: Schema.optional(Schema.Json),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
+  attemptKey: Schema.optional(Schema.String),
 });
 export type AgentCall = typeof AgentCall.Type;
 
@@ -132,7 +146,7 @@ export const startProblem = (script: string, argsText: string): string | undefin
     : undefined;
 };
 
-export type ErrorName = "AgentSchemaError" | "ScriptStopping" | "LimitError";
+export type ErrorName = "AgentSchemaError" | "AgentRoleError" | "ScriptStopping" | "LimitError";
 
 export type ToRealm =
   | {
