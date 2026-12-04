@@ -9,13 +9,19 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as Sse from "effect/encoding/Sse";
-import { HttpClient } from "effect/http";
+import { HttpClient, HttpClientRequest } from "effect/http";
 
+import type { Mutated } from "../orchestration/client";
 import {
+  ScriptPauseResponse,
   ScriptRunEvents,
   ScriptRunsErrorResponse,
+  ScriptSteerResponse,
   ScriptThreadRuns,
   ScriptThreadSignal,
+  ScriptTimeline,
+  type ScriptPauseRequest,
+  type ScriptSteerRequest,
   type ScriptThreadRun,
 } from "./wire";
 
@@ -39,6 +45,7 @@ const UNSUPPORTED = { _tag: "Unsupported" } as const;
 
 const decodeEvents = Schema.decodeUnknownEffect(Schema.fromJsonString(ScriptRunEvents));
 const decodeThreadRuns = Schema.decodeUnknownEffect(Schema.fromJsonString(ScriptThreadRuns));
+const decodeTimeline = Schema.decodeUnknownEffect(Schema.fromJsonString(ScriptTimeline));
 const decodeError = Schema.decodeUnknownEffect(Schema.fromJsonString(ScriptRunsErrorResponse));
 const decodeSignal = Schema.decodeUnknownOption(Schema.fromJsonString(ScriptThreadSignal));
 
@@ -99,6 +106,47 @@ export const fetchThreadRunsAt = (
 ): Effect.Effect<ThreadRunsFetch, never, HttpClient.HttpClient> =>
   fetchAt(url, (text) => Effect.map(decodeThreadRuns(text), (body) => body.runs));
 
+export const fetchTimelineAt = (
+  url: string,
+): Effect.Effect<Fetched<ScriptTimeline>, never, HttpClient.HttpClient> =>
+  fetchAt(url, decodeTimeline);
+
+const mutateAt = <A, I>(request: HttpClientRequest.HttpClientRequest, schema: Schema.Codec<A, I>) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const client = HttpClient.withScope(yield* HttpClient.HttpClient);
+      const response = yield* client.execute(request);
+      const text = yield* response.text;
+      if (response.status === 200) {
+        const value = yield* Schema.decodeEffect(Schema.fromJsonString(schema))(text);
+        return { _tag: "Done", value } as Mutated<A>;
+      }
+      const error = yield* decodeError(text).pipe(Effect.option);
+      return {
+        _tag: "Failed",
+        message: Option.isSome(error)
+          ? error.value.message
+          : `The server answered ${response.status}.`,
+      } as Mutated<A>;
+    }),
+  ).pipe(
+    Effect.catch((error) =>
+      Effect.succeed<Mutated<never>>({ _tag: "Failed", message: String(error.message) }),
+    ),
+  );
+
+const post = <B>(url: string, body: B) =>
+  HttpClientRequest.post(url).pipe(HttpClientRequest.bodyJsonUnsafe(body));
+
+export const postPauseAt = (url: string, body: ScriptPauseRequest) =>
+  mutateAt(post(url, body), ScriptPauseResponse);
+
+export const postResumeAt = (url: string, body: ScriptPauseRequest) =>
+  mutateAt(post(url, body), ScriptPauseResponse);
+
+export const postSteerAt = (url: string, body: ScriptSteerRequest) =>
+  mutateAt(post(url, body), ScriptSteerResponse);
+
 /** Reads a thread's script list, retrying transient 5xx and transport failures with backoff. */
 export const fetchThreadRunsWithRetry = Effect.fn("scriptRuns.fetchThreadRunsWithRetry")(function* (
   url: string,
@@ -154,6 +202,7 @@ export const signalsAt = (
 
 export interface CardState {
   readonly events: ScriptRunEvents | undefined;
+  readonly timeline?: ScriptTimeline | undefined;
   readonly notice: string | null;
 }
 
@@ -169,6 +218,7 @@ export interface SheetTarget {
 
 export interface SheetConfig {
   readonly readUrl: (runId: string) => string;
+  readonly timelineUrl?: (runId: string) => string;
   readonly streamUrl: string;
   /** Called when a run's job or status moved, so the list of the thread's runs is read again. */
   readonly onRunsStale?: () => void;
@@ -194,6 +244,8 @@ const SHEET_TIMING: SheetTiming = {
 
 export interface ScriptSheet {
   readonly setTargets: (targets: ReadonlyArray<SheetTarget>) => void;
+  /** While wanted, each read of a run is followed by a read of its timeline. */
+  readonly setTimelineWanted: (wanted: boolean) => void;
   readonly subscribe: (listener: () => void) => () => void;
   readonly getSnapshot: () => SheetState;
   readonly close: () => void;
@@ -233,6 +285,7 @@ export function createScriptSheet(
   >();
   let permits: Semaphore.Semaphore | undefined;
   let stream: Fiber.Fiber<void> | undefined;
+  let timelineWanted = false;
 
   const isLive = (runId: string): boolean => {
     const loaded = state.cards.get(runId)?.events;
@@ -263,6 +316,12 @@ export function createScriptSheet(
     if (slot !== undefined) Queue.offerUnsafe(slot.wake, undefined);
   };
 
+  const readTimeline = Effect.fn("scriptSheet.readTimeline")(function* (runId: string) {
+    if (!timelineWanted || config.timelineUrl === undefined) return;
+    const result = yield* permits!.withPermits(1)(fetchTimelineAt(config.timelineUrl(runId)));
+    if (current.has(runId) && result._tag === "Ok") patchCard(runId, { timeline: result.data });
+  });
+
   const readOnce = Effect.fn("scriptSheet.readOnce")(function* (runId: string) {
     let attempt = 0;
     let missing = 0;
@@ -274,6 +333,7 @@ export function createScriptSheet(
         case "Ok": {
           const before = state.cards.get(runId)?.events?.job;
           patchCard(runId, { events: result.data, notice: null });
+          yield* readTimeline(runId);
           reconcileStream();
           const job = result.data.job;
           if (before === undefined || before.state !== job.state || before.status !== job.status) {
@@ -373,6 +433,11 @@ export function createScriptSheet(
         else if (wasActive.get(target.runId) === true && !target.active) request(target.runId);
       }
       reconcileStream();
+    },
+    setTimelineWanted: (wanted) => {
+      if (timelineWanted === wanted) return;
+      timelineWanted = wanted;
+      if (wanted) for (const runId of current.keys()) request(runId);
     },
     subscribe: (listener) => {
       listeners.add(listener);

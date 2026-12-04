@@ -280,7 +280,7 @@ const releaseScriptRow = Effect.fn("OrchAdmission.releaseScriptRow")(function* (
   yield* endWorkerOf(childRunId ?? row.childRunId);
 });
 
-/** A script reservation survives only while its attempt is admitted or its child run is live; a failed probe leaves it as it is. */
+/** The §3.10 crash table: unjournaled → `interrupted`, held → `held`, admitted without a child → kept for `repair`, child found → bound; a failed probe leaves it. */
 const reconcileScriptAttempt = Effect.fn("OrchAdmission.reconcileScript")(function* (
   row: ReservationRow,
 ) {
@@ -305,7 +305,7 @@ const reconcileScriptAttempt = Effect.fn("OrchAdmission.reconcileScript")(functi
     return;
   }
   if (state.attempt?.status === "admitted") return;
-  yield* releaseSlot(row, "interrupted");
+  yield* releaseSlot(row, state.attempt?.status === "held" ? "held" : "interrupted");
 });
 
 class ProbeFailed extends Schema.TaggedError<ProbeFailed>()("OrchProbeFailed", {
@@ -675,7 +675,7 @@ const onJobChanged = (callerThreadId: string) => {
   const root = cachedMembership(callerThreadId)?.rootThreadId;
   if (root === undefined) return;
   publishSummary(root);
-  Bus.publish({ type: "ops", rootThreadId: root, sections: ["tree"] });
+  Bus.publish({ type: "ops", rootThreadId: root, sections: ["tree", "holds"] });
 };
 
 expectScriptHooks("membership", "admission");
@@ -689,8 +689,11 @@ export const admissionLayer = Layer.effectDiscard(
     const stopListening = onJobChange(onJobChanged);
     const feed = yield* Bus.subscribe;
     yield* Effect.forkScoped(
-      Stream.runForEach(feed.pipe(Stream.filter((event) => event.type === "summary")), () =>
-        Effect.sync(capacityFreed),
+      Stream.runForEach(feed, (event) =>
+        Effect.sync(() => {
+          if (event.type !== "summary") return;
+          capacityFreed((caller) => rootOfCaller(caller) === event.rootThreadId);
+        }),
       ),
     );
     yield* Effect.addFinalizer(() =>

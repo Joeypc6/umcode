@@ -1,16 +1,31 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import { useAtomSet } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
-import type { ScopedThreadRef, ThreadId } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  type ScopedThreadRef,
+  type ThreadId,
+} from "@t3tools/contracts";
 import { Link, useNavigate } from "@tanstack/react-router";
+import * as Exit from "effect/Exit";
 import { use, useEffect, useState, useSyncExternalStore } from "react";
 
 import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
 import { SideThreadsOpenContext, useSideThreadTrigger } from "~/hooks/useSideThreadTrigger";
 import { openSideThread } from "~/lib/sideChatPane";
+import { useEnvironmentScope } from "~/state/session";
 import { buildThreadRouteParams } from "~/threadRoutes";
 import type { CardState, ScriptSheet, SheetState, SheetTarget } from "./client";
-import { createThreadSheet } from "./clientAtoms";
+import {
+  createThreadSheet,
+  scriptPauseAtom,
+  scriptResumeAtom,
+  scriptSteerAtom,
+} from "./clientAtoms";
+import { FlowView } from "./FlowView";
+import { TimelineView, type SteerOutcome } from "./TimelineView";
 import {
   buildScriptRun,
   groupScriptRuns,
@@ -29,6 +44,32 @@ const STATE_VARIANT: Record<ChildState, "info" | "warning" | "success" | "error"
 };
 
 const COUNT_ORDER: ReadonlyArray<ChildState> = ["running", "paused", "completed", "failed"];
+
+type ScriptsView = "list" | "flow" | "timeline";
+
+const VIEW_KEY = "umcode:orch:scripts-view";
+const VIEWS: ReadonlyArray<{ readonly id: ScriptsView; readonly label: string }> = [
+  { id: "list", label: "List" },
+  { id: "flow", label: "Flow" },
+  { id: "timeline", label: "Timeline" },
+];
+
+const readView = (): ScriptsView => {
+  try {
+    const stored = localStorage.getItem(VIEW_KEY);
+    return stored === "flow" || stored === "timeline" ? stored : "list";
+  } catch {
+    return "list";
+  }
+};
+
+const writeView = (view: ScriptsView) => {
+  try {
+    localStorage.setItem(VIEW_KEY, view);
+  } catch {
+    // a blocked store only loses the remembered choice
+  }
+};
 
 const tokens = (value: number) => value.toLocaleString("en-US");
 
@@ -87,6 +128,7 @@ function useScriptSheet(
   threadId: string,
   targets: ReadonlyArray<SheetTarget>,
   refreshParents: () => void,
+  timelineWanted: boolean,
 ): SheetState {
   const [sheet] = useState<ScriptSheet | null>(() => createThreadSheet(threadId, refreshParents));
   const state = useSyncExternalStore(
@@ -98,6 +140,10 @@ function useScriptSheet(
   useEffect(() => {
     sheet?.setTargets(JSON.parse(targetsKey) as ReadonlyArray<SheetTarget>);
   }, [sheet, targetsKey]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the sheet reads timelines outside React, so it is told whether a view needs them
+  useEffect(() => {
+    sheet?.setTimelineWanted(timelineWanted);
+  }, [sheet, timelineWanted]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- closing releases the sheet's thread stream and read fibers, which live outside React until unmount
   useEffect(() => () => sheet?.close(), [sheet]);
   return state;
@@ -114,24 +160,65 @@ function ScriptSheetBody({
   readonly refreshParents: () => void;
   readonly onClose: () => void;
 }) {
+  const [mode, setMode] = useState<ScriptsView>(readView);
+  const [picked, setPicked] = useState<string | null>(null);
   const state = useScriptSheet(
     threadRef.threadId,
     groups.map((group) => ({ runId: group.script.runId, active: isLiveScript(group) })),
     refreshParents,
+    mode !== "list",
   );
+  const selected =
+    groups.find((group) => group.script.runId === picked) ??
+    groups.find((group) => isLiveScript(group, state.cards.get(group.script.runId)?.events)) ??
+    groups[0]!;
+  const shown = mode === "list" ? groups : [selected];
   return (
     <div className="flex min-h-0 flex-col gap-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <div role="group" aria-label="Scripts view" className="flex gap-1">
+          {VIEWS.map((entry) => (
+            <Button
+              key={entry.id}
+              size="xs"
+              variant={mode === entry.id ? "default" : "outline"}
+              aria-pressed={mode === entry.id}
+              onClick={() => {
+                setMode(entry.id);
+                writeView(entry.id);
+              }}
+            >
+              {entry.label}
+            </Button>
+          ))}
+        </div>
+        {mode === "list" || groups.length < 2 ? null : (
+          <select
+            aria-label="Script run"
+            className="min-w-0 rounded-md border bg-background px-2 py-1 text-xs"
+            value={selected.script.runId}
+            onChange={(event) => setPicked(event.target.value)}
+          >
+            {groups.map((group) => (
+              <option key={group.script.runId} value={group.script.runId}>
+                {group.script.title}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
       {state.notice === null ? null : (
         <p role="status" className="text-sm text-muted-foreground">
           {state.notice}
         </p>
       )}
-      {groups.map((group) => (
+      {shown.map((group) => (
         <ScriptRunCard
           key={group.script.runId}
           threadRef={threadRef}
           group={group}
           card={state.cards.get(group.script.runId)}
+          mode={mode}
           onClose={onClose}
         />
       ))}
@@ -143,15 +230,47 @@ function ScriptRunCard({
   threadRef,
   group,
   card,
+  mode,
   onClose,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly group: ScriptGroup;
   readonly card: CardState | undefined;
+  readonly mode: ScriptsView;
   readonly onClose: () => void;
 }) {
   const view = buildScriptRun(group, card?.events);
   const { script } = view;
+  const canOperate = useEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope);
+  const pause = useAtomSet(scriptPauseAtom, { mode: "promiseExit" });
+  const resume = useAtomSet(scriptResumeAtom, { mode: "promiseExit" });
+  const steer = useAtomSet(scriptSteerAtom, { mode: "promiseExit" });
+  const [override, setOverride] = useState<{ events: unknown; paused: boolean } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const job = card?.events?.job;
+  const paused = override?.events === card?.events ? override?.paused : job?.paused;
+  const held = job?.held;
+  const heldTotal = (held?.paused ?? 0) + (held?.capacity ?? 0);
+  const togglePause = async () => {
+    setBusy(true);
+    setActionNotice(null);
+    const exit = await (paused === true ? resume : pause)({
+      threadId: threadRef.threadId,
+      runId: script.runId,
+    });
+    setBusy(false);
+    if (Exit.isFailure(exit)) return setActionNotice("Could not reach the server.");
+    const result = exit.value;
+    if (result._tag === "Done") setOverride({ events: card?.events, paused: result.value.paused });
+    else setActionNotice(result._tag === "Failed" ? result.message : "The run changed; try again.");
+  };
+  const onSteer = async (label: string, text: string): Promise<SteerOutcome> => {
+    const exit = await steer({ threadId: threadRef.threadId, runId: script.runId, label, text });
+    return Exit.isFailure(exit)
+      ? { _tag: "Failed", message: "Could not reach the server." }
+      : exit.value;
+  };
 
   const budget = view.budget;
   return (
@@ -161,10 +280,32 @@ function ScriptRunCard({
     >
       <div className="flex items-center gap-2">
         <span className="min-w-0 flex-1 truncate font-medium">{script.title}</span>
+        {paused === true && view.active ? (
+          <Badge size="sm" variant="warning">
+            Paused
+          </Badge>
+        ) : null}
         <Badge variant={script.status === "completed" ? "success" : view.active ? "info" : "error"}>
           {script.status}
         </Badge>
+        {view.active && canOperate && card?.events !== undefined ? (
+          <Button size="xs" variant="outline" disabled={busy} onClick={() => void togglePause()}>
+            {paused === true ? "Resume" : "Pause"}
+          </Button>
+        ) : null}
       </div>
+      {heldTotal === 0 || !view.active ? null : (
+        <p>
+          <Badge size="sm" variant="warning">
+            {`Held (paused: ${held?.paused ?? 0}, capacity: ${held?.capacity ?? 0})`}
+          </Badge>
+        </p>
+      )}
+      {actionNotice === null ? null : (
+        <p role="status" className="text-sm">
+          {actionNotice}
+        </p>
+      )}
       <p className="text-muted-foreground">
         {COUNT_ORDER.filter((state) => view.counts[state] > 0)
           .map((state) => `${view.counts[state]} ${state}`)
@@ -177,31 +318,41 @@ function ScriptRunCard({
           {budget.usageUnknown ? " (usage unknown for some agents)" : ""}
         </p>
       )}
-      {view.phases.map((phase) => (
-        <div
-          key={phase.phase}
-          className="flex flex-col gap-1"
-          role="group"
-          aria-label={phase.phase}
-        >
-          <h4 className="text-xs font-medium text-muted-foreground">{phase.phase}</h4>
-          {phase.children.map((child) => (
-            <ChildRow key={child.key} threadRef={threadRef} child={child} onClose={onClose} />
+      {mode === "list" ? (
+        <>
+          {view.phases.map((phase) => (
+            <div
+              key={phase.phase}
+              className="flex flex-col gap-1"
+              role="group"
+              aria-label={phase.phase}
+            >
+              <h4 className="text-xs font-medium text-muted-foreground">{phase.phase}</h4>
+              {phase.children.map((child) => (
+                <ChildRow key={child.key} threadRef={threadRef} child={child} onClose={onClose} />
+              ))}
+            </div>
           ))}
-        </div>
-      ))}
-      {view.logs.length === 0 ? null : (
-        <ol
-          className="flex max-h-40 flex-col gap-0.5 overflow-y-auto font-mono text-xs"
-          aria-label="Log"
-        >
-          {view.logs.map((line) => (
-            <li key={line.key} className="break-words">
-              {line.phase === null ? "" : `[${line.phase}] `}
-              {line.text}
-            </li>
-          ))}
-        </ol>
+          {view.logs.length === 0 ? null : (
+            <ol
+              className="flex max-h-40 flex-col gap-0.5 overflow-y-auto font-mono text-xs"
+              aria-label="Log"
+            >
+              {view.logs.map((line) => (
+                <li key={line.key} className="break-words">
+                  {line.phase === null ? "" : `[${line.phase}] `}
+                  {line.text}
+                </li>
+              ))}
+            </ol>
+          )}
+        </>
+      ) : card?.timeline === undefined ? (
+        <p className="text-muted-foreground">Loading the timeline.</p>
+      ) : mode === "flow" ? (
+        <FlowView timeline={card.timeline} />
+      ) : (
+        <TimelineView timeline={card.timeline} threadRef={threadRef} onSteer={onSteer} />
       )}
       {card?.notice == null ? null : (
         <p role="status" className="text-sm">
@@ -236,6 +387,14 @@ function ChildRow({
   const label = (
     <>
       <span className="min-w-0 flex-1 truncate">{child.label}</span>
+      {child.model === null ? null : (
+        <span className="shrink-0 text-xs text-muted-foreground">{child.model}</span>
+      )}
+      {child.holdReason === null ? null : (
+        <Badge size="sm" variant="warning">
+          {`Held (${child.holdReason})`}
+        </Badge>
+      )}
       <Badge size="sm" variant={STATE_VARIANT[child.state]}>
         {child.state}
       </Badge>

@@ -18,6 +18,12 @@ const state = vi.hoisted(() => ({
   about: { runs: [], questions: [] } as unknown as WorkflowRunsAbout,
   primary: "environment-scripts",
   atoms: new Map<string, unknown>(),
+  operate: true,
+}));
+
+vi.mock("~/state/session", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/state/session")>()),
+  useEnvironmentScope: () => state.operate,
 }));
 
 vi.mock("~/components/workflows/useWorkflowEnvironmentIds", () => ({
@@ -97,6 +103,10 @@ interface Stub {
   streamsOpened: number;
   streamsCancelled: number;
   reads: Array<string>;
+  timeline: (runId: string) => unknown;
+  timelineReads: number;
+  posts: Array<{ action: string; body: unknown }>;
+  actionStatus: number;
   peakReads: number;
   gate: Promise<void>;
   live: number;
@@ -137,6 +147,35 @@ const eventsFor = (runId: string, over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
+const timelineFor = (runId: string) => ({
+  version: 1,
+  runId,
+  startedAt: "2026-01-01T00:00:00.000Z",
+  endedAt: null,
+  concurrency: 2,
+  phases: [{ phase: "Plan", seq: 0, firstAt: "2026-01-01T00:00:00.000Z" }],
+  calls: [
+    {
+      callName: "a·1",
+      label: "Read files",
+      phase: "Plan",
+      phaseSeq: 0,
+      attempts: [
+        {
+          attempt: 1,
+          childRunId: "a1",
+          threadId: "thread-child-1",
+          model: "model-a",
+          startedAt: "2026-01-01T00:00:01.000Z",
+          endedAt: null,
+          outcome: null,
+          tokens: { total: 5, unknown: false },
+        },
+      ],
+    },
+  ],
+});
+
 const threadRunOf = (id: string, over: Record<string, unknown> = {}) => ({
   runId: id,
   name: "review the diff",
@@ -167,6 +206,10 @@ function installStub(): Stub & Disposable {
     streamsOpened: 0,
     streamsCancelled: 0,
     reads: [],
+    timeline: (runId) => timelineFor(runId),
+    timelineReads: 0,
+    posts: [],
+    actionStatus: 200,
     peakReads: 0,
     gate: Promise.resolve(),
     live: 0,
@@ -179,6 +222,7 @@ function installStub(): Stub & Disposable {
   state.atoms.clear();
   state.environments = [ENVIRONMENT];
   state.primary = ENVIRONMENT;
+  state.operate = true;
   state.about = {
     runs: [scriptRun("s1"), agentRun("a1", "s1"), agentRun("a2", "s1")],
     questions: [],
@@ -242,6 +286,28 @@ function installStub(): Stub & Disposable {
       return active.readStatus === 200
         ? json(200, active.events(runId))
         : json(active.readStatus, { error: "unauthorized", message: "m" });
+    }
+    const timeline = /\/runs\/([^/]+)\/timeline$/.exec(url.pathname);
+    if (timeline !== null && request.method === "GET") {
+      active.timelineReads++;
+      return json(200, active.timeline(decodeURIComponent(timeline[1]!)));
+    }
+    const action = /\/runs\/([^/]+)\/(pause|resume)$/.exec(url.pathname);
+    if (action !== null && request.method === "POST") {
+      active.posts.push({ action: action[2]!, body: await request.json() });
+      if (active.actionStatus !== 200) {
+        return json(active.actionStatus, {
+          error: "forbidden",
+          message: "Operate scope required.",
+        });
+      }
+      return json(200, {
+        version: 1,
+        runId: decodeURIComponent(action[1]!),
+        paused: action[2] === "pause",
+        pausedBy: "owner",
+        pauseSeq: active.posts.length,
+      });
     }
     return new Response("not found", { status: 404 });
   }) as typeof fetch;
@@ -520,5 +586,143 @@ describe("Scripts tab", () => {
     await expect.element(page.getByText("review the diff")).toBeVisible();
     expect(stub.streamsCancelled).toBe(0);
     stub.threadRunsStatus = 200;
+  });
+
+  describe("views and run controls", () => {
+    const VIEW_KEY = "umcode:orch:scripts-view";
+    const mountLive = async (preset?: string) => {
+      const screen = await mount();
+      if (preset !== undefined) localStorage.setItem(VIEW_KEY, preset);
+      return screen;
+    };
+    const pressed = (name: string) =>
+      page.getByRole("button", { name, exact: true }).element().getAttribute("aria-pressed");
+
+    it("switches between List, Flow and Timeline and remembers the choice", async () => {
+      using stub = installStub();
+      stub.threadRuns = [threadRunOf("s1")];
+      await using _screen = await mount();
+      await selectTab(/^Scripts 1$/);
+      await expect.element(page.getByText("Read files")).toBeVisible();
+      expect(pressed("List")).toBe("true");
+      expect(stub.timelineReads).toBe(0);
+      await press(/^Timeline$/);
+      await expect.element(page.getByRole("group", { name: "Script timeline" })).toBeVisible();
+      expect(localStorage.getItem(VIEW_KEY)).toBe("timeline");
+      expect(pressed("Timeline")).toBe("true");
+      await press(/^Flow$/);
+      await expect.poll(() => localStorage.getItem(VIEW_KEY)).toBe("flow");
+      await expect
+        .element(page.getByRole("group", { name: "Script timeline" }))
+        .not.toBeInTheDocument();
+      await press(/^List$/);
+      await expect.element(page.getByText("Read files")).toBeVisible();
+      expect(localStorage.getItem(VIEW_KEY)).toBe("list");
+    });
+
+    it("opens on the remembered view", async () => {
+      using stub = installStub();
+      stub.threadRuns = [threadRunOf("s1")];
+      await using screen = await mountLive("timeline");
+      await screen.rerender(dock());
+      await selectTab(/^Scripts 1$/);
+      await expect.element(page.getByRole("group", { name: "Script timeline" })).toBeVisible();
+      expect(pressed("Timeline")).toBe("true");
+    });
+
+    it("falls back to List when the stored view is unknown", async () => {
+      using stub = installStub();
+      stub.threadRuns = [threadRunOf("s1")];
+      await using screen = await mountLive("sideways");
+      await screen.rerender(dock());
+      await selectTab(/^Scripts 1$/);
+      await expect.element(page.getByText("Read files")).toBeVisible();
+      expect(pressed("List")).toBe("true");
+    });
+
+    it("reads the timeline again when the run changes while Timeline is showing", async () => {
+      using stub = installStub();
+      stub.threadRuns = [threadRunOf("s1")];
+      await using _screen = await mount();
+      await selectTab(/^Scripts 1$/);
+      await press(/^Timeline$/);
+      await expect.element(page.getByRole("group", { name: "Script timeline" })).toBeVisible();
+      const before = stub.timelineReads;
+      await act(async () => stub.push({ type: "changed", runId: "s1" }));
+      await expect.poll(() => stub.timelineReads).toBeGreaterThan(before);
+    });
+
+    it("pauses and resumes a live run and shows it paused", async () => {
+      using stub = installStub();
+      stub.threadRuns = [threadRunOf("s1")];
+      await using _screen = await mount();
+      await selectTab(/^Scripts 1$/);
+      await press(/^Pause$/);
+      await expect.element(page.getByRole("button", { name: "Resume", exact: true })).toBeVisible();
+      await expect.element(page.getByText("Paused", { exact: true })).toBeVisible();
+      expect(stub.posts).toEqual([{ action: "pause", body: { threadId: THREAD } }]);
+      await press(/^Resume$/);
+      await expect.element(page.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+      expect(stub.posts.map((post) => post.action)).toEqual(["pause", "resume"]);
+      expect(page.getByText("Paused", { exact: true }).elements()).toHaveLength(0);
+    });
+
+    it("shows the server's refusal and keeps the state when Pause fails", async () => {
+      using stub = installStub();
+      stub.threadRuns = [threadRunOf("s1")];
+      stub.actionStatus = 403;
+      await using _screen = await mount();
+      await selectTab(/^Scripts 1$/);
+      await press(/^Pause$/);
+      await expect.element(page.getByText("Operate scope required.")).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+    });
+
+    it("offers no Pause or Resume without the operate scope", async () => {
+      using stub = installStub();
+      stub.threadRuns = [threadRunOf("s1")];
+      state.operate = false;
+      await using _screen = await mount();
+      await selectTab(/^Scripts 1$/);
+      await expect.element(page.getByText("Read files")).toBeVisible();
+      expect(page.getByRole("button", { name: /^(Pause|Resume)$/ }).elements()).toHaveLength(0);
+    });
+
+    it("shows a paused run, its held counts and each held worker's reason", async () => {
+      using stub = installStub();
+      stub.threadRuns = [threadRunOf("s1", { paused: true })];
+      stub.events = (runId) => {
+        const base = eventsFor(runId) as { phases: Array<{ children: Array<object> }> };
+        const [first, second] = base.phases[0]!.children;
+        return eventsFor(runId, {
+          job: {
+            name: "review",
+            status: "running",
+            state: "running",
+            outcome: null,
+            paused: true,
+            pausedBy: "owner",
+            held: { paused: 2, capacity: 1 },
+          },
+          phases: [
+            {
+              phase: "Plan",
+              children: [
+                { ...first, holdReason: "paused", model: "model-a" },
+                { ...second, holdReason: "capacity" },
+              ],
+            },
+          ],
+        });
+      };
+      await using _screen = await mount();
+      await selectTab(/^Scripts 1$/);
+      await expect.element(page.getByText("Paused", { exact: true })).toBeVisible();
+      await expect.element(page.getByText("Held (paused: 2, capacity: 1)")).toBeVisible();
+      await expect.element(page.getByText("Held (paused)")).toBeVisible();
+      await expect.element(page.getByText("Held (capacity)")).toBeVisible();
+      await expect.element(page.getByText("model-a")).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Resume", exact: true })).toBeVisible();
+    });
   });
 });

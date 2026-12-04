@@ -12,7 +12,9 @@ import { HttpRouter } from "effect/http";
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
 import * as ServerConfig from "../../config.ts";
+import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
+import { resetBurnForTests } from "../orchestration/usage/burn.ts";
 import { routeLayer } from "./http.ts";
 import * as Store from "./store.ts";
 
@@ -99,7 +101,25 @@ const harness = (options: Options = {}) =>
       legacyCookieName: undefined,
       awaitInvalidation: () => Effect.never,
     });
-    const services = Layer.mergeAll(workflows, auth, sessions);
+    const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
+      getThreadShell: () => Effect.succeed(null as never),
+      getThreadRecords: () =>
+        Effect.succeed({
+          providerTurns: [
+            {
+              id: "turn-1",
+              runAttemptId: null,
+              model: null,
+              status: "completed",
+              turnTokenUsage: { usageStatus: "complete", inputTokens: 30, outputTokens: 12 },
+            },
+          ],
+          attempts: [],
+          runs: [],
+        } as never),
+    });
+    resetBurnForTests();
+    const services = Layer.mergeAll(workflows, auth, sessions, threads);
     const requestContext = yield* Layer.build(services);
     const { handler, dispose } = HttpRouter.toWebHandler(
       routeLayer.pipe(
@@ -110,12 +130,27 @@ const harness = (options: Options = {}) =>
       { disableLogger: true },
     );
     yield* Effect.addFinalizer(() => Effect.promise(dispose));
-    const call = (route: string, init: { readonly session?: string } = {}) =>
+    const call = (
+      route: string,
+      init: {
+        readonly session?: string;
+        readonly method?: "GET" | "POST";
+        readonly body?: unknown;
+        readonly raw?: string;
+        readonly headers?: Record<string, string>;
+      } = {},
+    ) =>
       Effect.promise(async () => {
+        const hasBody = init.body !== undefined || init.raw !== undefined;
         const response = await handler(
           new Request(`http://localhost/api/fork/workflows/${route}`, {
-            method: "GET",
-            headers: init.session === undefined ? {} : { "x-test-session": init.session },
+            method: init.method ?? "GET",
+            headers: {
+              ...(init.session === undefined ? {} : { "x-test-session": init.session }),
+              ...(hasBody ? { "content-type": "application/json" } : {}),
+              ...init.headers,
+            },
+            ...(hasBody ? { body: init.raw ?? JSON.stringify(init.body) } : {}),
           }),
           requestContext,
         );
@@ -199,7 +234,15 @@ it.live("reads the job, logs, budget and phases of the caller's own run", () =>
       expect(response.status).toBe(200);
       expect(response.json).toMatchObject({
         runId: RUN,
-        job: { name: "review", status: "running", state: "running", outcome: null },
+        job: {
+          name: "review",
+          status: "running",
+          state: "running",
+          outcome: null,
+          paused: false,
+          pausedBy: null,
+          held: { paused: 0, capacity: 0 },
+        },
         logs: [{ phase: "Plan", text: "hello" }],
         budget: { total: 500, spent: 120, usageUnknown: false },
         phases: [
@@ -249,6 +292,7 @@ it.live("lists the thread's script runs from upstream and no other thread's", ()
         status: "running",
         state: "running",
         outcome: null,
+        paused: false,
         startedAt: "2026-01-01T00:00:00.000Z",
         endedAt: null,
         updatedAt: "2026-01-01T00:00:05.000Z",
@@ -285,6 +329,167 @@ it.live("lists a run from its job row when upstream no longer has it", () =>
         state: "ended",
         outcome: "completed",
         endedAt: expect.any(String),
+      });
+    }),
+  ),
+);
+
+const post = (body: unknown, session?: string) =>
+  ({ method: "POST", body, ...(session === undefined ? {} : { session }) }) as const;
+
+const PHASE_4_POSTS = ["pause", "resume", "steer"] as const;
+const steerBody = { threadId: THREAD, label: "A", text: "focus on tests" };
+const bodyOf = (action: (typeof PHASE_4_POSTS)[number]) =>
+  action === "steer" ? steerBody : { threadId: THREAD };
+
+it.live(
+  "guards the Phase 4 routes with the operate scope for writes and read for the timeline",
+  () =>
+    run(
+      Effect.gen(function* () {
+        const { call } = yield* harness();
+        for (const action of PHASE_4_POSTS) {
+          const route = `runs/${RUN}/${action}`;
+          expect((yield* call(route, post(bodyOf(action), "none"))).status).toBe(401);
+          const denied = yield* call(route, post(bodyOf(action), "read"));
+          expect(denied.status).toBe(403);
+          expect(denied.json?.error).toBe("forbidden");
+        }
+        const timeline = `runs/${RUN}/timeline?threadId=${THREAD}`;
+        expect((yield* call(timeline, { session: "none" })).status).toBe(401);
+        expect((yield* call(timeline, { session: "operate" })).status).toBe(403);
+      }),
+    ),
+);
+
+it.live("answers the same 404 to a Phase 4 route for a missing run and another thread's run", () =>
+  run(
+    Effect.gen(function* () {
+      const { call } = yield* harness();
+      for (const action of PHASE_4_POSTS) {
+        const missing = yield* call(`runs/nope/${action}`, post(bodyOf(action)));
+        expect(missing.status, action).toBe(404);
+        expect(missing.json?.error).toBe("run_not_found");
+        const other = yield* call(`runs/${OTHER_RUN}/${action}`, post(bodyOf(action)));
+        expect(other, action).toEqual(missing);
+      }
+      expect((yield* call(`runs/${OTHER_RUN}/timeline?threadId=${THREAD}`)).status).toBe(404);
+      expect((yield* call(`runs/${RUN}/timeline`)).status).toBe(400);
+    }),
+  ),
+);
+
+it.live("refuses oversized, non-JSON and mismatched bodies before touching the run", () =>
+  run(
+    Effect.gen(function* () {
+      const { call, seedStore } = yield* harness();
+      for (const action of PHASE_4_POSTS) {
+        const route = `runs/${RUN}/${action}`;
+        const huge = yield* call(route, post({ ...bodyOf(action), text: "x".repeat(17 * 1024) }));
+        expect(huge.status, action).toBe(413);
+        expect(huge.json?.error).toBe("bad_request");
+        expect((yield* call(route, { method: "POST", raw: "{nope" })).status).toBe(400);
+        expect((yield* call(route, post({ threadId: 7 }))).status).toBe(400);
+        const plain = yield* call(route, {
+          method: "POST",
+          raw: JSON.stringify(bodyOf(action)),
+          headers: { "content-type": "text/plain" },
+        });
+        expect(plain.status).toBe(415);
+      }
+      expect((yield* call(`runs/${RUN}/steer`, post({ threadId: THREAD }))).status).toBe(400);
+      expect((yield* seedStore.jobByRun(RUN))?.pausedAt).toBeNull();
+    }),
+  ),
+);
+
+it.live("pauses and resumes the caller's run and shows it on /events and /runs", () =>
+  run(
+    Effect.gen(function* () {
+      const { call } = yield* harness();
+      const paused = yield* call(`runs/${RUN}/pause`, post({ threadId: THREAD }));
+      expect(paused.status).toBe(200);
+      expect(paused.json).toEqual({
+        version: 1,
+        runId: RUN,
+        paused: true,
+        pausedBy: "owner",
+        pauseSeq: 1,
+      });
+      expect((yield* call(`runs/${RUN}/pause`, post({ threadId: THREAD }))).json?.pauseSeq).toBe(1);
+      expect((yield* call(EVENTS)).json?.job).toMatchObject({
+        paused: true,
+        pausedBy: "owner",
+        held: { paused: 0, capacity: 0 },
+      });
+      const runs = (yield* call(`threads/${THREAD}/runs`)).json?.runs as Array<
+        Record<string, unknown>
+      >;
+      expect(runs.find((entry) => entry.runId === RUN)?.paused).toBe(true);
+      const resumed = yield* call(`runs/${RUN}/resume`, post({ threadId: THREAD }));
+      expect(resumed.json).toEqual({
+        version: 1,
+        runId: RUN,
+        paused: false,
+        pausedBy: null,
+        pauseSeq: 2,
+      });
+      expect((yield* call(EVENTS)).json?.job).toMatchObject({ paused: false, pausedBy: null });
+    }),
+  ),
+);
+
+it.live("refuses to pause or resume a run that has ended", () =>
+  run(
+    Effect.gen(function* () {
+      const { call, seedStore } = yield* harness();
+      yield* seedStore.stopping(RUN, ["running"], "completed", "null");
+      yield* seedStore.finish(RUN);
+      yield* seedStore.ended(RUN, "completed", null, {
+        commandId: "c",
+        messageId: "m",
+        threadId: THREAD,
+        projectId: "project-a",
+        text: "done",
+      });
+      for (const action of ["pause", "resume"] as const) {
+        const response = yield* call(`runs/${RUN}/${action}`, post({ threadId: THREAD }));
+        expect(response.status, action).toBe(400);
+        expect(response.json?.error).toBe("bad_request");
+      }
+    }),
+  ),
+);
+
+it.live("serves the run's timeline with worker tokens per attempt", () =>
+  run(
+    Effect.gen(function* () {
+      const { call } = yield* harness();
+      const response = yield* call(`runs/${RUN}/timeline?threadId=${THREAD}`);
+      expect(response.status).toBe(200);
+      expect(response.json).toMatchObject({
+        version: 1,
+        runId: RUN,
+        startedAt: "2026-01-01T00:00:00.000Z",
+        endedAt: null,
+        phases: [{ phase: "Plan", seq: 0 }],
+        calls: [
+          {
+            callName: "a·1",
+            label: "A",
+            phase: "Plan",
+            phaseSeq: 0,
+            attempts: [
+              {
+                attempt: 0,
+                childRunId: "child-a",
+                threadId: "thread-child",
+                outcome: null,
+                tokens: { total: 42, unknown: false },
+              },
+            ],
+          },
+        ],
       });
     }),
   ),

@@ -15,6 +15,7 @@ import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as ServerHttp from "../../http.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
 import { routeLayer } from "./http.ts";
 import * as Store from "./store.ts";
@@ -64,9 +65,11 @@ const layerWorkflows = Layer.mock(Workflows.Workflows)({
     } as never),
 });
 
+const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({});
+
 const setup = Effect.gen(function* () {
   const context = yield* Layer.build(
-    Layer.mergeAll(layerAuth, layerWorkflows).pipe(
+    Layer.mergeAll(layerAuth, layerWorkflows, layerThreads).pipe(
       Layer.provideMerge(layerConfig),
       Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer)),
     ),

@@ -17,6 +17,7 @@ import {
   Workflows,
 } from "../../workflows/Workflows.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import { reconcileSteersOnBoot } from "../workflows/steer.ts";
 import {
   layerMemory as workflowsLayer,
   WorkflowsJobStore,
@@ -1312,3 +1313,67 @@ it.effect(
     );
   },
 );
+
+it.effect("reconciles a worker's queued steer when the follower sees its thread change", () => {
+  const projection = {
+    deleted: false,
+    runStatus: "queued" as string,
+    reads: [] as Array<string>,
+  };
+  const threads = Layer.mock(ThreadManagementService.ThreadManagementService)({
+    getThreadShell: (id) =>
+      Effect.succeed(projection.deleted ? null : ({ id, deletedAt: null } as never)),
+    getThreadRecords: (id, fields, filter) =>
+      Effect.sync(() => {
+        projection.reads.push(`${id}:${fields.join(",")}`);
+        return {
+          messages: (filter?.messageIds ?? []).map((messageId) => ({
+            id: messageId,
+            runId: "followup-run",
+          })),
+          runs: [{ id: "followup-run", status: projection.runStatus }],
+        };
+      }) as never,
+  });
+  return Effect.gen(function* () {
+    const jobs = yield* WorkflowsJobStore;
+    for (const seq of [1, 2]) {
+      yield* jobs.insertSteer({
+        runId: "script-steer",
+        callName: "worker~1",
+        attemptIndex: 0,
+        childRunId: "child-run",
+        childThreadId: seq === 1 ? "worker-steer" : "worker-gone",
+        targetRunId: "turn-1",
+        text: "steer",
+        by: "owner",
+        seq,
+      });
+      yield* jobs.updateSteer("script-steer", seq, { state: "queued" });
+    }
+    yield* reconcileSteersOnBoot(() => Effect.succeed(true));
+    expect((yield* jobs.listSteers("script-steer")).map((row) => row.state)).toEqual([
+      "queued",
+      "queued",
+    ]);
+    projection.reads.length = 0;
+    projection.runStatus = "running";
+    yield* handleStoredEvent(stored(20, "run.updated", "unrelated"));
+    yield* handleStoredEvent(stored(21, "node.updated", "worker-steer"));
+    expect(projection.reads).toEqual([]);
+    yield* handleStoredEvent(stored(22, "run.updated", "worker-steer"));
+    expect(yield* jobs.getSteer("script-steer", 1)).toMatchObject({
+      state: "started_followup",
+      landedRunId: "followup-run",
+    });
+    projection.deleted = true;
+    yield* handleStoredEvent(stored(23, "thread.deleted", "worker-gone"));
+    expect(yield* jobs.getSteer("script-steer", 2)).toMatchObject({
+      state: "rejected",
+      error: "the worker thread was deleted",
+    });
+    projection.reads.length = 0;
+    yield* handleStoredEvent(stored(24, "run.updated", "worker-steer"));
+    expect(projection.reads).toEqual([]);
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots([]), threads, workflowsLayer)));
+});

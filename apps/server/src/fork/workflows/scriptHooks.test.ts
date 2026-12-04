@@ -7,12 +7,16 @@ import * as TestClock from "effect/testing/TestClock";
 
 import {
   awaitScriptHooks,
+  capacityFreed,
   expectScriptHooks,
   installScriptHooks,
+  offerAdmitHeld,
+  offerAdmitHeldForCallers,
   openScriptHooks,
   openScriptHooksAfter,
   optOutOfScriptHooks,
   readinessTuning,
+  registerHeldRun,
   scriptHooks,
   type ScriptHooks,
 } from "./scriptHooks.ts";
@@ -195,3 +199,28 @@ it.effect.each([["hydration"], ["backoff"]] as const)(
       yield* Fiber.interrupt(waiting);
     }).pipe(Effect.ensuring(reset)),
 );
+
+it("routes admitHeld offers by run, by caller and by the tree that freed a slot", () => {
+  const offers: Array<string> = [];
+  const run = (id: string, callerThreadId: string) =>
+    registerHeldRun(id, { callerThreadId, offer: () => void offers.push(id) });
+  const stopA = run("run-a", "thread-a");
+  const stopB = run("run-b", "thread-b");
+  offerAdmitHeld("run-a");
+  offerAdmitHeld("run-missing");
+  offerAdmitHeldForCallers(["thread-b", "thread-x"]);
+  capacityFreed((caller) => caller === "thread-a");
+  capacityFreed();
+  expect(offers).toEqual(["run-a", "run-b", "run-a", "run-a", "run-b"]);
+  const stale = stopA;
+  const stopA2 = run("run-a", "thread-a");
+  stale();
+  offers.length = 0;
+  offerAdmitHeld("run-a");
+  expect(offers).toEqual(["run-a"]);
+  stopA2();
+  stopB();
+  offers.length = 0;
+  capacityFreed();
+  expect(offers).toEqual([]);
+});

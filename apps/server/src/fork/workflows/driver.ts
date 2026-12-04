@@ -27,20 +27,23 @@ import {
 import { runWorkflowScript } from "./realm.ts";
 import {
   awaitScriptHooks,
-  onCapacityFreed,
+  offerAdmitHeld,
+  registerHeldRun,
   type ScriptFailedTarget,
   scriptHooks,
 } from "./scriptHooks.ts";
 import { type JsonObject, schemaHooks } from "./schema.ts";
-import type {
-  AttemptRefusal,
-  AttemptRow,
-  BudgetCharge,
-  DrainReason,
-  EventRow,
-  JobOutcome,
-  JobRow,
-  UnboundClose,
+import {
+  type AttemptCapacity,
+  type AttemptRefusal,
+  type AttemptRow,
+  type BudgetCharge,
+  type DrainReason,
+  type EventRow,
+  type JobOutcome,
+  type JobRow,
+  type PausedBy,
+  type UnboundClose,
   WorkflowsJobStore,
 } from "./store.ts";
 import type { WakeNotifier } from "./wake.ts";
@@ -68,6 +71,16 @@ import {
 } from "./wire.ts";
 
 export const realmHooks = { open: runWorkflowScript };
+
+/** Pauses a script: no new attempt is admitted until resume; running agents keep running. */
+export const pauseScriptRun = (runId: string, by: PausedBy) =>
+  Effect.flatMap(Effect.service(WorkflowsJobStore), (store) => store.pauseJob(runId, by));
+
+/** Resumes a script and offers its held attempts to its pump, in call order. */
+export const resumeScriptRun = (runId: string) =>
+  Effect.flatMap(Effect.service(WorkflowsJobStore), (store) => store.resumeJob(runId)).pipe(
+    Effect.tap((state) => Effect.sync(() => state !== null && offerAdmitHeld(runId))),
+  );
 
 const kickers = new Set<(startKey: string) => Effect.Effect<void>>();
 
@@ -283,13 +296,14 @@ interface LaunchFailure {
   readonly message: string;
   readonly held?: boolean;
   readonly startRefused?: boolean;
+  readonly stopping?: boolean;
 }
 
 type Launched = Result.Result<{ readonly runId: string }, LaunchFailure>;
 
 type Recovered =
   | { readonly child: string }
-  | { readonly closed: string; readonly startRefused: boolean }
+  | { readonly closed: string; readonly startRefused: boolean; readonly stopping: boolean }
   | { readonly held: true };
 
 const refusalOf = (failure: LaunchFailure): AttemptRefusal => ({
@@ -309,6 +323,11 @@ const routedClose = (failure: LaunchFailure): UnboundClose => ({
 });
 
 const STOPPING_REASON = "the script stopped before this agent was admitted";
+const PAUSED_REASON = "the script is paused; the agent starts after resume";
+const CLOSED_REASON = "this attempt was already closed";
+const FULL_REASON = "the orchestration tree is full; the agent waits for a slot";
+
+const FULL: AttemptCapacity = { _tag: "Full" };
 
 const stoppingClose = (failure: LaunchFailure): UnboundClose => ({
   status: "stopped",
@@ -514,6 +533,7 @@ export const makeDriver = (env: DriverEnv) => {
       : (Result.fail({ message: started.failure.message, startRefused: true }) as Launched);
   });
 
+  // Step 1 reserves, step 2 is the store's single commit point, step 3 releases a reservation the decision did not use.
   const admitAttempt = Effect.fn("forkWorkflows.admitAttempt")(function* (
     runId: string,
     name: string,
@@ -521,7 +541,6 @@ export const makeDriver = (env: DriverEnv) => {
     routing: CallRouting | undefined,
   ): Effect.fn.Return<Result.Result<AttemptRow, LaunchFailure>> {
     const attempt = attemptFor(runId, name, call, routing);
-    const verdict = yield* scriptHooks.admit(attempt);
     const input = {
       runId,
       callName: name,
@@ -531,17 +550,42 @@ export const makeDriver = (env: DriverEnv) => {
       payloadHash: hashOf(call),
       modelJson: call.model === undefined ? null : jsonText(call.model),
       routeJson: routing?.routeJson ?? null,
-      reservationId: verdict.ok ? (verdict.reservationId ?? null) : null,
     };
-    if (!verdict.ok) {
-      if (verdict.hold === "capacity") {
-        yield* db(store.holdAttempt(input));
-        return Result.fail({ message: verdict.reason, held: true });
-      }
-      yield* db(store.refuseAttempt(input, { kind: "refused", reason: verdict.reason }));
+    // A paused run skips the reservation; the decision below still re-reads the pause.
+    const paused = ((yield* db(store.jobByRun(runId)))?.pausedAt ?? null) !== null;
+    const verdict = paused ? null : yield* scriptHooks.admit(attempt);
+    if (verdict !== null && !verdict.ok && verdict.hold === undefined) {
+      yield* db(
+        store.refuseAttempt(
+          { ...input, reservationId: null },
+          { kind: "refused", reason: verdict.reason },
+        ),
+      );
       return Result.fail({ message: verdict.reason });
     }
-    return Result.succeed(yield* db(store.journalAttempt(input)));
+    const capacity: AttemptCapacity =
+      verdict === null || !verdict.ok
+        ? FULL
+        : verdict.reservationId === undefined
+          ? { _tag: "Untracked" }
+          : { _tag: "Reserved", reservationId: verdict.reservationId };
+    const decision = yield* db(store.decideAttempt({ ...input, capacity }));
+    const reserved = capacity._tag === "Reserved";
+    switch (decision._tag) {
+      case "Admitted":
+        return Result.succeed(decision.row);
+      case "Held":
+        if (reserved) yield* scriptHooks.release(attempt, "held");
+        return Result.fail({
+          message: decision.reason === "paused" ? PAUSED_REASON : FULL_REASON,
+          held: true,
+        });
+      case "Stopping":
+        return Result.fail({ message: STOPPING_REASON, stopping: true });
+      case "Closed":
+        if (reserved) yield* scriptHooks.release(attempt, "refused");
+        return Result.fail({ message: decision.row.refusal?.reason ?? CLOSED_REASON });
+    }
   });
 
   const admitAndStart = Effect.fn("forkWorkflows.admitAndStart")(function* (
@@ -594,7 +638,8 @@ export const makeDriver = (env: DriverEnv) => {
       return yield* adoptChild(runId, event, call, started.success.runId);
     }
     if (started.failure.held === true) return { held: true } satisfies Recovered;
-    const closing = close(started.failure);
+    const closing =
+      started.failure.stopping === true ? stoppingClose(started.failure) : close(started.failure);
     const raced = yield* db(store.closeUnboundAttempt(runId, name, closing, key));
     if (raced !== null) return yield* adoptChild(runId, event, call, raced);
     yield* Effect.logWarning("A workflow agent run was not started.", {
@@ -605,6 +650,7 @@ export const makeDriver = (env: DriverEnv) => {
     return {
       closed: started.failure.message,
       startRefused: started.failure.startRefused === true,
+      stopping: started.failure.stopping === true,
     } satisfies Recovered;
   });
 
@@ -708,9 +754,19 @@ export const makeDriver = (env: DriverEnv) => {
     const diverge = (message: string) =>
       stopRunning("failed", { ok: false, error: `script is not deterministic: ${message}` });
 
+    const offered = { admitHeld: false };
     yield* Effect.acquireRelease(
-      Effect.sync(() => onCapacityFreed(() => void Queue.offerUnsafe(inbox, { t: "admitHeld" }))),
-      (stop) => Effect.sync(stop),
+      Effect.sync(() =>
+        registerHeldRun(runId, {
+          callerThreadId: job.callerThreadId,
+          offer: () => {
+            if (offered.admitHeld || held.size === 0) return;
+            offered.admitHeld = true;
+            Queue.offerUnsafe(inbox, { t: "admitHeld" });
+          },
+        }),
+      ),
+      (unregister) => Effect.sync(unregister),
     );
 
     const realm = yield* Effect.acquireRelease(
@@ -931,6 +987,7 @@ export const makeDriver = (env: DriverEnv) => {
         return;
       }
       if ("closed" in recovered) {
+        if (recovered.stopping) return yield* stopLocked("cancelled", null);
         if (routed && recovered.startRefused) {
           return yield* retryCall(name, null, recovered.closed, "start_refused");
         }
@@ -1058,15 +1115,18 @@ export const makeDriver = (env: DriverEnv) => {
       yield* retryCall(name, child, reason, "cooldown");
     });
 
+    // Re-decides held attempts in call order; while paused nothing is re-decided, so a release never loops back here.
     const admitHeld = Effect.fn("forkWorkflows.admitHeld")(function* () {
-      for (const name of Array.from(held)) {
+      if (((yield* db(store.jobByRun(runId)))?.pausedAt ?? null) !== null) return;
+      for (const row of yield* db(store.heldAttempts(runId))) {
         if (state.closed) return;
-        held.delete(name);
+        const name = row.callName;
         const call = current.get(name);
+        if (!held.has(name) || call === undefined || keyOf(name) !== row.attemptKey) continue;
+        held.delete(name);
         const event = yield* db(store.call(runId, name));
-        if (call === undefined || event === null) continue;
-        const prior = yield* db(store.attempt(runId, call.attemptKey ?? name));
-        yield* launchAttempt(event, call, prior);
+        if (event === null) continue;
+        yield* launchAttempt(event, call, row);
       }
     });
 
@@ -1317,6 +1377,7 @@ export const makeDriver = (env: DriverEnv) => {
             .withPermits(1)(attemptEnded(message.name, message.child, message.outcome))
             .pipe(Effect.andThen(maybeDeliver));
         case "admitHeld":
+          offered.admitHeld = false;
           return held.size === 0 ? Effect.void : lock.withPermits(1)(admitHeld());
         case "done":
           if (state.cursor < recorded.length) {
@@ -1354,7 +1415,15 @@ export const makeDriver = (env: DriverEnv) => {
     for (const event of openCalls(yield* db(store.events(runId)))) {
       const name = event.callName!;
       const { latest, call, child } = yield* latestOf(runId, event);
-      if (child !== null || latest === null || closedAttempt(latest)) continue;
+      if (child !== null || (latest !== null && closedAttempt(latest))) continue;
+      // Never admitted: settled ScriptStopping, and no reservation is released for it.
+      if (latest === null || latest.status === "held") {
+        const key = call.attemptKey ?? name;
+        const closing = stoppingClose({ message: STOPPING_REASON });
+        const raced = yield* db(store.closeUnboundAttempt(runId, name, closing, key));
+        if (raced !== null) yield* adoptChild(runId, event, call, raced);
+        continue;
+      }
       const admitted = latest.status === "admitted";
       yield* recoverAttempt(
         runId,

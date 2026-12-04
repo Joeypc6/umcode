@@ -14,6 +14,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
 import { threadSubscriberCount } from "./changes.ts";
 import { routesLayer } from "./http.ts";
@@ -92,12 +93,13 @@ const harness = (options: { readonly revoked?: Deferred.Deferred<void> } = {}) =
     yield* store.started(`script:${RUN_TWO}`, RUN_TWO);
     yield* store.appendCall(RUN, "a·1", { label: "A", phase: "Plan", callHash: "h", call: {} });
     yield* store.setChild(RUN, "a·1", CHILD);
+    const threads = Layer.mock(ThreadManagementService.ThreadManagementService)({});
     const services = yield* Layer.build(
       HttpRouter.serve(routesLayer.pipe(Layer.provide(Layer.succeedContext(stores))), {
         disableListenLog: true,
       }).pipe(
         Layer.provideMerge(NodeHttpServer.layerTest),
-        Layer.provide(Layer.mergeAll(auth, workflows, sessions)),
+        Layer.provide(Layer.mergeAll(auth, workflows, sessions, threads)),
       ),
     );
     const server = Context.get(services, HttpServer.HttpServer);

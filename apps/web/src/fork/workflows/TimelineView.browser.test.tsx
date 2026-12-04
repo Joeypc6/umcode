@@ -1,0 +1,232 @@
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
+
+import "~/index.css";
+
+import { act, render } from "../../../test/render";
+import { getClientSettings } from "~/hooks/useSettings";
+import { rightPanelHostRef, useRightPanelStore } from "~/rightPanelStore";
+import type { Mutated } from "../orchestration/client";
+import { TimelineView, type SteerOutcome } from "./TimelineView";
+import type { ScriptSteerResponse, ScriptTimeline, ScriptTimelineAttempt } from "./wire";
+
+const ENVIRONMENT = "environment-timeline" as EnvironmentId;
+const ROOT = "root-timeline" as ThreadId;
+const ref = scopeThreadRef(ENVIRONMENT, ROOT);
+
+const state = vi.hoisted(() => ({ operate: true }));
+
+vi.mock("~/state/session", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/state/session")>()),
+  useEnvironmentScope: () => state.operate,
+}));
+
+const T0 = Date.parse("2026-01-01T00:00:00.000Z");
+const iso = (offsetMs: number) => new Date(T0 + offsetMs).toISOString();
+
+const attempt = (over: Partial<ScriptTimelineAttempt>): ScriptTimelineAttempt => ({
+  attempt: 1,
+  childRunId: null,
+  threadId: null,
+  model: "model-a",
+  startedAt: iso(0),
+  endedAt: iso(1_000),
+  outcome: "completed",
+  tokens: { total: 100, unknown: false },
+  ...over,
+});
+
+const timeline = (over: Partial<ScriptTimeline> = {}): ScriptTimeline => ({
+  version: 1,
+  runId: "s1",
+  startedAt: iso(0),
+  endedAt: iso(12_000),
+  concurrency: 2,
+  phases: [
+    { phase: "Plan", seq: 0, firstAt: iso(0) },
+    { phase: "Fix", seq: 1, firstAt: iso(5_000) },
+  ],
+  calls: [
+    {
+      callName: "a·1",
+      label: "Read files",
+      phase: "Plan",
+      phaseSeq: 0,
+      attempts: [attempt({ threadId: "child-1", endedAt: iso(4_200) })],
+    },
+    {
+      callName: "a·2",
+      label: "Write summary",
+      phase: "Fix",
+      phaseSeq: 1,
+      attempts: [
+        attempt({
+          model: null,
+          startedAt: iso(5_000),
+          endedAt: iso(11_000),
+          tokens: { total: 0, unknown: true },
+        }),
+      ],
+    },
+  ],
+  ...over,
+});
+
+const liveTimeline = () =>
+  timeline({
+    endedAt: null,
+    calls: [
+      {
+        callName: "a·1",
+        label: "Read files",
+        phase: "Plan",
+        phaseSeq: 0,
+        attempts: [attempt({ startedAt: iso(0), endedAt: null, outcome: null })],
+      },
+      {
+        callName: "a·2",
+        label: "Done one",
+        phase: "Plan",
+        phaseSeq: 0,
+        attempts: [attempt({ startedAt: iso(0), endedAt: iso(500) })],
+      },
+    ],
+  });
+
+const steerResponse = (over: Partial<ScriptSteerResponse>): Mutated<ScriptSteerResponse> => ({
+  _tag: "Done",
+  value: {
+    version: 1,
+    runId: "s1",
+    seq: 1,
+    callName: "a·1",
+    attemptIndex: 0,
+    childThreadId: "child-1",
+    targetRunId: "a1",
+    state: "steered",
+    landedRunId: null,
+    message: "ok",
+    error: null,
+    ...over,
+  },
+});
+
+const mount = async (
+  data: ScriptTimeline,
+  onSteer: (label: string, text: string) => Promise<SteerOutcome> = async () => steerResponse({}),
+  operate = true,
+) => {
+  state.operate = operate;
+  useRightPanelStore.setState({ byThreadKey: {}, threadPanelVisibilityByThreadKey: {} });
+  await page.viewport(1000, 900);
+  return render(<TimelineView timeline={data} threadRef={ref} onSteer={onSteer} />);
+};
+
+const steerWith = async (text: string) => {
+  const trigger = page.getByRole("button", { name: "Steer Read files" });
+  await expect.element(trigger).toBeVisible();
+  await act(() => (trigger.element() as HTMLElement).click());
+  const box = page.getByRole("textbox", { name: "Steer Read files with" });
+  await expect.element(box).toBeVisible();
+  await box.fill(text);
+  await act(() => (page.getByRole("button", { name: "Send" }).element() as HTMLElement).click());
+};
+
+describe("TimelineView header", () => {
+  it("shows wall time, the longest worker and the token split per phase and model", async () => {
+    await using _screen = await mount(timeline());
+    await expect.element(page.getByText(/Wall time\s+12\.0s/)).toBeVisible();
+    await expect.element(page.getByText(/Longest\s+Write summary \(6\.0s\)/)).toBeVisible();
+    const phases = page.getByRole("group", { name: "Tokens by phase" });
+    await expect.element(phases.getByText("Plan 100")).toBeVisible();
+    await expect.element(phases.getByText("Fix unknown")).toBeVisible();
+    const models = page.getByRole("group", { name: "Tokens by model" });
+    await expect.element(models.getByText("model-a 100")).toBeVisible();
+    await expect.element(models.getByText("Unknown unknown")).toBeVisible();
+  });
+
+  it("lays out one bar per attempt with its model, duration and outcome", async () => {
+    await using _screen = await mount(timeline());
+    await expect
+      .element(page.getByRole("button", { name: "Read files · model-a · 4.2s, completed" }))
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("img", { name: "Write summary · unknown model · 6.0s, completed" }))
+      .toBeVisible();
+  });
+
+  it("says so when no worker has started", async () => {
+    await using _screen = await mount(timeline({ calls: [] }));
+    await expect.element(page.getByText("No workers have started yet.")).toBeVisible();
+  });
+});
+
+describe("TimelineView interaction", () => {
+  it("opens the worker's thread from its bar, in either place", async () => {
+    await using screen = await mount(timeline());
+    const bar = page.getByRole("button", { name: /^Read files/ });
+    await expect.element(bar).toBeVisible();
+    await act(() => (bar.element() as HTMLElement).click());
+    const key = scopedThreadKey(rightPanelHostRef(ref));
+    if (getClientSettings().sideThreadOpenTarget === "panel") {
+      await expect
+        .poll(
+          () =>
+            (useRightPanelStore.getState().byThreadKey[key]?.surfaces ?? []).filter(
+              (surface) => surface.kind === "thread",
+            ).length,
+        )
+        .toBe(1);
+    } else {
+      await expect.poll(() => screen.router?.state.location.pathname).toContain("child-1");
+    }
+  });
+
+  it("offers Steer only on live bars", async () => {
+    await using _screen = await mount(liveTimeline());
+    await expect.element(page.getByRole("button", { name: "Steer Read files" })).toBeVisible();
+    expect(page.getByRole("button", { name: "Steer Done one" }).elements()).toHaveLength(0);
+  });
+
+  it("is read-only without the operate scope", async () => {
+    await using _screen = await mount(liveTimeline(), undefined, false);
+    await expect.element(page.getByRole("img", { name: /^Read files/ })).toBeVisible();
+    expect(page.getByRole("button", { name: /^Steer/ }).elements()).toHaveLength(0);
+  });
+
+  it.each([
+    [
+      "steered",
+      steerResponse({ state: "steered" }),
+      "Steered: the worker took your text into its current turn.",
+    ],
+    [
+      "queued",
+      steerResponse({ state: "queued" }),
+      "Queued to steer or follow up when the worker accepts input.",
+    ],
+    [
+      "started_followup",
+      steerResponse({ state: "started_followup" }),
+      "The worker's turn had just ended; your text started a follow-up turn.",
+    ],
+    [
+      "rejected",
+      steerResponse({ state: "rejected", error: "The worker is gone." }),
+      "Rejected: The worker is gone.",
+    ],
+    [
+      "a failed request",
+      { _tag: "Failed", message: "Operate scope required." } as SteerOutcome,
+      "Operate scope required.",
+    ],
+  ])("tells the owner honestly what a steer did: %s", async (_name, outcome, text) => {
+    const onSteer = vi.fn(async () => outcome);
+    await using _screen = await mount(liveTimeline(), onSteer);
+    await steerWith("go left");
+    await expect.element(page.getByText(text)).toBeVisible();
+    expect(onSteer).toHaveBeenCalledExactlyOnceWith("Read files", "go left");
+  });
+});

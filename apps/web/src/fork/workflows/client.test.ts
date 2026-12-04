@@ -11,9 +11,13 @@ import {
   fetchEventsAt,
   fetchThreadRunsAt,
   fetchThreadRunsWithRetry,
+  fetchTimelineAt,
   FORBIDDEN_NOTICE,
   MISSING_NOTICE,
   OFFLINE_NOTICE,
+  postPauseAt,
+  postResumeAt,
+  postSteerAt,
   SIGN_IN_NOTICE,
   signalsAt,
   type ScriptSheet,
@@ -605,4 +609,187 @@ describe("createScriptSheet", () => {
       expect(result._tag).toBe("Ok");
     }),
   );
+});
+
+const timelineBody = JSON.stringify({
+  version: 1,
+  runId: "s1",
+  startedAt: "2026-01-01T00:00:00.000Z",
+  endedAt: null,
+  concurrency: 2,
+  phases: [],
+  calls: [],
+});
+
+describe("fetchTimelineAt", () => {
+  it.effect("reads a timeline and tells absent routes and refusals apart", () =>
+    Effect.gen(function* () {
+      const read = (client: HttpClient.HttpClient) =>
+        fetchTimelineAt("http://x/api/fork/workflows/runs/s1/timeline?threadId=t").pipe(
+          Effect.provideService(HttpClient.HttpClient, client),
+        );
+      expect(yield* read(respond(200, timelineBody))).toMatchObject({
+        _tag: "Ok",
+        data: { runId: "s1", concurrency: 2 },
+      });
+      expect(yield* read(respond(404, "nope", "text/plain"))).toEqual({ _tag: "Unsupported" });
+      expect(yield* read(respond(403, "{}"))).toEqual({ _tag: "Forbidden" });
+      expect(yield* read(respond(200, '{"version":2}'))).toEqual({ _tag: "Unsupported" });
+    }),
+  );
+});
+
+describe("run actions", () => {
+  const pauseBody = JSON.stringify({
+    version: 1,
+    runId: "s1",
+    paused: true,
+    pausedBy: "owner",
+    pauseSeq: 3,
+  });
+  const steerBody = JSON.stringify({
+    version: 1,
+    runId: "s1",
+    seq: 1,
+    callName: "a·1",
+    attemptIndex: 0,
+    childThreadId: "c1",
+    targetRunId: "a1",
+    state: "queued",
+    landedRunId: null,
+    message: "queued",
+    error: null,
+  });
+  const recording = (status: number, body: string) => {
+    const seen: Array<{ method: string; url: string; body: string }> = [];
+    const client = HttpClient.make((request) =>
+      Effect.sync(() => {
+        const sent =
+          request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "";
+        seen.push({ method: request.method, url: request.url, body: sent });
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(body, { status, headers: { "content-type": "application/json" } }),
+        );
+      }),
+    );
+    return { client, seen };
+  };
+
+  it.effect("posts pause, resume and steer with their JSON bodies", () =>
+    Effect.gen(function* () {
+      const pause = recording(200, pauseBody);
+      const paused = yield* postPauseAt("http://x/runs/s1/pause", { threadId: "t" }).pipe(
+        Effect.provideService(HttpClient.HttpClient, pause.client),
+      );
+      expect(paused).toMatchObject({ _tag: "Done", value: { paused: true, pausedBy: "owner" } });
+      expect(pause.seen).toEqual([
+        { method: "POST", url: "http://x/runs/s1/pause", body: '{"threadId":"t"}' },
+      ]);
+      const resume = recording(200, pauseBody);
+      yield* postResumeAt("http://x/runs/s1/resume", { threadId: "t" }).pipe(
+        Effect.provideService(HttpClient.HttpClient, resume.client),
+      );
+      expect(resume.seen[0]?.url).toBe("http://x/runs/s1/resume");
+      const steer = recording(200, steerBody);
+      const steered = yield* postSteerAt("http://x/runs/s1/steer", {
+        threadId: "t",
+        label: "Read files",
+        text: "go left",
+      }).pipe(Effect.provideService(HttpClient.HttpClient, steer.client));
+      expect(steered).toMatchObject({ _tag: "Done", value: { state: "queued" } });
+      expect(JSON.parse(steer.seen[0]!.body)).toEqual({
+        threadId: "t",
+        label: "Read files",
+        text: "go left",
+      });
+    }),
+  );
+
+  it.effect("reports the server's message on a refusal and a plain one otherwise", () =>
+    Effect.gen(function* () {
+      const refused = JSON.stringify({ error: "forbidden", message: "Operate scope required." });
+      expect(
+        yield* postPauseAt("http://x/p", { threadId: "t" }).pipe(
+          Effect.provideService(HttpClient.HttpClient, recording(403, refused).client),
+        ),
+      ).toEqual({ _tag: "Failed", message: "Operate scope required." });
+      expect(
+        yield* postSteerAt("http://x/s", { threadId: "t", label: "l", text: "x" }).pipe(
+          Effect.provideService(HttpClient.HttpClient, recording(502, "bad").client),
+        ),
+      ).toEqual({ _tag: "Failed", message: "The server answered 502." });
+    }),
+  );
+
+  it.effect("reports a transport failure and an undecodable success as failed", () =>
+    Effect.gen(function* () {
+      const down = HttpClient.make((request) =>
+        Effect.fail(
+          new HttpClientError.HttpClientError({
+            reason: new HttpClientError.TransportError({ request }),
+          }),
+        ),
+      );
+      expect(
+        yield* postResumeAt("http://x/r", { threadId: "t" }).pipe(
+          Effect.provideService(HttpClient.HttpClient, down),
+        ),
+      ).toMatchObject({ _tag: "Failed" });
+      expect(
+        yield* postResumeAt("http://x/r", { threadId: "t" }).pipe(
+          Effect.provideService(HttpClient.HttpClient, recording(200, "{}").client),
+        ),
+      ).toMatchObject({ _tag: "Failed" });
+    }),
+  );
+});
+
+describe("createScriptSheet timelines", () => {
+  const setup = () => {
+    const paths: Array<string> = [];
+    let push: ((text: string) => void) | undefined;
+    const client = HttpClient.make((request) => {
+      const url = new URL(request.url);
+      paths.push(url.pathname.split("/").slice(-2).join("/"));
+      if (url.pathname.endsWith("/events/stream")) {
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            held(undefined, (send) => (push = send)),
+          ),
+        );
+      }
+      const body = url.pathname.endsWith("/timeline") ? timelineBody : eventsBody("s1", "running");
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(body, { status: 200, headers: { "content-type": "application/json" } }),
+        ),
+      );
+    });
+    const sheet = createScriptSheet(
+      Layer.succeed(HttpClient.HttpClient, client),
+      {
+        readUrl: (runId) => `http://x/api/fork/workflows/runs/${runId}/events?threadId=t`,
+        timelineUrl: (runId) => `http://x/api/fork/workflows/runs/${runId}/timeline?threadId=t`,
+        streamUrl: "http://x/api/fork/workflows/threads/t/events/stream",
+      },
+      TIMING,
+    );
+    return { sheet, paths, push: (text: string) => push?.(text) };
+  };
+
+  it("reads no timeline until wanted, then reads it again on each change", async () => {
+    const { sheet, paths, push } = setup();
+    sheet.setTargets([{ runId: "s1", active: true }]);
+    await settled(() => sheet.getSnapshot().cards.get("s1")?.events !== undefined);
+    expect(paths.some((path) => path.endsWith("timeline"))).toBe(false);
+    sheet.setTimelineWanted(true);
+    await settled(() => sheet.getSnapshot().cards.get("s1")?.timeline !== undefined);
+    const before = paths.filter((path) => path.endsWith("timeline")).length;
+    push('data: {"type":"changed","runId":"s1"}\n\n');
+    await settled(() => paths.filter((path) => path.endsWith("timeline")).length > before);
+    sheet.close();
+  });
 });

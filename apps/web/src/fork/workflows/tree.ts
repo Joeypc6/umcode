@@ -25,6 +25,8 @@ export interface ScriptChildView {
   readonly state: ChildState;
   readonly detail: string | null;
   readonly threadId: string | null;
+  readonly holdReason: "paused" | "capacity" | null;
+  readonly model: string | null;
 }
 
 export interface ScriptPhaseView {
@@ -200,6 +202,8 @@ export function buildScriptRun(
         state: stateOf(run, call),
         detail: detailOf(run, call),
         threadId: call.threadId,
+        holdReason: call.holdReason ?? null,
+        model: call.model ?? null,
       },
     });
   }
@@ -216,6 +220,8 @@ export function buildScriptRun(
         state: stateOfRun(run.status),
         detail: run.detail,
         threadId: null,
+        holdReason: null,
+        model: null,
       },
     });
   }

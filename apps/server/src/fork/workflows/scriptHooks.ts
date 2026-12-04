@@ -54,16 +54,34 @@ export interface ScriptFailureClass {
   readonly detail?: string | undefined;
 }
 
-const capacityListeners = new Set<() => void>();
+export interface HeldRun {
+  readonly callerThreadId: string;
+  /** Offers one `admitHeld` to the run's pump; the pump coalesces repeats. */
+  readonly offer: () => void;
+}
 
-/** A running script waits here for a slot to free in its tree; returns the unsubscribe. */
-export const onCapacityFreed = (listener: () => void): (() => void) => {
-  capacityListeners.add(listener);
-  return () => void capacityListeners.delete(listener);
+const heldRuns = new Map<string, HeldRun>();
+
+/** A live script pump registers here so a resume or a freed slot can re-offer its held attempts; returns the unregister. */
+export const registerHeldRun = (runId: string, run: HeldRun): (() => void) => {
+  heldRuns.set(runId, run);
+  return () => {
+    if (heldRuns.get(runId) === run) heldRuns.delete(runId);
+  };
 };
 
-export const capacityFreed = (): void => {
-  for (const listener of capacityListeners) listener();
+export const offerAdmitHeld = (runId: string): void => heldRuns.get(runId)?.offer();
+
+export const offerAdmitHeldForCallers = (callerThreadIds: ReadonlyArray<string>): void => {
+  const callers = new Set(callerThreadIds);
+  for (const run of heldRuns.values()) if (callers.has(run.callerThreadId)) run.offer();
+};
+
+/** A slot freed: every live run whose caller `inTree` accepts (all when omitted) re-decides its held attempts. */
+export const capacityFreed = (inTree?: (callerThreadId: string) => boolean): void => {
+  for (const run of heldRuns.values()) {
+    if (inTree === undefined || inTree(run.callerThreadId)) run.offer();
+  }
 };
 
 export interface ScriptHooks {

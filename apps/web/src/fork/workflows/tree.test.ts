@@ -189,6 +189,32 @@ describe("buildScriptRun", () => {
     expect(view.counts).toEqual({ running: 0, paused: 1, completed: 0, failed: 2 });
   });
 
+  it("carries a call's hold reason and model, and none for an unlisted agent run", () => {
+    const view = buildScriptRun(
+      group([agent("a1"), agent("a9")]),
+      events({
+        phases: [
+          {
+            phase: "Plan",
+            children: [
+              call("a·1", {
+                childRunId: "a1",
+                status: "running",
+                holdReason: "capacity",
+                model: "m1",
+              }),
+            ],
+          },
+        ],
+      }),
+    );
+    const all = view.phases.flatMap((phase) => phase.children);
+    expect(all).toMatchObject([
+      { runId: "a1", holdReason: "capacity", model: "m1" },
+      { runId: "a9", holdReason: null, model: null },
+    ]);
+  });
+
   it("keeps agent runs the fork has not listed and counts each run once", () => {
     const view = buildScriptRun(
       group([agent("a1"), agent("a9", { status: "cancelled", endedAt: "now" })]),

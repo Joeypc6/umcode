@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -35,7 +36,7 @@ import {
 } from "../../workflows/Workflows.ts";
 import { layerMemory as workflowsLayer, WorkflowsJobStore } from "../workflows/store.ts";
 import { publishJobChange } from "../workflows/changes.ts";
-import { installScriptHooks, scriptHooks } from "../workflows/scriptHooks.ts";
+import { installScriptHooks, registerHeldRun, scriptHooks } from "../workflows/scriptHooks.ts";
 
 const request = (key: string) => ({
   rootThreadId: "root",
@@ -445,7 +446,7 @@ it.effect("bridges a script job change to summary and tree events for the caller
     expect([...events]).toEqual([
       { type: "summary", rootThreadId: "root" },
       { type: "ops", rootThreadId: "root", sections: ["summary"] },
-      { type: "ops", rootThreadId: "root", sections: ["tree"] },
+      { type: "ops", rootThreadId: "root", sections: ["tree", "holds"] },
     ]);
     installScriptHooks(undefined);
   }).pipe(Effect.scoped, Effect.provide(env())),
@@ -755,4 +756,100 @@ it.effect("classifies a defect from the attempt journal read as a failed probe",
       state: "reserved",
     });
   }).pipe(Effect.provide(busyEnv(() => false))),
+);
+
+it.effect("repairs every script crash point of the admission table on boot", () =>
+  Effect.gen(function* () {
+    const store = yield* reserveAttempt("missing");
+    for (const name of ["journaled", "held", "admitted", "started"]) yield* reserveAttempt(name);
+    const jobs = yield* WorkflowsJobStore;
+    yield* jobs.admit({
+      startKey: "key",
+      hostVersion: 1,
+      callerThreadId: "root",
+      projectId: "p",
+      payloadJson: "{}",
+    });
+    yield* jobs.started("key", "run");
+    yield* jobs.pauseJob("run", "owner");
+    const decide = (name: string, reservationId: string | null) =>
+      jobs.decideAttempt({
+        runId: "run",
+        callName: name,
+        payloadJson: "{}",
+        payloadHash: name,
+        capacity:
+          reservationId === null ? { _tag: "Untracked" } : { _tag: "Reserved", reservationId },
+      });
+    for (const name of ["missing", "journaled", "held", "admitted", "started"]) {
+      yield* jobs.appendCall("run", name, { callHash: name, call: {} });
+    }
+    yield* jobs.journalAttempt({
+      runId: "run",
+      callName: "journaled",
+      payloadJson: "{}",
+      payloadHash: "journaled",
+      reservationId: null,
+    });
+    expect((yield* decide("held", "res-held"))._tag).toBe("Held");
+    yield* jobs.resumeJob("run");
+    expect((yield* decide("admitted", "res-admitted"))._tag).toBe("Admitted");
+    expect((yield* decide("started", "res-started"))._tag).toBe("Admitted");
+    yield* jobs.bindAttemptChild("run", "started", "child-started");
+    yield* jobs.pauseJob("run", "owner");
+    yield* reconcile();
+    const read = (name: string) => store.reservationByKey("script_attempt", `run/${name}`);
+    expect(yield* read("missing")).toMatchObject({
+      state: "released",
+      releaseReason: "interrupted",
+    });
+    expect(yield* read("journaled")).toMatchObject({
+      state: "released",
+      releaseReason: "interrupted",
+    });
+    expect(yield* read("held")).toMatchObject({ state: "released", releaseReason: "held" });
+    expect(yield* read("admitted")).toMatchObject({ state: "reserved" });
+    expect(yield* read("started")).toMatchObject({ state: "bound", childRunId: "child-started" });
+    expect((yield* jobs.jobByRun("run"))?.pausedAt).not.toBeNull();
+  }).pipe(Effect.provide(scriptEnv())),
+);
+
+it.effect("offers admitHeld only to live runs whose caller is in the tree that freed a slot", () =>
+  Effect.gen(function* () {
+    yield* Layer.build(admissionLayer);
+    putMember("lead", { rootThreadId: "root", depth: 1, kind: "subagent", parentThreadId: "root" });
+    const offers: Array<string> = [];
+    const offered = yield* Deferred.make<void>();
+    const stops = [
+      registerHeldRun("run-lead", {
+        callerThreadId: "lead",
+        offer: () => {
+          offers.push("run-lead");
+          Deferred.doneUnsafe(offered, Effect.void);
+        },
+      }),
+      registerHeldRun("run-stranger", {
+        callerThreadId: "stranger",
+        offer: () => void offers.push("run-stranger"),
+      }),
+    ];
+    const store = yield* OrchStore;
+    yield* store.reserve(
+      {
+        id: "res-free",
+        rootThreadId: "root",
+        parentThreadId: "lead",
+        kind: "script_attempt",
+        requestKey: scriptRequestKey("run-lead", "a"),
+      },
+      5,
+    );
+    const row = (yield* store.getReservation("res-free"))!;
+    yield* releaseSlot(row, "terminal");
+    yield* Deferred.await(offered);
+    expect(offers).toContain("run-lead");
+    expect(offers).not.toContain("run-stranger");
+    for (const stop of stops) stop();
+    installScriptHooks(undefined);
+  }).pipe(Effect.scoped, Effect.provide(env())),
 );

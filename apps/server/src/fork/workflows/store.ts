@@ -41,7 +41,18 @@ export interface JobRow {
   readonly outcome: JobOutcome | null;
   readonly outcomeDetail: string | null;
   readonly doneToken: string;
-  readonly pausedAt?: string | null;
+  readonly pausedAt: string | null;
+  readonly pausedBy: PausedBy | null;
+  readonly pauseSeq: number;
+}
+
+export type PausedBy = "agent" | "owner";
+export type HoldReason = "paused" | "capacity";
+
+export interface PauseState {
+  readonly paused: boolean;
+  readonly pausedBy: PausedBy | null;
+  readonly pauseSeq: number;
 }
 
 export interface ThreadJob extends JobRow {
@@ -74,6 +85,68 @@ export interface ChildRunOrigin {
 
 export type AttemptStatus = "journaled" | "held" | "admitted" | "settled" | "refused" | "stopped";
 
+/** Step 1's answer: a reservation, no tracked capacity at all (no tree), or a full tree. */
+export type AttemptCapacity =
+  | { readonly _tag: "Reserved"; readonly reservationId: string }
+  | { readonly _tag: "Untracked" }
+  | { readonly _tag: "Full" };
+
+export interface AttemptDecisionInput extends Omit<AttemptInput, "reservationId"> {
+  readonly capacity: AttemptCapacity;
+}
+
+export type AttemptDecision =
+  | { readonly _tag: "Admitted"; readonly row: AttemptRow }
+  | { readonly _tag: "Held"; readonly reason: HoldReason; readonly row: AttemptRow }
+  | { readonly _tag: "Stopping" }
+  | { readonly _tag: "Closed"; readonly row: AttemptRow };
+
+export interface HeldCounts {
+  readonly paused: number;
+  readonly capacity: number;
+}
+
+export type SteerState = "pending" | "queued" | "steered" | "started_followup" | "rejected";
+
+export interface SteerInsert {
+  readonly runId: string;
+  readonly callName: string;
+  readonly attemptIndex: number;
+  readonly childRunId: string;
+  readonly childThreadId: string;
+  readonly targetRunId: string;
+  readonly text: string;
+  readonly by: PausedBy;
+  readonly seq?: number | undefined;
+}
+
+export interface SteerRow {
+  readonly runId: string;
+  readonly seq: number;
+  readonly callName: string;
+  readonly attemptIndex: number;
+  readonly childRunId: string;
+  readonly childThreadId: string;
+  readonly targetRunId: string;
+  readonly clientRequestId: string;
+  readonly commandId: string;
+  readonly messageId: string;
+  readonly text: string;
+  readonly by: PausedBy;
+  readonly state: SteerState;
+  readonly landedRunId: string | null;
+  readonly error: string | null;
+  readonly at: string;
+  readonly updatedAt: string;
+}
+
+/** `undefined` keeps a field, `null` clears it. */
+export interface SteerUpdate {
+  readonly state: SteerState;
+  readonly landedRunId?: string | null | undefined;
+  readonly error?: string | null | undefined;
+}
+
 export interface AttemptInput {
   readonly runId: string;
   readonly callName: string;
@@ -95,8 +168,9 @@ export interface AttemptRow {
   readonly payloadJson: string;
   readonly payloadHash: string;
   readonly status: AttemptStatus;
-  readonly holdReason: "paused" | "capacity" | null;
+  readonly holdReason: HoldReason | null;
   readonly reservationId: string | null;
+  readonly modelJson: string | null;
   readonly routeJson: string | null;
   readonly decisionJson: string | null;
   readonly tokenDelta: number | null;
@@ -104,6 +178,8 @@ export interface AttemptRow {
   readonly charged: boolean;
   /** Why an attempt closed unstarted: only `start_refused` may retry, `refused` (fence or admission) settles. */
   readonly refusal: AttemptRefusal | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
 }
 
 export interface AttemptRefusal {
@@ -243,10 +319,35 @@ export class WorkflowsJobStore extends Context.Service<
       callName: string,
     ) => Effect.Effect<ReadonlyArray<AttemptRow>, Failure>;
     readonly appendAttempt: (next: NextAttempt) => Effect.Effect<AttemptRow, Failure>;
-    /** Attempts of a script waiting in `held` (paused or out of capacity). */
+    /** Every attempt of a script, in call order. */
+    readonly allAttemptsOfRun: (runId: string) => Effect.Effect<ReadonlyArray<AttemptRow>, Failure>;
+    /** Attempts of a script waiting in `held` (paused or out of capacity), in call order. */
     readonly heldAttempts: (runId: string) => Effect.Effect<ReadonlyArray<AttemptRow>, Failure>;
-    /** Records an attempt that found no slot; a later decision admits it. */
-    readonly holdAttempt: (input: AttemptInput) => Effect.Effect<AttemptRow, Failure>;
+    readonly heldCountsOfRun: (runId: string) => Effect.Effect<HeldCounts, Failure>;
+    /** Open, unpaused runs with a held attempt, optionally only those started by these threads. */
+    readonly openRunsWithHeldAttempts: (
+      callerThreadIds?: ReadonlyArray<string>,
+    ) => Effect.Effect<ReadonlyArray<string>, Failure>;
+    /** The single admission commit point: re-reads the pause and job state and writes the attempt in one `BEGIN IMMEDIATE`. */
+    readonly decideAttempt: (
+      input: AttemptDecisionInput,
+    ) => Effect.Effect<AttemptDecision, Failure>;
+    /** Null when the job is missing or no longer open. */
+    readonly pauseJob: (runId: string, by: PausedBy) => Effect.Effect<PauseState | null, Failure>;
+    readonly resumeJob: (runId: string) => Effect.Effect<PauseState | null, Failure>;
+    /** Writes a `pending` steer intent; a repeated `seq` returns the existing row instead. */
+    readonly insertSteer: (
+      input: SteerInsert,
+    ) => Effect.Effect<{ readonly row: SteerRow; readonly existing: boolean }, Failure>;
+    readonly getSteer: (runId: string, seq: number) => Effect.Effect<SteerRow | null, Failure>;
+    readonly listSteers: (runId: string) => Effect.Effect<ReadonlyArray<SteerRow>, Failure>;
+    readonly pendingOrQueuedSteers: () => Effect.Effect<ReadonlyArray<SteerRow>, Failure>;
+    /** Moves a `pending` or `queued` steer; a settled steer is returned unchanged. */
+    readonly updateSteer: (
+      runId: string,
+      seq: number,
+      patch: SteerUpdate,
+    ) => Effect.Effect<SteerRow | null, Failure>;
     /** Closes an attempt refused before admission as terminal, so a repair after a crash settles it instead of admitting it again. */
     readonly refuseAttempt: (
       input: AttemptInput,
@@ -514,7 +615,9 @@ interface JobDbRow {
   readonly outcome: JobOutcome | null;
   readonly outcome_detail: string | null;
   readonly done_token: string | null;
-  readonly paused_at?: string | null;
+  readonly paused_at: string | null;
+  readonly paused_by: PausedBy | null;
+  readonly pause_seq: number | null;
 }
 
 interface AttemptDbRow {
@@ -526,15 +629,64 @@ interface AttemptDbRow {
   readonly payload_json: string;
   readonly payload_hash: string;
   readonly status: AttemptStatus;
-  readonly hold_reason: "paused" | "capacity" | null;
+  readonly hold_reason: HoldReason | null;
   readonly reservation_id: string | null;
+  readonly model_json: string | null;
   readonly route_json: string | null;
   readonly decision_json: string | null;
   readonly token_delta: number | null;
   readonly token_unknown: number;
   readonly charged: number;
   readonly outcome_json: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
 }
+
+interface SteerDbRow {
+  readonly run_id: string;
+  readonly seq: number;
+  readonly call_name: string;
+  readonly attempt_index: number;
+  readonly child_run_id: string;
+  readonly child_thread_id: string;
+  readonly target_run_id: string;
+  readonly client_request_id: string;
+  readonly command_id: string;
+  readonly message_id: string;
+  readonly text: string;
+  readonly by: PausedBy;
+  readonly state: SteerState;
+  readonly landed_run_id: string | null;
+  readonly error: string | null;
+  readonly at: string;
+  readonly updated_at: string;
+}
+
+const toSteer = (row: SteerDbRow): SteerRow => ({
+  runId: row.run_id,
+  seq: row.seq,
+  callName: row.call_name,
+  attemptIndex: row.attempt_index,
+  childRunId: row.child_run_id,
+  childThreadId: row.child_thread_id,
+  targetRunId: row.target_run_id,
+  clientRequestId: row.client_request_id,
+  commandId: row.command_id,
+  messageId: row.message_id,
+  text: row.text,
+  by: row.by,
+  state: row.state,
+  landedRunId: row.landed_run_id,
+  error: row.error,
+  at: row.at,
+  updatedAt: row.updated_at,
+});
+
+export const steerIds = (runId: string, seq: number) => ({
+  clientRequestId: `fork-wf-steer:${runId}:${seq}`,
+  commandId: `command:fork:wf-steer:${runId}:${seq}`,
+  messageId: `message:fork:wf-steer:${runId}:${seq}`,
+});
 
 interface EventDbRow {
   readonly run_id: string;
@@ -575,6 +727,8 @@ const toJob = (row: JobDbRow): JobRow => ({
   outcomeDetail: row.outcome_detail,
   doneToken: row.done_token ?? "",
   pausedAt: row.paused_at ?? null,
+  pausedBy: row.paused_by ?? null,
+  pauseSeq: row.pause_seq ?? 0,
 });
 
 const toThreadJob = (row: ThreadJobDbRow): ThreadJob => ({
@@ -804,12 +958,15 @@ const make = Effect.gen(function* () {
     status: row.status,
     holdReason: row.hold_reason,
     reservationId: row.reservation_id,
+    modelJson: row.model_json,
     routeJson: row.route_json,
     decisionJson: row.decision_json,
     tokenDelta: row.token_delta,
     tokenUnknown: row.token_unknown === 1,
     charged: row.charged === 1,
     refusal: refusalOf(row.outcome_json),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   });
 
   const refusalOf = (json: string | null): AttemptRefusal | null => {
@@ -836,26 +993,54 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  const heldAttempts = read("Could not read workflow attempts.", (runId: string) =>
+  // rowid breaks ties inside one millisecond, so the order is the order the calls were made.
+  const allAttemptsOfRun = read("Could not read workflow attempts.", (runId: string) =>
     sql<AttemptDbRow>`SELECT * FROM fork_wf_attempts
-      WHERE run_id = ${runId} AND status = 'held' ORDER BY call_name, attempt_index`.pipe(
+      WHERE run_id = ${runId} ORDER BY created_at, rowid`.pipe(
       Effect.map((rows) => rows.map(toAttempt)),
     ),
   );
 
+  const heldAttempts = read("Could not read workflow attempts.", (runId: string) =>
+    sql<AttemptDbRow>`SELECT * FROM fork_wf_attempts
+      WHERE run_id = ${runId} AND status = 'held' ORDER BY created_at, rowid`.pipe(
+      Effect.map((rows) => rows.map(toAttempt)),
+    ),
+  );
+
+  const heldCountsOfRun = read("Could not count held workflow attempts.", (runId: string) =>
+    sql<{
+      readonly paused: number | null;
+      readonly capacity: number | null;
+    }>`SELECT sum(hold_reason = 'paused') AS paused, sum(hold_reason = 'capacity') AS capacity
+      FROM fork_wf_attempts WHERE run_id = ${runId} AND status = 'held'`.pipe(
+      Effect.map((rows) => ({ paused: rows[0]?.paused ?? 0, capacity: rows[0]?.capacity ?? 0 })),
+    ),
+  );
+
+  const openRunsWithHeldAttempts = read(
+    "Could not read held workflow attempts.",
+    (callerThreadIds?: ReadonlyArray<string>) =>
+      sql<{ readonly run_id: string }>`SELECT DISTINCT j.run_id FROM fork_wf_jobs j
+        JOIN fork_wf_attempts a ON a.run_id = j.run_id AND a.status = 'held'
+        WHERE j.state IN ('admitted', 'running') AND j.paused_at IS NULL
+          AND (${callerThreadIds === undefined ? 1 : 0} = 1
+            OR j.caller_thread_id IN (SELECT value FROM json_each(${jsonText(callerThreadIds ?? [])})))
+        ORDER BY j.created_at, j.run_id`.pipe(Effect.map((rows) => rows.map((row) => row.run_id))),
+  );
+
   const writeAttempt = Effect.fn("forkWorkflows.writeAttempt")(function* (
     input: AttemptInput,
-    status: "journaled" | "admitted" | "held",
+    status: "journaled" | "admitted",
   ) {
     const at = yield* now;
     const key = input.attemptKey ?? input.callName;
-    const hold = status === "held" ? "capacity" : null;
     yield* sql`INSERT INTO fork_wf_attempts (run_id, call_name, attempt_index, attempt_key,
           payload_json, payload_hash, model_json, route_json, status, hold_reason, reservation_id,
           created_at, updated_at)
         VALUES (${input.runId}, ${input.callName}, ${input.attemptIndex ?? 0}, ${key},
           ${input.payloadJson}, ${input.payloadHash}, ${input.modelJson ?? null},
-          ${input.routeJson ?? null}, ${status}, ${hold}, ${input.reservationId}, ${at}, ${at})
+          ${input.routeJson ?? null}, ${status}, NULL, ${input.reservationId}, ${at}, ${at})
         ON CONFLICT (run_id, attempt_key) DO UPDATE SET
           reservation_id = CASE WHEN fork_wf_attempts.status IN ('journaled', 'held')
             THEN excluded.reservation_id ELSE fork_wf_attempts.reservation_id END,
@@ -873,10 +1058,132 @@ const make = Effect.gen(function* () {
       writeAttempt(input, input.reservationId === null ? "journaled" : "admitted"),
     );
 
-  const holdAttempt: WorkflowsJobStore["Service"]["holdAttempt"] = (input) =>
+  const decideAttempt: WorkflowsJobStore["Service"]["decideAttempt"] = (input) =>
     tx(
-      "Could not hold a workflow attempt.",
-      writeAttempt({ ...input, reservationId: null }, "held"),
+      "Could not decide a workflow attempt.",
+      Effect.gen(function* () {
+        const job = yield* jobByRunId(input.runId);
+        if (job === null || (job.state !== "admitted" && job.state !== "running")) {
+          return { _tag: "Stopping" } satisfies AttemptDecision;
+        }
+        const key = input.attemptKey ?? input.callName;
+        const prior = yield* attemptRow(input.runId, key);
+        if (prior !== null && prior.status === "admitted") {
+          return { _tag: "Admitted", row: prior } satisfies AttemptDecision;
+        }
+        if (prior !== null && prior.status !== "journaled" && prior.status !== "held") {
+          return { _tag: "Closed", row: prior } satisfies AttemptDecision;
+        }
+        const capacity = input.capacity;
+        const hold: HoldReason | null =
+          job.pausedAt !== null ? "paused" : capacity._tag === "Full" ? "capacity" : null;
+        const reservationId =
+          hold === null && capacity._tag === "Reserved" ? capacity.reservationId : null;
+        const status = hold !== null ? "held" : reservationId === null ? "journaled" : "admitted";
+        const at = yield* now;
+        yield* sql`INSERT INTO fork_wf_attempts (run_id, call_name, attempt_index, attempt_key,
+            payload_json, payload_hash, model_json, route_json, status, hold_reason, reservation_id,
+            created_at, updated_at)
+          VALUES (${input.runId}, ${input.callName}, ${input.attemptIndex ?? 0}, ${key},
+            ${input.payloadJson}, ${input.payloadHash}, ${input.modelJson ?? null},
+            ${input.routeJson ?? null}, ${status}, ${hold}, ${reservationId}, ${at}, ${at})
+          ON CONFLICT (run_id, attempt_key) DO UPDATE SET status = excluded.status,
+            hold_reason = excluded.hold_reason, reservation_id = excluded.reservation_id,
+            updated_at = excluded.updated_at`;
+        const row = (yield* attemptRow(input.runId, key))!;
+        return hold === null
+          ? ({ _tag: "Admitted", row } satisfies AttemptDecision)
+          : ({ _tag: "Held", reason: hold, row } satisfies AttemptDecision);
+      }),
+    );
+
+  const setPause = (runId: string, by: PausedBy | null) =>
+    tx(
+      by === null ? "Could not resume a workflow script." : "Could not pause a workflow script.",
+      Effect.gen(function* () {
+        const row = yield* jobByRunId(runId);
+        if (row === null || (row.state !== "admitted" && row.state !== "running")) return null;
+        const paused = by !== null;
+        if ((row.pausedAt !== null) !== paused) {
+          const at = yield* now;
+          yield* sql`UPDATE fork_wf_jobs SET paused_at = ${paused ? at : null},
+            paused_by = ${by}, pause_seq = pause_seq + 1, updated_at = ${at}
+            WHERE run_id = ${runId}`;
+        }
+        const after = (yield* jobByRunId(runId))!;
+        return {
+          state: { paused, pausedBy: after.pausedBy, pauseSeq: after.pauseSeq },
+          callerThreadId: after.callerThreadId,
+        };
+      }),
+    ).pipe(
+      Effect.tap((written) =>
+        Effect.sync(() => {
+          if (written === null) return;
+          publishThreadRun(written.callerThreadId, runId);
+          publishJobChange(written.callerThreadId);
+        }),
+      ),
+      Effect.map((written): PauseState | null => written?.state ?? null),
+    );
+
+  const pauseJob: WorkflowsJobStore["Service"]["pauseJob"] = (runId, by) => setPause(runId, by);
+  const resumeJob: WorkflowsJobStore["Service"]["resumeJob"] = (runId) => setPause(runId, null);
+
+  const steerRow = (runId: string, seq: number) =>
+    sql<SteerDbRow>`SELECT * FROM fork_wf_steers WHERE run_id = ${runId} AND seq = ${seq}`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toSteer(rows[0]))),
+    );
+
+  const insertSteer: WorkflowsJobStore["Service"]["insertSteer"] = (input) =>
+    tx(
+      "Could not record a workflow steer.",
+      Effect.gen(function* () {
+        if (input.seq !== undefined) {
+          const known = yield* steerRow(input.runId, input.seq);
+          if (known !== null) return { row: known, existing: true };
+        }
+        const seq =
+          input.seq ??
+          (yield* sql<{ readonly n: number }>`SELECT COALESCE(MAX(seq), 0) + 1 AS n
+            FROM fork_wf_steers WHERE run_id = ${input.runId}`)[0]!.n;
+        const ids = steerIds(input.runId, seq);
+        const at = yield* now;
+        yield* sql`INSERT INTO fork_wf_steers (run_id, seq, call_name, attempt_index, child_run_id,
+            child_thread_id, target_run_id, client_request_id, command_id, message_id, text, by,
+            state, at, updated_at)
+          VALUES (${input.runId}, ${seq}, ${input.callName}, ${input.attemptIndex},
+            ${input.childRunId}, ${input.childThreadId}, ${input.targetRunId},
+            ${ids.clientRequestId}, ${ids.commandId}, ${ids.messageId}, ${input.text}, ${input.by},
+            'pending', ${at}, ${at})`;
+        return { row: (yield* steerRow(input.runId, seq))!, existing: false };
+      }),
+    );
+
+  const getSteer = read("Could not read a workflow steer.", steerRow);
+  const listSteers = read("Could not read workflow steers.", (runId: string) =>
+    sql<SteerDbRow>`SELECT * FROM fork_wf_steers WHERE run_id = ${runId} ORDER BY seq`.pipe(
+      Effect.map((rows) => rows.map(toSteer)),
+    ),
+  );
+  const pendingOrQueuedSteers = read("Could not read workflow steers.", () =>
+    sql<SteerDbRow>`SELECT * FROM fork_wf_steers WHERE state IN ('pending', 'queued')
+      ORDER BY at, run_id, seq`.pipe(Effect.map((rows) => rows.map(toSteer))),
+  );
+
+  const updateSteer: WorkflowsJobStore["Service"]["updateSteer"] = (runId, seq, patch) =>
+    tx(
+      "Could not update a workflow steer.",
+      Effect.gen(function* () {
+        const row = yield* steerRow(runId, seq);
+        if (row === null || (row.state !== "pending" && row.state !== "queued")) return row;
+        const landed = patch.landedRunId === undefined ? row.landedRunId : patch.landedRunId;
+        const error = patch.error === undefined ? row.error : patch.error;
+        yield* sql`UPDATE fork_wf_steers SET state = ${patch.state}, landed_run_id = ${landed},
+            error = ${error}, updated_at = ${yield* now}
+          WHERE run_id = ${runId} AND seq = ${seq}`;
+        return yield* steerRow(runId, seq);
+      }),
     );
 
   const refuseAttempt: WorkflowsJobStore["Service"]["refuseAttempt"] = (input, refusal) =>
@@ -1436,9 +1743,23 @@ const make = Effect.gen(function* () {
     journalAttempt,
     attempt,
     attemptsOf,
+    allAttemptsOfRun,
     heldAttempts,
+    heldCountsOfRun,
+    openRunsWithHeldAttempts,
+    decideAttempt: Effect.fn("WorkflowsJobStore.decideAttempt")((input) =>
+      announcing((_runId: string) => decideAttempt(input))(input.runId),
+    ),
+    pauseJob,
+    resumeJob,
+    insertSteer: Effect.fn("WorkflowsJobStore.insertSteer")((input) =>
+      announcing((_runId: string) => insertSteer(input))(input.runId),
+    ),
+    getSteer,
+    listSteers,
+    pendingOrQueuedSteers,
+    updateSteer: announcing(updateSteer),
     appendAttempt,
-    holdAttempt,
     refuseAttempt,
     retryCount,
     spentTotal,

@@ -514,6 +514,10 @@ const FORK_ROUTES: ReadonlyArray<
   ["GET", "/api/fork/workflows/runs/script-run/events?threadId=thread-lead", 200],
   ["GET", "/api/fork/workflows/threads/thread-lead/runs", 200],
   ["GET", "/api/fork/workflows/threads/thread-lead/events/stream", 200],
+  ["POST", "/api/fork/workflows/runs/script-run/pause", 400],
+  ["POST", "/api/fork/workflows/runs/script-run/resume", 400],
+  ["POST", "/api/fork/workflows/runs/script-run/steer", 400],
+  ["GET", "/api/fork/workflows/runs/script-run/timeline?threadId=thread-lead", 200],
 ];
 
 const authEnvironmentId = EnvironmentId.make("environment-orch-prod");

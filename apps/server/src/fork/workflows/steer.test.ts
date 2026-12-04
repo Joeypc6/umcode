@@ -1,0 +1,821 @@
+// @effect-diagnostics effectFnOpportunity:off globalTimers:off globalDate:off globalRandomInEffect:off unnecessaryEffectGen:off
+import { expect, it } from "@effect/vitest";
+import {
+  CommandId,
+  EventId,
+  MessageId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunId,
+  ThreadId,
+  type OrchestrationV2Command,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
+
+import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
+import { CodexProviderCapabilitiesV2 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
+import * as EffectWorker from "../../orchestration-v2/EffectWorker.ts";
+import * as EventSink from "../../orchestration-v2/EventSink.ts";
+import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
+import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderReplayHarness from "../../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as ThreadCommandExecutor from "../../orchestration-v2/ThreadCommandExecutor.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import * as ServerSettings from "../../serverSettings.ts";
+import { WorkflowRunNotFoundError, Workflows } from "../../workflows/Workflows.ts";
+import {
+  hasQueuedSteer,
+  reconcileQueuedSteersForThread,
+  reconcileSteersOnBoot,
+  steerMessageFor,
+  steerScriptWorker,
+  type SteerInput,
+} from "./steer.ts";
+import * as Store from "./store.ts";
+
+const RUN = "script-run";
+
+type Dispatch = Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
+
+interface FakeRun {
+  readonly id: string;
+  readonly status: OrchestrationV2Run["status"];
+}
+
+const fakeThreads = () => {
+  const state = {
+    shells: new Map<string, OrchestrationV2ThreadShell | null>(),
+    messages: new Map<string, string | null>(),
+    runs: new Map<string, FakeRun>(),
+    receipts: new Set<string>(),
+    dispatched: [] as Array<Dispatch>,
+    reads: [] as Array<string>,
+    land: (command: Dispatch): string | null =>
+      command.dispatchMode.type === "steer_active" ? command.dispatchMode.targetRunId : null,
+    fail: null as string | null,
+  };
+  const layer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+    getThreadShell: (id) => Effect.succeed(state.shells.get(id) ?? null),
+    hasReceipt: (commandId) => Effect.succeed(state.receipts.has(commandId)),
+    getThreadRecords: (id, fields, filter) =>
+      Effect.sync(() => {
+        state.reads.push(`${id}:${fields.join(",")}`);
+        return {
+          messages: [...state.messages]
+            .filter(([messageId]) => filter?.messageIds?.includes(MessageId.make(messageId)))
+            .map(([messageId, runId]) => ({ id: messageId, runId })),
+          runs: [...state.runs.values()].filter((run) =>
+            filter?.runIds?.includes(RunId.make(run.id)),
+          ),
+        };
+      }) as never,
+    dispatch: (command) =>
+      Effect.suspend(() => {
+        if (command.type !== "message.dispatch") return Effect.die("unexpected command");
+        state.dispatched.push(command);
+        if (state.fail !== null) {
+          return Effect.fail({ _tag: "OrchestratorDispatchError", message: state.fail } as never);
+        }
+        state.receipts.add(command.commandId);
+        state.messages.set(command.messageId, state.land(command));
+        return Effect.succeed({ replayed: false, storedEvents: [] } as never);
+      }),
+  });
+  return { state, layer };
+};
+
+const fakeWorkflows = (threadOf: ReadonlyMap<string, string | null>) =>
+  Layer.mock(Workflows)({
+    get: (runId) =>
+      threadOf.has(runId)
+        ? Effect.succeed({
+            run: {},
+            steps: [{ threadId: null }, { threadId: threadOf.get(runId) ?? null }],
+            references: [],
+          } as never)
+        : Effect.fail(new WorkflowRunNotFoundError({ runId })),
+  });
+
+const openScript = (store: Store.WorkflowsJobStore["Service"]) =>
+  store
+    .admit({
+      startKey: "key",
+      hostVersion: 1,
+      callerThreadId: "caller",
+      projectId: "project",
+      payloadJson: "{}",
+    })
+    .pipe(Effect.andThen(store.started("key", RUN)));
+
+/** A call with an admitted attempt bound to `childRunId` unless told otherwise. */
+const seedCall = (
+  store: Store.WorkflowsJobStore["Service"],
+  name: string,
+  label: string | undefined,
+  childRunId: string | null,
+  options: { readonly settled?: boolean; readonly reservationId?: string | null } = {},
+) =>
+  Effect.gen(function* () {
+    yield* store.appendCall(RUN, name, { callHash: name, label, call: {} });
+    yield* store.journalAttempt({
+      runId: RUN,
+      callName: name,
+      payloadJson: "{}",
+      payloadHash: name,
+      reservationId: options.reservationId === undefined ? `res-${name}` : options.reservationId,
+    });
+    if (childRunId !== null) yield* store.bindAttemptChild(RUN, name, childRunId);
+    if (options.settled === true) yield* store.appendSettle(RUN, name, { outcome: { ok: true } });
+  });
+
+const input = (over: Partial<SteerInput> = {}): SteerInput => ({
+  runId: RUN,
+  label: "Fix auth",
+  text: "use the new token",
+  by: "owner",
+  callerLink: "t3://thread/caller",
+  ...over,
+});
+
+const shell = (id: string, activeRunId: string | null) =>
+  liveThreadShell(ThreadId.make(id), {
+    activeRunId: activeRunId === null ? null : RunId.make(activeRunId),
+  });
+
+const unitWorld = () => {
+  const threads = fakeThreads();
+  const children = new Map<string, string | null>([
+    ["child-auth", "worker-auth"],
+    ["child-api", "worker-api"],
+    ["child-docs", "worker-docs"],
+    ["child-idle", null],
+  ]);
+  threads.state.shells.set("worker-auth", shell("worker-auth", "turn-auth"));
+  threads.state.shells.set("worker-api", shell("worker-api", "turn-api"));
+  threads.state.shells.set("worker-docs", shell("worker-docs", null));
+  return {
+    threads,
+    layer: Layer.mergeAll(threads.layer, fakeWorkflows(children)),
+  };
+};
+
+const withUnitWorld = <A, E>(
+  body: (
+    world: ReturnType<typeof unitWorld>,
+    store: Store.WorkflowsJobStore["Service"],
+  ) => Effect.Effect<
+    A,
+    E,
+    Store.WorkflowsJobStore | Workflows | ThreadManagementService.ThreadManagementService
+  >,
+) =>
+  Effect.gen(function* () {
+    const world = unitWorld();
+    return yield* Effect.gen(function* () {
+      const store = yield* Store.WorkflowsJobStore;
+      yield* openScript(store);
+      return yield* body(world, store);
+    }).pipe(Effect.provide(Layer.mergeAll(world.layer, Store.layerMemory)));
+  });
+
+it.effect("resolves an exact label first, then a unique case-insensitive prefix", () =>
+  withUnitWorld((world, store) =>
+    Effect.gen(function* () {
+      yield* seedCall(store, "fix-auth~1", "Fix auth", "child-auth");
+      yield* seedCall(store, "fix-auth-tests~2", "Fix auth tests", "child-api");
+      const exact = yield* steerScriptWorker(input());
+      expect(exact).toMatchObject({
+        callName: "fix-auth~1",
+        childThreadId: "worker-auth",
+        targetRunId: "turn-auth",
+        state: "steered",
+        landedRunId: "turn-auth",
+      });
+      const prefix = yield* steerScriptWorker(input({ label: "  fix AUTH t " }));
+      expect(prefix).toMatchObject({ callName: "fix-auth-tests~2", state: "steered" });
+      const byName = yield* steerScriptWorker(input({ label: "FIX-AUTH-T" }));
+      expect(byName.callName).toBe("fix-auth-tests~2");
+      expect(world.threads.state.dispatched[0]).toMatchObject({
+        threadId: "worker-auth",
+        commandId: `command:fork:wf-steer:${RUN}:1`,
+        messageId: `message:fork:wf-steer:${RUN}:1`,
+        text: "[steer from t3://thread/caller] use the new token",
+        attachments: [],
+        dispatchMode: { type: "steer_active", targetRunId: "turn-auth" },
+        deliveryIntent: "steer",
+        createdBy: "user",
+        creationSource: "web",
+      });
+    }),
+  ),
+);
+
+it.effect("lists the candidates of an ambiguous label and refuses calls that are not running", () =>
+  withUnitWorld((world, store) =>
+    Effect.gen(function* () {
+      yield* seedCall(store, "review-a~1", "Review A", "child-auth");
+      yield* seedCall(store, "review-b~2", "Review B", "child-api");
+      yield* seedCall(store, "done~3", "Done", "child-auth", { settled: true });
+      yield* seedCall(store, "held~4", "Held", null, { reservationId: null });
+      const ambiguous = yield* steerScriptWorker(input({ label: "review" })).pipe(Effect.flip);
+      expect(ambiguous.code).toBe("ambiguous");
+      expect(ambiguous.message).toContain("Review A");
+      expect(ambiguous.message).toContain("Review B");
+      for (const label of ["Done", "Held", "nothing"]) {
+        const refused = yield* steerScriptWorker(input({ label })).pipe(Effect.flip);
+        expect(refused).toMatchObject({ code: "not_running", message: `${label} is not running` });
+      }
+      expect((yield* steerScriptWorker(input({ label: "  " })).pipe(Effect.flip)).code).toBe(
+        "invalid",
+      );
+      expect((yield* steerScriptWorker(input({ runId: "missing" })).pipe(Effect.flip)).code).toBe(
+        "not_found",
+      );
+      expect(world.threads.state.dispatched).toEqual([]);
+      expect(yield* store.listSteers(RUN)).toEqual([]);
+    }),
+  ),
+);
+
+it.effect("refuses a worker between turns and writes nothing", () =>
+  withUnitWorld((world, store) =>
+    Effect.gen(function* () {
+      yield* seedCall(store, "docs~1", "Docs", "child-docs");
+      yield* seedCall(store, "idle~2", "Idle", "child-idle");
+      yield* seedCall(store, "gone~3", "Gone", "child-unknown");
+      for (const label of ["Docs", "Idle", "Gone"]) {
+        const refused = yield* steerScriptWorker(input({ label })).pipe(Effect.flip);
+        expect(refused).toMatchObject({
+          code: "between_turns",
+          message: `${label} is between turns; send again when it is working`,
+        });
+      }
+      expect(yield* store.listSteers(RUN)).toEqual([]);
+      expect(world.threads.state.dispatched).toEqual([]);
+    }),
+  ),
+);
+
+it.effect("returns the recorded steer for a repeated seq and never sends twice", () =>
+  withUnitWorld((world, store) =>
+    Effect.gen(function* () {
+      yield* seedCall(store, "fix-auth~1", "Fix auth", "child-auth");
+      const first = yield* steerScriptWorker(input({ seq: 4 }));
+      const again = yield* steerScriptWorker(input({ seq: 4, text: "other" }));
+      expect(again).toEqual(first);
+      expect(world.threads.state.dispatched).toHaveLength(1);
+      yield* store.insertSteer({
+        runId: RUN,
+        callName: "fix-auth~1",
+        attemptIndex: 0,
+        childRunId: "child-auth",
+        childThreadId: "worker-auth",
+        targetRunId: "turn-auth",
+        text: "crashed before send",
+        by: "agent",
+        seq: 9,
+      });
+      const pending = yield* steerScriptWorker(input({ seq: 9 }));
+      expect(pending.state).toBe("pending");
+      world.threads.state.receipts.add(`command:fork:wf-steer:${RUN}:9`);
+      world.threads.state.messages.set(`message:fork:wf-steer:${RUN}:9`, "turn-auth");
+      expect((yield* steerScriptWorker(input({ seq: 9 }))).state).toBe("steered");
+      expect(world.threads.state.dispatched).toHaveLength(1);
+    }),
+  ),
+);
+
+it.effect("records an agent's steer refused by its mode limit or by dispatch as rejected", () =>
+  withUnitWorld((world, store) =>
+    Effect.gen(function* () {
+      yield* seedCall(store, "fix-auth~1", "Fix auth", "child-auth");
+      const limited = yield* steerScriptWorker(
+        input({
+          by: "agent",
+          senderThreadId: ThreadId.make("caller"),
+          agentLimits: { runtimeMode: "approval-required", interactionMode: "default" },
+        }),
+      );
+      expect(limited.state).toBe("rejected");
+      expect(limited.error).toContain("above this caller's approval-required/default limit");
+      expect(world.threads.state.dispatched).toEqual([]);
+      world.threads.state.fail = "Run turn-auth is stopping.";
+      const stopped = yield* steerScriptWorker(
+        input({ by: "agent", senderThreadId: ThreadId.make("caller") }),
+      );
+      expect(stopped).toMatchObject({ state: "rejected", error: "Run turn-auth is stopping." });
+      expect(world.threads.state.dispatched[0]).toMatchObject({
+        createdBy: "agent",
+        creationSource: "mcp",
+        senderThreadId: "caller",
+      });
+      expect((yield* store.listSteers(RUN)).map((row) => row.state)).toEqual([
+        "rejected",
+        "rejected",
+      ]);
+    }),
+  ),
+);
+
+it.effect("reads queued, follow-up and dropped landings from the projection", () =>
+  withUnitWorld((world, store) =>
+    Effect.gen(function* () {
+      yield* seedCall(store, "fix-auth~1", "Fix auth", "child-auth");
+      world.threads.state.land = () => "queued-run";
+      world.threads.state.runs.set("queued-run", { id: "queued-run", status: "queued" });
+      const queued = yield* steerScriptWorker(input());
+      expect(queued).toMatchObject({ state: "queued", landedRunId: null });
+      expect(queued.message).toBe(steerMessageFor("queued"));
+      expect(hasQueuedSteer("worker-auth")).toBe(true);
+      world.threads.state.runs.set("queued-run", { id: "queued-run", status: "running" });
+      yield* reconcileQueuedSteersForThread("worker-auth");
+      expect(yield* store.getSteer(RUN, 1)).toMatchObject({
+        state: "started_followup",
+        landedRunId: "queued-run",
+      });
+      expect(hasQueuedSteer("worker-auth")).toBe(false);
+      world.threads.state.land = () => "dropped-run";
+      world.threads.state.runs.set("dropped-run", { id: "dropped-run", status: "queued" });
+      yield* steerScriptWorker(input());
+      world.threads.state.runs.set("dropped-run", { id: "dropped-run", status: "cancelled" });
+      yield* reconcileQueuedSteersForThread("worker-auth");
+      expect((yield* store.getSteer(RUN, 2))?.state).toBe("rejected");
+      expect(world.threads.state.dispatched).toHaveLength(2);
+    }),
+  ),
+);
+
+it.effect("skips the projection for a worker thread without a queued steer", () =>
+  withUnitWorld((world) =>
+    Effect.gen(function* () {
+      yield* reconcileQueuedSteersForThread("worker-none");
+      expect(hasQueuedSteer("worker-none")).toBe(false);
+      expect(world.threads.state.reads).toEqual([]);
+    }),
+  ),
+);
+
+it.effect("reconciles open steers at startup by receipt and projection without resending", () =>
+  withUnitWorld((world, store) =>
+    Effect.gen(function* () {
+      const steer = (seq: number, childThreadId = "worker-auth") =>
+        store.insertSteer({
+          runId: RUN,
+          callName: "fix-auth~1",
+          attemptIndex: 0,
+          childRunId: "child-auth",
+          childThreadId,
+          targetRunId: "turn-auth",
+          text: `steer ${seq}`,
+          by: "agent",
+          seq,
+        });
+      const ids = (seq: number) => Store.steerIds(RUN, seq);
+      yield* steer(1);
+      yield* steer(2);
+      world.threads.state.messages.set(ids(2).messageId, "turn-auth");
+      yield* steer(3);
+      yield* store.updateSteer(RUN, 3, { state: "queued" });
+      world.threads.state.messages.set(ids(3).messageId, "followup-run");
+      world.threads.state.runs.set("followup-run", { id: "followup-run", status: "running" });
+      yield* steer(4);
+      yield* store.updateSteer(RUN, 4, { state: "queued" });
+      world.threads.state.messages.set(ids(4).messageId, "waiting-run");
+      world.threads.state.runs.set("waiting-run", { id: "waiting-run", status: "queued" });
+      yield* steer(5, "worker-deleted");
+      yield* store.updateSteer(RUN, 5, { state: "queued" });
+      yield* steer(6);
+      const receipts = new Set([ids(2).commandId, ids(6).commandId]);
+      yield* reconcileSteersOnBoot((commandId) => Effect.succeed(receipts.has(commandId)));
+      const rows = yield* store.listSteers(RUN);
+      expect(rows.map((row) => [row.seq, row.state, row.landedRunId, row.error])).toEqual([
+        [1, "rejected", null, "not sent before restart"],
+        [2, "steered", "turn-auth", null],
+        [3, "started_followup", "followup-run", null],
+        [4, "queued", null, null],
+        [5, "rejected", null, "the worker thread was deleted"],
+        [6, "rejected", null, "the steer never reached the worker"],
+      ]);
+      expect(hasQueuedSteer("worker-auth")).toBe(true);
+      expect(hasQueuedSteer("worker-deleted")).toBe(false);
+      expect(world.threads.state.dispatched).toEqual([]);
+    }),
+  ),
+);
+
+const driver = ProviderDriverKind.make("codex");
+const instanceId = ProviderInstanceId.make("codex");
+const modelSelection = { instanceId, model: "test-model" };
+
+/** A real upstream Orchestrator and ThreadManagementService over a scripted provider, as SteeringCompletion's harness. */
+const realHarness = Effect.fn("steerTest.realHarness")(function* (name: string, canSteer: boolean) {
+  const cwd = yield* checkpointWorkspace(name);
+  const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+  const started: Array<ProviderAdapter.ProviderAdapterV2TurnInput> = [];
+  const steered: Array<string> = [];
+  const capabilities = {
+    ...CodexProviderCapabilitiesV2,
+    turns: {
+      ...CodexProviderCapabilitiesV2.turns,
+      supportsActiveSteering: canSteer,
+      supportsSteeringByInterruptRestart: false,
+    },
+  };
+  const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+    instanceId,
+    driver,
+    getCapabilities: () => Effect.succeed(capabilities),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+    openSession: (session) =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const startTurn = (turn: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+          Effect.gen(function* () {
+            started.push(turn);
+            yield* Queue.offer(events, {
+              type: "provider_turn.updated",
+              driver,
+              providerTurn: {
+                id: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
+                providerThreadId: turn.providerThread.id,
+                nodeId: turn.rootNodeId,
+                runAttemptId: turn.attemptId,
+                nativeTurnRef: { driver, nativeId: `native:${turn.attemptId}`, strength: "strong" },
+                ordinal: turn.providerTurnOrdinal,
+                status: "running",
+                startedAt: now,
+                completedAt: null,
+              },
+            });
+          });
+        return {
+          instanceId,
+          driver,
+          providerSessionId: session.providerSessionId,
+          providerSession: {
+            id: session.providerSessionId,
+            driver,
+            providerInstanceId: instanceId,
+            status: "ready",
+            cwd,
+            model: modelSelection.model,
+            capabilities,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+          events: Stream.fromQueue(events),
+          ensureThread: ({ threadId }) =>
+            Effect.succeed({
+              id: ProviderThreadId.make(`provider-thread:${threadId}`),
+              driver,
+              providerInstanceId: instanceId,
+              providerSessionId: session.providerSessionId,
+              appThreadId: threadId,
+              ownerNodeId: null,
+              nativeThreadRef: { driver, nativeId: "native-thread", strength: "strong" },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: null,
+              lastRunOrdinal: null,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+            }),
+          resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+          startTurn,
+          compactThread: startTurn,
+          steerTurn: (turn) => Effect.sync(() => void steered.push(turn.message.text)),
+          interruptTurn: () => Effect.void,
+          respondToRuntimeRequest: () => Effect.void,
+          readThreadSnapshot: () => Effect.die("unused"),
+          rollbackThread: () => Effect.die("unused"),
+          forkThread: () => Effect.die("unused"),
+        };
+      }),
+  };
+  const layer = ThreadManagementService.layer.pipe(
+    Layer.provideMerge(
+      ProviderReplayHarness.layerWithRegistry(
+        { name },
+        ProviderAdapterRegistry.layerSingle(adapter),
+        { runEffectWorker: false },
+      ),
+    ),
+    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory))),
+  );
+  const threadId = ThreadId.make(`thread:${name}`);
+  const startFirstTurn = Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create"),
+      threadId,
+      projectId: ProjectId.make(`project:${name}`),
+      title: "Script worker",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: cwd,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const running = yield* orchestrator.streamDomainEvents.pipe(
+      Stream.filter(
+        (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+      ),
+      Stream.take(1),
+      Stream.runDrain,
+      Effect.forkScoped,
+    );
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("first"),
+      threadId,
+      messageId: MessageId.make("message:first"),
+      text: "first",
+      attachments: [],
+      modelSelection,
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "agent",
+      creationSource: "server",
+    });
+    yield* worker.drain();
+    yield* Fiber.join(running);
+    yield* (yield* ThreadCommandExecutor.ThreadCommandExecutor).withLock(threadId, Effect.void);
+  });
+  const completeFirstTurn = Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+    const first = started[0]!;
+    const settled = yield* orchestrator.streamDomainEvents.pipe(
+      Stream.filter(
+        (event) =>
+          event.type === "run.updated" &&
+          event.payload.id === first.runId &&
+          event.payload.status === "completed",
+      ),
+      Stream.take(1),
+      Stream.runDrain,
+      Effect.forkScoped({ startImmediately: true }),
+    );
+    const turn = (yield* orchestrator.getThreadProjection(threadId)).providerTurns[0]!;
+    yield* Queue.offer(events, {
+      type: "provider_turn.updated",
+      driver,
+      providerTurn: { ...turn, status: "completed", completedAt: yield* DateTime.now },
+    });
+    yield* Queue.offer(events, {
+      type: "turn.terminal",
+      driver,
+      providerThreadId: turn.providerThreadId,
+      providerTurnId: turn.id,
+      runOrdinal: first.runOrdinal,
+      status: "completed",
+      failure: null,
+      threadDisposition: "reusable",
+    });
+    yield* Fiber.join(settled);
+    yield* worker.drain();
+  });
+  const workflows = fakeWorkflows(new Map([["child-run", threadId]]));
+  return {
+    threadId,
+    events,
+    started,
+    steered,
+    layer,
+    workflows,
+    startFirstTurn,
+    completeFirstTurn,
+  };
+});
+
+/** Seeds the script whose `Worker` call runs in the harness thread, then runs `body` with the store. */
+const onScript = <A, E, R>(
+  harness: Effect.Success<ReturnType<typeof realHarness>>,
+  body: (store: Store.WorkflowsJobStore["Service"]) => Effect.Effect<A, E, R>,
+) =>
+  Effect.gen(function* () {
+    const store = yield* Store.WorkflowsJobStore;
+    yield* openScript(store);
+    yield* seedCall(store, "worker~1", "Worker", "child-run");
+    yield* harness.startFirstTurn;
+    return yield* body(store);
+  }).pipe(Effect.provide(Layer.mergeAll(harness.layer, harness.workflows, Store.layerMemory)));
+
+it.effect("entry check (a): a running turn takes the steer", () =>
+  Effect.gen(function* () {
+    const harness = yield* realHarness("fork-steer-running", true);
+    yield* onScript(harness, (store) =>
+      Effect.gen(function* () {
+        const outcome = yield* steerScriptWorker(input({ label: "work" }));
+        const firstRun = harness.started[0]!.runId;
+        expect(outcome).toMatchObject({
+          state: "steered",
+          targetRunId: firstRun,
+          landedRunId: firstRun,
+          childThreadId: harness.threadId,
+        });
+        yield* (yield* EffectWorker.OrchestrationEffectWorkerV2).drain();
+        expect(harness.steered).toEqual(["[steer from t3://thread/caller] use the new token"]);
+        expect((yield* store.getSteer(RUN, 1))?.state).toBe("steered");
+      }),
+    );
+  }),
+);
+
+it.effect("entry check (b): a provider without steering queues, then starts a follow-up", () =>
+  Effect.gen(function* () {
+    const harness = yield* realHarness("fork-steer-queued-followup", false);
+    yield* onScript(harness, (store) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const queued = yield* steerScriptWorker(input({ label: "Worker" }));
+        expect(queued).toMatchObject({ state: "queued", landedRunId: null });
+        expect(hasQueuedSteer(harness.threadId)).toBe(true);
+        yield* harness.completeFirstTurn;
+        yield* orchestrator.resumeQueuedRuns;
+        yield* worker.drain();
+        expect(harness.started).toHaveLength(2);
+        yield* reconcileQueuedSteersForThread(harness.threadId);
+        expect(yield* store.getSteer(RUN, 1)).toMatchObject({
+          state: "started_followup",
+          landedRunId: harness.started[1]!.runId,
+        });
+        expect(harness.steered).toEqual([]);
+      }),
+    );
+  }),
+);
+
+it.effect("entry check (b): a dropped queued steer reconciles to rejected", () =>
+  Effect.gen(function* () {
+    const harness = yield* realHarness("fork-steer-queued-dropped", false);
+    yield* onScript(harness, (store) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const queued = yield* steerScriptWorker(input({ label: "Worker" }));
+        expect(queued.state).toBe("queued");
+        const run = (yield* orchestrator.getThreadProjection(harness.threadId)).runs.find(
+          (candidate) => candidate.userMessageId === Store.steerIds(RUN, 1).messageId,
+        )!;
+        yield* orchestrator.dispatch({
+          type: "queued-run.cancel",
+          commandId: CommandId.make("drop-steer"),
+          threadId: harness.threadId,
+          runId: run.id,
+        });
+        yield* reconcileQueuedSteersForThread(harness.threadId);
+        expect((yield* store.getSteer(RUN, 1))?.state).toBe("rejected");
+      }),
+    );
+  }),
+);
+
+it.effect("entry check (b): a steer parked on a starting turn is promoted into it", () =>
+  Effect.gen(function* () {
+    const harness = yield* realHarness("fork-steer-queued-promoted", true);
+    yield* onScript(harness, (store) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const before = yield* orchestrator.getThreadProjection(harness.threadId);
+        const run = before.runs[0]!;
+        const turn = before.providerTurns[0]!;
+        const now = yield* DateTime.now;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("setup-run"),
+              type: "run.updated",
+              threadId: harness.threadId,
+              occurredAt: now,
+              payload: { ...run, status: "starting" },
+            },
+            {
+              id: EventId.make("setup-turn"),
+              type: "provider-turn.updated",
+              threadId: harness.threadId,
+              occurredAt: now,
+              payload: { ...turn, status: "pending" },
+            },
+          ],
+        });
+        const queued = yield* steerScriptWorker(input({ label: "Worker" }));
+        expect(queued).toMatchObject({ state: "queued", targetRunId: run.id });
+        const parked = (yield* orchestrator.getThreadProjection(harness.threadId)).runs.find(
+          (candidate) => candidate.userMessageId === Store.steerIds(RUN, 1).messageId,
+        )!;
+        expect(parked.steerWhenReadyRunId).toBe(run.id);
+        const promoted = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === parked.id &&
+              event.payload.status === "cancelled",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("ready-run"),
+              type: "run.updated",
+              threadId: harness.threadId,
+              occurredAt: now,
+              payload: run,
+            },
+          ],
+        });
+        yield* Queue.offer(harness.events, {
+          type: "provider_turn.updated",
+          driver,
+          providerTurn: turn,
+        });
+        yield* Fiber.join(promoted);
+        yield* reconcileQueuedSteersForThread(harness.threadId);
+        expect(yield* store.getSteer(RUN, 1)).toMatchObject({
+          state: "steered",
+          landedRunId: run.id,
+        });
+      }),
+    );
+  }),
+);
+
+it.effect(
+  "entry check (c): a turn that completes between pin and dispatch starts a follow-up",
+  () =>
+    Effect.gen(function* () {
+      const harness = yield* realHarness("fork-steer-completed", true);
+      yield* onScript(harness, (store) =>
+        Effect.gen(function* () {
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const firstRun = harness.started[0]!.runId;
+          const outcome = yield* steerScriptWorker(input({ label: "Worker" })).pipe(
+            Effect.provideService(ThreadManagementService.ThreadManagementService, {
+              ...threads,
+              dispatch: (command) =>
+                harness.completeFirstTurn.pipe(Effect.andThen(threads.dispatch(command))),
+            }),
+          );
+          expect(outcome.targetRunId).toBe(firstRun);
+          expect(outcome.state).toBe("started_followup");
+          expect(outcome.landedRunId).not.toBe(firstRun);
+          yield* worker.drain();
+          expect(harness.started.map((turn) => turn.runId)).toEqual([
+            firstRun,
+            outcome.landedRunId,
+          ]);
+          expect((yield* store.getSteer(RUN, 1))?.landedRunId).toBe(outcome.landedRunId);
+          expect(harness.steered).toEqual([]);
+        }),
+      );
+    }),
+);
+
+it.effect("entry check (d): a stopped run rejects the steer instead of queueing it", () =>
+  Effect.gen(function* () {
+    const harness = yield* realHarness("fork-steer-stopped", true);
+    yield* onScript(harness, (store) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("stop"),
+          threadId: harness.threadId,
+        });
+        const outcome = yield* steerScriptWorker(input({ label: "Worker" }));
+        expect(outcome.state).toBe("rejected");
+        expect(outcome.error).toContain("is stopping and cannot be steered");
+        expect((yield* store.getSteer(RUN, 1))?.state).toBe("rejected");
+        const after = yield* orchestrator.getThreadProjection(harness.threadId);
+        expect(after.messages.some((m) => m.id === Store.steerIds(RUN, 1).messageId)).toBe(false);
+        expect(harness.steered).toEqual([]);
+      }),
+    );
+  }),
+);

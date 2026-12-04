@@ -1,5 +1,6 @@
 import * as NodeSqlite from "node:sqlite";
 import {
+  CommandId,
   ProviderInteractionMode,
   RuntimeMode,
   ThreadId,
@@ -23,6 +24,11 @@ import { ServerEnvironmentIdentity } from "../../environment/ServerEnvironment.t
 import { forkParked } from "../../serverActivation.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { attemptKeyOf } from "../workflows/names.ts";
+import {
+  hasQueuedSteer,
+  reconcileQueuedSteersForThread,
+  reconcileSteersOnBoot,
+} from "../workflows/steer.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import { holdScriptHooks, openScriptHooksAfter } from "../workflows/scriptHooks.ts";
 import { requestBubble } from "./bubbleUp.ts";
@@ -717,6 +723,13 @@ type Deferred = Effect.Effect<
   OrchStore | ThreadManagementService.ThreadManagementService
 >;
 
+// A queued steer lands when its queued run starts or is dropped, or its message moves into the target run.
+const STEER_EVENTS: ReadonlySet<string> = new Set([
+  "run.updated",
+  "message.updated",
+  "thread.deleted",
+]);
+
 /** The durable writes of one event; publishes and the script cascade are handed to `defer` to run after the commit. */
 const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
   stored: OrchestrationV2StoredEvent,
@@ -727,6 +740,16 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
   const at = DateTime.formatIso(event.occurredAt);
   const publish = (message: Parameters<typeof Bus.publish>[0]) =>
     defer(Effect.sync(() => Bus.publish(message)));
+  if (STEER_EVENTS.has(event.type) && hasQueuedSteer(event.threadId)) {
+    const workflows = yield* Effect.serviceOption(WorkflowsJobStore);
+    if (Option.isSome(workflows)) {
+      defer(
+        reconcileQueuedSteersForThread(event.threadId).pipe(
+          Effect.provideService(WorkflowsJobStore, workflows.value),
+        ),
+      );
+    }
+  }
   if (event.type === "thread.created") {
     const thread = event.payload;
     const lineage = thread.lineage;
@@ -1251,6 +1274,13 @@ export const membershipDaemon = Effect.fn("OrchMembership.daemon")(function* () 
           failures,
         }),
       );
+      const workflows = yield* Effect.serviceOption(WorkflowsJobStore);
+      if (Option.isSome(workflows)) {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        yield* reconcileSteersOnBoot((id) =>
+          threads.hasReceipt(CommandId.make(id)).pipe(Effect.orElseSucceed(() => false)),
+        ).pipe(Effect.provideService(WorkflowsJobStore, workflows.value));
+      }
       yield* Effect.forkScoped(awaitCancelRunner.pipe(Effect.andThen(pumpCascades())));
       yield* follow(afterSequence);
     }),

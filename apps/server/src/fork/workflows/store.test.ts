@@ -681,3 +681,235 @@ it.effect("hands every layer graph one shared handle on the production file", ()
     ),
   ),
 );
+
+const decision = (
+  callName: string,
+  capacity: Store.AttemptCapacity,
+  over: Partial<Store.AttemptDecisionInput> = {},
+): Store.AttemptDecisionInput => ({
+  runId: "run-1",
+  callName,
+  payloadJson: "{}",
+  payloadHash: `hash-${callName}`,
+  capacity,
+  ...over,
+});
+
+const reserved = (reservationId: string): Store.AttemptCapacity => ({
+  _tag: "Reserved",
+  reservationId,
+});
+
+it.effect("pauses and resumes an open job idempotently, bumping the sequence per toggle", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* running(store, "key", "run-1");
+      const seen: Array<string> = [];
+      const stop = onJobChange((thread) => void seen.push(thread));
+      expect(yield* store.jobByRun("run-1")).toMatchObject({
+        pausedAt: null,
+        pausedBy: null,
+        pauseSeq: 0,
+      });
+      expect(yield* store.pauseJob("run-1", "agent")).toEqual({
+        paused: true,
+        pausedBy: "agent",
+        pauseSeq: 1,
+      });
+      expect(yield* store.pauseJob("run-1", "owner")).toEqual({
+        paused: true,
+        pausedBy: "agent",
+        pauseSeq: 1,
+      });
+      expect((yield* store.jobByRun("run-1"))?.pausedAt).not.toBeNull();
+      expect(yield* store.resumeJob("run-1")).toEqual({
+        paused: false,
+        pausedBy: null,
+        pauseSeq: 2,
+      });
+      expect(yield* store.resumeJob("run-1")).toEqual({
+        paused: false,
+        pausedBy: null,
+        pauseSeq: 2,
+      });
+      stop();
+      expect(seen.length).toBeGreaterThanOrEqual(2);
+      expect(yield* store.pauseJob("no-such-run", "agent")).toBeNull();
+      yield* store.ended("run-1", "completed", null, wake("run-1"));
+      expect(yield* store.pauseJob("run-1", "agent")).toBeNull();
+      expect(yield* store.resumeJob("run-1")).toBeNull();
+    }),
+  ),
+);
+
+it.effect("decides an attempt in one write: admitted, journaled, held for pause or capacity", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* running(store, "key", "run-1");
+      const admitted = yield* store.decideAttempt(decision("a", reserved("res-a")));
+      expect(admitted).toMatchObject({
+        _tag: "Admitted",
+        row: { status: "admitted", reservationId: "res-a", holdReason: null },
+      });
+      expect(yield* store.decideAttempt(decision("b", { _tag: "Untracked" }))).toMatchObject({
+        _tag: "Admitted",
+        row: { status: "journaled", reservationId: null },
+      });
+      expect(yield* store.decideAttempt(decision("c", { _tag: "Full" }))).toMatchObject({
+        _tag: "Held",
+        reason: "capacity",
+        row: { status: "held", holdReason: "capacity", reservationId: null },
+      });
+      yield* store.pauseJob("run-1", "owner");
+      expect(yield* store.decideAttempt(decision("d", reserved("res-d")))).toMatchObject({
+        _tag: "Held",
+        reason: "paused",
+        row: { status: "held", holdReason: "paused", reservationId: null },
+      });
+      expect(yield* store.decideAttempt(decision("c", reserved("res-c")))).toMatchObject({
+        _tag: "Held",
+        reason: "paused",
+      });
+      expect(yield* store.decideAttempt(decision("a", { _tag: "Full" }))).toMatchObject({
+        _tag: "Admitted",
+        row: { status: "admitted", reservationId: "res-a" },
+      });
+      yield* store.resumeJob("run-1");
+      expect(yield* store.decideAttempt(decision("d", reserved("res-d2")))).toMatchObject({
+        _tag: "Admitted",
+        row: { status: "admitted", holdReason: null, reservationId: "res-d2" },
+      });
+      yield* store.closeAttempt("run-1", "b", "settled");
+      expect(yield* store.decideAttempt(decision("b", reserved("res-b")))).toMatchObject({
+        _tag: "Closed",
+        row: { status: "settled" },
+      });
+      yield* store.stopping("run-1", ["running"], "cancelled", null);
+      expect(yield* store.decideAttempt(decision("e", reserved("res-e")))).toEqual({
+        _tag: "Stopping",
+      });
+      expect(yield* store.attempt("run-1", "e")).toBeNull();
+    }),
+  ),
+);
+
+it.effect("orders a pause and a decision by commit: before holds, after admits", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* running(store, "key", "run-1");
+      const first = yield* store.decideAttempt(decision("before-pause", reserved("res-1")));
+      yield* store.pauseJob("run-1", "agent");
+      const second = yield* store.decideAttempt(decision("after-pause", reserved("res-2")));
+      expect(first._tag).toBe("Admitted");
+      expect(second).toMatchObject({ _tag: "Held", reason: "paused" });
+      expect((yield* store.attempt("run-1", "before-pause"))?.status).toBe("admitted");
+      yield* store.resumeJob("run-1");
+      const raced = yield* Effect.all(
+        [
+          store.pauseJob("run-1", "owner"),
+          store.decideAttempt(decision("racing", reserved("res-3"))),
+        ],
+        { concurrency: "unbounded" },
+      );
+      const row = yield* store.attempt("run-1", "racing");
+      expect(raced[0]?.paused).toBe(true);
+      expect(
+        (row?.status === "admitted" && row.reservationId === "res-3") ||
+          (row?.status === "held" && row.holdReason === "paused" && row.reservationId === null),
+      ).toBe(true);
+    }),
+  ),
+);
+
+it.effect("reads attempts and held attempts in call order, with counts and open held runs", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* running(store, "k1", "run-1");
+      yield* running(store, "k2", "run-2");
+      yield* store.admit(job("k3", { callerThreadId: "thread-b" }));
+      yield* store.started("k3", "run-3");
+      for (const name of ["zeta", "alpha", "mid"]) {
+        yield* store.decideAttempt(decision(name, { _tag: "Full" }));
+      }
+      yield* store.decideAttempt(decision("run", reserved("res-run")));
+      yield* store.decideAttempt(decision("x", { _tag: "Full" }, { runId: "run-2" }));
+      yield* store.decideAttempt(decision("y", { _tag: "Full" }, { runId: "run-3" }));
+      yield* store.pauseJob("run-2", "agent");
+      yield* store.decideAttempt(decision("p", { _tag: "Full" }, { runId: "run-2" }));
+      const all = yield* store.allAttemptsOfRun("run-1");
+      expect(all.map((row) => row.callName)).toEqual(["zeta", "alpha", "mid", "run"]);
+      expect(all[0]).toMatchObject({ modelJson: null });
+      expect(typeof all[0]?.createdAt).toBe("string");
+      expect((yield* store.heldAttempts("run-1")).map((row) => row.callName)).toEqual([
+        "zeta",
+        "alpha",
+        "mid",
+      ]);
+      expect(yield* store.heldCountsOfRun("run-1")).toEqual({ paused: 0, capacity: 3 });
+      expect(yield* store.heldCountsOfRun("run-2")).toEqual({ paused: 1, capacity: 1 });
+      expect(yield* store.heldCountsOfRun("none")).toEqual({ paused: 0, capacity: 0 });
+      expect(yield* store.openRunsWithHeldAttempts()).toEqual(["run-1", "run-3"]);
+      expect(yield* store.openRunsWithHeldAttempts(["thread-b"])).toEqual(["run-3"]);
+      expect(yield* store.openRunsWithHeldAttempts([])).toEqual([]);
+    }),
+  ),
+);
+
+const steer = (over: Partial<Store.SteerInsert> = {}): Store.SteerInsert => ({
+  runId: "run-1",
+  callName: "review",
+  attemptIndex: 0,
+  childRunId: "child-1",
+  childThreadId: "thread-worker",
+  targetRunId: "turn-1",
+  text: "focus on tests",
+  by: "agent",
+  ...over,
+});
+
+it.effect(
+  "records steer intents with stable ids and moves them only out of pending or queued",
+  () =>
+    withStore((store) =>
+      Effect.gen(function* () {
+        const first = yield* store.insertSteer(steer());
+        expect(first).toMatchObject({
+          existing: false,
+          row: {
+            seq: 1,
+            state: "pending",
+            clientRequestId: "fork-wf-steer:run-1:1",
+            commandId: "command:fork:wf-steer:run-1:1",
+            messageId: "message:fork:wf-steer:run-1:1",
+            landedRunId: null,
+            error: null,
+          },
+        });
+        const second = yield* store.insertSteer(steer({ text: "second", by: "owner" }));
+        expect(second.row).toMatchObject({ seq: 2, by: "owner", text: "second" });
+        const repeat = yield* store.insertSteer(steer({ seq: 1, text: "ignored" }));
+        expect(repeat).toMatchObject({ existing: true, row: { seq: 1, text: "focus on tests" } });
+        const pinned = yield* store.insertSteer(steer({ seq: 7 }));
+        expect(pinned).toMatchObject({ existing: false, row: { seq: 7 } });
+        expect(yield* store.getSteer("run-1", 3)).toBeNull();
+        expect((yield* store.listSteers("run-1")).map((row) => row.seq)).toEqual([1, 2, 7]);
+        expect(yield* store.updateSteer("run-1", 1, { state: "queued" })).toMatchObject({
+          state: "queued",
+        });
+        expect(
+          yield* store.updateSteer("run-1", 1, {
+            state: "started_followup",
+            landedRunId: "turn-2",
+          }),
+        ).toMatchObject({ state: "started_followup", landedRunId: "turn-2" });
+        expect(
+          yield* store.updateSteer("run-1", 1, { state: "rejected", error: "late" }),
+        ).toMatchObject({ state: "started_followup", error: null });
+        expect(
+          yield* store.updateSteer("run-1", 2, { state: "rejected", error: "stopped run" }),
+        ).toMatchObject({ state: "rejected", error: "stopped run" });
+        expect(yield* store.updateSteer("run-1", 99, { state: "steered" })).toBeNull();
+        expect((yield* store.pendingOrQueuedSteers()).map((row) => row.seq)).toEqual([7]);
+      }),
+    ),
+);

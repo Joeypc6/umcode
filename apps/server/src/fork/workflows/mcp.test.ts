@@ -11,6 +11,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
@@ -30,6 +31,7 @@ import {
   WorkflowScriptInput,
   WorkflowScriptToolkit,
 } from "./mcp.ts";
+import { OrchStore } from "../orchestration/store.ts";
 import * as OrchTestkit from "../orchestration/testkit.ts";
 import * as Store from "./store.ts";
 
@@ -291,11 +293,13 @@ it.effect("takes no script path", () =>
         "args",
         "concurrency",
         "interactionMode",
+        "label",
         "resumeFromRunId",
         "runId",
         "runtimeMode",
         "script",
         "target",
+        "text",
         "tokenBudget",
       ].sort(),
     );
@@ -472,7 +476,8 @@ const session = (caller: Caller) =>
         );
       }).pipe(Effect.provide(context));
     const store = Effect.service(Store.WorkflowsJobStore).pipe(Effect.provide(context));
-    return { call, store };
+    const orch = Effect.service(OrchStore).pipe(Effect.provide(context));
+    return { call, store, orch };
   });
 
 const seedJob = (
@@ -784,5 +789,211 @@ it.effect("defaults the concurrency to the CPU count and refuses bad meta or lim
     const { concurrency } = JSON.parse(job!.payloadJson);
     expect(concurrency).toBeGreaterThanOrEqual(1);
     expect(concurrency).toBeLessThanOrEqual(16);
+  }),
+);
+
+const endRun = (store: Store.WorkflowsJobStore["Service"], runId: string) =>
+  Effect.gen(function* () {
+    yield* store.stopping(runId, ["running"], "cancelled", null);
+    yield* store.ended(runId, "cancelled", null, {
+      commandId: `c-${runId}`,
+      messageId: `m-${runId}`,
+      threadId,
+      projectId: "p",
+      text: "t",
+    });
+  });
+
+it.effect("pauses and resumes a run of this thread idempotently, as the agent", () =>
+  Effect.gen(function* () {
+    const { call, store: getStore } = yield* session({ get: () => Effect.succeed(runRecord()) });
+    const store = yield* getStore;
+    yield* seedJob(store, "run-p");
+    const paused = {
+      runId: "run-p",
+      status: "paused",
+      paused: true,
+      pausedBy: "agent",
+      pauseSeq: 1,
+    };
+    expect(yield* call({ action: "pause", runId: "run-p" })).toEqual(paused);
+    expect(yield* call({ action: "pause", runId: "run-p" })).toEqual(paused);
+    expect((yield* store.jobByRun("run-p"))?.pausedBy).toBe("agent");
+    expect(yield* call({ action: "resume", runId: "run-p" })).toEqual({
+      runId: "run-p",
+      status: "running",
+      paused: false,
+      pausedBy: null,
+      pauseSeq: 2,
+    });
+    yield* endRun(store, "run-p");
+    for (const action of ["pause", "resume"]) {
+      expect(yield* call({ action, runId: "run-p" })).toEqual({
+        runId: "run-p",
+        status: "cancelled",
+        paused: false,
+        pausedBy: null,
+      });
+    }
+    expect(yield* call({ action: "pause" })).toMatchObject({ code: "invalid_request" });
+  }),
+);
+
+it.effect("lets an ancestor member pause, resume and steer a member's run, but not read it", () =>
+  Effect.gen(function* () {
+    const {
+      call,
+      store: getStore,
+      orch: getOrch,
+    } = yield* session({
+      get: () => Effect.succeed(runRecord()),
+    });
+    const store = yield* getStore;
+    const orch = yield* getOrch;
+    const member = (id: string, parent: string, depth: number) =>
+      orch.upsertMember({
+        threadId: id,
+        rootThreadId: threadId,
+        parentThreadId: parent,
+        depth,
+        kind: "subagent",
+        source: "delegate",
+      });
+    yield* member("thread:lead", threadId, 1);
+    yield* member("thread:worker", "thread:lead", 2);
+    yield* member("thread:cousin", "thread:elsewhere", 1);
+    yield* seedJob(store, "run-worker", { callerThreadId: "thread:worker" });
+    yield* seedJob(store, "run-cousin", { callerThreadId: "thread:cousin" });
+    yield* seedJob(store, "run-stranger", { callerThreadId: "thread:stranger" });
+    expect(yield* call({ action: "pause", runId: "run-worker" })).toMatchObject({
+      paused: true,
+      pausedBy: "agent",
+    });
+    expect(yield* call({ action: "resume", runId: "run-worker" })).toMatchObject({
+      paused: false,
+    });
+    const notYours = {
+      code: "capability_denied",
+      message: "This thread has no workflow script run with that id.",
+    };
+    expect(yield* call({ action: "status", runId: "run-worker" })).toMatchObject(notYours);
+    for (const runId of ["run-cousin", "run-stranger"]) {
+      for (const action of ["pause", "resume"]) {
+        expect(yield* call({ action, runId })).toMatchObject(notYours);
+      }
+      expect(yield* call({ action: "steer", runId, label: "a", text: "b" })).toMatchObject(
+        notYours,
+      );
+    }
+    expect((yield* store.jobByRun("run-cousin"))?.pausedAt).toBeNull();
+  }),
+);
+
+it.effect("reports pause, held counts, hold reasons, models and retried children in status", () =>
+  Effect.gen(function* () {
+    const { call, store: getStore } = yield* session({
+      get: (id) =>
+        Effect.succeed(
+          id === "child-retry"
+            ? ({
+                run: { status: "running", detail: null, endedAt: null },
+                steps: [{ kind: "agent", threadId: "thread-retry" }],
+                references: [],
+              } as never)
+            : runRecord(),
+        ),
+    });
+    const store = yield* getStore;
+    yield* seedJob(store, "run-h");
+    const model = (name: string) => JSON.stringify({ instanceId: "codex", model: name });
+    const decide = (name: string, capacity: Store.AttemptCapacity) =>
+      store.decideAttempt({
+        runId: "run-h",
+        callName: name,
+        payloadJson: "{}",
+        payloadHash: name,
+        modelJson: model(`model-${name}`),
+        capacity,
+      });
+    for (const name of ["full", "later", "retry"]) {
+      yield* store.appendCall("run-h", name, { label: name, phase: "Work", call: {} });
+    }
+    yield* decide("full", { _tag: "Full" });
+    yield* decide("retry", { _tag: "Untracked" });
+    yield* store.setChild("run-h", "retry", "child-old");
+    yield* store.bindAttemptChild("run-h", "retry", "child-old");
+    yield* store.appendAttempt({
+      runId: "run-h",
+      callName: "retry",
+      attemptIndex: 1,
+      attemptKey: "retry~a1",
+      payloadJson: "{}",
+      payloadHash: "retry-1",
+      modelJson: model("model-retry-1"),
+      routeJson: null,
+      decisionJson: "{}",
+      failed: { attemptKey: "retry", tokenDelta: 0, tokenUnknown: false },
+    });
+    yield* store.bindAttemptChild("run-h", "retry~a1", "child-retry");
+    yield* call({ action: "pause", runId: "run-h" });
+    yield* decide("later", { _tag: "Untracked" });
+    const reply = yield* call({ action: "status", runId: "run-h" });
+    expect(reply).toMatchObject({
+      paused: true,
+      pausedBy: "agent",
+      held: { paused: 1, capacity: 1 },
+    });
+    expect(reply.phases[0].children).toEqual([
+      {
+        callName: "full",
+        label: "full",
+        childRunId: null,
+        threadId: null,
+        status: "held",
+        holdReason: "capacity",
+        model: "model-full",
+      },
+      {
+        callName: "later",
+        label: "later",
+        childRunId: null,
+        threadId: null,
+        status: "held",
+        holdReason: "paused",
+        model: "model-later",
+      },
+      {
+        callName: "retry",
+        label: "retry",
+        childRunId: "child-retry",
+        threadId: "thread-retry",
+        status: "running",
+        model: "model-retry-1",
+      },
+    ]);
+  }),
+);
+
+it.effect("refuses a steer without a label or text before reaching the worker", () =>
+  Effect.gen(function* () {
+    const { call, store: getStore } = yield* session({ get: () => Effect.succeed(runRecord()) });
+    yield* seedJob(yield* getStore, "run-steer");
+    for (const params of [
+      { text: "go" },
+      { label: "a" },
+      { label: "  ", text: "go" },
+      { label: "a", text: "" },
+    ]) {
+      expect(yield* call({ action: "steer", runId: "run-steer", ...params })).toMatchObject({
+        code: "invalid_request",
+        message: "steer needs a label and a text.",
+      });
+    }
+    const decode = Schema.decodeUnknownExit(WorkflowScriptInput);
+    expect(decode({ action: "steer", label: "x".repeat(121), text: "t" })._tag).toBe("Failure");
+    expect(decode({ action: "steer", label: "x", text: "t".repeat(4001) })._tag).toBe("Failure");
+    expect(decode({ action: "steer", label: "x".repeat(120), text: "t".repeat(4000) })._tag).toBe(
+      "Success",
+    );
   }),
 );
