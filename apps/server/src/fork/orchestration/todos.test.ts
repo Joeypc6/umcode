@@ -16,7 +16,14 @@ import { deliver } from "./outbox.ts";
 import { member, Phase3World, scopeFor, seedTodos } from "./phase3.testkit.ts";
 import { OrchStore } from "./store.ts";
 import { layerWithRoots } from "./testkit.ts";
-import { dropDeletedThread, ownerTodoAction, SUPERSEDED, upsertTodo } from "./todos.ts";
+import {
+  dropDeletedThread,
+  logTodo,
+  ownerTodoAction,
+  setStatus,
+  SUPERSEDED,
+  upsertTodo,
+} from "./todos.ts";
 import { TodosToolkit, todosHandlersLayer } from "./todosTool.ts";
 
 const ROOT = "thread:todo-root";
@@ -400,10 +407,16 @@ it.effect("Retry after the agent re-parks the todo is stale because the note was
   );
 });
 
-it.effect("upsert revives a handed-up tombstone as a fresh item at a later revision", () =>
+it.effect("handed-up tombstones reject reopen/status/log and reuse cleanly only via upsert", () =>
   Effect.gen(function* () {
     const store = yield* OrchStore;
-    yield* upsertTodo(store, ROOT, parkedA);
+    yield* upsertTodo(store, ROOT, {
+      ...parkedA,
+      doneCondition: "Old done",
+      ref: "https://example.com/old",
+      checklist: [{ text: "Old step", done: true }],
+    });
+    yield* logTodo(store, ROOT, "a", "episode 1 note");
     const open = (yield* store.todos.get(ROOT, "a"))!;
     yield* store.todos.write({
       ...open,
@@ -411,12 +424,21 @@ it.effect("upsert revives a handed-up tombstone as a fresh item at a later revis
       frontState: null,
       lastFrontState: "parked",
       ownerThreadId: CHILD,
-      handedUpFrom: CHILD,
+      handedUpFrom: null,
       closedAt: open.updatedAt,
       closedBy: "system",
       closeReason: "handed_up",
       revision: 5,
     });
+    expect(
+      (yield* ownerTodoAction(store, ROOT, "a", 5, "reopen", false).pipe(Effect.flip))._tag,
+    ).toBe("TodoNotFound");
+    expect((yield* setStatus(store, ROOT, "a", "pending").pipe(Effect.flip))._tag).toBe(
+      "TodoNotFound",
+    );
+    expect((yield* logTodo(store, ROOT, "a", "late log").pipe(Effect.flip))._tag).toBe(
+      "TodoNotFound",
+    );
     const revived = yield* upsertTodo(store, ROOT, { id: "a", title: "A again" });
     expect(revived).toMatchObject({
       status: "pending",
@@ -426,6 +448,10 @@ it.effect("upsert revives a handed-up tombstone as a fresh item at a later revis
       lastFrontState: null,
       ownerThreadId: null,
       handedUpFrom: null,
+      doneCondition: null,
+      ref: null,
+      checklist: [],
+      journal: [],
       closedAt: null,
       closedBy: null,
       closeReason: null,

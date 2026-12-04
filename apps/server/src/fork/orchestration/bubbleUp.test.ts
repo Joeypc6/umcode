@@ -618,3 +618,45 @@ it.effect(
     }).pipe(provide(world));
   },
 );
+
+it.effect(
+  "defers an ancestor episode while a nested script worker's attempt is unreadable or missing",
+  () => {
+    const world = new Phase3World().idle(ROOT);
+    ended(world, CHILD, "task-c");
+    world.idle(GRAND);
+    let attempts: Effect.Effect<
+      ReadonlyArray<{ attemptIndex: number; status: string }>,
+      unknown
+    > = Effect.succeed([]);
+    const jobs = Layer.mock(WorkflowsJobStore)({
+      openJobs: () => Effect.succeed([]),
+      openJobsByCallerThread: () => Effect.succeed([]),
+      attemptsOf: () => attempts as never,
+    });
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* member(CHILD, ROOT, ROOT, { taskId: "task-c" });
+      yield* member(GRAND, CHILD, ROOT, {
+        kind: "script_worker",
+        scriptRunId: "wf-nested",
+        callName: "leaf",
+        attempt: 0,
+        endedAt: "2026-12-04T00:00:00.000Z",
+      });
+      yield* upsertTodo(store, GRAND, { id: "g", title: "Nested script work" });
+      expect(yield* reconcile(ROOT)).toEqual([]);
+      expect(yield* store.getMeta(bubbledKey(`${CHILD}:task-c`))).toBeNull();
+      attempts = Effect.fail(new OrchStoreError({ message: "jobs busy" }));
+      expect(yield* reconcile(ROOT)).toEqual([]);
+      expect(yield* store.getMeta(bubbledKey(`${CHILD}:task-c`))).toBeNull();
+      attempts = Effect.succeed([{ attemptIndex: 0, status: "settled" }]);
+      expect(yield* reconcile(ROOT)).toMatchObject([{ episode: `${CHILD}:task-c`, moved: 1 }]);
+      expect((yield* openOn(ROOT)).map((row) => [row.id, row.title])).toEqual([
+        ["g", "Nested script work"],
+      ]);
+      expect(yield* openOn(CHILD)).toEqual([]);
+      expect(yield* openOn(GRAND)).toEqual([]);
+    }).pipe(provide(world), Effect.provide(jobs));
+  },
+);

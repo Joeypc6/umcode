@@ -60,6 +60,7 @@ const episodesOf = Effect.fn("OrchBubble.episodes")(function* (
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const jobs = yield* Effect.serviceOption(WorkflowsJobStore);
   const found: Array<ChildEpisode> = [];
+  let unresolved = false;
   const subagents = new Map(
     children.filter((row) => row.kind === "subagent").map((row) => [row.threadId, row]),
   );
@@ -69,8 +70,11 @@ const episodesOf = Effect.fn("OrchBubble.episodes")(function* (
     });
     for (const record of records.subagents) {
       const child = record.childThreadId === null ? undefined : subagents.get(record.childThreadId);
-      if (child === undefined || record.origin !== "app_owned" || !TERMINAL.has(record.status))
+      if (child === undefined || record.origin !== "app_owned") continue;
+      if (!TERMINAL.has(record.status)) {
+        unresolved = true;
         continue;
+      }
       found.push({
         child,
         at: record.completedAt === null ? 0 : DateTime.toEpochMillis(record.completedAt),
@@ -86,13 +90,23 @@ const episodesOf = Effect.fn("OrchBubble.episodes")(function* (
   for (const child of children) {
     if (child.kind !== "script_worker" || child.scriptRunId === null || child.callName === null)
       continue;
-    if (Option.isNone(jobs)) continue;
+    if (Option.isNone(jobs)) {
+      unresolved = true;
+      continue;
+    }
     const attempt = child.attempt ?? 0;
     const attempts = yield* jobs.value
       .attemptsOf(child.scriptRunId, child.callName)
-      .pipe(Effect.orElseSucceed(() => []));
+      .pipe(Effect.orElseSucceed(() => null));
+    if (attempts === null) {
+      unresolved = true;
+      continue;
+    }
     const row = attempts.find((entry) => entry.attemptIndex === attempt);
-    if (row === undefined || !ATTEMPT_ENDED.has(row.status)) continue;
+    if (row === undefined || !ATTEMPT_ENDED.has(row.status)) {
+      unresolved = true;
+      continue;
+    }
     found.push({
       child,
       at: Date.parse(child.endedAt ?? "") || 0,
@@ -104,7 +118,7 @@ const episodesOf = Effect.fn("OrchBubble.episodes")(function* (
       },
     });
   }
-  return found.toSorted((a, b) => a.at - b.at);
+  return { episodes: found.toSorted((a, b) => a.at - b.at), unresolved };
 });
 
 /** No unsettled run (held queued runs included), no live app-owned task and no open script job on the child. */
@@ -521,13 +535,13 @@ const reconcileTree: (
     if (children === null) return { results, pending: true };
     const live = children.filter((row) => row.deletedAt === null);
     if (live.length === 0) return { results, pending: false };
-    const episodes = yield* episodesOf(parentThreadId, live).pipe(
+    const discovered = yield* episodesOf(parentThreadId, live).pipe(
       Effect.catch(deferred(parentThreadId)),
     );
     const below = new Set([...visiting, parentThreadId]);
     const descended = new Map<string, boolean>();
     const blocked = new Set<string>();
-    for (const { child, episode } of episodes ?? []) {
+    for (const { child, episode } of discovered?.episodes ?? []) {
       if (blocked.has(child.threadId)) continue;
       const bubbled = yield* store
         .getMeta(bubbledKey(episode.key))
@@ -547,7 +561,10 @@ const reconcileTree: (
       if (result === null) blocked.add(child.threadId);
       else results.push(result);
     }
-    return { results, pending: episodes === null || blocked.size > 0 };
+    return {
+      results,
+      pending: discovered === null || discovered.unresolved || blocked.size > 0,
+    };
   });
 
 /** Processes every canonical terminal episode of this parent's children that has not bubbled yet, oldest first, descendants first. */

@@ -363,13 +363,15 @@ export const upsertTodo = (store: Store, threadId: string, input: UpsertInput) =
     }),
   );
 
+const isHandedUp = (row: TodoRow) => !isOpenTodo(row) && row.closeReason === "handed_up";
+
 const requireRow = Effect.fn("OrchTodos.requireRow")(function* (
   store: Store,
   threadId: string,
   id: string,
 ) {
   const row = yield* store.todos.get(threadId, id);
-  if (row === null) return yield* new TodoNotFound({ todoId: id });
+  if (row === null || isHandedUp(row)) return yield* new TodoNotFound({ todoId: id });
   return row;
 });
 
@@ -566,7 +568,7 @@ export const ownerTodoAction = (
     todoId,
     Effect.gen(function* () {
       const row = yield* store.todos.get(threadId, todoId);
-      if (row === null) return yield* new TodoNotFound({ todoId });
+      if (row === null || isHandedUp(row)) return yield* new TodoNotFound({ todoId });
       if (row.revision === expected && applicable(row, action)) {
         const at = yield* now;
         const journal = withJournal(row.journal, at, "owner", OWNER_LINES[action]);
