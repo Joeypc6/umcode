@@ -302,7 +302,14 @@ const replayHarness = () => {
   const commands: Array<Record<string, unknown>> = [];
   const receipts = new Set<string>();
   const tasks = new Map<string, Record<string, unknown>>();
-  const state = { parentActive: true, providers };
+  const state: {
+    parentActive: boolean;
+    providers: ReadonlyArray<ServerProvider>;
+    prepareRun?: () => Effect.Effect<void>;
+  } = { parentActive: true, providers };
+  const launchService = Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+    prepareRun: () => (state.prepareRun === undefined ? Effect.void : state.prepareRun()),
+  });
   const watching = Deferred.makeUnsafe<void>();
   const finished = Deferred.makeUnsafe<unknown>();
   const parent = () => ({
@@ -408,7 +415,7 @@ const replayHarness = () => {
     Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
   );
   const service = OrchestratorMcpService.layer.pipe(
-    Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
+    Layer.provide(launchService),
     Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
   );
   return {
@@ -417,7 +424,7 @@ const replayHarness = () => {
     state,
     watching,
     finished,
-    layer: Layer.provideMerge(service, dependencies),
+    layer: Layer.mergeAll(Layer.provideMerge(service, dependencies), launchService),
   };
 };
 
@@ -542,6 +549,64 @@ describe("a committed replay through the real OrchestratorMcpService", () => {
       );
     }).pipe(Effect.provide(h.layer));
   });
+
+  it.effect("reads async replay status after prepareRun records a preparation failure", () => {
+    const h = replayHarness();
+    return Effect.gen(function* () {
+      const { run, taskId } = yield* commitFallbackThenStrand(h);
+      h.state.prepareRun = () =>
+        Effect.sync(() => {
+          h.tasks.set(taskId, {
+            ...h.tasks.get(taskId),
+            status: "failed",
+            result: "Worktree setup failed.",
+          });
+        });
+      const replay = yield* delegateRouted(scope, request as never, run, { roleSlug: "reviewer" });
+      expect(replay.result).toMatchObject({
+        taskId,
+        status: "failed",
+        summary: "Worktree setup failed.",
+      });
+    }).pipe(Effect.provide(h.layer));
+  });
+
+  it.effect(
+    "upgrades wake policy when a committed wait replay is interrupted during prepareRun",
+    () => {
+      const h = replayHarness();
+      return Effect.gen(function* () {
+        const { run, taskId } = yield* commitFallbackThenStrand(h);
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        h.state.prepareRun = () =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)));
+        const waiting = yield* delegateRouted(
+          scope,
+          { ...request, mode: "wait", timeoutMs: 5_000 } as never,
+          run,
+          { roleSlug: "reviewer" },
+        ).pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(entered);
+        const interrupting = yield* Fiber.interrupt(waiting).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(interrupting);
+        expect(
+          h.commands.filter((command) => command.type === "delegated_task.wake-policy"),
+        ).toEqual([
+          {
+            type: "delegated_task.wake-policy",
+            commandId: `command:mcp:provider-session%3Aroles:delegate-task-wake-policy:${fallbackRequestId}`,
+            parentThreadId,
+            taskId,
+            completionWake: "always",
+          },
+        ]);
+      }).pipe(Effect.provide(h.layer));
+    },
+  );
 
   it.effect.each([
     ["an inactive parent", "inactive"],

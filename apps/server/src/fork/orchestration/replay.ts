@@ -109,6 +109,7 @@ const awaitCommitted = Effect.fn("OrchReplay.await")(function* (
   taskId: NodeId,
   clientRequestId: string,
   requestedTimeoutMs: number | undefined,
+  restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>,
 ) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const timeoutMs = Math.min(
@@ -175,13 +176,13 @@ const awaitCommitted = Effect.fn("OrchReplay.await")(function* (
     );
   const delivered = (waited: Option.Option<OrchestratorMcpDelegateTaskResult>) =>
     Option.isSome(waited) && isTerminal(waited.value.status);
-  const waited = yield* waitFor.pipe(
+  const waited = yield* restore(waitFor).pipe(
     Effect.onExit((exit) =>
       Exit.isSuccess(exit) && delivered(exit.value) ? Effect.void : upgradeWake,
     ),
   );
   if (Option.isSome(waited) && delivered(waited)) return waited.value;
-  return { ...(yield* read), waitTimedOut: Option.isNone(waited) };
+  return { ...(yield* restore(read)), waitTimedOut: Option.isNone(waited) };
 });
 
 /** A committed local delegation answers from its stored task, whose id derives from the command id, instead of relaunching through live target checks. */
@@ -193,25 +194,37 @@ export const replayCommitted = Effect.fn("OrchReplay.committed")(function* (
   run: Run,
 ) {
   yield* requireActiveParent(scope, input);
+  const threads = yield* ThreadManagementService.ThreadManagementService;
   const command = CommandId.make(commandId);
   const taskId = derive.delegatedTaskNode({ commandId: command });
-  const found = yield* mcp.taskStatus(scope, taskId).pipe(
-    Effect.asSome,
-    Effect.catchIf(
-      (error) => error.code === "task_not_found",
-      () => Effect.succeedNone,
-    ),
+  const { subagents } = yield* threads
+    .getThreadRecords(scope.thread.threadId, ["subagents"], { subagentIds: [taskId] })
+    .pipe(
+      Effect.mapError(
+        (error) =>
+          new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: `Unable to read delegated task ${taskId}: ${messageOf(error)}`,
+          }),
+      ),
+    );
+  const task = subagents.find(
+    (candidate) => candidate.id === taskId && candidate.origin === "app_owned",
   );
-  if (Option.isNone(found)) return yield* run(input);
+  if (task === undefined) return yield* run(input);
   const launch = yield* Effect.serviceOption(ThreadLaunchService.ThreadLaunchService);
-  const childThreadId = found.value.childThreadId;
-  if (Option.isSome(launch) && childThreadId !== null) {
-    yield* launch.value.prepareRun({
-      commandId: command,
-      threadId: childThreadId,
-      runId: derive.run({ threadId: childThreadId, ordinal: 1 }),
-    });
-  }
-  if (input.mode !== "wait" || isTerminal(found.value.status)) return found.value;
-  return yield* awaitCommitted(mcp, scope, taskId, input.clientRequestId!, input.timeoutMs);
+  return yield* Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      if (Option.isSome(launch) && task.childThreadId !== null) {
+        yield* launch.value.prepareRun({
+          commandId: command,
+          threadId: task.childThreadId,
+          runId: derive.run({ threadId: task.childThreadId, ordinal: 1 }),
+        });
+      }
+      return yield* input.mode === "wait"
+        ? awaitCommitted(mcp, scope, taskId, input.clientRequestId!, input.timeoutMs, restore)
+        : restore(mcp.taskStatus(scope, taskId));
+    }),
+  );
 });
