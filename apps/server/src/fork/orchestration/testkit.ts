@@ -1,0 +1,189 @@
+import * as NodeSqlite from "node:sqlite";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ProviderInteractionMode, RuntimeMode, ThreadId } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+
+import * as McpToolAccessTestkit from "../../mcp/McpToolAccess.testkit.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import { applyMode } from "./membership.ts";
+import { openFallback, resetForTests } from "./membershipCache.ts";
+import { resetBarriers } from "./admission.ts";
+import { layerMemory, OrchStore } from "./store.ts";
+
+/** An in-memory store whose given threads are enabled roots, in the store and in the sync cache. */
+export const layerWithRoots = (threadIds: ReadonlyArray<string>) =>
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      resetForTests();
+      resetBarriers();
+      for (const threadId of threadIds) {
+        const mode = yield* store.putMode(threadId, { enabled: true, source: "owner" }, null);
+        applyMode(mode);
+      }
+    }),
+  ).pipe(Layer.provideMerge(layerMemory));
+
+export interface FakeTask {
+  readonly id: string;
+  readonly childThreadId: string | null;
+  status: string;
+  readonly remote?: boolean;
+  disposed?: boolean;
+}
+
+export interface FakeThread {
+  readonly id: string;
+  readonly parent: string | null;
+  readonly relationship: "subagent" | null;
+  runtimeMode: RuntimeMode;
+  interactionMode: ProviderInteractionMode;
+  deleted: boolean;
+  workflowRunId: string | null;
+  tasks: Array<FakeTask>;
+}
+
+/** A tiny mutable thread world behind a mocked ThreadManagementService. */
+export class FakeWorld {
+  readonly threads = new Map<string, FakeThread>();
+  readonly receipts = new Set<string>();
+  readonly sent: Array<{
+    readonly threadId: string;
+    readonly text: string;
+    readonly commandId: string;
+  }> = [];
+  readonly calls: Array<string> = [];
+  sendFailures = 0;
+
+  add(
+    id: string,
+    over: Partial<Omit<FakeThread, "id">> & { readonly parent?: string | null } = {},
+  ): FakeThread {
+    const parent = over.parent ?? null;
+    const thread: FakeThread = {
+      id,
+      parent,
+      relationship: over.relationship ?? (parent === null ? null : "subagent"),
+      runtimeMode: over.runtimeMode ?? "full-access",
+      interactionMode: over.interactionMode ?? "default",
+      deleted: over.deleted ?? false,
+      workflowRunId: over.workflowRunId ?? null,
+      tasks: over.tasks ?? [],
+    };
+    this.threads.set(id, thread);
+    return thread;
+  }
+
+  child(parent: string, id: string, taskId: string, over: Partial<Omit<FakeThread, "id">> = {}) {
+    this.add(id, { ...over, parent });
+    this.threads.get(parent)!.tasks.push({ id: taskId, childThreadId: id, status: "running" });
+  }
+
+  get layer() {
+    const world = this;
+    return Layer.mock(ThreadManagementService.ThreadManagementService)({
+      getThreadShell: (id) => {
+        const thread = world.threads.get(id);
+        if (thread === undefined) return Effect.succeed(null);
+        const base = McpToolAccessTestkit.liveThreadShell(id, {
+          runtimeMode: thread.runtimeMode,
+          interactionMode: thread.interactionMode,
+        });
+        return Effect.succeed({
+          ...base,
+          deletedAt: thread.deleted ? base.createdAt : null,
+          lineage: {
+            rootThreadId: ThreadId.make(thread.parent ?? thread.id),
+            parentThreadId: thread.parent === null ? null : ThreadId.make(thread.parent),
+            relationshipToParent: thread.relationship,
+          },
+          ...(thread.workflowRunId === null
+            ? {}
+            : {
+                workflowRun: { runId: thread.workflowRunId },
+                lineage: {
+                  rootThreadId: ThreadId.make(thread.parent ?? thread.id),
+                  parentThreadId: thread.parent === null ? null : ThreadId.make(thread.parent),
+                  relationshipToParent: null,
+                  workflowStep: true,
+                },
+              }),
+        } as never);
+      },
+      listAppOwnedChildThreadIds: (id) =>
+        Effect.succeed(
+          [...world.threads.values()]
+            .filter((thread) => thread.parent === id && thread.relationship === "subagent")
+            .map((thread) => ThreadId.make(thread.id)),
+        ),
+      getThreadRecords: (id, fields) => {
+        world.calls.push(`getThreadRecords:${id}:${(fields ?? []).join(",")}`);
+        const thread = world.threads.get(id);
+        return Effect.succeed({
+          thread: {},
+          subagents: (thread?.tasks ?? []).map((task) => ({
+            id: task.id,
+            origin: "app_owned",
+            status: task.status,
+            title: task.id,
+            childThreadId: task.childThreadId,
+            ...(task.remote === true
+              ? {
+                  remoteChild: {
+                    environmentId: "environment:peer",
+                    threadId: "peer-thread",
+                    label: "peer",
+                  },
+                }
+              : {}),
+            completionDelivery: task.disposed === true ? { state: "disposed" } : undefined,
+          })),
+          providerTurns: [],
+          runs: [],
+        } as never);
+      },
+      hasReceipt: (commandId) => Effect.succeed(world.receipts.has(commandId)),
+      sendToThread: (input) => {
+        if (world.sendFailures > 0) {
+          world.sendFailures -= 1;
+          return Effect.fail({ _tag: "SendFailed", message: "no" } as never);
+        }
+        world.sent.push({ threadId: input.threadId, text: input.text, commandId: input.commandId });
+        return Effect.succeed({ delivery: "queued" } as never);
+      },
+    });
+  }
+}
+
+type ProjectionRow = { id: string; payload: object; deleted?: boolean };
+
+const writeProjection = (file: string, rows: ReadonlyArray<ProjectionRow>) => {
+  const db = new NodeSqlite.DatabaseSync(file);
+  db.exec(
+    "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT, deleted_at TEXT)",
+  );
+  db.exec("CREATE TABLE orchestration_v2_events (sequence INTEGER PRIMARY KEY)");
+  const insert = db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)");
+  for (const row of rows) insert.run(row.id, JSON.stringify(row.payload), row.deleted ? "x" : null);
+  db.close();
+};
+
+export const withProjection = Effect.fn("withProjection")(
+  function* <A, E, R>(
+    rows: ReadonlyArray<ProjectionRow>,
+    body: (path: string) => Effect.Effect<A, E, R>,
+  ) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "fork-orch-proj-" });
+    const file = path.join(directory, "state.sqlite");
+    writeProjection(file, rows);
+    const close = openFallback({ projectionPath: file, workflowsPath: undefined });
+    return yield* body(file).pipe(Effect.ensuring(Effect.sync(close)));
+  },
+  Effect.provide(NodeServices.layer),
+  Effect.scoped,
+);

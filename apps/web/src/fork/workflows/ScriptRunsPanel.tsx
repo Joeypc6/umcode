@@ -1,18 +1,14 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { threadKey } from "@t3tools/client-runtime/state/entities";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import type { ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { use, useEffect, useState, useSyncExternalStore } from "react";
 
 import { Badge } from "~/components/ui/badge";
-import { Button } from "~/components/ui/button";
-import { Sheet, SheetHeader, SheetPopup, SheetTitle } from "~/components/ui/sheet";
 import { SideThreadsOpenContext, useSideThreadTrigger } from "~/hooks/useSideThreadTrigger";
 import { openSideThread } from "~/lib/sideChatPane";
-import { usePrimaryEnvironmentId } from "~/state/environments";
-import { buildThreadRouteParams, type ThreadRouteTarget } from "~/threadRoutes";
+import { buildThreadRouteParams } from "~/threadRoutes";
 import type { CardState, ScriptSheet, SheetState, SheetTarget } from "./client";
 import { createThreadSheet } from "./clientAtoms";
 import {
@@ -23,7 +19,7 @@ import {
   type ScriptChildView,
   type ScriptGroup,
 } from "./tree";
-import { type ScriptRunsSource, useScriptRunsAbout } from "./useScriptRunsAbout";
+import { useScriptRunsAbout } from "./useScriptRunsAbout";
 
 const STATE_VARIANT: Record<ChildState, "info" | "warning" | "success" | "error"> = {
   running: "info",
@@ -36,68 +32,57 @@ const COUNT_ORDER: ReadonlyArray<ChildState> = ["running", "paused", "completed"
 
 const tokens = (value: number) => value.toLocaleString("en-US");
 
-export function ScriptRunsPanel({
-  target,
-  hidden,
-}: {
-  readonly target: ThreadRouteTarget | null;
-  readonly hidden: boolean;
-}) {
-  const primaryEnvironmentId = usePrimaryEnvironmentId();
-  if (hidden || target?.kind !== "server") return null;
-  if (target.threadRef.environmentId !== primaryEnvironmentId) return null;
-  return <ScriptRunsWithAbout key={threadKey(target.threadRef)} threadRef={target.threadRef} />;
+export interface ScriptRunsSummary {
+  readonly groups: ReadonlyArray<ScriptGroup>;
+  readonly running: number;
+  readonly refreshParents: () => void;
 }
 
-function ScriptRunsWithAbout({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+/** The thread's scripts and how many are running, for the tab's badge and its list. */
+export function useScriptRunsSummary(threadRef: ScopedThreadRef): ScriptRunsSummary {
   const source = useScriptRunsAbout(threadRef.environmentId, threadRef.threadId);
-  return <ScriptRunsForThread threadRef={threadRef} source={source} />;
+  const groups = groupScriptRuns(
+    source.about?.runs ?? [],
+    source.about?.questions ?? [],
+    source.parents ?? [],
+  );
+  return {
+    groups,
+    running: groups.filter((group) => isLiveScript(group)).length,
+    refreshParents: source.refreshParents,
+  };
 }
 
-/** Nothing renders until the thread has a script run, so a normal thread shows no trace of it. */
-function ScriptRunsForThread({
+/** The Scripts tab's body. Its one stream lives while it is mounted, so leaving the tab ends it. */
+export function ScriptRunsList({
   threadRef,
-  source,
+  scripts,
+  onNavigate,
 }: {
   readonly threadRef: ScopedThreadRef;
-  readonly source: ScriptRunsSource;
+  readonly scripts: ScriptRunsSummary;
+  readonly onNavigate?: () => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const { about, parents } = source;
-  const groups = groupScriptRuns(about?.runs ?? [], about?.questions ?? [], parents ?? []);
-  if (groups.length === 0) return null;
-  const running = groups.filter((group) => isLiveScript(group)).length;
+  if (scripts.groups.length === 0) {
+    return <p className="text-sm text-muted-foreground">No scripts have run in this thread.</p>;
+  }
   return (
-    <>
-      <div className="fixed right-0 top-[calc(50%+2.5rem)] z-30">
-        <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
-          Scripts {running > 0 ? `${running} running` : groups.length}
-        </Button>
-      </div>
-      <Sheet open={open} onOpenChange={setOpen}>
-        <SheetPopup>
-          <SheetHeader>
-            <SheetTitle>Scripts</SheetTitle>
-          </SheetHeader>
-          {open ? (
-            <ScriptSheetBody
-              threadRef={threadRef}
-              groups={groups}
-              refreshParents={source.refreshParents}
-              onClose={() => setOpen(false)}
-            />
-          ) : null}
-        </SheetPopup>
-      </Sheet>
-    </>
+    <ScriptSheetBody
+      threadRef={threadRef}
+      groups={scripts.groups}
+      refreshParents={scripts.refreshParents}
+      onClose={onNavigate ?? noop}
+    />
   );
 }
+
+const noop = () => undefined;
 
 const NO_SUBSCRIBE = () => () => undefined;
 const NO_STATE: SheetState = { cards: new Map(), notice: null };
 const noState = () => NO_STATE;
 
-// The sheet exists only while its body is mounted, so closing it ends the thread's one stream.
+// The sheet exists only while its body is mounted, so leaving the tab ends the thread's one stream.
 function useScriptSheet(
   threadId: string,
   targets: ReadonlyArray<SheetTarget>,
@@ -135,7 +120,7 @@ function ScriptSheetBody({
     refreshParents,
   );
   return (
-    <div className="flex min-h-0 flex-col gap-4 overflow-y-auto px-6 pb-6">
+    <div className="flex min-h-0 flex-col gap-4">
       {state.notice === null ? null : (
         <p role="status" className="text-sm text-muted-foreground">
           {state.notice}

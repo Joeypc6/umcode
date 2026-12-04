@@ -7,7 +7,9 @@ import { act, render } from "../../../test/render";
 import { getClientSettings } from "~/hooks/useSettings";
 import { rightPanelHostRef, useRightPanelStore } from "~/rightPanelStore";
 import type { ThreadRouteTarget } from "~/threadRoutes";
-import { ScriptRunsPanel } from "./ScriptRunsPanel";
+import { SidebarProvider } from "~/components/ui/sidebar";
+import { OrchestrationDock } from "../orchestration/OrchestrationDock";
+import { ForkThreadChrome } from "../orchestration/ThreadChrome";
 
 const ENVIRONMENT = "environment-scripts" as EnvironmentId;
 
@@ -22,7 +24,10 @@ vi.mock("~/components/workflows/useWorkflowEnvironmentIds", () => ({
   useWorkflowEnvironmentIds: () => state.environments,
 }));
 
-vi.mock("~/state/environments", () => ({ usePrimaryEnvironmentId: () => state.primary }));
+vi.mock("~/state/environments", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/state/environments")>()),
+  usePrimaryEnvironmentId: () => state.primary,
+}));
 
 vi.mock("~/state/server", async (importOriginal) => {
   const original = await importOriginal<typeof import("~/state/server")>();
@@ -244,9 +249,15 @@ function installStub(): Stub & Disposable {
   return disposable;
 }
 
-// The modal sheet puts an inert layer over the page, which a pointer click cannot cross in CSS-less tests.
-const press = async (name: string | RegExp) => {
-  const button = page.getByRole("button", { name, exact: typeof name === "string" });
+const tab = (name: RegExp) => page.getByRole("tab", { name });
+
+const selectTab = async (name: RegExp) => {
+  await expect.element(tab(name)).toBeVisible();
+  await act(() => (tab(name).element() as HTMLElement).click());
+};
+
+const press = async (name: RegExp) => {
+  const button = page.getByRole("button", { name });
   await expect.element(button).toBeVisible();
   await act(() => (button.element() as HTMLElement).click());
 };
@@ -261,40 +272,56 @@ const modified = async (name: RegExp) => {
   );
 };
 
-describe("ScriptRunsPanel", () => {
-  const mount = () => render(<ScriptRunsPanel target={target(THREAD)} hidden={false} />);
+describe("Scripts tab", () => {
+  const dock = (threadId = THREAD) => {
+    const shown = scopeThreadRef(ENVIRONMENT, threadId as ThreadId);
+    return (
+      <SidebarProvider>
+        <OrchestrationDock key={threadId} variant="root" shown={shown} root={shown} />
+      </SidebarProvider>
+    );
+  };
+  const mount = async () => {
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    return render(dock());
+  };
+  const EMPTY = "No scripts have run in this thread.";
 
-  it("renders nothing when Labs Workflows is off in the environment", async () => {
-    using _stub = installStub();
-    state.environments = [];
-    await using screen = await mount();
-    expect(screen.container.querySelector("button")).toBeNull();
-    expect(screen.container.textContent).toBe("");
-  });
-
-  it("renders nothing for a thread with no script run", async () => {
+  it("shows the empty state, and opens nothing, when Labs Workflows is off in the environment", async () => {
     using stub = installStub();
-    state.about = { runs: [run({ runId: "x", workflow: "triage" })], questions: [] };
-    stub.threadRuns = [];
-    await using screen = await mount();
-    expect(screen.container.querySelector("button")).toBeNull();
+    state.environments = [];
+    await using _screen = await mount();
+    await selectTab(/^Scripts/);
+    await expect.element(page.getByText(EMPTY)).toBeVisible();
     expect(stub.streamsOpened).toBe(0);
   });
 
-  it("renders nothing while hidden or for another environment", async () => {
+  it("shows the empty state for a thread with no script run", async () => {
+    using stub = installStub();
+    state.about = { runs: [run({ runId: "x", workflow: "triage" })], questions: [] };
+    stub.threadRuns = [];
+    await using _screen = await mount();
+    await selectTab(/^Scripts/);
+    await expect.element(page.getByText(EMPTY)).toBeVisible();
+    expect(stub.streamsOpened).toBe(0);
+  });
+
+  it("renders no dock while hidden or for another environment", async () => {
     using _stub = installStub();
-    await using hidden = await render(<ScriptRunsPanel target={target(THREAD)} hidden />);
-    expect(hidden.container.querySelector("button")).toBeNull();
+    await using hidden = await render(<ForkThreadChrome target={target(THREAD)} hidden />);
+    expect(hidden.container.querySelector("aside")).toBeNull();
     state.primary = "environment-elsewhere";
-    await using other = await mount();
-    expect(other.container.querySelector("button")).toBeNull();
+    await using other = await render(<ForkThreadChrome target={target(THREAD)} hidden={false} />);
+    expect(other.container.querySelector("aside")).toBeNull();
+    expect(document.querySelector("[data-umcode-orch-dock]")).toBeNull();
   });
 
   it("shows the script's phases, agents, budget and live log lines, and offers no Stop", async () => {
     using stub = installStub();
     stub.threadRuns = [threadRunOf("s1")];
     await using _screen = await mount();
-    await press("Scripts 1 running");
+    await selectTab(/^Scripts 1$/);
     await expect.element(page.getByText("review the diff")).toBeVisible();
     await expect.element(page.getByText("Read files")).toBeVisible();
     await expect.element(page.getByText("Write summary")).toBeVisible();
@@ -329,7 +356,7 @@ describe("ScriptRunsPanel", () => {
     using stub = installStub();
     stub.threadRuns = [threadRunOf("s1")];
     await using screen = await mount();
-    await press("Scripts 1 running");
+    await selectTab(/^Scripts 1$/);
     const panelKey = scopedThreadKey(
       rightPanelHostRef(scopeThreadRef(ENVIRONMENT, THREAD as ThreadId)),
     );
@@ -347,7 +374,6 @@ describe("ScriptRunsPanel", () => {
     } else {
       await expect.poll(pathname).toContain(`${ENVIRONMENT}/thread-child-1`);
     }
-    await press("Scripts 1 running");
     await modified(/Read files/);
     await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
     if (preferred === "panel") {
@@ -368,7 +394,7 @@ describe("ScriptRunsPanel", () => {
     stub.threadRuns = [threadRunOf("s1")];
     stub.events = (runId) => eventsFor(runId, { phases: [], logs: [] });
     await using _screen = await mount();
-    await press("Scripts 1 running");
+    await selectTab(/^Scripts 1$/);
     await expect.element(page.getByText("review the diff")).toBeVisible();
     await expect.element(page.getByText("500 running")).toBeVisible();
     await expect.poll(() => stub.streamsOpened).toBe(1);
@@ -378,7 +404,7 @@ describe("ScriptRunsPanel", () => {
     using stub = installStub();
     stub.threadRuns = null;
     await using _screen = await mount();
-    await press("Scripts 1 running");
+    await selectTab(/^Scripts 1$/);
     await expect.element(page.getByText("review the diff")).toBeVisible();
     expect(stub.streamsOpened).toBeGreaterThanOrEqual(0);
   });
@@ -418,7 +444,7 @@ describe("ScriptRunsPanel", () => {
     let release = () => {};
     stub.gate = new Promise<void>((resolve) => (release = resolve));
     await using _screen = await mount();
-    await press("Scripts 3 running");
+    await selectTab(/^Scripts 3$/);
     await expect.poll(() => stub.inflight() === 3 && stub.streamsOpened === 1).toBe(true);
     expect(stub.reads).toHaveLength(3);
     release();
@@ -444,7 +470,7 @@ describe("ScriptRunsPanel", () => {
         job: { name: "review", status: "completed", state: "ended", outcome: "completed" },
       });
     await using _screen = await mount();
-    await press("Scripts 1");
+    await selectTab(/^Scripts$/);
     await expect.element(page.getByText("review the diff")).toBeVisible();
     await expect.poll(() => stub.reads.length).toBe(1);
     expect(stub.streamsOpened).toBe(0);
@@ -455,40 +481,39 @@ describe("ScriptRunsPanel", () => {
     stub.readStatus = 401;
     stub.streamStatus = 401;
     await using _screen = await mount();
-    await press("Scripts 1 running");
+    await selectTab(/^Scripts 1$/);
     await expect
       .element(page.getByText("Sign in again to view script logs and details.").first())
       .toBeVisible();
   });
 
-  it("closes the stream when the sheet closes, on unmount and on a thread switch", async () => {
+  it("closes the stream on leaving the Scripts tab, on unmount and on a thread switch", async () => {
     using stub = installStub();
     const screen = await mount();
-    await press("Scripts 1 running");
+    await selectTab(/^Scripts 1$/);
     await expect.poll(() => stub.streamsOpened).toBe(1);
-    await press("Close");
+    await selectTab(/^Tree/);
     await expect.poll(() => stub.streamsCancelled).toBe(1);
-    await press("Scripts 1 running");
+    await selectTab(/^Scripts 1$/);
     await expect.poll(() => stub.streamsOpened).toBe(2);
     const first = THREAD;
     sequence += 1;
     THREAD = `thread-scripts-${sequence}`;
     expect(THREAD).not.toBe(first);
-    await screen.rerender(<ScriptRunsPanel target={target(THREAD)} hidden={false} />);
+    await screen.rerender(dock());
     await expect.poll(() => stub.streamsCancelled).toBe(2);
-    await press("Scripts 1 running");
     await expect.poll(() => stub.streamsOpened).toBe(3);
     await screen.unmount();
     await expect.poll(() => stub.streamsCancelled).toBe(3);
     await screen[Symbol.asyncDispose]();
   });
 
-  it("keeps the script and open sheet alive when a fork run-list refresh hits 503", async () => {
+  it("keeps the script and open tab alive when a fork run-list refresh hits 503", async () => {
     using stub = installStub();
     state.about = { runs: [], questions: [] };
     stub.threadRuns = [threadRunOf("s1")];
     await using _screen = await mount();
-    await press("Scripts 1 running");
+    await selectTab(/^Scripts 1$/);
     await expect.element(page.getByText("review the diff")).toBeVisible();
     stub.threadRunsStatus = 503;
     await act(async () => stub.push({ type: "ready" }));

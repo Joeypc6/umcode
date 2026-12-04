@@ -23,6 +23,9 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import { providerRuntimeMode } from "../../orchestration-v2/RuntimePolicy.ts";
 import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
+import { requireMember, requireScriptCaller } from "../orchestration/gate.ts";
+import { OrchStore, storeLayer as orchStoreLayer } from "../orchestration/store.ts";
+import { orchestrationScriptCallers } from "../orchestration/visibility.ts";
 import { kickDrivers, whileAdmitting } from "./driver.ts";
 import { isClaudeSessionBypassingPermissions } from "./claudePermissions.ts";
 import { parseWorkflowMeta } from "./meta.ts";
@@ -112,13 +115,14 @@ export const WorkflowScriptTool = Tool.make("t3_workflow_script", {
     Workflows.Workflows,
     ProviderRegistry,
     SecureRandom.SecureRandom,
+    OrchStore,
   ],
 })
   .annotate(Tool.Title, "Run a workflow script")
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, false)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+  .annotate(McpSchema.EnabledWhen, orchestrationScriptCallers);
 
 export const WorkflowScriptToolkit = Toolkit.make(WorkflowScriptTool);
 
@@ -187,6 +191,7 @@ const handleRun = Effect.fn("forkWorkflows.handleRun")(function* (
   modes: McpToolAccess.StartedModes,
 ) {
   const scope = yield* McpInvocationContext.McpInvocationContext;
+  if (scope.thread !== undefined) yield* requireScriptCaller(scope, "t3_workflow_script");
   const caller = yield* loadCaller();
   yield* assertScriptAccess(caller);
   if (scope.workflows !== true) return yield* invalid(Workflows.OFF);
@@ -293,6 +298,7 @@ const handleControl = Effect.fn("forkWorkflows.handleControl")(function* (
   if (scope.thread === undefined) {
     return yield* invalid("t3_workflow_script runs for a calling thread.");
   }
+  yield* requireMember(scope, "t3_workflow_script");
   if (scope.workflows !== true) return yield* invalid(Workflows.OFF);
   if (input.runId === undefined) return yield* invalid(`${input.action} needs a runId.`);
   const store = yield* WorkflowsJobStore;
@@ -334,5 +340,5 @@ export const withForkTools =
   (register: typeof McpHttpServer.toolkitRegistration) =>
   <A, E, R>(upstream: Layer.Layer<A, E, R>) =>
     Layer.merge(upstream, register(WorkflowScriptToolkit, handlersLayer)).pipe(
-      Layer.provide(storeLayer),
+      Layer.provide(Layer.mergeAll(storeLayer, orchStoreLayer)),
     );

@@ -12,7 +12,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
-import { withOpenFronts } from "../../../fork/fronts/delegateNote.ts";
+import { forkCancelTask, forkDelegate } from "../../../fork/orchestration/delegate.ts";
 
 const handlers = {
   orchestrator_capabilities: McpToolAccess.reads((input) =>
@@ -26,7 +26,7 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* withOpenFronts(scope, yield* service.delegateTask(scope, input));
+      return yield* forkDelegate(scope, input, (i) => service.delegateTask(scope, i));
     }),
   ),
   task_status: McpToolAccess.actsAsCaller(({ taskId }) =>
@@ -40,7 +40,7 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.cancelTask(scope, input);
+      return yield* forkCancelTask(scope, input, (s, i) => service.cancelTask(s, i));
     }),
   ),
   t3_workflow_stop: McpToolAccess.writesThreads(

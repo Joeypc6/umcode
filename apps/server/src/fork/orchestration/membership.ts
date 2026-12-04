@@ -1,0 +1,729 @@
+import * as NodeSqlite from "node:sqlite";
+import { ThreadId, type OrchestrationV2StoredEvent } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
+
+import * as ServerConfig from "../../config.ts";
+import { ServerEnvironmentIdentity } from "../../environment/ServerEnvironment.ts";
+import { forkParked } from "../../serverActivation.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import { WorkflowsJobStore } from "../workflows/store.ts";
+import * as Bus from "./bus.ts";
+import {
+  adoptChain,
+  admittedWorkerOf,
+  drainFallbackUpserts,
+  drainWarnings,
+  evictThread,
+  evictTree,
+  isTopLevel,
+  MAX_WALK_HOPS,
+  membershipOf,
+  openFallback,
+  putMember,
+  putRoot,
+  readLatestSequence,
+  readRunThreadMap,
+  readThreadFacts,
+  readWorkerOrigin,
+  registerWorkerRow,
+  replaceCache,
+  setEnvironmentId,
+  type Membership,
+  type ThreadFacts,
+  type WorkerOrigin,
+} from "./membershipCache.ts";
+import {
+  OrchStore,
+  type MemberSource,
+  type MemberUpsert,
+  type ModeRow,
+  OrchStoreError,
+} from "./store.ts";
+
+export { membershipOf, type Membership } from "./membershipCache.ts";
+
+const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted"]);
+const WATERMARK_KEY = "follower_seq";
+const FLUSH_EVERY_MS = 2000;
+
+type Shell = NonNullable<
+  Effect.Success<
+    ReturnType<ThreadManagementService.ThreadManagementService["Service"]["getThreadShell"]>
+  >
+>;
+
+export const shellFacts = (shell: Shell): ThreadFacts => ({
+  deleted: shell.deletedAt !== null,
+  parent: shell.lineage.parentThreadId,
+  relationship: shell.lineage.relationshipToParent,
+  sideChat: shell.lineage.sideChat === true,
+  workflowStep: shell.lineage.workflowStep === true,
+  runId: shell.workflowRun?.runId ?? null,
+  nodeId: shell.forkedFrom?.type === "node" ? shell.forkedFrom.nodeId : null,
+  rootThreadId: shell.lineage.rootThreadId,
+});
+
+const toRootMode = (mode: ModeRow) => ({
+  enabledAt: mode.enabledAt ?? mode.updatedAt,
+  maxDepth: mode.maxDepth,
+  maxActive: mode.maxActive,
+  scriptsForLeads: mode.scriptsForLeads,
+  quietAfterMs: mode.quietAfterMs,
+});
+
+const toMemberUpsert = (
+  node: {
+    readonly threadId: string;
+    readonly rootThreadId: string;
+    readonly parentThreadId: string;
+    readonly depth: number;
+    readonly kind: "subagent" | "script_worker";
+    readonly taskId: string | null;
+    readonly childRunId: string | null;
+    readonly origin: WorkerOrigin | null;
+  },
+  source: MemberSource,
+): MemberUpsert => ({
+  threadId: node.threadId,
+  rootThreadId: node.rootThreadId,
+  parentThreadId: node.parentThreadId,
+  depth: node.depth,
+  kind: node.kind,
+  taskId: node.taskId,
+  childRunId: node.childRunId,
+  source,
+  ...(node.kind === "script_worker" && node.origin !== null
+    ? {
+        scriptRunId: node.origin.scriptRunId,
+        callName: node.origin.callName,
+        attempt: node.origin.attempt,
+      }
+    : {}),
+});
+
+/** Loads enabled roots and their live member rows into the synchronous cache. */
+export const refreshCache = Effect.fn("OrchMembership.refreshCache")(function* () {
+  const store = yield* OrchStore;
+  const modes = (yield* store.listModes()).filter(
+    (mode) => mode.enabled && mode.deletedAt === null,
+  );
+  const members = yield* store.liveMembersOfEnabledRoots();
+  const workers: Array<readonly [string, WorkerOrigin]> = [];
+  for (const row of members) {
+    if (row.kind === "script_worker" && row.childRunId !== null && row.scriptRunId !== null) {
+      workers.push([
+        row.childRunId,
+        {
+          callerThreadId: row.parentThreadId,
+          scriptRunId: row.scriptRunId,
+          callName: row.callName ?? "",
+          attempt: row.attempt ?? 0,
+        },
+      ]);
+    }
+  }
+  replaceCache(
+    modes.map((mode) => [mode.threadId, toRootMode(mode)] as const),
+    members.map(
+      (row) =>
+        [
+          row.threadId,
+          {
+            rootThreadId: row.rootThreadId,
+            depth: row.depth,
+            kind: row.kind,
+            parentThreadId: row.parentThreadId,
+          },
+        ] as const,
+    ),
+    workers,
+  );
+});
+
+/** Applies one mode change to the cache; enabling clears the negative cache, disabling evicts the tree. */
+export const applyMode = (mode: ModeRow): ReadonlyArray<string> => {
+  if (mode.enabled && mode.deletedAt === null) {
+    putRoot(mode.threadId, toRootMode(mode));
+    return [];
+  }
+  return evictTree(mode.threadId);
+};
+
+export const flushFallbackUpserts = Effect.fn("OrchMembership.flushFallbackUpserts")(function* () {
+  const upserts = drainFallbackUpserts();
+  if (upserts.length === 0) return;
+  const store = yield* OrchStore;
+  for (const upsert of upserts) {
+    yield* store
+      .upsertMember(toMemberUpsert(upsert, "fallback"))
+      .pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Could not persist a fallback membership.", { message: error.message }),
+        ),
+      );
+  }
+  const root = upserts[0]?.rootThreadId;
+  if (root !== undefined) {
+    Bus.publish({ type: "members", rootThreadId: root, threadIds: upserts.map((u) => u.threadId) });
+  }
+});
+
+const workerOriginAuthoritative = Effect.fn("OrchMembership.workerOrigin")(function* (
+  runId: string,
+) {
+  const known = admittedWorkerOf(runId);
+  if (known !== undefined) return known;
+  const store = yield* OrchStore;
+  const row = yield* store.memberByChildRun(runId);
+  if (row !== null && row.scriptRunId !== null) {
+    return {
+      callerThreadId: row.parentThreadId,
+      scriptRunId: row.scriptRunId,
+      callName: row.callName ?? "",
+      attempt: row.attempt ?? 0,
+    } satisfies WorkerOrigin;
+  }
+  const workflows = yield* Effect.serviceOption(WorkflowsJobStore);
+  if (Option.isSome(workflows)) {
+    const origin = yield* workflows.value
+      .callerOfChildRun(runId)
+      .pipe(Effect.mapError((error) => new OrchStoreError({ message: error.message })));
+    return origin === null ? undefined : origin;
+  }
+  return readWorkerOrigin(runId);
+});
+
+/** Authoritative, asynchronous membership: live shells and stores only, never the caches. */
+export const resolveMembership = Effect.fn("OrchMembership.resolve")(function* (threadId: string) {
+  const store = yield* OrchStore;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const chain: Array<{
+    readonly id: string;
+    readonly parent: string;
+    readonly kind: "subagent" | "script_worker";
+    readonly taskId: string | null;
+    readonly childRunId: string | null;
+    readonly origin: WorkerOrigin | null;
+  }> = [];
+  const visited = new Set<string>();
+  let current = threadId;
+  for (let hops = 0; hops <= MAX_WALK_HOPS; hops++) {
+    if (visited.has(current)) return null;
+    visited.add(current);
+    const shell = yield* threads
+      .getThreadShell(ThreadId.make(current))
+      .pipe(Effect.mapError((error) => new OrchStoreError({ message: String(error) })));
+    if (shell === null || shell.deletedAt !== null) return null;
+    const facts = shellFacts(shell);
+    const mode = yield* store.getMode(current);
+    if (mode !== null && mode.enabled && mode.deletedAt === null && isTopLevel(facts)) {
+      if (chain.length === 0) {
+        putRoot(current, toRootMode(mode));
+        return {
+          rootThreadId: current,
+          depth: 0,
+          kind: "root",
+          parentThreadId: null,
+        } satisfies Membership;
+      }
+      const upserts = adoptChain(chain, {
+        rootThreadId: current,
+        depth: 0,
+        kind: "root",
+        parentThreadId: null,
+      });
+      for (const upsert of upserts) yield* store.upsertMember(toMemberUpsert(upsert, "fallback"));
+      const found = membershipOf(threadId);
+      const row = yield* store.getMember(threadId);
+      return row?.deletedAt != null ? null : (found ?? null);
+    }
+    const row = yield* store.getMember(current);
+    if (row?.deletedAt != null) return null;
+    if (facts.workflowStep && facts.runId !== null) {
+      const origin = yield* workerOriginAuthoritative(facts.runId);
+      if (origin === undefined) return null;
+      chain.push({
+        id: current,
+        parent: origin.callerThreadId,
+        kind: "script_worker",
+        taskId: null,
+        childRunId: facts.runId,
+        origin,
+      });
+      current = origin.callerThreadId;
+      continue;
+    }
+    if (facts.relationship === "subagent" && facts.parent !== null) {
+      chain.push({
+        id: current,
+        parent: facts.parent,
+        kind: "subagent",
+        taskId: facts.nodeId,
+        childRunId: null,
+        origin: null,
+      });
+      current = facts.parent;
+      continue;
+    }
+    return null;
+  }
+  return null;
+});
+
+const upsertChild = Effect.fn("OrchMembership.upsertChild")(function* (input: {
+  readonly threadId: string;
+  readonly parent: Membership;
+  readonly parentThreadId: string;
+  readonly kind: "subagent" | "script_worker";
+  readonly taskId: string | null;
+  readonly childRunId: string | null;
+  readonly origin: WorkerOrigin | null;
+  readonly source: MemberSource;
+}) {
+  const store = yield* OrchStore;
+  const depth = input.parent.depth + 1;
+  if (depth > MAX_WALK_HOPS) return false;
+  yield* store.upsertMember(
+    toMemberUpsert(
+      {
+        threadId: input.threadId,
+        rootThreadId: input.parent.rootThreadId,
+        parentThreadId: input.parentThreadId,
+        depth,
+        kind: input.kind,
+        taskId: input.taskId,
+        childRunId: input.childRunId,
+        origin: input.origin,
+      },
+      input.source,
+    ),
+  );
+  putMember(input.threadId, {
+    rootThreadId: input.parent.rootThreadId,
+    depth,
+    kind: input.kind,
+    parentThreadId: input.parentThreadId,
+  });
+  if (input.childRunId !== null && input.origin !== null) {
+    registerWorkerRow(input.childRunId, input.origin);
+  }
+  return true;
+});
+
+const bindReservationFor = Effect.fn("OrchMembership.bindReservation")(function* (input: {
+  readonly commandId: string | null;
+  readonly taskId: string | null;
+  readonly childThreadId: string | null;
+  readonly remote: boolean;
+}) {
+  if (input.commandId === null) return;
+  const store = yield* OrchStore;
+  const reservation = yield* store.reservationByKey(
+    input.remote ? "remote_delegate" : "local_delegate",
+    input.commandId,
+  );
+  if (reservation === null || reservation.state === "released") return;
+  yield* store.bindReservation(reservation.id, {
+    taskId: input.taskId,
+    childThreadId: input.childThreadId,
+  });
+  if (input.childThreadId !== null) {
+    yield* store.setMemberIdentity(input.childThreadId, {
+      roleSlug: reservation.roleSlug,
+      roleSource:
+        reservation.roleSlug === null ? null : ((reservation.roleSource as never) ?? null),
+      routeJson: reservation.routeJson,
+      reservationId: reservation.id,
+    });
+  }
+});
+
+export const handleStoredEvent = Effect.fn("OrchMembership.handleEvent")(function* (
+  stored: OrchestrationV2StoredEvent,
+) {
+  const store = yield* OrchStore;
+  const event = stored.event;
+  const at = DateTime.formatIso(event.occurredAt);
+  if (event.type === "thread.created") {
+    const thread = event.payload;
+    const lineage = thread.lineage;
+    if (lineage.relationshipToParent === "subagent" && lineage.parentThreadId !== null) {
+      const parent = membershipOf(lineage.parentThreadId);
+      if (parent === undefined) return false;
+      const taskId = thread.forkedFrom?.type === "node" ? thread.forkedFrom.nodeId : null;
+      yield* upsertChild({
+        threadId: thread.id,
+        parent,
+        parentThreadId: lineage.parentThreadId,
+        kind: "subagent",
+        taskId,
+        childRunId: null,
+        origin: null,
+        source: "follower",
+      });
+      yield* bindReservationFor({
+        commandId: stored.commandId,
+        taskId,
+        childThreadId: thread.id,
+        remote: false,
+      });
+      Bus.publish({ type: "members", rootThreadId: parent.rootThreadId, threadIds: [thread.id] });
+      Bus.publish({ type: "summary", rootThreadId: parent.rootThreadId });
+      return true;
+    }
+    if (lineage.workflowStep === true && thread.workflowRun !== undefined) {
+      const runId = thread.workflowRun.runId;
+      const origin = yield* workerOriginAuthoritative(runId).pipe(
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (origin === undefined) return false;
+      const parent = membershipOf(origin.callerThreadId);
+      if (parent === undefined) return false;
+      yield* upsertChild({
+        threadId: thread.id,
+        parent,
+        parentThreadId: origin.callerThreadId,
+        kind: "script_worker",
+        taskId: null,
+        childRunId: runId,
+        origin,
+        source: "follower",
+      });
+      Bus.publish({ type: "members", rootThreadId: parent.rootThreadId, threadIds: [thread.id] });
+      Bus.publish({ type: "summary", rootThreadId: parent.rootThreadId });
+      return true;
+    }
+    return false;
+  }
+  if (event.type === "subagent.updated") {
+    const task = event.payload;
+    const owner = membershipOf(task.threadId);
+    if (owner === undefined) return false;
+    const remote = task.remoteChild !== undefined;
+    if (task.origin !== "app_owned") return false;
+    yield* bindReservationFor({
+      commandId: stored.commandId,
+      taskId: task.id,
+      childThreadId: task.childThreadId,
+      remote,
+    });
+    if (TERMINAL.has(task.status)) {
+      if (task.childThreadId !== null) yield* store.markEnded(task.childThreadId, at);
+      yield* store.releaseByChild(
+        {
+          taskId: task.id,
+          ...(task.childThreadId === null ? {} : { threadId: task.childThreadId }),
+        },
+        "terminal",
+      );
+    }
+    Bus.publish({ type: "summary", rootThreadId: owner.rootThreadId });
+    Bus.publish({ type: "ops", rootThreadId: owner.rootThreadId, sections: ["tree", "summary"] });
+    return true;
+  }
+  if (event.type === "thread.deleted") {
+    const id = event.threadId;
+    const member = membershipOf(id);
+    const root = yield* store.getMode(id);
+    if (root !== null && root.deletedAt === null) {
+      yield* store.deleteRoot(id, at);
+      const evicted = evictTree(id);
+      Bus.publish({ type: "mode", threadId: id, enabled: false });
+      Bus.publish({ type: "members", rootThreadId: id, threadIds: evicted });
+    }
+    const row = yield* store.softDeleteMember(id, at);
+    if (row !== null) {
+      yield* store.releaseByChild({ threadId: id }, "terminal");
+      evictThread(id);
+      Bus.publish({ type: "members", rootThreadId: row.rootThreadId, threadIds: [id] });
+      Bus.publish({ type: "summary", rootThreadId: row.rootThreadId });
+    }
+    return member !== undefined || root !== null;
+  }
+  return false;
+});
+
+const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
+  rootThreadId: string,
+  source: MemberSource,
+  runThreads: ReadonlyMap<string, string>,
+) {
+  const store = yield* OrchStore;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const workflows = yield* Effect.serviceOption(WorkflowsJobStore);
+  const queue: Array<{ readonly id: string; readonly depth: number }> = [
+    { id: rootThreadId, depth: 0 },
+  ];
+  const seen = new Set<string>([rootThreadId]);
+  while (queue.length > 0) {
+    const next = queue.shift()!;
+    if (next.depth >= MAX_WALK_HOPS) continue;
+    const children = yield* threads
+      .listAppOwnedChildThreadIds(ThreadId.make(next.id))
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ThreadId>));
+    for (const child of children) {
+      if (seen.has(child)) continue;
+      seen.add(child);
+      const shell = yield* threads.getThreadShell(child).pipe(Effect.orElseSucceed(() => null));
+      if (shell === null || shell.deletedAt !== null) continue;
+      const facts = shellFacts(shell);
+      if (facts.relationship !== "subagent") continue;
+      yield* store.upsertMember(
+        toMemberUpsert(
+          {
+            threadId: child,
+            rootThreadId,
+            parentThreadId: next.id,
+            depth: next.depth + 1,
+            kind: "subagent",
+            taskId: facts.nodeId,
+            childRunId: null,
+            origin: null,
+          },
+          source,
+        ),
+      );
+      queue.push({ id: child, depth: next.depth + 1 });
+    }
+    if (Option.isNone(workflows)) continue;
+    const workers = yield* workflows.value
+      .workersByCaller(next.id)
+      .pipe(Effect.orElseSucceed(() => []));
+    for (const worker of workers) {
+      const threadId = runThreads.get(worker.childRunId);
+      if (threadId === undefined || seen.has(threadId)) continue;
+      seen.add(threadId);
+      yield* store.upsertMember(
+        toMemberUpsert(
+          {
+            threadId,
+            rootThreadId,
+            parentThreadId: next.id,
+            depth: next.depth + 1,
+            kind: "script_worker",
+            taskId: null,
+            childRunId: worker.childRunId,
+            origin: worker,
+          },
+          source,
+        ),
+      );
+      queue.push({ id: threadId, depth: next.depth + 1 });
+    }
+  }
+});
+
+export const bootScan = Effect.fn("OrchMembership.bootScan")(function* (
+  source: MemberSource = "boot",
+  only?: ReadonlyArray<string>,
+) {
+  const store = yield* OrchStore;
+  const modes = (yield* store.listModes()).filter(
+    (mode) =>
+      mode.enabled &&
+      mode.deletedAt === null &&
+      (only === undefined || only.includes(mode.threadId)),
+  );
+  const runThreads = readRunThreadMap();
+  for (const mode of modes) yield* scanRoot(mode.threadId, source, runThreads);
+  yield* refreshCache();
+});
+
+const rootOfThread = (candidate: string): string | null => {
+  const seen = new Set<string>();
+  let current = candidate;
+  for (let hops = 0; hops <= MAX_WALK_HOPS; hops++) {
+    if (seen.has(current)) return null;
+    seen.add(current);
+    const facts = readThreadFacts(current);
+    if (facts === undefined || facts.deleted) return null;
+    if (isTopLevel(facts)) return current;
+    if (facts.workflowStep && facts.runId !== null) {
+      const origin = readWorkerOrigin(facts.runId);
+      if (origin === undefined) return null;
+      current = origin.callerThreadId;
+      continue;
+    }
+    if (facts.relationship === "subagent") {
+      if (facts.rootThreadId !== null && facts.rootThreadId !== current) {
+        current = facts.rootThreadId;
+        continue;
+      }
+      return null;
+    }
+    if (facts.sideChat && facts.parent !== null) {
+      current = facts.parent;
+      continue;
+    }
+    return null;
+  }
+  return null;
+};
+
+const distinct = (path: string, sqlText: string): ReadonlyArray<string> => {
+  let db: NodeSqlite.DatabaseSync | undefined;
+  try {
+    db = new NodeSqlite.DatabaseSync(path, { readOnly: true });
+    return (db.prepare(sqlText).all() as Array<{ thread_id: string }>).map((row) => row.thread_id);
+  } catch {
+    return [];
+  } finally {
+    db?.close();
+  }
+};
+
+/** Once, at the first open of orchestration.sqlite: turns every thread that uses fronts or scripts into a root. */
+export const grandfather = Effect.fn("OrchMembership.grandfather")(function* (
+  forkDirectory: string,
+  join: (...segments: ReadonlyArray<string>) => string,
+) {
+  const store = yield* OrchStore;
+  if ((yield* store.getMeta("grandfathered_at")) !== null) return [] as ReadonlyArray<string>;
+  const candidates = new Set<string>([
+    ...distinct(
+      join(forkDirectory, "fronts.sqlite"),
+      "SELECT DISTINCT thread_id FROM fork_fronts WHERE retired_at IS NULL",
+    ),
+    ...distinct(
+      join(forkDirectory, "fronts.sqlite"),
+      "SELECT DISTINCT thread_id FROM fork_fronts_notify WHERE state = 'pending'",
+    ),
+    ...distinct(
+      join(forkDirectory, "workflows.sqlite"),
+      "SELECT DISTINCT caller_thread_id AS thread_id FROM fork_wf_jobs",
+    ),
+  ]);
+  const roots = new Set<string>();
+  for (const candidate of candidates) {
+    const root = rootOfThread(candidate);
+    if (root !== null) roots.add(root);
+  }
+  const at = DateTime.formatIso(yield* DateTime.now);
+  const created = yield* store.transaction(
+    Effect.gen(function* () {
+      const made: Array<string> = [];
+      for (const root of roots) {
+        if ((yield* store.getMode(root)) !== null) continue;
+        yield* store.putMode(root, { enabled: true, source: "migration" }, null);
+        made.push(root);
+      }
+      yield* store.setMeta("grandfathered_at", at);
+      return made;
+    }),
+  );
+  return created;
+});
+
+const latestOrZero = Effect.fn("OrchMembership.latest")(function* () {
+  return readLatestSequence() ?? 0;
+});
+
+/** Follows stored events from the durable watermark; every write is an idempotent upsert. */
+export const follow = Effect.fn("OrchMembership.follow")(function* (afterSequence: number) {
+  const store = yield* OrchStore;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  let highest = afterSequence;
+  let persisted = afterSequence;
+  const flush = Effect.gen(function* () {
+    if (highest === persisted) return;
+    const target = highest;
+    yield* store.setMeta(WATERMARK_KEY, String(target));
+    persisted = target;
+  }).pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("Could not persist the orchestration watermark.", {
+        message: error.message,
+      }),
+    ),
+  );
+  const flusher = yield* Effect.forkScoped(
+    Effect.forever(Effect.sleep(Duration.millis(FLUSH_EVERY_MS)).pipe(Effect.andThen(flush))),
+  );
+  yield* threads.streamStoredEventsFrom({ afterSequence }).pipe(
+    Stream.runForEach((stored) =>
+      Effect.gen(function* () {
+        const relevant = yield* handleStoredEvent(stored).pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("The orchestration follower skipped an event.", {
+              sequence: stored.sequence,
+              message: String(error),
+            }).pipe(Effect.as(false)),
+          ),
+        );
+        highest = Math.max(highest, stored.sequence);
+        if (relevant) yield* flush;
+        yield* flushFallbackUpserts().pipe(Effect.ignore);
+      }),
+    ),
+    Effect.catch((error) =>
+      Effect.logWarning("The orchestration follower stopped.", { message: String(error) }),
+    ),
+  );
+  yield* flush;
+  yield* Fiber.interrupt(flusher);
+});
+
+export const logWarnings = Effect.gen(function* () {
+  for (const message of drainWarnings()) yield* Effect.logWarning(message);
+});
+
+/** Scoped daemon: cache, fallback handles, grandfathering, boot scan, then the durable follower. */
+export const membershipDaemon = Effect.fn("OrchMembership.daemon")(function* () {
+  const config = yield* ServerConfig.ServerConfig;
+  const path = yield* Path.Path;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const store = yield* OrchStore;
+  const forkDirectory = path.join(config.stateDir, "fork");
+  const workflowsPath = path.join(forkDirectory, "workflows.sqlite");
+  const close = openFallback({
+    projectionPath: config.dbPath,
+    workflowsPath: (yield* fileSystem.exists(workflowsPath).pipe(Effect.orElseSucceed(() => false)))
+      ? workflowsPath
+      : undefined,
+  });
+  yield* Effect.addFinalizer(() => Effect.sync(close));
+  const identity = yield* Effect.serviceOption(ServerEnvironmentIdentity);
+  if (Option.isSome(identity)) setEnvironmentId(yield* identity.value.getEnvironmentId);
+  yield* refreshCache();
+  const stored = yield* store.getMeta(WATERMARK_KEY);
+  const afterSequence = stored === null ? yield* latestOrZero() : Number(stored);
+  if (stored === null) yield* store.setMeta(WATERMARK_KEY, String(afterSequence));
+  yield* Effect.forkScoped(
+    Effect.forever(Effect.sleep(Duration.seconds(30)).pipe(Effect.andThen(logWarnings))),
+  );
+  const warnOnly = (message: string) =>
+    Effect.catch((error: { readonly message?: string }) =>
+      Effect.logWarning(message, { message: String(error.message ?? error) }),
+    );
+  yield* forkParked(
+    Effect.gen(function* () {
+      yield* grandfather(forkDirectory, path.join).pipe(
+        Effect.flatMap((created) => (created.length === 0 ? Effect.void : refreshCache())),
+        warnOnly("Orchestration grandfathering failed; it retries at the next start."),
+      );
+      const grandfathered = (yield* store.listModes())
+        .filter((mode) => mode.source === "migration" && mode.enabled)
+        .map((mode) => mode.threadId);
+      if (grandfathered.length > 0 && (yield* store.getMeta("grandfather_walked_at")) === null) {
+        yield* bootScan("grandfather", grandfathered).pipe(
+          Effect.andThen(
+            store.setMeta("grandfather_walked_at", DateTime.formatIso(yield* DateTime.now)),
+          ),
+          warnOnly("The grandfather walk failed."),
+        );
+      }
+      yield* bootScan("boot").pipe(warnOnly("The orchestration boot scan failed."));
+      yield* follow(afterSequence);
+    }),
+  );
+});
+
+export const membershipLayer = Layer.effectDiscard(membershipDaemon());

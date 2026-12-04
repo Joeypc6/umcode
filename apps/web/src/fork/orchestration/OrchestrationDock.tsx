@@ -1,0 +1,635 @@
+/* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import { threadKey } from "@t3tools/client-runtime/state/entities";
+import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
+import { Link } from "@tanstack/react-router";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { AsyncResult } from "effect/reactivity";
+import {
+  EllipsisIcon,
+  ListTodoIcon,
+  type LucideIcon,
+  NetworkIcon,
+  WorkflowIcon,
+} from "lucide-react";
+import { type CSSProperties, useEffect, useState } from "react";
+
+import { RightPanelResizeHandle } from "~/components/preview/RightPanelResizeHandle";
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import { Input } from "~/components/ui/input";
+import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
+import { Sheet, SheetHeader, SheetPopup, SheetTitle } from "~/components/ui/sheet";
+import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
+import { useSidebarMobile } from "~/components/ui/sidebar";
+import { isEditableFocused } from "~/lib/editableFocus";
+import { observeResize } from "~/lib/observeResize";
+import { cn } from "~/lib/utils";
+import { RESIZABLE_WIDTH_PROPERTY, useResizableWidth } from "~/hooks/useResizableWidth";
+import { getLocalStorageItem, setLocalStorageItem, useLocalStorage } from "~/hooks/useLocalStorage";
+import { useStableCallback } from "~/hooks/useStableCallback";
+import {
+  rightPanelHostRef,
+  selectThreadRightPanelState,
+  useRightPanelStore,
+} from "~/rightPanelStore";
+import { useEnvironmentScope } from "~/state/session";
+import { useQuietThreadShell } from "~/state/entities";
+import { FrontsList, useFrontsBadgeCount } from "../fronts/FrontsDrawer";
+import { frontsLiveAtomFamily } from "../fronts/liveAtom";
+import { ScriptRunsList, useScriptRunsSummary } from "../workflows/ScriptRunsPanel";
+import { opsAtomFamily, rootEntryAtomFamily, setModeAtom } from "./clientAtoms";
+import {
+  chooseDockLayout,
+  DOCK_DEFAULT_WIDTH,
+  DOCK_MAX_WIDTH,
+  DOCK_MIN_WIDTH,
+  dockMaxWidth,
+  PREVIEW_PANEL_DEFAULT_WIDTH,
+  PREVIEW_PANEL_WIDTH_STORAGE_KEY,
+} from "./layout";
+import { OrchestrationAccent } from "./OrchestrationAccent";
+import { buildForest, type TreeFocus, TREE_FOCUSES } from "./tree";
+import { TreeTab } from "./TreeTab";
+import type { Mode } from "./wire";
+
+export type DockTab = "tree" | "todos" | "scripts";
+
+const TABS: ReadonlyArray<{
+  readonly id: DockTab;
+  readonly label: string;
+  readonly Icon: LucideIcon;
+}> = [
+  { id: "tree", label: "Tree", Icon: NetworkIcon },
+  { id: "todos", label: "Todos", Icon: ListTodoIcon },
+  { id: "scripts", label: "Scripts", Icon: WorkflowIcon },
+];
+
+const TAB_STORAGE_KEY = "umcode:orch:tab";
+const FOCUS_STORAGE_KEY = "umcode:orch:tree-focus";
+const WIDTH_STORAGE_KEY = "umcode:orch:dock-width";
+const NARROW_LABELS_BELOW = 340;
+
+const TabSchema = Schema.Literals(["tree", "todos", "scripts"]);
+const FocusSchema = Schema.Literals(TREE_FOCUSES);
+
+function readStored<A>(key: string, schema: Schema.Codec<A, unknown>, fallback: A): A {
+  try {
+    return getLocalStorageItem(key, schema) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStored<A>(key: string, schema: Schema.Codec<A, unknown>, value: A) {
+  try {
+    setLocalStorageItem(key, value, schema);
+  } catch {
+    // Storage may be blocked; the choice then lasts for the session only.
+  }
+}
+
+interface DockProps {
+  readonly variant: "root" | "member";
+  /** The thread the route shows. */
+  readonly shown: ScopedThreadRef;
+  /** The coordinator whose tree this dock belongs to. */
+  readonly root: ScopedThreadRef;
+}
+
+export function OrchestrationDock({ variant, shown, root }: DockProps) {
+  const { isMobile } = useSidebarMobile();
+  const [tab, setTabState] = useState<DockTab>(() =>
+    readStored(TAB_STORAGE_KEY, TabSchema, "tree"),
+  );
+  const [focus, setFocusState] = useState<TreeFocus>(() =>
+    readStored(FOCUS_STORAGE_KEY, FocusSchema, "root"),
+  );
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [available, setAvailable] = useState<number | null>(null);
+
+  const panelHost = rightPanelHostRef(shown);
+  const rightPanel = useRightPanelStore((state) =>
+    selectThreadRightPanelState(state.byThreadKey, panelHost),
+  );
+  const [rightPanelWidth] = useLocalStorage(
+    PREVIEW_PANEL_WIDTH_STORAGE_KEY,
+    PREVIEW_PANEL_DEFAULT_WIDTH,
+    Schema.Finite,
+  );
+
+  const room = {
+    available: available ?? Number.POSITIVE_INFINITY,
+    rightPanelOpen: rightPanel.isOpen,
+    rightPanelWidth,
+    rightPanelMaximized: rightPanel.maximized === true,
+    mobile: isMobile,
+  };
+  const { width: preferredWidth, handlers } = useResizableWidth({
+    storageKey: WIDTH_STORAGE_KEY,
+    defaultWidth: DOCK_DEFAULT_WIDTH,
+    minWidth: DOCK_MIN_WIDTH,
+    maxWidth: Math.min(DOCK_MAX_WIDTH, dockMaxWidth(room)),
+    edge: "left",
+  });
+  const layout = chooseDockLayout({ ...room, preferredWidth });
+  if (layout.layout === "inline" && sheetOpen) setSheetOpen(false);
+
+  const observeRow = useStableCallback((host: HTMLElement | null) => {
+    const wrapper = host?.closest<HTMLElement>('[data-slot="sidebar-wrapper"]');
+    if (host === null || !wrapper) return undefined;
+    const gap = wrapper.querySelector<HTMLElement>('[data-slot="sidebar-gap"]');
+    const measure = () => setAvailable(wrapper.clientWidth - (gap?.clientWidth ?? 0));
+    measure();
+    return observeResize(gap ? [wrapper, gap] : wrapper, measure);
+  });
+
+  const selectTab = (next: DockTab) => {
+    setTabState(next);
+    writeStored(TAB_STORAGE_KEY, TabSchema, next);
+  };
+  const setFocus = (next: TreeFocus) => {
+    setFocusState(next);
+    writeStored(FOCUS_STORAGE_KEY, FocusSchema, next);
+  };
+  const toggleCollapsed = (threadId: string) =>
+    setCollapsed((current) => {
+      const next = new Set(current);
+      if (!next.delete(threadId)) next.add(threadId);
+      return next;
+    });
+
+  const showTodos = useStableCallback(() => {
+    selectTab("todos");
+    if (layout.layout === "rail") setSheetOpen(true);
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window keydown listener held while the dock is mounted
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) {
+        return;
+      }
+      if (!(event.metaKey || event.ctrlKey) || !event.shiftKey || event.altKey) return;
+      if (event.key.toLowerCase() !== "y") return;
+      if (isEditableFocused(event.target)) return;
+      if (
+        event.target instanceof HTMLElement &&
+        event.target.closest("[data-keybinding-capture]")
+      ) {
+        return;
+      }
+      event.preventDefault();
+      showTodos();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showTodos]);
+
+  const live = useAtomValue(frontsLiveAtomFamily(threadKey(shown)));
+  const todoCount = useFrontsBadgeCount(shown, live);
+  const scripts = useScriptRunsSummary(shown);
+  const counts: Record<DockTab, number> = {
+    tree: 0,
+    todos: todoCount,
+    scripts: scripts.running,
+  };
+
+  const panel = (inSheet: boolean) => (
+    <DockPanel
+      variant={variant}
+      shown={shown}
+      root={root}
+      tab={tab}
+      counts={counts}
+      onTab={selectTab}
+      focus={focus}
+      onFocus={setFocus}
+      collapsed={collapsed}
+      onToggle={toggleCollapsed}
+      live={live}
+      scripts={scripts}
+      narrow={layout.layout === "inline" && layout.width < NARROW_LABELS_BELOW}
+      onNavigate={inSheet ? () => setSheetOpen(false) : undefined}
+    />
+  );
+
+  const inline = layout.layout === "inline";
+  const style = inline
+    ? ({
+        [RESIZABLE_WIDTH_PROPERTY]: `${layout.width}px`,
+        flex: `0 0 var(${RESIZABLE_WIDTH_PROPERTY})`,
+        width: `var(${RESIZABLE_WIDTH_PROPERTY})`,
+        minWidth: `var(${RESIZABLE_WIDTH_PROPERTY})`,
+      } as CSSProperties)
+    : ({
+        flex: `0 0 ${layout.width}px`,
+        width: layout.width,
+        minWidth: layout.width,
+      } as CSSProperties);
+
+  return (
+    <>
+      <OrchestrationAccent />
+      <aside
+        ref={observeRow}
+        aria-label="Orchestration"
+        data-umcode-orch-dock={variant}
+        data-umcode-orch-dock-layout={layout.layout}
+        className={cn(
+          "relative flex h-svh min-h-0 flex-col overflow-hidden border-s bg-card text-card-foreground md:h-dvh",
+          "md:peer-data-[variant=inset]:my-2 md:peer-data-[variant=inset]:me-2 md:peer-data-[variant=inset]:h-[calc(100dvh-1rem)] md:peer-data-[variant=inset]:rounded-xl md:peer-data-[variant=inset]:border",
+        )}
+        style={style}
+      >
+        {inline ? (
+          <>
+            <RightPanelResizeHandle handlers={handlers} label="Resize orchestration dock" />
+            {panel(false)}
+          </>
+        ) : (
+          <nav aria-label="Orchestration tabs" className="flex flex-col items-center gap-1 py-2">
+            {TABS.map((entry) => (
+              <TabButton
+                key={entry.id}
+                entry={entry}
+                count={counts[entry.id]}
+                selected={false}
+                iconOnly
+                asTab={false}
+                onSelect={() => {
+                  selectTab(entry.id);
+                  setSheetOpen(true);
+                }}
+              />
+            ))}
+          </nav>
+        )}
+      </aside>
+      {inline ? null : (
+        <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
+          <SheetPopup>
+            <SheetHeader>
+              <SheetTitle>Orchestration</SheetTitle>
+            </SheetHeader>
+            <div className="flex min-h-0 flex-1 flex-col">{panel(true)}</div>
+          </SheetPopup>
+        </Sheet>
+      )}
+    </>
+  );
+}
+
+function TabButton({
+  entry,
+  count,
+  selected,
+  iconOnly,
+  asTab,
+  onSelect,
+}: {
+  readonly entry: (typeof TABS)[number];
+  readonly count: number;
+  readonly selected: boolean;
+  readonly iconOnly: boolean;
+  readonly asTab: boolean;
+  readonly onSelect: () => void;
+}) {
+  const { Icon } = entry;
+  const className = cn(
+    "relative inline-flex items-center justify-center gap-1.5 rounded-md text-xs",
+    iconOnly ? "size-8" : "h-7 flex-1 px-2",
+    selected ? "bg-accent text-accent-foreground" : "text-muted-foreground hover:bg-accent/50",
+  );
+  const content = (
+    <>
+      <Icon aria-hidden className="size-3.5 shrink-0" />
+      {iconOnly ? null : <span>{entry.label}</span>}
+      {count > 0 ? (
+        <span
+          data-umcode-tab-badge={entry.id}
+          className="absolute -top-1 -right-1 min-w-4 rounded-full bg-primary px-1 text-center text-3xs leading-4 text-primary-foreground"
+        >
+          {count}
+        </span>
+      ) : null}
+    </>
+  );
+  const props = {
+    type: "button" as const,
+    ...(asTab ? { role: "tab", "aria-selected": selected } : {}),
+    "aria-label": count > 0 ? `${entry.label} ${count}` : entry.label,
+    className,
+    onClick: onSelect,
+  };
+  return iconOnly ? (
+    <SharedTooltipTrigger render={<button {...props} />} side="left" label={entry.label}>
+      {content}
+    </SharedTooltipTrigger>
+  ) : (
+    <button {...props}>{content}</button>
+  );
+}
+
+function DockPanel({
+  variant,
+  shown,
+  root,
+  tab,
+  counts,
+  onTab,
+  focus,
+  onFocus,
+  collapsed,
+  onToggle,
+  live,
+  scripts,
+  narrow,
+  onNavigate,
+}: {
+  readonly variant: DockProps["variant"];
+  readonly shown: ScopedThreadRef;
+  readonly root: ScopedThreadRef;
+  readonly tab: DockTab;
+  readonly counts: Record<DockTab, number>;
+  readonly onTab: (tab: DockTab) => void;
+  readonly focus: TreeFocus;
+  readonly onFocus: (focus: TreeFocus) => void;
+  readonly collapsed: ReadonlySet<string>;
+  readonly onToggle: (threadId: string) => void;
+  readonly live: Parameters<typeof FrontsList>[0]["live"];
+  readonly scripts: ReturnType<typeof useScriptRunsSummary>;
+  readonly narrow: boolean;
+  readonly onNavigate: (() => void) | undefined;
+}) {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <DockHeader variant={variant} root={root} />
+      <div role="tablist" aria-label="Orchestration" className="flex gap-1 border-b px-2 py-1.5">
+        {TABS.map((entry) => (
+          <TabButton
+            key={entry.id}
+            entry={entry}
+            count={counts[entry.id]}
+            selected={tab === entry.id}
+            iconOnly={narrow}
+            asTab
+            onSelect={() => onTab(entry.id)}
+          />
+        ))}
+      </div>
+      <div role="tabpanel" aria-label={tab} className="min-h-0 flex-1 overflow-y-auto p-3">
+        {tab === "tree" ? (
+          <TreeHost
+            variant={variant}
+            shown={shown}
+            root={root}
+            focus={focus}
+            onFocus={onFocus}
+            collapsed={collapsed}
+            onToggle={onToggle}
+            onOpenScripts={() => onTab("scripts")}
+          />
+        ) : tab === "todos" ? (
+          <FrontsList threadRef={shown} live={live} />
+        ) : (
+          <ScriptRunsList
+            threadRef={shown}
+            scripts={scripts}
+            {...(onNavigate ? { onNavigate } : {})}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+function TreeHost({
+  variant,
+  shown,
+  root,
+  focus,
+  onFocus,
+  collapsed,
+  onToggle,
+  onOpenScripts,
+}: {
+  readonly variant: DockProps["variant"];
+  readonly shown: ScopedThreadRef;
+  readonly root: ScopedThreadRef;
+  readonly focus: TreeFocus;
+  readonly onFocus: (focus: TreeFocus) => void;
+  readonly collapsed: ReadonlySet<string>;
+  readonly onToggle: (threadId: string) => void;
+  readonly onOpenScripts: () => void;
+}) {
+  const ops = Option.getOrUndefined(
+    AsyncResult.value(useAtomValue(opsAtomFamily(threadKey(shown)))),
+  );
+  if (ops === undefined) return <p className="text-sm text-muted-foreground">Loading…</p>;
+  if (ops._tag !== "Ok") {
+    return (
+      <p className="text-sm text-muted-foreground">
+        {ops._tag === "NotFound"
+          ? "This thread is not part of an orchestration."
+          : "Orchestration is not available on this server."}
+      </p>
+    );
+  }
+  return (
+    <TreeTab
+      forest={buildForest(ops.data.tree)}
+      shown={shown}
+      panelRef={variant === "root" ? root : shown}
+      focusThreadId={variant === "member" ? shown.threadId : null}
+      focus={focus}
+      onFocusChange={onFocus}
+      collapsed={collapsed}
+      onToggle={onToggle}
+      onOpenScripts={onOpenScripts}
+    />
+  );
+}
+
+function DockHeader({
+  variant,
+  root,
+}: {
+  readonly variant: DockProps["variant"];
+  readonly root: ScopedThreadRef;
+}) {
+  const rootShell = useQuietThreadShell(variant === "member" ? root : null);
+  const entry = useAtomValue(rootEntryAtomFamily(root.threadId));
+  const canOperate = useEnvironmentScope(root.environmentId, AuthOrchestrationOperateScope);
+  return (
+    <header className="flex items-center gap-2 border-b px-3 py-2">
+      <NetworkIcon
+        aria-hidden
+        className="size-4 shrink-0"
+        style={{ color: "var(--umcode-orch-accent)" }}
+      />
+      <h2 className="min-w-0 flex-1 truncate font-medium text-sm">
+        {variant === "member" ? (
+          <>
+            Orchestration ·{" "}
+            <Link
+              className="underline"
+              to="/$environmentId/$threadId"
+              params={{ environmentId: root.environmentId, threadId: root.threadId }}
+            >
+              {rootShell?.title ?? "root"}
+            </Link>
+          </>
+        ) : (
+          "Orchestration"
+        )}
+      </h2>
+      {entry === undefined ? null : (
+        <Badge size="sm" variant="outline">
+          max depth {entry.maxDepth}
+        </Badge>
+      )}
+      {variant === "root" && entry !== undefined ? (
+        <ModeSettings
+          root={root}
+          revision={entry.revision}
+          maxDepth={entry.maxDepth}
+          maxActive={entry.maxActive}
+          disabled={!canOperate}
+        />
+      ) : null}
+    </header>
+  );
+}
+
+const QUIET_MINUTES_DEFAULT = 9;
+
+const minutesOf = (mode: Mode | undefined) =>
+  mode === undefined ? QUIET_MINUTES_DEFAULT : Math.round(mode.quietAfterMs / 60_000);
+
+function ModeSettings({
+  root,
+  revision,
+  maxDepth,
+  maxActive,
+  disabled,
+}: {
+  readonly root: ScopedThreadRef;
+  readonly revision: number;
+  readonly maxDepth: number;
+  readonly maxActive: number;
+  readonly disabled: boolean;
+}) {
+  const opsValue = Option.getOrUndefined(
+    AsyncResult.value(useAtomValue(opsAtomFamily(threadKey(root)))),
+  );
+  const mode: Mode | undefined = opsValue?._tag === "Ok" ? opsValue.data.mode : undefined;
+  const save = useAtomSet(setModeAtom, { mode: "promiseExit" });
+  const [open, setOpen] = useState(false);
+  const [depth, setDepth] = useState(String(maxDepth));
+  const [active, setActive] = useState(String(maxActive));
+  const [quiet, setQuiet] = useState(String(minutesOf(mode)));
+  const [message, setMessage] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const submit = async () => {
+    setBusy(true);
+    setMessage(null);
+    const exit = await save({
+      threadId: root.threadId,
+      request: {
+        enabled: true,
+        expectedRevision: revision,
+        maxDepth: Number(depth),
+        maxActive: Number(active),
+        quietAfterMs: Number(quiet) * 60_000,
+      },
+    });
+    setBusy(false);
+    if (exit._tag !== "Success") return setMessage("Could not reach the server.");
+    if (exit.value._tag === "Failed") return setMessage(exit.value.message);
+    if (exit.value._tag === "Stale") return setMessage("The settings changed. Try again.");
+    setOpen(false);
+  };
+
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        if (next) {
+          setDepth(String(maxDepth));
+          setActive(String(maxActive));
+          setQuiet(String(minutesOf(mode)));
+          setMessage(null);
+        }
+        setOpen(next);
+      }}
+    >
+      <PopoverTrigger
+        render={
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            aria-label="Orchestration settings"
+            disabled={disabled}
+          />
+        }
+      >
+        <EllipsisIcon aria-hidden />
+      </PopoverTrigger>
+      <PopoverPopup align="end" width="sm">
+        <form
+          className="flex flex-col gap-2 text-sm"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submit();
+          }}
+        >
+          <label className="flex items-center justify-between gap-2">
+            Max depth (1–4)
+            <Input
+              type="number"
+              min={1}
+              max={4}
+              className="w-16"
+              value={depth}
+              onChange={(event) => setDepth(event.target.value)}
+            />
+          </label>
+          <label className="flex items-center justify-between gap-2">
+            Max active agents (1–64)
+            <Input
+              type="number"
+              min={1}
+              max={64}
+              className="w-16"
+              value={active}
+              onChange={(event) => setActive(event.target.value)}
+            />
+          </label>
+          <label className="flex items-center justify-between gap-2">
+            Quiet after, minutes (5–30)
+            <Input
+              type="number"
+              min={5}
+              max={30}
+              className="w-16"
+              value={quiet}
+              onChange={(event) => setQuiet(event.target.value)}
+            />
+          </label>
+          {message === null ? null : (
+            <p role="status" className="text-destructive-foreground">
+              {message}
+            </p>
+          )}
+          <Button type="submit" size="sm" disabled={busy}>
+            Save
+          </Button>
+        </form>
+      </PopoverPopup>
+    </Popover>
+  );
+}

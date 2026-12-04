@@ -30,6 +30,7 @@ import {
   WorkflowScriptInput,
   WorkflowScriptToolkit,
 } from "./mcp.ts";
+import * as OrchTestkit from "../orchestration/testkit.ts";
 import * as Store from "./store.ts";
 
 const threadId = ThreadId.make("thread:script");
@@ -154,7 +155,13 @@ const run = (caller: Caller, params: Record<string, unknown>) =>
   }).pipe(
     Effect.provide(
       McpToolAccess.HandlersLayer.layer(handlersLayer).pipe(
-        Layer.provideMerge(Layer.mergeAll(provide(caller), Store.layerMemory)),
+        Layer.provideMerge(
+          Layer.mergeAll(
+            provide(caller),
+            Store.layerMemory,
+            OrchTestkit.layerWithRoots([threadId]),
+          ),
+        ),
       ),
     ),
   );
@@ -446,7 +453,13 @@ const session = (caller: Caller) =>
   Effect.gen(function* () {
     const context = yield* Layer.build(
       McpToolAccess.HandlersLayer.layer(handlersLayer).pipe(
-        Layer.provideMerge(Layer.mergeAll(provide(caller), Store.layerMemory)),
+        Layer.provideMerge(
+          Layer.mergeAll(
+            provide(caller),
+            Store.layerMemory,
+            OrchTestkit.layerWithRoots([threadId]),
+          ),
+        ),
       ),
     );
     const call = (params: Record<string, unknown>) =>

@@ -1,0 +1,368 @@
+/* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as Sse from "effect/encoding/Sse";
+import { HttpClient, HttpClientError, HttpClientRequest } from "effect/http";
+
+import {
+  type MemberEntry,
+  MemberResponse,
+  type ModeRequest,
+  ModeResponse,
+  ModesEvent,
+  ModesResponse,
+  OpsEvent,
+  OpsResponse,
+  OrchestrationErrorResponse,
+  type RootEntry,
+  type RoleView,
+  type Summary,
+  type Mode,
+} from "./wire";
+
+export type Fetched<A> =
+  | { readonly _tag: "Ok"; readonly data: A }
+  | { readonly _tag: "Unsupported" }
+  | { readonly _tag: "NotFound" }
+  | { readonly _tag: "Failed"; readonly message: string; readonly retryable?: true };
+
+export type ModeMutation =
+  | { readonly _tag: "Done"; readonly mode: Mode }
+  | { readonly _tag: "Stale"; readonly currentRevision: number | undefined }
+  | { readonly _tag: "Failed"; readonly message: string };
+
+const UNSUPPORTED = { _tag: "Unsupported" } as const;
+
+const decodeError = Schema.decodeUnknownEffect(Schema.fromJsonString(OrchestrationErrorResponse));
+
+const isJson = (contentType: string | undefined) => /^application\/json/i.test(contentType ?? "");
+
+const failed = (status: number): Fetched<never> => ({
+  _tag: "Failed",
+  message: `The server answered ${status}.`,
+  ...(status >= 500 ? { retryable: true as const } : {}),
+});
+
+/** One read. A server without the fork routes is Unsupported, never an error. */
+const fetchJsonAt = Effect.fn("orchestration.fetch")(function* <S extends Schema.Top>(
+  url: string,
+  schema: S,
+): Effect.fn.Return<
+  Fetched<S["Type"]>,
+  HttpClientError.HttpClientError,
+  HttpClient.HttpClient | S["DecodingServices"]
+> {
+  const decode = Schema.decodeUnknownEffect(Schema.fromJsonString(schema));
+  const client = yield* HttpClient.HttpClient;
+  const response = yield* client.get(url);
+  if (response.status >= 500) return failed(response.status);
+  if (!isJson(response.headers["content-type"])) return UNSUPPORTED;
+  const text = yield* response.text;
+  if (response.status === 200) {
+    return yield* decode(text).pipe(
+      Effect.map((data): Fetched<S["Type"]> => ({ _tag: "Ok", data })),
+      Effect.orElseSucceed((): Fetched<S["Type"]> => UNSUPPORTED),
+    );
+  }
+  const error = yield* decodeError(text).pipe(Effect.option);
+  // Only the fork's own error body proves the routes exist; a bare 404 is a stock server.
+  if (Option.isNone(error)) return response.status === 404 ? UNSUPPORTED : failed(response.status);
+  if (response.status === 404) return { _tag: "NotFound" };
+  return { _tag: "Failed", message: error.value.message };
+});
+
+export const fetchModesAt = (url: string) => fetchJsonAt(url, ModesResponse);
+const fetchOpsAt = (url: string) => fetchJsonAt(url, OpsResponse);
+export const fetchMemberAt = (url: string) => fetchJsonAt(url, MemberResponse);
+
+export interface ReadyModes {
+  readonly _tag: "Ready";
+  readonly roots: ReadonlyMap<string, RootEntry>;
+  readonly members: ReadonlyMap<string, MemberEntry>;
+  readonly roles: ReadonlyMap<string, RoleView>;
+  readonly truncated: boolean;
+  /** Bumped when a root is switched on, which can turn a cached non-member into a member. */
+  readonly epoch: number;
+  /** Bumped per thread named by a `members` event. */
+  readonly memberEpochs: ReadonlyMap<string, number>;
+}
+
+export type ModesState = { readonly _tag: "Unsupported" } | ReadyModes;
+
+export const UNSUPPORTED_STATE: ModesState = UNSUPPORTED;
+
+const sameRoot = (a: RootEntry, b: RootEntry) =>
+  a.maxDepth === b.maxDepth &&
+  a.maxActive === b.maxActive &&
+  a.revision === b.revision &&
+  sameSummary(a.summary, b.summary);
+
+const sameMember = (a: MemberEntry, b: MemberEntry) =>
+  a.rootThreadId === b.rootThreadId && a.roleSlug === b.roleSlug;
+
+const sameRole = (a: RoleView, b: RoleView) =>
+  a.label === b.label && a.kind === b.kind && a.glyph === b.glyph && a.tint === b.tint;
+
+// Unchanged entries keep their identity, so a refetch re-renders only what changed.
+const keepIdentity = <A extends { readonly threadId?: string; readonly slug?: string }>(
+  entries: ReadonlyArray<A>,
+  key: (entry: A) => string,
+  previous: ReadonlyMap<string, A> | undefined,
+  same: (a: A, b: A) => boolean,
+): ReadonlyMap<string, A> =>
+  new Map(
+    entries.map((entry) => {
+      const old = previous?.get(key(entry));
+      return [key(entry), old !== undefined && same(old, entry) ? old : entry];
+    }),
+  );
+
+export function readyModes(response: ModesResponse, previous: ReadyModes | null): ReadyModes {
+  return {
+    _tag: "Ready",
+    roots: keepIdentity(response.roots, (root) => root.threadId, previous?.roots, sameRoot),
+    members: keepIdentity(
+      response.members,
+      (member) => member.threadId,
+      previous?.members,
+      sameMember,
+    ),
+    roles: keepIdentity(response.roles, (role) => role.slug, previous?.roles, sameRole),
+    truncated: response.truncated,
+    epoch: previous?.epoch ?? 0,
+    memberEpochs: previous?.memberEpochs ?? new Map(),
+  };
+}
+
+export type ModesStep =
+  | { readonly state: ModesState; readonly refetch: boolean }
+  | { readonly state: null; readonly refetch: false };
+
+/** What an event does to the snapshot, and whether the snapshot must be read again. */
+export function applyModesEvent(state: ReadyModes, event: ModesEvent): ModesStep {
+  switch (event.type) {
+    case "summary": {
+      const root = state.roots.get(event.threadId);
+      if (root === undefined) return { state: null, refetch: false };
+      const same =
+        root.summary.active === event.summary.active &&
+        root.summary.activeScripts === event.summary.activeScripts;
+      if (same) return { state: null, refetch: false };
+      const roots = new Map(state.roots).set(event.threadId, { ...root, summary: event.summary });
+      return { state: { ...state, roots }, refetch: false };
+    }
+    case "changed":
+      return {
+        state: event.enabled ? { ...state, epoch: state.epoch + 1 } : state,
+        refetch: true,
+      };
+    case "members": {
+      const memberEpochs = new Map(state.memberEpochs);
+      for (const threadId of event.threadIds) {
+        memberEpochs.set(threadId, (memberEpochs.get(threadId) ?? 0) + 1);
+      }
+      return { state: { ...state, memberEpochs }, refetch: true };
+    }
+    case "roles":
+    case "ready":
+      return { state, refetch: true };
+  }
+}
+
+class Disconnected extends Schema.TaggedError<Disconnected>()("OrchestrationDisconnected", {}) {}
+
+const parseEvent = <A>(schema: Schema.Decoder<A>) => {
+  const decode = Schema.decodeUnknownOption(schema);
+  return (event: { readonly event: string; readonly data: string }): Option.Option<A> => {
+    try {
+      const parsed: unknown = JSON.parse(event.data);
+      if (typeof parsed !== "object" || parsed === null) return Option.none();
+      const named =
+        "type" in parsed || event.event === "message" ? parsed : { ...parsed, type: event.event };
+      return decode(named);
+    } catch {
+      return Option.none();
+    }
+  };
+};
+
+/** Decoded events of one SSE stream. Ends without failing when the routes are absent; fails when the server closes it. */
+const eventsAt = <A>(url: string, schema: Schema.Decoder<A>) => {
+  const decode = parseEvent(schema);
+  return Stream.unwrap(
+    Effect.gen(function* () {
+      const client = yield* HttpClient.HttpClient;
+      const response = yield* client
+        .get(url, { headers: { accept: "text/event-stream" } })
+        .pipe(Effect.mapError(() => new Disconnected()));
+      if (response.status >= 500) return yield* new Disconnected();
+      if (
+        response.status !== 200 ||
+        !/^text\/event-stream/i.test(response.headers["content-type"] ?? "")
+      ) {
+        return Stream.empty;
+      }
+      return response.stream.pipe(
+        Stream.decodeText,
+        Stream.pipeThroughChannel(Sse.decode()),
+        Stream.mapError(() => new Disconnected()),
+        Stream.filterMap((event) => {
+          const decoded = decode(event);
+          return Option.isSome(decoded) ? Result.succeed(decoded.value) : Result.failVoid;
+        }),
+        Stream.concat(Stream.fail(new Disconnected())),
+      );
+    }),
+  );
+};
+
+export interface Timing {
+  readonly read: Schedule.Schedule<unknown, unknown>;
+  readonly reconnect: Schedule.Schedule<unknown, unknown>;
+}
+
+const DEFAULT_TIMING: Timing = {
+  read: Schedule.exponential("500 millis"),
+  reconnect: Schedule.min([Schedule.exponential("1 second"), Schedule.spaced("30 seconds")]),
+};
+const READ_RETRIES = 3;
+
+class Unavailable extends Schema.TaggedError<Unavailable>()("OrchestrationUnavailable", {}) {}
+
+// A 5xx or a network error is retried a few times before the stream reconnects.
+const readWithRetry = <A>(
+  read: Effect.Effect<Fetched<A>, HttpClientError.HttpClientError, HttpClient.HttpClient>,
+  schedule: Schedule.Schedule<unknown, unknown>,
+) =>
+  read.pipe(
+    Effect.filterOrFail(
+      (result) => !(result._tag === "Failed" && result.retryable === true),
+      () => new Unavailable(),
+    ),
+    Effect.mapError(() => new Unavailable()),
+    Effect.retry({ schedule, times: READ_RETRIES }),
+    Effect.mapError(() => new Disconnected()),
+  );
+
+/** The modes snapshot, kept current by the modes event stream. Ends after one Unsupported on a stock server. */
+export const modesStreamAt = (
+  urls: { readonly snapshot: string; readonly events: string },
+  timing: Timing = DEFAULT_TIMING,
+): Stream.Stream<ModesState, never, HttpClient.HttpClient> =>
+  Stream.unwrap(
+    Effect.sync(() => {
+      // Outlives reconnects, so a reconnect keeps the last snapshot until the new one lands.
+      let current: ReadyModes | null = null;
+      const load = Effect.fn("orchestration.modes.load")(function* () {
+        const result = yield* readWithRetry(fetchModesAt(urls.snapshot), timing.read);
+        if (result._tag === "Ok") return (current = readyModes(result.data, current));
+        if (result._tag === "Unsupported") return UNSUPPORTED_STATE;
+        return current ?? null;
+      });
+      const events = eventsAt(urls.events, ModesEvent).pipe(
+        Stream.mapEffect((event) =>
+          Effect.gen(function* () {
+            if (current === null) return null;
+            const step = applyModesEvent(current, event);
+            if (step.state?._tag === "Ready") current = step.state;
+            if (!step.refetch) return step.state;
+            return yield* load();
+          }),
+        ),
+        Stream.filterMap((state) => (state === null ? Result.failVoid : Result.succeed(state))),
+      );
+      return Stream.unwrap(
+        load().pipe(
+          Effect.map((first) =>
+            first === null
+              ? Stream.fail(new Disconnected())
+              : first._tag === "Unsupported"
+                ? Stream.make(first)
+                : Stream.concat(Stream.make(first), events),
+          ),
+        ),
+      ).pipe(Stream.retry(timing.reconnect), Stream.orDie);
+    }),
+  );
+
+export type OpsState = Exclude<Fetched<OpsResponse>, { readonly _tag: "Failed" }>;
+
+/** One shown thread's ops snapshot, read again on each announced change. */
+export const opsStreamAt = (
+  urls: { readonly snapshot: string; readonly events: string },
+  timing: Timing = DEFAULT_TIMING,
+): Stream.Stream<OpsState, never, HttpClient.HttpClient> =>
+  Stream.unwrap(
+    Effect.sync(() => {
+      let last: OpsState | null = null;
+      const load = Effect.fn("orchestration.ops.load")(function* () {
+        const result = yield* readWithRetry(fetchOpsAt(urls.snapshot), timing.read);
+        if (result._tag === "Failed") return last;
+        return (last = result);
+      });
+      const events = eventsAt(urls.events, OpsEvent).pipe(
+        Stream.mapEffect(() => load()),
+        Stream.filterMap((state) => (state === null ? Result.failVoid : Result.succeed(state))),
+      );
+      return Stream.unwrap(
+        load().pipe(
+          Effect.map((first) =>
+            first === null
+              ? Stream.fail(new Disconnected())
+              : first._tag === "Ok"
+                ? Stream.concat(Stream.make(first), events)
+                : Stream.make(first),
+          ),
+        ),
+      ).pipe(Stream.retry(timing.reconnect), Stream.orDie);
+    }),
+  );
+
+const decodeMode = Schema.decodeUnknownEffect(Schema.fromJsonString(ModeResponse));
+
+export const putModeAt = Effect.fn("orchestration.mode.put")(
+  function* (url: string, body: ModeRequest) {
+    const client = yield* HttpClient.HttpClient;
+    const response = yield* client.execute(
+      HttpClientRequest.put(url).pipe(HttpClientRequest.bodyJsonUnsafe(body)),
+    );
+    const text = yield* response.text;
+    if (response.status === 200) {
+      return yield* decodeMode(text).pipe(
+        Effect.map((decoded): ModeMutation => ({ _tag: "Done", mode: decoded.mode })),
+      );
+    }
+    const error = yield* decodeError(text).pipe(Effect.option);
+    if (response.status === 409) {
+      return {
+        _tag: "Stale",
+        currentRevision: Option.isSome(error) ? error.value.currentRevision : undefined,
+      } satisfies ModeMutation;
+    }
+    return {
+      _tag: "Failed",
+      message: Option.isSome(error)
+        ? error.value.message
+        : `The server answered ${response.status}.`,
+    } satisfies ModeMutation;
+  },
+  Effect.catch((error) => Effect.succeed<ModeMutation>({ _tag: "Failed", message: error.message })),
+);
+
+/** A stale revision is read from the 409 and tried once more. */
+export const putModeWithRetry = Effect.fn("orchestration.mode.putWithRetry")(function* (
+  url: string,
+  body: ModeRequest,
+) {
+  const first = yield* putModeAt(url, body);
+  if (first._tag !== "Stale" || first.currentRevision === undefined) return first;
+  return yield* putModeAt(url, { ...body, expectedRevision: first.currentRevision });
+});
+
+const sameSummary = (a: Summary | null, b: Summary | null) =>
+  a === b ||
+  (a !== null && b !== null && a.active === b.active && a.activeScripts === b.activeScripts);

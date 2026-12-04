@@ -8,8 +8,7 @@ import { resolveThreadRouteTarget } from "../threadRoutes";
 import { retainThreadFindForRoute } from "../components/chat/threadFindStore";
 import { ThreadLinkPrompt } from "../components/promptLinks/ThreadLinkPrompt";
 import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
-import { ForkFrontsDrawer } from "../fork/fronts/FrontsDrawer";
-import { ScriptRunsPanel } from "../fork/workflows/ScriptRunsPanel";
+import { ForkThreadChrome } from "../fork/orchestration/ThreadChrome";
 
 function ChatRouteLayout() {
   // Render both routes here so draft promotion keeps the same ChatView mounted.
@@ -28,8 +27,7 @@ function ChatRouteLayout() {
       )}
       {modalOpen ? <Outlet /> : null}
       <GlobalVoiceInputIndicator hidden={modalOpen} />
-      <ForkFrontsDrawer target={shownTarget} hidden={modalOpen} />
-      <ScriptRunsPanel target={shownTarget} hidden={modalOpen} />
+      <ForkThreadChrome target={shownTarget} hidden={modalOpen} />
     </>
   );
 }

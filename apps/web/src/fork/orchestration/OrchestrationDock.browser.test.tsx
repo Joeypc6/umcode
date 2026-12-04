@@ -1,0 +1,859 @@
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
+
+import "~/index.css";
+
+import { act, render } from "../../../test/render";
+import { ThreadRelationshipIcon } from "~/components/chat/ThreadRelationshipIcon";
+import { SidebarInset, SidebarProvider } from "~/components/ui/sidebar";
+import { getClientSettings } from "~/hooks/useSettings";
+import { rightPanelHostRef, useRightPanelStore } from "~/rightPanelStore";
+import type { ThreadRouteTarget } from "~/threadRoutes";
+import { OrchestrationRowMark } from "./RowMark";
+import { ForkRoleRelationshipIcon } from "./roles/RoleRelationshipIcon";
+import { ForkThreadChrome } from "./ThreadChrome";
+
+const ENVIRONMENT = "environment-orch" as EnvironmentId;
+const API = "/api/fork/orchestration";
+
+const state = vi.hoisted(() => ({
+  primary: "environment-orch" as string | null,
+  operate: true,
+  shell: null as { title: string } | null,
+}));
+
+vi.mock("~/state/environments", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/state/environments")>()),
+  usePrimaryEnvironmentId: () => state.primary,
+}));
+
+vi.mock("~/state/session", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/state/session")>()),
+  useEnvironmentScope: () => state.operate,
+}));
+
+vi.mock("~/state/entities", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/state/entities")>()),
+  useQuietThreadShell: () => state.shell,
+}));
+
+const ref = (threadId: string) => scopeThreadRef(ENVIRONMENT, threadId as ThreadId);
+const target = (threadId: string): ThreadRouteTarget => ({
+  kind: "server",
+  threadRef: ref(threadId),
+});
+
+const ROLE = {
+  slug: "reviewer",
+  label: "Reviewer",
+  kind: "core",
+  glyph: "scan-eye",
+  tint: "amber",
+};
+const IMPLEMENTER = {
+  slug: "implementer",
+  label: "Implementer",
+  kind: "core",
+  glyph: "hammer",
+  tint: "blue",
+};
+
+const root = (threadId: string, active = 0, activeScripts = 0, revision = 5) => ({
+  threadId,
+  maxDepth: 3,
+  maxActive: 24,
+  revision,
+  summary: { active, activeScripts },
+});
+
+interface ModesFixture {
+  roots: Array<ReturnType<typeof root>>;
+  members: Array<{ threadId: string; rootThreadId: string; roleSlug: string | null }>;
+  truncated: boolean;
+}
+
+const node = (threadId: string, parent: string | null, depth: number, over: object = {}) => ({
+  threadId,
+  taskId: null,
+  parentThreadId: parent,
+  depth,
+  kind: depth === 0 ? "root" : "subagent",
+  title: threadId,
+  link: `/e/${threadId}`,
+  status: "working",
+  providerInstanceId: "codex",
+  model: null,
+  effort: null,
+  tokens: { total: 0, unknown: true },
+  role: null,
+  failedOver: false,
+  todo: null,
+  flags: [],
+  activeBackground: 0,
+  pendingQuestion: false,
+  startedAt: `2026-01-01T00:00:0${depth}.000Z`,
+  endedAt: null,
+  ...over,
+});
+
+const mode = (threadId: string) => ({
+  threadId,
+  enabled: true,
+  revision: 5,
+  source: "owner",
+  maxDepth: 3,
+  maxActive: 24,
+  quietAfterMs: 540_000,
+  scriptsForLeads: true,
+});
+
+interface Stub {
+  modes: ModesFixture;
+  tree: ReadonlyArray<object>;
+  remoteMembers: Map<string, object>;
+  modesFetches: number;
+  memberFetches: Array<string>;
+  puts: Array<{ threadId: string; body: Record<string, unknown> }>;
+  putResponse: { status: number; body: unknown };
+  publish: (event: object) => Promise<void>;
+}
+
+const json = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+const encoder = new TextEncoder();
+let current: Stub | undefined;
+let modesController: ReadableStreamDefaultController<Uint8Array> | undefined;
+const originalFetch = globalThis.fetch;
+let installed = false;
+let wrapper: typeof fetch = originalFetch;
+
+// The primary HTTP runtime and the modes stream outlive a test, so one delegating stub serves every test.
+function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
+  const stub: Stub = {
+    modes: { roots: [], members: [], truncated: false, ...modes },
+    tree: [],
+    remoteMembers: new Map(),
+    modesFetches: 0,
+    memberFetches: [],
+    puts: [],
+    putResponse: { status: 200, body: null },
+    publish: async (event) => {
+      modesController?.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+      await act(async () => undefined);
+    },
+  };
+  localStorage.clear();
+  state.primary = ENVIRONMENT;
+  state.operate = true;
+  state.shell = null;
+  useRightPanelStore.setState({ byThreadKey: {}, threadPanelVisibilityByThreadKey: {} });
+  current = stub;
+  const disposable = Object.assign(stub, {
+    [Symbol.dispose]: () => {
+      globalThis.fetch = originalFetch;
+      current = undefined;
+    },
+  });
+  if (installed) {
+    globalThis.fetch = wrapper;
+    return disposable;
+  }
+  installed = true;
+  wrapper = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const active = current;
+    if (active === undefined) return originalFetch(input, init);
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    if (!url.pathname.startsWith(API)) return new Response("not found", { status: 404 });
+    const path = url.pathname.slice(API.length);
+    if (path === "/modes/events") {
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(started) {
+            modesController = started;
+            started.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "ready" })}\n\n`));
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    if (path === "/modes") {
+      active.modesFetches++;
+      return json(200, { version: 1, roles: [ROLE, IMPLEMENTER], ...active.modes });
+    }
+    const member = /^\/members\/([^/]+)$/.exec(path);
+    if (member !== null) {
+      const id = decodeURIComponent(member[1]!);
+      active.memberFetches.push(id);
+      const found = active.remoteMembers.get(id);
+      return found === undefined
+        ? json(404, { error: "member_not_found", message: "Not a member." })
+        : json(200, { version: 1, threadId: id, ...found });
+    }
+    const thread = /^\/threads\/([^/]+)\/(ops\/events|ops|mode)$/.exec(path);
+    if (thread !== null) {
+      const id = decodeURIComponent(thread[1]!);
+      if (thread[2] === "ops/events") {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(started) {
+              started.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "ready" })}\n\n`));
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      if (thread[2] === "mode") {
+        active.puts.push({ threadId: id, body: (await request.json()) as Record<string, unknown> });
+        return json(active.putResponse.status, active.putResponse.body);
+      }
+      return json(200, {
+        version: 1,
+        mode: mode(id),
+        summary: { active: 0, activeScripts: 0 },
+        tree: active.tree,
+      });
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+  globalThis.fetch = wrapper;
+  return disposable;
+}
+
+// The modes stream outlives each test, so a new test's snapshot is announced to it.
+async function publishModes(stub: Stub) {
+  if (modesController === undefined) return;
+  const before = stub.modesFetches;
+  await stub.publish({ type: "roles" });
+  await expect.poll(() => stub.modesFetches).toBeGreaterThan(before);
+}
+
+const harness = (threadId: string, extra?: React.ReactNode) => (
+  <SidebarProvider>
+    <SidebarInset>chat{extra}</SidebarInset>
+    <ForkThreadChrome target={target(threadId)} hidden={false} />
+  </SidebarProvider>
+);
+
+const dock = () => document.querySelector<HTMLElement>("[data-umcode-orch-dock]");
+const layoutOf = () => dock()?.getAttribute("data-umcode-orch-dock-layout");
+const tab = (name: RegExp) => page.getByRole("tab", { name });
+
+const press = async (name: string | RegExp) => {
+  const button = page.getByRole("button", { name, exact: typeof name === "string" });
+  await expect.element(button).toBeVisible();
+  await act(() => (button.element() as HTMLElement).click());
+};
+
+const setRightPanel = (threadId: string, input: { open?: boolean; maximized?: boolean }) => {
+  const host = rightPanelHostRef(ref(threadId));
+  const key = scopedThreadKey(host);
+  useRightPanelStore.setState((store) => ({
+    byThreadKey: {
+      ...store.byThreadKey,
+      [key]: {
+        isOpen: input.open === true,
+        activeSurfaceId: null,
+        surfaces: [],
+        ...(input.maximized === true ? { maximized: true as const } : {}),
+      },
+    },
+    threadPanelVisibilityByThreadKey: {
+      ...store.threadPanelVisibilityByThreadKey,
+      [key]: { inlineOpen: input.open === true, popoverOpen: false },
+    },
+  }));
+};
+
+describe("thread chrome", () => {
+  it("renders nothing, and no fixed element, on a standard thread with stored work", async () => {
+    using stub = installStub({ roots: [root("other-root")] });
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    await using screen = await render(harness("plain-thread"));
+    await expect.poll(() => stub.modesFetches).toBeGreaterThan(0);
+    expect(dock()).toBeNull();
+    expect(screen.container.querySelector("aside")).toBeNull();
+    const fixed = [...document.body.querySelectorAll<HTMLElement>("*")].filter(
+      (element) => getComputedStyle(element).position === "fixed",
+    );
+    expect(fixed.map((element) => element.outerHTML.slice(0, 80))).toEqual([]);
+    const edge = document.elementFromPoint(window.innerWidth - 2, window.innerHeight / 2);
+    expect(edge?.closest("button")).toBeNull();
+    expect(stub.memberFetches).toEqual([]);
+  });
+
+  it("renders nothing on a server without the fork's routes", async () => {
+    using stub = installStub();
+    stub.modes = undefined as never;
+    const fetchBefore = globalThis.fetch;
+    globalThis.fetch = (async (input, init) => {
+      const url = new URL(new Request(input, init).url);
+      if (url.pathname.startsWith(API)) return new Response("not found", { status: 404 });
+      return fetchBefore(input, init);
+    }) as typeof fetch;
+    await publishModes(stub);
+    await using _screen = await render(harness("any-thread"));
+    expect(dock()).toBeNull();
+  });
+
+  it("shows the root's dock, inline, beside the chat and never fixed", async () => {
+    using stub = installStub({ roots: [root("root-1", 2, 1)] });
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    await using _screen = await render(harness("root-1"));
+    await expect.poll(() => dock()?.getAttribute("data-umcode-orch-dock")).toBe("root");
+    const aside = dock()!;
+    expect(layoutOf()).toBe("inline");
+    expect(aside.tagName).toBe("ASIDE");
+    expect(aside.previousElementSibling?.getAttribute("data-slot")).toBe("sidebar-inset");
+    const style = getComputedStyle(aside);
+    expect(style.position).not.toBe("fixed");
+    expect(style.flexShrink).toBe("0");
+    expect(aside.getBoundingClientRect().width).toBe(360);
+    const inset = aside.previousElementSibling!.getBoundingClientRect();
+    expect(inset.width).toBeGreaterThanOrEqual(640);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth);
+  });
+
+  it("shows a member's root dock, headed by the root's title, when the member is opened directly", async () => {
+    using stub = installStub({
+      roots: [root("root-1")],
+      members: [{ threadId: "member-1", rootThreadId: "root-1", roleSlug: "reviewer" }],
+    });
+    state.shell = { title: "Big refactor" };
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    await using _screen = await render(harness("member-1"));
+    await expect.poll(() => dock()?.getAttribute("data-umcode-orch-dock")).toBe("member");
+    await expect.element(page.getByRole("link", { name: "Big refactor" })).toBeVisible();
+    expect(page.getByRole("button", { name: "Orchestration settings" }).elements()).toHaveLength(0);
+  });
+
+  it("finds a member outside a truncated snapshot once, and drops a cached miss when a root is switched on", async () => {
+    using stub = installStub({ roots: [root("root-1")], truncated: true });
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    await using screen = await render(harness("old-member"));
+    await expect.poll(() => stub.memberFetches).toEqual(["old-member"]);
+    expect(dock()).toBeNull();
+    await act(async () => void (await screen.rerender(harness("old-member"))));
+    expect(stub.memberFetches).toEqual(["old-member"]);
+    stub.remoteMembers.set("old-member", {
+      rootThreadId: "root-2",
+      depth: 2,
+      kind: "subagent",
+      role: IMPLEMENTER,
+    });
+    stub.modes.roots = [root("root-1"), root("root-2")];
+    await stub.publish({ type: "changed", threadId: "root-2", enabled: false });
+    await expect.poll(() => stub.modesFetches).toBeGreaterThan(1);
+    expect(stub.memberFetches).toEqual(["old-member"]);
+    await stub.publish({ type: "changed", threadId: "root-2", enabled: true });
+    await expect.poll(() => stub.memberFetches).toEqual(["old-member", "old-member"]);
+    await expect.poll(() => dock()?.getAttribute("data-umcode-orch-dock")).toBe("member");
+  });
+
+  it("renders no dock for another environment, a hidden page or a draft", async () => {
+    using stub = installStub({ roots: [root("root-1")] });
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    state.primary = "environment-elsewhere";
+    await using other = await render(harness("root-1"));
+    expect(dock()).toBeNull();
+    await other.rerender(<ForkThreadChrome target={target("root-1")} hidden />);
+    expect(dock()).toBeNull();
+    state.primary = ENVIRONMENT;
+    await other.rerender(<ForkThreadChrome target={{ kind: "draft" } as never} hidden={false} />);
+    expect(dock()).toBeNull();
+  });
+});
+
+describe("dock layout", () => {
+  const mountRoot = async (width: number, height = 900) => {
+    using stub = installStub({ roots: [root("root-1")] });
+    void stub;
+    await page.viewport(width, height);
+  };
+  void mountRoot;
+
+  it("is inline with the right panel closed and open, the rail when the panel leaves no room, and the rail when it is maximized", async () => {
+    using stub = installStub({ roots: [root("root-1")] });
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    await using _screen = await render(harness("root-1"));
+    await expect.poll(layoutOf).toBe("inline");
+    await act(async () => setRightPanel("root-1", { open: true }));
+    await expect.poll(layoutOf).toBe("inline");
+    await page.viewport(1100, 900);
+    await expect.poll(layoutOf).toBe("rail");
+    expect(dock()!.getBoundingClientRect().width).toBe(40);
+    await page.viewport(1440, 900);
+    await expect.poll(layoutOf).toBe("inline");
+    await act(async () => setRightPanel("root-1", { open: true, maximized: true }));
+    await expect.poll(layoutOf).toBe("rail");
+    await act(async () => setRightPanel("root-1", { open: false }));
+    await expect.poll(layoutOf).toBe("inline");
+  });
+
+  it("is the rail below the chat's minimum, with a sheet opened from a rail icon", async () => {
+    using stub = installStub({ roots: [root("root-1")] });
+    await publishModes(stub);
+    await page.viewport(800, 900);
+    await using _screen = await render(harness("root-1"));
+    await expect.poll(layoutOf).toBe("rail");
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    await press("Scripts");
+    await expect.element(page.getByRole("dialog")).toBeVisible();
+    await expect.element(page.getByRole("tab", { name: /^Scripts/, selected: true })).toBeVisible();
+    await press("Close");
+    await expect.poll(() => document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("is the rail on a phone", async () => {
+    using stub = installStub({ roots: [root("root-1")] });
+    await publishModes(stub);
+    await page.viewport(390, 844);
+    await using _screen = await render(harness("root-1"));
+    await expect.poll(layoutOf).toBe("rail");
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+  });
+
+  it("measures again when the sidebar's gap changes", async () => {
+    using stub = installStub({ roots: [root("root-1")] });
+    await publishModes(stub);
+    await page.viewport(1100, 900);
+    const gap = (width: number) => <div data-slot="sidebar-gap" style={{ width, flex: "none" }} />;
+    await using screen = await render(
+      <SidebarProvider>
+        {gap(0)}
+        <SidebarInset>chat</SidebarInset>
+        <ForkThreadChrome target={target("root-1")} hidden={false} />
+      </SidebarProvider>,
+    );
+    await expect
+      .poll(() => {
+        const wrapper = document.querySelector<HTMLElement>('[data-slot="sidebar-wrapper"]')!;
+        return `${layoutOf()} ${wrapper.clientWidth} ${window.innerWidth}`;
+      })
+      .toBe("inline 1100 1100");
+    await screen.rerender(
+      <SidebarProvider>
+        {gap(256)}
+        <SidebarInset>chat</SidebarInset>
+        <ForkThreadChrome target={target("root-1")} hidden={false} />
+      </SidebarProvider>,
+    );
+    await expect.poll(layoutOf).toBe("rail");
+  });
+
+  it("has Tree, Todos and Scripts tabs and remembers the chosen one", async () => {
+    using stub = installStub({ roots: [root("root-1")] });
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    await using screen = await render(harness("root-1"));
+    await expect.element(tab(/^Tree$/)).toBeVisible();
+    await expect.element(tab(/^Todos$/)).toBeVisible();
+    await expect.element(tab(/^Scripts$/)).toBeVisible();
+    expect(page.getByRole("tab").elements()).toHaveLength(3);
+    await act(() => (tab(/^Scripts$/).element() as HTMLElement).click());
+    await expect
+      .element(
+        tab(/^Scripts$/)
+          .element()
+          .getAttribute("aria-selected") === "true"
+          ? tab(/^Scripts$/)
+          : tab(/^Scripts$/),
+      )
+      .toBeVisible();
+    await screen.unmount();
+    await using _again = await render(harness("root-1"));
+    await expect.element(page.getByRole("tab", { name: /^Scripts/, selected: true })).toBeVisible();
+  });
+
+  it("never covers an open dialog", async () => {
+    using stub = installStub({ roots: [root("root-1")] });
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    await using _screen = await render(harness("root-1"));
+    await expect.poll(layoutOf).toBe("inline");
+    expect(getComputedStyle(dock()!).zIndex).toBe("auto");
+  });
+});
+
+describe("accent edge", () => {
+  const edge = (inset: Element) => getComputedStyle(inset, "::before");
+
+  it("is painted on the inset of a root, above the chat, and on no other inset", async () => {
+    using stub = installStub({
+      roots: [root("root-1")],
+      members: [{ threadId: "member-1", rootThreadId: "root-1", roleSlug: null }],
+    });
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    await using screen = await render(harness("root-1"));
+    await expect.poll(() => dock()?.getAttribute("data-umcode-orch-dock")).toBe("root");
+    const inset = screen.container.querySelector('[data-slot="sidebar-inset"]')!;
+    expect(edge(inset).content).toBe('""');
+    expect(edge(inset).height).toBe("2px");
+    expect(edge(inset).position).toBe("absolute");
+    expect(edge(inset).zIndex).toBe("1");
+    expect(edge(inset).backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+    expect(edge(inset).top).toBe("0px");
+    await screen.rerender(harness("member-1"));
+    await expect.poll(() => dock()?.getAttribute("data-umcode-orch-dock")).toBe("member");
+    expect(edge(inset).content).toBe("none");
+    await screen.rerender(harness("standard-1"));
+    await expect.poll(() => dock()).toBeNull();
+    expect(edge(inset).content).toBe("none");
+  });
+
+  it("follows the theme", async () => {
+    using stub = installStub({ roots: [root("root-1")] });
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    await using screen = await render(harness("root-1"));
+    await expect.poll(() => dock()).not.toBeNull();
+    const inset = screen.container.querySelector('[data-slot="sidebar-inset"]')!;
+    const light = edge(inset).backgroundColor;
+    document.documentElement.classList.add("dark");
+    try {
+      await expect.poll(() => edge(inset).backgroundColor).not.toBe(light);
+    } finally {
+      document.documentElement.classList.remove("dark");
+    }
+  });
+});
+
+describe("row mark", () => {
+  const row = (threadId: string, environment = ENVIRONMENT) => (
+    <OrchestrationRowMark thread={{ environmentId: environment, id: threadId as ThreadId }} />
+  );
+
+  it("renders nothing on a standard row", async () => {
+    using stub = installStub({ roots: [root("root-1")] });
+    await publishModes(stub);
+    await using screen = await render(row("plain-thread"), { router: false });
+    await expect.poll(() => stub.modesFetches).toBeGreaterThan(0);
+    expect(screen.container.textContent).toBe("");
+    expect(screen.container.querySelector("svg")).toBeNull();
+  });
+
+  it("marks a root with what it has running and follows live summaries without a refetch", async () => {
+    using stub = installStub({ roots: [root("root-1", 3, 1)] });
+    await publishModes(stub);
+    await using screen = await render(row("root-1"), { router: false });
+    const mark = () => screen.container.querySelector("[data-umcode-orch-mark]");
+    await expect
+      .poll(() => mark()?.getAttribute("aria-label"))
+      .toBe("Orchestration mode, 3 agents running, 1 script running");
+    expect(mark()?.textContent).toBe("31▶");
+    const fetches = stub.modesFetches;
+    await stub.publish({
+      type: "summary",
+      threadId: "root-1",
+      summary: { active: 0, activeScripts: 0 },
+    });
+    await expect.poll(() => mark()?.getAttribute("aria-label")).toBe("Orchestration mode");
+    expect(mark()?.textContent).toBe("");
+    expect(stub.modesFetches).toBe(fetches);
+  });
+
+  it("renders nothing for another environment's thread", async () => {
+    using stub = installStub({ roots: [root("root-1")] });
+    await publishModes(stub);
+    await using screen = await render(row("root-1", "environment-elsewhere" as EnvironmentId), {
+      router: false,
+    });
+    await expect.poll(() => stub.modesFetches).toBeGreaterThan(0);
+    expect(screen.container.textContent).toBe("");
+  });
+
+  it("re-renders only the row whose root changed", async () => {
+    using stub = installStub({ roots: [root("root-1", 1, 0), root("root-2", 1, 0)] });
+    await publishModes(stub);
+    const renders = { one: 0, two: 0 };
+    const { Profiler } = await import("react");
+    await using screen = await render(
+      <>
+        <Profiler id="one" onRender={() => renders.one++}>
+          {row("root-1")}
+        </Profiler>
+        <Profiler id="two" onRender={() => renders.two++}>
+          {row("root-2")}
+        </Profiler>
+      </>,
+      { router: false },
+    );
+    await expect
+      .poll(() => screen.container.querySelectorAll("[data-umcode-orch-mark]").length)
+      .toBe(2);
+    const before = { ...renders };
+    await stub.publish({
+      type: "summary",
+      threadId: "root-2",
+      summary: { active: 4, activeScripts: 0 },
+    });
+    await expect
+      .poll(() => screen.container.querySelectorAll("[data-umcode-orch-mark]")[1]?.textContent)
+      .toBe("4");
+    expect(renders.one).toBe(before.one);
+    expect(renders.two).toBeGreaterThan(before.two);
+  });
+});
+
+describe("role identity", () => {
+  const icon = (threadId: string, withDriver = true) => (
+    <ForkRoleRelationshipIcon
+      threadRef={ref(threadId)}
+      status="running"
+      {...(withDriver ? { driver: "codex" as never } : {})}
+    />
+  );
+
+  it("shows a member's role glyph, not a provider logo, even without a provider driver", async () => {
+    using stub = installStub({
+      roots: [root("root-1")],
+      members: [{ threadId: "member-1", rootThreadId: "root-1", roleSlug: "reviewer" }],
+    });
+    await publishModes(stub);
+    await using screen = await render(icon("member-1", false), { router: false });
+    await expect
+      .poll(() => screen.container.querySelector('[data-role="reviewer"]'))
+      .not.toBeNull();
+    const glyph = screen.container.querySelector<SVGElement>('[data-role="reviewer"]')!;
+    expect(glyph.getAttribute("aria-label")).toBe("Reviewer");
+    expect(glyph.style.color).toBe("var(--umcode-role-amber)");
+    expect(screen.container.querySelector('[aria-hidden="true"].rounded-full')).not.toBeNull();
+  });
+
+  it("replaces a provider logo that upstream would draw for a member", async () => {
+    using stub = installStub({
+      roots: [root("root-1")],
+      members: [{ threadId: "member-1", rootThreadId: "root-1", roleSlug: "implementer" }],
+    });
+    await publishModes(stub);
+    await using member = await render(icon("member-1"), { router: false });
+    await expect
+      .poll(() => member.container.querySelector('[data-role="implementer"]'))
+      .not.toBeNull();
+    await using upstream = await render(
+      <ThreadRelationshipIcon driver={"codex" as never} status="running" />,
+      { router: false },
+    );
+    expect(member.container.innerHTML).not.toBe(upstream.container.innerHTML);
+  });
+
+  it("draws a neutral bot for a member with no role yet", async () => {
+    using stub = installStub({
+      roots: [root("root-1")],
+      members: [{ threadId: "member-1", rootThreadId: "root-1", roleSlug: null }],
+    });
+    await publishModes(stub);
+    await using screen = await render(icon("member-1"), { router: false });
+    await expect
+      .poll(() => screen.container.querySelector('[data-role="unassigned"]'))
+      .not.toBeNull();
+  });
+
+  it("is upstream's icon, byte for byte, for a thread outside any tree", async () => {
+    using stub = installStub({ roots: [root("root-1")] });
+    await publishModes(stub);
+    await using wrapped = await render(icon("plain-thread"), { router: false });
+    await expect.poll(() => stub.modesFetches).toBeGreaterThan(0);
+    await using upstream = await render(
+      <ThreadRelationshipIcon driver={"codex" as never} status="running" />,
+      { router: false },
+    );
+    expect(wrapped.container.innerHTML).toBe(upstream.container.innerHTML);
+    expect(wrapped.container.querySelector("[data-role]")).toBeNull();
+  });
+
+  it("is upstream's icon for a root and for another environment's thread", async () => {
+    using stub = installStub({ roots: [root("root-1")] });
+    await publishModes(stub);
+    await using rootIcon = await render(icon("root-1"), { router: false });
+    await using upstream = await render(
+      <ThreadRelationshipIcon driver={"codex" as never} status="running" />,
+      { router: false },
+    );
+    expect(rootIcon.container.innerHTML).toBe(upstream.container.innerHTML);
+    state.primary = "environment-elsewhere";
+    await using other = await render(icon("member-1"), { router: false });
+    expect(other.container.innerHTML).toBe(upstream.container.innerHTML);
+  });
+});
+
+describe("tree tab", () => {
+  let seq = 0;
+  const TREE = (rootId: string) => [
+    node(rootId, null, 0, {
+      title: "Coordinator",
+      model: "gpt-6.2",
+      tokens: { total: 12_400, unknown: false },
+    }),
+    node("lead-a", rootId, 1, {
+      title: "Lead A",
+      role: ROLE,
+      model: "opus",
+      tokens: { total: 0, unknown: true },
+      flags: [{ kind: "quiet", sinceMs: 720_000 }],
+    }),
+    node("worker-a", "lead-a", 2, { title: "Worker A", role: IMPLEMENTER, failedOver: true }),
+  ];
+
+  const mountTree = async (shown?: string) => {
+    const rootId = `tree-root-${++seq}`;
+    const stub = installStub({
+      roots: [root(rootId, 2, 0)],
+      members: [
+        { threadId: "lead-a", rootThreadId: rootId, roleSlug: "reviewer" },
+        { threadId: "worker-a", rootThreadId: rootId, roleSlug: "implementer" },
+      ],
+    });
+    stub.tree = TREE(rootId);
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    return { stub, rootId, screen: await render(harness(shown ?? rootId)) };
+  };
+
+  it("leads each row with the role glyph, then the title, a muted model suffix and the tokens", async () => {
+    const { stub, screen, rootId } = await mountTree();
+    using _stub = stub;
+    await using _screen = screen;
+    await expect.element(page.getByText("Lead A")).toBeVisible();
+    const lead = document.querySelector('[data-umcode-tree-node="lead-a"]')!;
+    const glyph = lead.querySelector('[data-role="reviewer"]');
+    expect(glyph?.getAttribute("aria-label")).toBe("Reviewer, working");
+    expect(lead.textContent).toContain("· opus");
+    expect(lead.textContent).toContain("—");
+    expect(lead.textContent).toContain("Quiet 12m");
+    const rootRow = document.querySelector(`[data-umcode-tree-node="${rootId}"]`)!;
+    expect(rootRow.textContent).toContain("12.4k");
+    expect(rootRow.querySelector('[role="img"][aria-label^="Coordinator"]')).not.toBeNull();
+    expect(lead.textContent).not.toContain("codex");
+  });
+
+  it("shows Root focus first, then Leads and All, and remembers the choice", async () => {
+    const { stub, screen, rootId } = await mountTree();
+    using _stub = stub;
+    await using _screen = screen;
+    await expect.element(page.getByText("Lead A")).toBeVisible();
+    expect(page.getByText("Worker A").elements()).toHaveLength(0);
+    await press("All");
+    await expect.element(page.getByText("Worker A")).toBeVisible();
+    expect(document.querySelector('[data-umcode-tree-node="worker-a"]')?.textContent).toContain(
+      "Failed over",
+    );
+    await screen.unmount();
+    await using _again = await render(harness(rootId));
+    await expect.element(page.getByText("Worker A")).toBeVisible();
+    expect(page.getByRole("button", { name: "All" }).element().getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+  });
+
+  it("collapses a node with children", async () => {
+    const { stub, screen } = await mountTree();
+    using _stub = stub;
+    await using _screen = screen;
+    await press("All");
+    await expect.element(page.getByText("Worker A")).toBeVisible();
+    await press("Collapse Lead A");
+    await expect.element(page.getByText("Worker A")).not.toBeInTheDocument();
+    await press("Expand Lead A");
+    await expect.element(page.getByText("Worker A")).toBeVisible();
+  });
+
+  it("opens a node beside the root, in either place", async () => {
+    const { stub, screen, rootId } = await mountTree();
+    using _stub = stub;
+    await using _screen = screen;
+    await expect.element(page.getByText("Lead A")).toBeVisible();
+    const panelKey = scopedThreadKey(rightPanelHostRef(ref(rootId)));
+    const surfaces = () =>
+      (useRightPanelStore.getState().byThreadKey[panelKey]?.surfaces ?? []).filter(
+        (surface) => surface.kind === "thread",
+      );
+    const preferred = getClientSettings().sideThreadOpenTarget;
+    const row = () =>
+      document.querySelector('[data-umcode-tree-node="lead-a"] button.flex-1') as HTMLElement;
+    await act(() => row().click());
+    if (preferred === "panel") await expect.poll(() => surfaces().length).toBe(1);
+    else await expect.poll(() => screen.router?.state.location.pathname).toContain("lead-a");
+  });
+
+  it("focuses a member's dock on the member's own subtree", async () => {
+    const { stub, screen, rootId } = await mountTree("lead-a");
+    using _stub = stub;
+    await using _screen = screen;
+    await expect.poll(() => dock()?.getAttribute("data-umcode-orch-dock")).toBe("member");
+    await press("All");
+    await expect.element(page.getByText("Worker A")).toBeVisible();
+    expect(document.querySelector(`[data-umcode-tree-node="${rootId}"]`)).toBeNull();
+    expect(document.querySelector('[data-umcode-tree-node="lead-a"]')).not.toBeNull();
+  });
+
+  it("says so when the server has no tree for the thread", async () => {
+    using stub = installStub({ roots: [root("root-1")] });
+    stub.tree = [];
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    await using _screen = await render(harness("root-1"));
+    await expect.element(page.getByText("No agents yet.")).toBeVisible();
+  });
+});
+
+describe("settings", () => {
+  const open = async (operate = true) => {
+    const stub = installStub({ roots: [root("root-1")] });
+    state.operate = operate;
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    const screen = await render(harness("root-1"));
+    return { stub, screen };
+  };
+
+  it("saves depth, breadth and the quiet threshold against the root's revision", async () => {
+    const { stub, screen } = await open();
+    using _stub = stub;
+    await using _screen = screen;
+    stub.putResponse = { status: 200, body: { version: 1, mode: mode("root-1") } };
+    await expect.element(page.getByText("max depth 3")).toBeVisible();
+    await press("Orchestration settings");
+    const depth = page.getByLabelText("Max depth (1–4)");
+    await expect.element(depth).toBeVisible();
+    await act(async () => {
+      const input = depth.element() as HTMLInputElement;
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      set.call(input, "2");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await press("Save");
+    await expect.poll(() => stub.puts).toHaveLength(1);
+    expect(stub.puts[0]).toEqual({
+      threadId: "root-1",
+      body: {
+        enabled: true,
+        expectedRevision: 5,
+        maxDepth: 2,
+        maxActive: 24,
+        quietAfterMs: 540_000,
+      },
+    });
+  });
+
+  it("is disabled without the operate scope", async () => {
+    const { stub, screen } = await open(false);
+    using _stub = stub;
+    await using _screen = screen;
+    await expect.element(page.getByText("max depth 3")).toBeVisible();
+    expect(
+      (page.getByRole("button", { name: "Orchestration settings" }).element() as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+  });
+});

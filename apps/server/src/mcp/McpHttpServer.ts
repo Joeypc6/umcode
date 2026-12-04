@@ -120,8 +120,7 @@ import * as HtmlHandlers from "./toolkits/html/handlers.ts";
 import { MessageToolkit } from "./toolkits/message/tools.ts";
 import * as MessageHandlers from "./toolkits/message/handlers.ts";
 import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
-import * as ForkFrontsMcp from "../fork/fronts/mcp.ts";
-import * as ForkWorkflowsMcp from "../fork/workflows/mcp.ts";
+import * as ForkMcp from "../fork/mcp.ts";
 import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { routineSpan } from "@t3tools/shared/observability";
@@ -1918,8 +1917,7 @@ export const layerMilestoneEvents = Layer.effectDiscard(
 
 export const layer = layerMcpTransport(
   Layer.mergeAll(layerTools, layerToolSearch, layerMilestoneEvents).pipe(
-    ForkFrontsMcp.withForkTools(toolkitRegistration),
-    ForkWorkflowsMcp.withForkTools(toolkitRegistration),
+    ForkMcp.withForkTools(toolkitRegistration),
     Layer.provide(ToolFailures.layer),
   ),
 );

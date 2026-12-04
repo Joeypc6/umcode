@@ -1,0 +1,270 @@
+import { expect, it } from "@effect/vitest";
+import type {
+  OrchestratorMcpDelegateTaskInput,
+  OrchestratorMcpDelegateTaskResult,
+} from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+
+import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import { lowerBarrier, raiseBarrier } from "./admission.ts";
+import { forkDelegate } from "./delegate.ts";
+import { MEMBER_TASK_LIMIT } from "./instructions.ts";
+import { applyMode } from "./membership.ts";
+import { putMember } from "./membershipCache.ts";
+import { FakeWorld, layerWithRoots } from "./testkit.ts";
+import { OrchStore } from "./store.ts";
+
+const scopeOf = (threadId: string, namespace = "ns"): McpInvocationContext.McpInvocationScope =>
+  ({
+    environmentId: "environment:local",
+    requestNamespace: namespace,
+    thread: { threadId, providerSessionId: "s", providerInstanceId: "codex" },
+    client: undefined,
+    capabilities: new Set(["orchestration"]),
+    issuedAt: 1,
+  }) as never;
+
+const resultOf = (taskId: string, childThreadId: string | null) =>
+  ({
+    taskId,
+    childThreadId,
+    childRunId: null,
+    childNodeId: taskId,
+    status: "running",
+    workState: "working",
+    next: "wait",
+  }) as unknown as OrchestratorMcpDelegateTaskResult;
+
+const input = (
+  over: Partial<OrchestratorMcpDelegateTaskInput> = {},
+): OrchestratorMcpDelegateTaskInput => ({ task: "Do the thing", ...over }) as never;
+
+const world = () => {
+  const fake = new FakeWorld();
+  fake.add("root");
+  return fake;
+};
+
+const env = (fake: FakeWorld, roots: ReadonlyArray<string> = ["root"]) =>
+  Layer.mergeAll(layerWithRoots(roots), fake.layer);
+
+it.effect("leaves a non-member's delegation untouched", () => {
+  const fake = world();
+  fake.add("outsider");
+  return Effect.gen(function* () {
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    const result = yield* forkDelegate(scopeOf("outsider"), input(), (next) => {
+      seen.push(next);
+      return Effect.succeed(resultOf("t", "c"));
+    });
+    expect(seen[0]).toEqual(input());
+    expect(result.taskId).toBe("t");
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("adds one brief line, fills the request id and records role and child", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    yield* forkDelegate(scopeOf("root"), input({ role: "review" }), (next) => {
+      seen.push(next);
+      return Effect.succeed(resultOf("task-1", "child-1"));
+    });
+    const sent = seen[0]!;
+    expect(sent.task.startsWith("Do the thing")).toBe(true);
+    expect(sent.task).toContain("[Umcode orchestration: you are depth 1 of 3.");
+    expect(sent.task.length - "Do the thing".length).toBeLessThanOrEqual(256);
+    expect(sent.clientRequestId).toMatch(/^umcode-/);
+    expect(sent.role).toBe("review");
+    expect(yield* store.getMember("child-1")).toMatchObject({
+      parentThreadId: "root",
+      depth: 1,
+      taskId: "task-1",
+      roleSlug: "reviewer",
+      roleSource: "delegate_role",
+      source: "delegate",
+    });
+    const [reservation] = yield* store.liveReservations("root");
+    expect(reservation).toMatchObject({
+      state: "bound",
+      childThreadId: "child-1",
+      taskId: "task-1",
+    });
+    const again = yield* forkDelegate(
+      scopeOf("root"),
+      input({ task: sent.task, clientRequestId: sent.clientRequestId! }),
+      (next) => {
+        seen.push(next);
+        return Effect.succeed(resultOf("task-1", "child-1"));
+      },
+    );
+    expect(again.taskId).toBe("task-1");
+    expect(seen[1]!.task).toBe(sent.task);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("keys the reservation by the URI-encoded command id upstream receipts use", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* forkDelegate(scopeOf("root", "a b/c"), input({ clientRequestId: "x:y" as never }), () =>
+      Effect.succeed(resultOf("task-1", "child-1")),
+    );
+    const row = yield* store.reservationByKey(
+      "local_delegate",
+      "command:mcp:a%20b%2Fc:delegate-task:x%3Ay",
+    );
+    expect(row).not.toBeNull();
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("refuses at the depth cap and over the task budget, reserving nothing", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    fake.child("root", "mid1", "task-mid1");
+    fake.child("mid1", "mid2", "task-mid2");
+    fake.child("mid2", "deep", "task-deep");
+    const deep = yield* forkDelegate(scopeOf("deep"), input(), () =>
+      Effect.succeed(resultOf("t", "c")),
+    ).pipe(Effect.flip);
+    expect(deep.message).toContain("Orchestration depth limit 3 reached (you are depth 3)");
+    const long = yield* forkDelegate(
+      scopeOf("root"),
+      input({ task: "x".repeat(MEMBER_TASK_LIMIT + 1) }),
+      () => Effect.succeed(resultOf("t", "c")),
+    ).pipe(Effect.flip);
+    expect(long.message).toContain("256 characters");
+    expect(yield* store.liveReservations("root")).toHaveLength(0);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("refuses past the active limit and frees the slot when the launch fails", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    applyMode(yield* store.putMode("root", { enabled: true, maxActive: 1, source: "owner" }, 1));
+    const gate = yield* Deferred.make<void>();
+    const first = yield* forkDelegate(scopeOf("root"), input(), () =>
+      Deferred.await(gate).pipe(Effect.as(resultOf("t1", "c1"))),
+    ).pipe(Effect.forkChild({ startImmediately: true }));
+    yield* Effect.yieldNow;
+    const full = yield* forkDelegate(scopeOf("root"), input(), () =>
+      Effect.succeed(resultOf("t2", "c2")),
+    ).pipe(Effect.flip);
+    expect(full.message).toContain("already runs 1 agents (limit 1)");
+    yield* Deferred.succeed(gate, undefined);
+    yield* Fiber.join(first);
+    yield* store.releaseByChild({ threadId: "c1" }, "terminal");
+    yield* store.markEnded("c1", "2026-01-01T00:00:00.000Z");
+    const failing = yield* forkDelegate(scopeOf("root"), input(), () =>
+      Effect.fail(new (class extends Error {})() as never),
+    ).pipe(Effect.ignore);
+    expect(failing).toBeUndefined();
+    expect(yield* store.activeCount("root")).toBe(0);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect(
+  "never holds the tree lock while launching, so a waiting parent cannot stall a child",
+  () => {
+    const fake = world();
+    fake.child("root", "lead", "task-lead");
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "lead",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        source: "delegate",
+      });
+      putMember("lead", {
+        rootThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        parentThreadId: "root",
+      });
+      const parentWaits = yield* Deferred.make<void>();
+      const parent = yield* forkDelegate(scopeOf("root"), input({ mode: "wait" }), () =>
+        Deferred.await(parentWaits).pipe(Effect.as(resultOf("t-root", "c-root"))),
+      ).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Effect.yieldNow;
+      const childResult = yield* forkDelegate(scopeOf("lead"), input(), () =>
+        Effect.succeed(resultOf("t-lead", "c-lead")),
+      ).pipe(Effect.timeout("2 seconds"));
+      expect(childResult.taskId).toBe("t-lead");
+      yield* Deferred.succeed(parentWaits, undefined);
+      yield* Fiber.join(parent);
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "releases a local reservation on interruption, and keeps a linked one under its lease",
+  () => {
+    const fake = world();
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const hang = yield* forkDelegate(
+        scopeOf("root"),
+        input({ clientRequestId: "local-1" as never }),
+        () => Effect.never,
+      ).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Effect.yieldNow;
+      expect(yield* store.activeCount("root")).toBe(1);
+      yield* Fiber.interrupt(hang);
+      expect(yield* store.activeCount("root")).toBe(0);
+      expect(
+        (yield* store.reservationByKey("local_delegate", "command:mcp:ns:delegate-task:local-1"))
+          ?.releaseReason,
+      ).toBe("interrupted");
+      const remote = input({
+        clientRequestId: "remote-1" as never,
+        target: { environmentId: "environment:peer" } as never,
+      });
+      yield* forkDelegate(scopeOf("root"), remote, () =>
+        Effect.fail(new Error("peer down") as never),
+      ).pipe(Effect.ignore);
+      const row = yield* store.reservationByKey(
+        "remote_delegate",
+        "command:mcp:ns:remote-delegate:remote-1",
+      );
+      expect(row).toMatchObject({ state: "reserved", environmentId: "environment:peer" });
+      expect(row?.leaseUntil).not.toBeNull();
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect("keeps a reservation that already has a receipt for the follower to bind", () => {
+  const fake = world();
+  fake.receipts.add("command:mcp:ns:delegate-task:with-receipt");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* forkDelegate(scopeOf("root"), input({ clientRequestId: "with-receipt" as never }), () =>
+      Effect.fail(new Error("late") as never),
+    ).pipe(Effect.ignore);
+    expect(
+      (yield* store.reservationByKey("local_delegate", "command:mcp:ns:delegate-task:with-receipt"))
+        ?.state,
+    ).toBe("reserved");
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("stops a launch at the fence when an ancestor is being cancelled", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    raiseBarrier(["root"], "token");
+    const refused = yield* forkDelegate(scopeOf("root"), input(), () =>
+      Effect.succeed(resultOf("t", "c")),
+    ).pipe(Effect.flip, Effect.ensuring(Effect.sync(() => lowerBarrier(["root"], "token"))));
+    expect(refused.message).toContain("is being cancelled; this delegation was not started.");
+    expect(yield* store.activeCount("root")).toBe(0);
+  }).pipe(Effect.provide(env(fake)));
+});

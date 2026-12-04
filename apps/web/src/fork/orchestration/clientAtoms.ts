@@ -1,0 +1,155 @@
+/* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import { parseThreadKey } from "@t3tools/client-runtime/state/entities";
+import type { ThreadId } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
+import { AsyncResult, Atom } from "effect/reactivity";
+
+import * as PrimaryEnvironmentHttpLayer from "../../environments/primary/httpLayer";
+import { resolvePrimaryEnvironmentHttpUrl } from "../../environments/primary/target";
+import {
+  fetchMemberAt,
+  type ModeMutation,
+  modesStreamAt,
+  opsStreamAt,
+  putModeWithRetry,
+  UNSUPPORTED_STATE,
+  type ModesState,
+  type OpsState,
+} from "./client";
+import type { ModeRequest, RoleView, RootEntry } from "./wire";
+
+const API = "/api/fork/orchestration";
+
+const orchestrationRuntime = Atom.runtime(PrimaryEnvironmentHttpLayer.layer);
+
+const threadUrl = (threadId: string, suffix: string) =>
+  resolvePrimaryEnvironmentHttpUrl(`${API}/threads/${encodeURIComponent(threadId)}/${suffix}`);
+
+const modesStreamAtom = orchestrationRuntime
+  .atom(
+    Effect.try({
+      try: () => ({
+        snapshot: resolvePrimaryEnvironmentHttpUrl(`${API}/modes`),
+        events: resolvePrimaryEnvironmentHttpUrl(`${API}/modes/events`),
+      }),
+      catch: () => "primary environment off" as const,
+    }).pipe(
+      Effect.map(modesStreamAt),
+      Effect.orElseSucceed(() => Stream.make(UNSUPPORTED_STATE)),
+      Stream.unwrap,
+    ),
+  )
+  .pipe(Atom.keepAlive, Atom.withLabel("fork-orchestration:modes-stream"));
+
+/** The primary environment's modes, or null until the first snapshot. Read it with `appAtomRegistry.get` outside React. */
+export const modesAtom = Atom.make((get): ModesState | null =>
+  Option.getOrNull(AsyncResult.value(get(modesStreamAtom))),
+).pipe(Atom.keepAlive, Atom.withLabel("fork-orchestration:modes"));
+
+/** One root's entry; `readyModes` keeps an unchanged entry's identity, so only a changed root re-renders. */
+export const rootEntryAtomFamily = Atom.family((threadId: string) =>
+  Atom.make((get): RootEntry | undefined => {
+    const state = get(modesAtom);
+    return state?._tag === "Ready" ? state.roots.get(threadId) : undefined;
+  }).pipe(Atom.withLabel(`fork-orchestration:root:${threadId}`)),
+);
+
+export const NO_ROOT_ATOM = Atom.make<RootEntry | undefined>(undefined).pipe(
+  Atom.withLabel("fork-orchestration:no-root"),
+);
+
+export interface MemberRole {
+  readonly rootThreadId: ThreadId;
+  readonly role: RoleView | null;
+}
+
+const NOT_FOUND_URL = "primary environment off" as const;
+
+const UNSUPPORTED_OPS: OpsState = { _tag: "Unsupported" };
+
+const memberFetchAtomFamily = Atom.family((stamp: string) => {
+  const [threadId = ""] = stamp.split("|");
+  return orchestrationRuntime
+    .atom(
+      Effect.try({
+        try: () =>
+          resolvePrimaryEnvironmentHttpUrl(`${API}/members/${encodeURIComponent(threadId)}`),
+        catch: () => NOT_FOUND_URL,
+      }).pipe(
+        Effect.flatMap(fetchMemberAt),
+        Effect.orElseSucceed(() => ({ _tag: "Unsupported" }) as const),
+      ),
+    )
+    .pipe(Atom.withLabel(`fork-orchestration:member-fetch:${stamp}`));
+});
+
+export const NO_MEMBER_ATOM = Atom.make<MemberRole | undefined>(undefined).pipe(
+  Atom.withLabel("fork-orchestration:no-member"),
+);
+
+/**
+ * The snapshot answers first; a thread outside a truncated one is asked once per stamp, so a
+ * cached miss ends when a root is switched on and a cached member ends when a `members` event names it.
+ */
+export const memberRoleAtomFamily = Atom.family((key: string) => {
+  const { threadId } = parseThreadKey(key);
+  return Atom.make((get): MemberRole | undefined => {
+    const state = get(modesAtom);
+    if (state?._tag !== "Ready" || state.roots.has(threadId)) return undefined;
+    const hit = state.members.get(threadId);
+    if (hit !== undefined) {
+      return {
+        rootThreadId: hit.rootThreadId,
+        role: hit.roleSlug === null ? null : (state.roles.get(hit.roleSlug) ?? null),
+      };
+    }
+    // A snapshot that lists every member makes a miss final.
+    if (!state.truncated) return undefined;
+    const stamp = `${threadId}|${state.epoch}|${state.memberEpochs.get(threadId) ?? 0}`;
+    const fetched = Option.getOrUndefined(AsyncResult.value(get(memberFetchAtomFamily(stamp))));
+    if (fetched?._tag !== "Ok") return undefined;
+    return { rootThreadId: fetched.data.rootThreadId, role: fetched.data.role };
+  }).pipe(Atom.withLabel(`fork-orchestration:member:${key}`));
+});
+
+/** A thread's ops snapshot, read again on each announced change. The server resolves a member to its root. */
+export const opsAtomFamily = Atom.family((key: string) => {
+  const { threadId } = parseThreadKey(key);
+  const stream = Effect.try({
+    try: () => ({
+      snapshot: threadUrl(threadId, "ops"),
+      events: threadUrl(threadId, "ops/events"),
+    }),
+    catch: () => NOT_FOUND_URL,
+  }).pipe(
+    Effect.map(opsStreamAt),
+    Effect.orElseSucceed(() => Stream.make(UNSUPPORTED_OPS)),
+    Stream.unwrap,
+  );
+  return orchestrationRuntime.atom(stream).pipe(Atom.withLabel(`fork-orchestration:ops:${key}`));
+});
+
+export interface SetModeInput {
+  readonly threadId: string;
+  readonly request: ModeRequest;
+}
+
+const setModeEffect = ({ threadId, request }: SetModeInput) =>
+  Effect.try({
+    try: () => threadUrl(threadId, "mode"),
+    catch: () => NOT_FOUND_URL,
+  }).pipe(
+    Effect.flatMap((url) => putModeWithRetry(url, request)),
+    Effect.orElseSucceed((): ModeMutation => ({
+      _tag: "Failed",
+      message: "The primary environment is off.",
+    })),
+  );
+
+export const setModeAtom = orchestrationRuntime.fn<SetModeInput>()(setModeEffect);
+
+/** For handlers outside React, such as the thread context menu. */
+export const setModeNow = (input: SetModeInput): Promise<ModeMutation> =>
+  Effect.runPromise(setModeEffect(input).pipe(Effect.provide(PrimaryEnvironmentHttpLayer.layer)));

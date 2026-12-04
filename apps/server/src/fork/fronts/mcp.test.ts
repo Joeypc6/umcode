@@ -10,6 +10,8 @@ import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
 import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { FrontsToolkit, handlersLayer, slugFromTitle } from "./mcp.ts";
+import { OrchStore } from "../orchestration/store.ts";
+import * as OrchTestkit from "../orchestration/testkit.ts";
 import * as Store from "./store.ts";
 
 const threadId = ThreadId.make("thread:fronts");
@@ -51,6 +53,7 @@ const threadsLayer = Layer.mock(ThreadManagement.ThreadManagementService)({
 
 type Provided =
   | Store.FrontsStore
+  | OrchStore
   | McpInvocationContext.McpInvocationContext
   | ThreadManagement.ThreadManagementService;
 
@@ -74,7 +77,14 @@ const run = (
   }).pipe(
     Effect.provide(
       McpToolAccess.HandlersLayer.layer(handlersLayer).pipe(
-        Layer.provideMerge(Layer.mergeAll(scopeWith(client), threadsLayer, Store.layerMemory)),
+        Layer.provideMerge(
+          Layer.mergeAll(
+            scopeWith(client),
+            threadsLayer,
+            Store.layerMemory,
+            OrchTestkit.layerWithRoots([threadId]),
+          ),
+        ),
       ),
     ),
   );

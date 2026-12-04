@@ -1,0 +1,99 @@
+import { OrchestratorMcpFailure, ThreadId } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import { McpSchema, Tool, Toolkit } from "effect/ai";
+
+import type * as McpHttpServer from "../../mcp/McpHttpServer.ts";
+import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import { admissionLayer } from "./admission.ts";
+import { requireMember } from "./gate.ts";
+import { membershipLayer } from "./membership.ts";
+import { outboxLayer } from "./outbox.ts";
+import { OrchStore, storeLayer } from "./store.ts";
+import { buildTree } from "./tree.ts";
+import { orchestrationMembersOnly } from "./visibility.ts";
+import { OrchTreeInput, OrchTreeResult } from "./wire.ts";
+
+const OrchTreeTool = Tool.make("t3_orch_tree", {
+  description:
+    "The orchestration tree under this thread: every delegated agent and script worker, with role, status, model and token use. Structure only, no transcripts. `focus` all (default), leads or subtree; `threadId` must be you or one of your descendants.",
+  parameters: OrchTreeInput,
+  success: OrchTreeResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    OrchStore,
+  ],
+})
+  .annotate(Tool.Title, "Show the orchestration tree")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, orchestrationMembersOnly);
+
+const OrchToolkit = Toolkit.make(OrchTreeTool);
+
+const isFailure = Schema.is(OrchestratorMcpFailure);
+
+const invalid = (message: string) =>
+  new OrchestratorMcpFailure({ code: "invalid_request", message });
+
+const handle = Effect.fn("orchestration.tree")(
+  function* (input: OrchTreeInput) {
+    const scope = yield* McpInvocationContext.McpInvocationContext;
+    const caller = yield* requireMember(scope, "t3_orch_tree");
+    const store = yield* OrchStore;
+    const callerId = caller.thread.threadId;
+    const scopeThreadId = input.threadId ?? callerId;
+    if (scopeThreadId !== callerId) {
+      const row = yield* store.getMember(scopeThreadId);
+      let cursor = row?.parentThreadId ?? null;
+      let descends = false;
+      for (let hops = 0; cursor !== null && hops < 64; hops++) {
+        if (cursor === callerId) {
+          descends = true;
+          break;
+        }
+        cursor = (yield* store.getMember(cursor))?.parentThreadId ?? null;
+      }
+      if (!descends)
+        return yield* invalid("threadId must be this thread or one of its descendants.");
+    }
+    const mode = yield* store.getMode(caller.membership.rootThreadId);
+    const tree = yield* buildTree({
+      rootThreadId: caller.membership.rootThreadId,
+      scopeThreadId,
+      focus: input.focus ?? "all",
+    });
+    return {
+      rootThreadId: ThreadId.make(caller.membership.rootThreadId),
+      maxDepth: mode?.maxDepth ?? 3,
+      maxActive: mode?.maxActive ?? 24,
+      active: tree.active,
+      nodes: tree.nodes,
+      truncated: tree.truncated,
+    } satisfies OrchTreeResult;
+  },
+  Effect.mapError((error) =>
+    isFailure(error)
+      ? error
+      : new OrchestratorMcpFailure({ code: "orchestration_error", message: String(error.message) }),
+  ),
+);
+
+const handlersLayer = McpToolAccess.toLayer(OrchToolkit, {
+  t3_orch_tree: McpToolAccess.readsAsCaller(handle),
+});
+
+/** Tools plus the daemons that keep membership, reservations and notes true. */
+export const daemonsLayer = Layer.mergeAll(membershipLayer, admissionLayer, outboxLayer);
+
+export const withForkTools =
+  (register: typeof McpHttpServer.toolkitRegistration) =>
+  <A, E, R>(upstream: Layer.Layer<A, E, R>) =>
+    Layer.merge(upstream, register(OrchToolkit, handlersLayer)).pipe(Layer.provide(storeLayer));

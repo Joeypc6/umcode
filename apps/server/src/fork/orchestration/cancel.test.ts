@@ -1,0 +1,281 @@
+import { expect, it } from "@effect/vitest";
+import type {
+  OrchestratorMcpTaskCancelInput,
+  OrchestratorMcpTaskCancelResult,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+
+import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import { Workflows } from "../../workflows/Workflows.ts";
+import { layerMemory as workflowsLayer, WorkflowsJobStore } from "../workflows/store.ts";
+import { barrierOver } from "./admission.ts";
+import { forkCancelTask } from "./cancel.ts";
+import { putMember } from "./membershipCache.ts";
+import { OrchStore } from "./store.ts";
+import { FakeWorld, layerWithRoots, withProjection } from "./testkit.ts";
+
+const scopeOf = (threadId: string): McpInvocationContext.McpThreadInvocationScope =>
+  ({
+    environmentId: "environment:local",
+    requestNamespace: "ns",
+    thread: { threadId, providerSessionId: "s", providerInstanceId: "codex" },
+    client: undefined,
+    capabilities: new Set(["orchestration"]),
+    issuedAt: 1,
+  }) as never;
+
+const cancelInput = (taskId: string): OrchestratorMcpTaskCancelInput =>
+  ({ taskId, reason: "no longer needed" }) as never;
+
+const cancelled = {
+  taskId: "t",
+  status: "cancel_requested",
+} as unknown as OrchestratorMcpTaskCancelResult;
+
+interface Seen {
+  readonly threadId: string;
+  readonly subagent: boolean | undefined;
+  readonly taskId: string;
+}
+
+const recorder = () => {
+  const seen: Array<Seen> = [];
+  const run = (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: OrchestratorMcpTaskCancelInput,
+  ) => {
+    seen.push({
+      threadId: scope.thread!.threadId,
+      subagent: scope.thread!.subagent,
+      taskId: input.taskId,
+    });
+    return Effect.succeed(cancelled);
+  };
+  return { seen, run };
+};
+
+const member = (
+  store: OrchStore["Service"],
+  threadId: string,
+  parentThreadId: string,
+  depth: number,
+  taskId: string,
+) =>
+  Effect.gen(function* () {
+    yield* store.upsertMember({
+      threadId,
+      rootThreadId: "root",
+      parentThreadId,
+      depth,
+      kind: "subagent",
+      taskId,
+      source: "delegate",
+    });
+    putMember(threadId, { rootThreadId: "root", depth, kind: "subagent", parentThreadId });
+  });
+
+const tree = () => {
+  const fake = new FakeWorld();
+  fake.add("root");
+  fake.child("root", "lead", "task-lead");
+  fake.child("lead", "worker", "task-worker");
+  fake.child("worker", "leaf", "task-leaf");
+  return fake;
+};
+
+const seed = Effect.gen(function* () {
+  const store = yield* OrchStore;
+  yield* member(store, "lead", "root", 1, "task-lead");
+  yield* member(store, "worker", "lead", 2, "task-worker");
+  yield* member(store, "leaf", "worker", 3, "task-leaf");
+  return store;
+});
+
+const env = (fake: FakeWorld, scripts = false) => {
+  const base = Layer.mergeAll(layerWithRoots(["root"]), fake.layer);
+  return scripts ? Layer.mergeAll(base, workflowsLayer) : base;
+};
+
+it.effect("passes a non-member and the caller's own task straight to upstream", () => {
+  const fake = tree();
+  fake.add("outsider");
+  const { seen, run } = recorder();
+  return Effect.gen(function* () {
+    yield* seed;
+    yield* forkCancelTask(scopeOf("outsider"), cancelInput("task-worker"), run);
+    yield* forkCancelTask(scopeOf("root"), cancelInput("task-lead"), run);
+    expect(seen.map((entry) => entry.threadId)).toEqual(["outsider", "root"]);
+    expect(seen[1]!.subagent).toBeUndefined();
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("cancels a grandchild as its owner, tells the owner and clears the barrier", () => {
+  const fake = tree();
+  const { seen, run } = recorder();
+  return Effect.gen(function* () {
+    yield* seed;
+    const result = yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run);
+    expect(result.status).toBe("cancel_requested");
+    expect(seen[0]).toMatchObject({ threadId: "lead", subagent: true, taskId: "task-worker" });
+    expect(barrierOver("worker")).toBeUndefined();
+    expect(barrierOver("leaf")).toBeUndefined();
+    const note = fake.sent.find((entry) => entry.threadId === "lead");
+    expect(note?.text).toContain(
+      "Your delegated task task-worker (task-worker) was cancelled by ancestor",
+    );
+    expect(note?.text).toContain("no longer needed");
+    expect(fake.calls.every((call) => call.startsWith("getThreadRecords:"))).toBe(true);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("sends the ancestor note under a stable id, once", () => {
+  const fake = tree();
+  const { run } = recorder();
+  return Effect.gen(function* () {
+    const store = yield* seed;
+    yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run);
+    yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run);
+    const notes = fake.sent.filter((entry) => entry.threadId === "lead");
+    expect(notes).toHaveLength(1);
+    expect(notes[0]!.commandId).toBe("command:umcode-orch:ancestor-cancel:task-worker");
+    expect(yield* store.getOutbox(notes[0]!.commandId)).toMatchObject({
+      state: "sent",
+      delivery: "queued",
+    });
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("refuses on the one effective ceiling and stops nothing", () => {
+  const fake = tree();
+  fake.threads.get("lead")!.runtimeMode = "auto-accept-edits";
+  fake.threads.get("leaf")!.runtimeMode = "full-access";
+  const { seen, run } = recorder();
+  return Effect.gen(function* () {
+    yield* seed;
+    const refused = yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
+      Effect.flip,
+    );
+    expect(refused.code).toBe("runtime_mode_escalation_denied");
+    expect(seen).toHaveLength(0);
+    expect(fake.sent).toHaveLength(0);
+    expect(barrierOver("worker")).toBeUndefined();
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("refuses on an interaction mode above the ceiling too", () => {
+  const fake = tree();
+  fake.threads.get("lead")!.interactionMode = "plan";
+  const { seen, run } = recorder();
+  return Effect.gen(function* () {
+    yield* seed;
+    const refused = yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
+      Effect.flip,
+    );
+    expect(refused.code).toBe("interaction_mode_escalation_denied");
+    expect(seen).toHaveLength(0);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("falls back to upstream when the task record no longer matches the member row", () => {
+  const fake = tree();
+  fake.threads.get("lead")!.tasks.find((task) => task.id === "task-worker")!.disposed = true;
+  const { seen, run } = recorder();
+  return Effect.gen(function* () {
+    yield* seed;
+    yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run);
+    expect(seen[0]).toMatchObject({ threadId: "root" });
+  }).pipe(Effect.provide(env(fake)));
+});
+
+const withScript = (
+  callerThreadId: string,
+  modes: { readonly runtimeMode: string; readonly interactionMode: string },
+) =>
+  Effect.gen(function* () {
+    const jobs = yield* WorkflowsJobStore;
+    yield* jobs.admit({
+      startKey: `key-${callerThreadId}`,
+      hostVersion: 1,
+      callerThreadId,
+      projectId: "project",
+      payloadJson: JSON.stringify(modes),
+    });
+    yield* jobs.started(`key-${callerThreadId}`, `run-${callerThreadId}`);
+  });
+
+const workflowsSpy = (stopped: Array<string>) =>
+  Layer.mock(Workflows)({
+    cancel: (runId: string) => Effect.sync(() => void stopped.push(runId)),
+  });
+
+it.effect("stops a script of a cancelled subtree, within the ceiling", () => {
+  const fake = tree();
+  const stopped: Array<string> = [];
+  const { run } = recorder();
+  return Effect.gen(function* () {
+    yield* seed;
+    yield* withScript("leaf", { runtimeMode: "full-access", interactionMode: "default" });
+    yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run);
+    expect(stopped).toEqual(["run-leaf"]);
+  }).pipe(Effect.provide(Layer.mergeAll(env(fake, true), workflowsSpy(stopped))));
+});
+
+it.effect("refuses when a script in the subtree runs above the ceiling", () => {
+  const fake = tree();
+  fake.threads.get("lead")!.runtimeMode = "auto";
+  const stopped: Array<string> = [];
+  const { seen, run } = recorder();
+  return Effect.gen(function* () {
+    yield* seed;
+    fake.threads.get("leaf")!.runtimeMode = "auto";
+    yield* withScript("leaf", { runtimeMode: "full-access", interactionMode: "default" });
+    const refused = yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
+      Effect.flip,
+    );
+    expect(refused.code).toBe("runtime_mode_escalation_denied");
+    expect(seen).toHaveLength(0);
+    expect(stopped).toHaveLength(0);
+  }).pipe(Effect.provide(Layer.mergeAll(env(fake, true), workflowsSpy(stopped))));
+});
+
+it.effect("cascades into the subagents of a script worker", () => {
+  const fake = tree();
+  fake.add("sw", { parent: "leaf", relationship: null, workflowRunId: "child-run" });
+  fake.child("sw", "nested", "task-nested");
+  const stopped: Array<string> = [];
+  const { seen, run } = recorder();
+  return withProjection([{ id: "sw", payload: { workflowRun: { runId: "child-run" } } }], () =>
+    Effect.gen(function* () {
+      const store = yield* seed;
+      yield* withScript("leaf", { runtimeMode: "full-access", interactionMode: "default" });
+      const jobs = yield* WorkflowsJobStore;
+      yield* jobs.appendCall("run-leaf", "a", { callHash: "h", call: {} });
+      yield* jobs.setChild("run-leaf", "a", "child-run");
+      yield* store.upsertMember({
+        threadId: "sw",
+        rootThreadId: "root",
+        parentThreadId: "leaf",
+        depth: 4,
+        kind: "script_worker",
+        scriptRunId: "run-leaf",
+        callName: "a",
+        attempt: 0,
+        childRunId: "child-run",
+        source: "delegate",
+      });
+      putMember("sw", {
+        rootThreadId: "root",
+        depth: 4,
+        kind: "script_worker",
+        parentThreadId: "leaf",
+      });
+      yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run);
+      expect(stopped).toContain("run-leaf");
+      expect(seen.map((entry) => `${entry.threadId}:${entry.taskId}`)).toEqual([
+        "lead:task-worker",
+        "sw:task-nested",
+      ]);
+    }).pipe(Effect.provide(Layer.mergeAll(env(fake, true), workflowsSpy(stopped)))),
+  );
+});

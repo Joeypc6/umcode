@@ -1,0 +1,178 @@
+import { NodeId, ThreadId } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import { turnsUsage } from "../workflows/driver.ts";
+import { linkOf } from "./context.ts";
+import { roleView } from "./roles/catalog.ts";
+import { OrchStore, type MemberRow } from "./store.ts";
+import { TREE_NODE_LIMIT, type NodeStatus, type TreeNode } from "./wire.ts";
+
+const MEMBER_READ_LIMIT = 1_000;
+const TASK_STATUS: Readonly<Record<string, NodeStatus>> = {
+  idle: "idle",
+  pending: "starting",
+  running: "working",
+  waiting: "waiting",
+  completed: "completed",
+  failed: "failed",
+  cancelled: "cancelled",
+  interrupted: "interrupted",
+};
+const RUN_STATUS: Readonly<Record<string, NodeStatus>> = {
+  idle: "idle",
+  preparing: "starting",
+  queued: "starting",
+  starting: "starting",
+  running: "working",
+  waiting: "waiting",
+  completed: "completed",
+  failed: "failed",
+  cancelled: "cancelled",
+  interrupted: "interrupted",
+  rolled_back: "cancelled",
+};
+
+export type TreeFocus = "all" | "leads" | "subtree";
+
+export interface TreeRequest {
+  readonly rootThreadId: string;
+  readonly scopeThreadId: string;
+  readonly focus: TreeFocus;
+}
+
+type Threads = ThreadManagementService.ThreadManagementService["Service"];
+
+const entryIndexOf = (routeJson: string | null): number => {
+  if (routeJson === null) return 0;
+  try {
+    const parsed = JSON.parse(routeJson) as { readonly entryIndex?: unknown };
+    return typeof parsed.entryIndex === "number" ? parsed.entryIndex : 0;
+  } catch {
+    return 0;
+  }
+};
+
+const memberDepth = (row: MemberRow | null) => (row === null ? 0 : row.depth);
+
+/** Structure and counters only: no transcript text reaches the wire. */
+export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeRequest) {
+  const store = yield* OrchStore;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const members = yield* store.membersOfRoot(request.rootThreadId, { limit: MEMBER_READ_LIMIT });
+  const byThread = new Map(members.map((row) => [row.threadId, row] as const));
+  const children = new Map<string, Array<string>>();
+  for (const row of members) {
+    const siblings = children.get(row.parentThreadId) ?? [];
+    siblings.push(row.threadId);
+    children.set(row.parentThreadId, siblings);
+  }
+  const ordered: Array<string> = [];
+  const queue = [request.scopeThreadId];
+  const seen = new Set(queue);
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    ordered.push(current);
+    for (const child of children.get(current) ?? []) {
+      if (seen.has(child)) continue;
+      seen.add(child);
+      queue.push(child);
+    }
+  }
+  const wanted =
+    request.focus === "leads"
+      ? ordered.filter((id) => id === request.scopeThreadId || (children.get(id)?.length ?? 0) > 0)
+      : ordered;
+  const truncated = wanted.length > TREE_NODE_LIMIT;
+  const picked = wanted.slice(0, TREE_NODE_LIMIT);
+  const owners = new Map<string, ReadonlyMap<string, string>>();
+  const records = new Map<string, string>();
+  for (const id of picked) {
+    const row = byThread.get(id);
+    if (row === undefined || row.taskId === null) continue;
+    const taskIds = owners.get(row.parentThreadId);
+    owners.set(
+      row.parentThreadId,
+      new Map([...(taskIds ?? []), [row.taskId, row.threadId] as const]),
+    );
+  }
+  yield* Effect.forEach(
+    owners,
+    ([owner, tasks]) =>
+      threads
+        .getThreadRecords(ThreadId.make(owner), ["subagents"], {
+          subagentIds: [...tasks.keys()].map((task) => NodeId.make(task)),
+        })
+        .pipe(
+          Effect.map(({ subagents }) => {
+            for (const task of subagents) records.set(task.id, task.status);
+          }),
+          Effect.ignore,
+        ),
+    { concurrency: 8, discard: true },
+  );
+  const nodes = yield* Effect.forEach(
+    picked,
+    (id) => nodeOf(threads, id, byThread.get(id) ?? null, request.rootThreadId, records),
+    { concurrency: 8 },
+  );
+  const active = yield* store.activeCount(request.rootThreadId);
+  return { nodes: nodes.filter((node): node is TreeNode => node !== null), truncated, active };
+});
+
+const nodeOf = Effect.fn("OrchTree.node")(function* (
+  threads: Threads,
+  threadId: string,
+  row: MemberRow | null,
+  rootThreadId: string,
+  taskStatuses: ReadonlyMap<string, string>,
+) {
+  const id = ThreadId.make(threadId);
+  const shell = yield* threads.getThreadShell(id).pipe(Effect.orElseSucceed(() => null));
+  if (shell === null) return null;
+  const usage = yield* threads.getThreadRecords(id, ["providerTurns"]).pipe(
+    Effect.map(({ providerTurns }) => turnsUsage(providerTurns ?? [])),
+    Effect.orElseSucceed(() => ({ tokens: 0, unknown: true })),
+  );
+  const taskStatus = row?.taskId == null ? undefined : taskStatuses.get(row.taskId);
+  const ended = row?.endedAt != null;
+  const status: NodeStatus =
+    shell.pendingRuntimeRequest !== null && !ended
+      ? "input"
+      : taskStatus !== undefined
+        ? (TASK_STATUS[taskStatus] ?? "idle")
+        : ended
+          ? (RUN_STATUS[shell.status] ?? "completed")
+          : (RUN_STATUS[shell.activityRunStatus ?? shell.status] ?? "idle");
+  const role = roleView(row?.roleSlug ?? null);
+  const routeEntry = entryIndexOf(row?.routeJson ?? null);
+  const node: TreeNode = {
+    threadId: id,
+    taskId: row?.taskId ?? null,
+    parentThreadId: row === null ? null : ThreadId.make(row.parentThreadId),
+    depth: memberDepth(row),
+    kind: row === null ? "root" : row.kind,
+    title: shell.title,
+    link: linkOf(threadId),
+    status,
+    providerInstanceId: shell.providerInstanceId,
+    model: shell.modelSelection.model ?? null,
+    effort: null,
+    tokens: { total: usage.tokens, unknown: usage.unknown },
+    role:
+      role === null
+        ? null
+        : { slug: role.slug, label: role.label, glyph: role.glyph, tint: role.tint },
+    failedOver: (row?.attempt ?? 0) > 0 || routeEntry > 0,
+    todo: null,
+    flags: [],
+    activeBackground: shell.pendingBackgroundTasks?.length ?? 0,
+    pendingQuestion: shell.pendingRuntimeRequest !== null,
+    ...(row?.scriptRunId == null ? {} : { scriptRunId: row.scriptRunId }),
+    ...(row?.callName == null ? {} : { callName: row.callName }),
+    ...(row?.attempt == null ? {} : { attempt: row.attempt }),
+    startedAt: row?.createdAt ?? null,
+    endedAt: row?.endedAt ?? null,
+  };
+  return rootThreadId === threadId ? { ...node, kind: "root" as const } : node;
+});

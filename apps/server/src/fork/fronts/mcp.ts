@@ -7,6 +7,9 @@ import type * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import { requireMember } from "../orchestration/gate.ts";
+import { OrchStore, storeLayer as orchStoreLayer } from "../orchestration/store.ts";
+import { orchestrationMembersOnly } from "../orchestration/visibility.ts";
 import { readLive } from "./liveItems.ts";
 import { FRONTS_OPEN_LIMIT, FrontsStore, storeLayer } from "./store.ts";
 import { countOpen, FrontsToolInput, FrontsToolResult, type FrontItem } from "./wire.ts";
@@ -22,13 +25,14 @@ export const FrontsTool = Tool.make("t3_fronts", {
     McpInvocationContext.McpInvocationContext,
     ThreadManagementService.ThreadManagementService,
     FrontsStore,
+    OrchStore,
   ],
 })
   .annotate(Tool.Title, "Track parked and needs-owner work")
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, false)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+  .annotate(McpSchema.EnabledWhen, orchestrationMembersOnly);
 
 export const FrontsToolkit = Toolkit.make(FrontsTool);
 
@@ -50,7 +54,7 @@ export const slugFromTitle = (title: string): string => {
 
 const handle = Effect.fn("fronts.handle")(function* (input: FrontsToolInput) {
   const scope = yield* McpInvocationContext.McpInvocationContext;
-  const caller = yield* McpInvocationContext.requireThreadScope(scope, "t3_fronts");
+  const caller = yield* requireMember(scope, "t3_fronts");
   const threadId = caller.thread.threadId;
   const store = yield* FrontsStore;
   let changed: FrontItem | undefined;
@@ -112,4 +116,6 @@ export const handlersLayer = McpToolAccess.toLayer(FrontsToolkit, {
 export const withForkTools =
   (register: typeof McpHttpServer.toolkitRegistration) =>
   <A, E, R>(upstream: Layer.Layer<A, E, R>) =>
-    Layer.merge(upstream, register(FrontsToolkit, handlersLayer)).pipe(Layer.provide(storeLayer));
+    Layer.merge(upstream, register(FrontsToolkit, handlersLayer)).pipe(
+      Layer.provide(Layer.mergeAll(storeLayer, orchStoreLayer)),
+    );

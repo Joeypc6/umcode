@@ -5,14 +5,13 @@ import { describe, expect, it } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
-import { FrontsForThread } from "./FrontsDrawer";
-import type { LiveFronts } from "./liveItems";
+import { SidebarProvider } from "~/components/ui/sidebar";
+import { OrchestrationDock } from "../orchestration/OrchestrationDock";
 
 let sequence = 0;
 // Atoms are keyed by thread and outlive a test, so each test reads its own thread.
 let THREAD = "thread-fronts-0";
 let ref = scopeThreadRef("environment-fronts" as EnvironmentId, THREAD as ThreadId);
-const EMPTY_LIVE: LiveFronts = { runningDelegates: [], watchedPullRequests: [], linkedIssues: [] };
 
 const item = (id: string, state: "parked" | "needs_owner", revision = 1) => ({
   id,
@@ -41,12 +40,21 @@ interface Stub {
   push: (revision: number) => void;
 }
 
-// The modal sheet puts an inert layer over the page, which a pointer click cannot cross in CSS-less tests.
+const tab = (name: RegExp) => page.getByRole("tab", { name });
+
+const selectTab = async (name: RegExp) => {
+  await expect.element(tab(name)).toBeVisible();
+  await act(() => (tab(name).element() as HTMLElement).click());
+};
+
+// A modal sheet puts an inert layer over the page, which a pointer click cannot cross in CSS-less tests.
 const press = async (name: string) => {
   const button = page.getByRole("button", { name, exact: true });
   await expect.element(button).toBeVisible();
   await act(() => (button.element() as HTMLElement).click());
 };
+
+const badge = () => document.querySelector('[data-umcode-tab-badge="todos"]');
 
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -139,26 +147,35 @@ const mutation = (id: string, revision: number, notify?: unknown) => ({
   ...(notify === undefined ? {} : { notify }),
 });
 
-describe("FrontsDrawer", () => {
-  const mount = () =>
-    render(<FrontsForThread threadRef={ref} live={EMPTY_LIVE} />, { router: false });
+describe("Todos tab (fronts)", () => {
+  const dock = () => (
+    <SidebarProvider>
+      <OrchestrationDock key={THREAD} variant="root" shown={ref} root={ref} />
+    </SidebarProvider>
+  );
+  const mount = async () => {
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    return render(dock());
+  };
 
-  it("hides the tab at zero and shows the count when items exist", async () => {
+  it("hides the Todos badge at zero and shows the count when items exist", async () => {
     using stub = installStub();
-    await using screen = await mount();
+    await using _screen = await mount();
     await expect.poll(() => stub.listCalls).toBe(1);
-    expect(screen.container.querySelector("button")).toBeNull();
+    expect(badge()).toBeNull();
     stub.items = [item("a", "parked")];
     stub.revision = 2;
     await act(async () => stub.push(2));
-    await expect.element(page.getByRole("button", { name: "Fronts 1" })).toBeVisible();
+    await expect.element(tab(/^Todos 1$/)).toBeVisible();
+    expect(badge()?.textContent).toBe("1");
   });
 
   it("refetches once per higher revision and not for a repeat", async () => {
     using stub = installStub();
     stub.items = [item("a", "parked")];
     await using _screen = await mount();
-    await expect.element(page.getByRole("button", { name: "Fronts 1" })).toBeVisible();
+    await expect.element(tab(/^Todos 1$/)).toBeVisible();
     expect(stub.listCalls).toBe(1);
     stub.revision = 2;
     await act(async () => stub.push(2));
@@ -173,7 +190,7 @@ describe("FrontsDrawer", () => {
     stub.items = [item("a", "parked", 4)];
     stub.postResponse = { status: 200, body: mutation("a", 4) };
     await using _screen = await mount();
-    await press("Fronts 1");
+    await selectTab(/^Todos/);
     await press("Retire");
     await expect
       .poll(() => stub.posts)
@@ -192,7 +209,7 @@ describe("FrontsDrawer", () => {
       body: mutation("a", 3, { state: "pending", error: "send failed" }),
     };
     await using _screen = await mount();
-    await press("Fronts 1");
+    await selectTab(/^Todos/);
     await press("Unpark & tell agent");
     await expect
       .poll(() => stub.posts[0]?.body)
@@ -215,7 +232,7 @@ describe("FrontsDrawer", () => {
     expect(stub.posts).toHaveLength(2);
   });
 
-  it("keeps the trigger and Retry after the sheet is closed on a failed unpark", async () => {
+  it("keeps Retry after switching tabs and after the dock collapses to the rail", async () => {
     using stub = installStub();
     stub.items = [item("a", "needs_owner", 3)];
     stub.postResponse = {
@@ -223,7 +240,7 @@ describe("FrontsDrawer", () => {
       body: mutation("a", 3, { state: "pending", error: "Could not send the note to the thread." }),
     };
     await using _screen = await mount();
-    await press("Fronts 1");
+    await selectTab(/^Todos/);
     await press("Unpark & tell agent");
     await expect.poll(() => stub.posts).toHaveLength(1);
     stub.items = [];
@@ -239,10 +256,20 @@ describe("FrontsDrawer", () => {
     stub.revision = 2;
     await act(async () => stub.push(2));
     await expect.element(page.getByText("Not yet told the agent")).toBeVisible();
-    await press("Close");
-    await expect.poll(() => document.querySelector('[role="dialog"]')).toBeNull();
+    await selectTab(/^Scripts/);
+    await selectTab(/^Todos/);
+    await expect.element(page.getByText("Not yet told the agent")).toBeVisible();
+    await page.viewport(700, 900);
+    await expect
+      .poll(() =>
+        document
+          .querySelector("[data-umcode-orch-dock-layout]")
+          ?.getAttribute("data-umcode-orch-dock-layout"),
+      )
+      .toBe("rail");
+    await press("Todos 1");
+    await expect.element(page.getByText("Not yet told the agent")).toBeVisible();
     stub.postResponse = { status: 200, body: mutation("a", 3, { state: "sent" }) };
-    await press("Fronts 1");
     await press("Retry");
     await expect.poll(() => stub.posts).toHaveLength(2);
     expect(stub.posts[1]!.body.revision).toBe(3);
@@ -256,7 +283,7 @@ describe("FrontsDrawer", () => {
       body: { error: "stale", message: "x", currentRevision: 9 },
     };
     await using _screen = await mount();
-    await press("Fronts 1");
+    await selectTab(/^Todos/);
     await press("Retire");
     await expect.element(page.getByText("This front changed since you opened it.")).toBeVisible();
   });
@@ -264,14 +291,15 @@ describe("FrontsDrawer", () => {
   it("renders nothing again for a repeated revision", async () => {
     using stub = installStub();
     stub.items = [item("a", "parked")];
+    await page.viewport(1440, 900);
     let commits = 0;
     await using _screen = await render(
       <Profiler id="fronts" onRender={() => commits++}>
-        <FrontsForThread threadRef={ref} live={EMPTY_LIVE} />
+        {dock()}
       </Profiler>,
-      { router: false },
     );
-    await expect.element(page.getByRole("button", { name: "Fronts 1" })).toBeVisible();
+    await selectTab(/^Todos/);
+    await expect.element(page.getByText("Title a")).toBeVisible();
     const before = commits;
     await act(async () => stub.push(1));
     await act(async () => stub.push(1));
@@ -279,7 +307,7 @@ describe("FrontsDrawer", () => {
   });
 
   describe("mod+shift+y", () => {
-    // Resolves true when the drawer consumed the chord.
+    // Resolves true when the dock consumed the chord.
     const chord = (target: EventTarget, init: KeyboardEventInit = {}): boolean => {
       const event = new KeyboardEvent("keydown", {
         key: "y",
@@ -293,31 +321,44 @@ describe("FrontsDrawer", () => {
       return event.defaultPrevented;
     };
     const dialogOpen = () => document.querySelector('[role="dialog"]') !== null;
+    const todosSelected = () =>
+      document.querySelector('[role="tab"][aria-label^="Todos"]')?.getAttribute("aria-selected");
 
-    it("toggles the sheet when the drawer has something to show", async () => {
-      using stub = installStub();
-      stub.items = [item("a", "parked")];
+    it("selects the Todos tab", async () => {
+      using _stub = installStub();
       await using _screen = await mount();
-      await expect.element(page.getByRole("button", { name: "Fronts 1" })).toBeVisible();
+      await selectTab(/^Scripts/);
+      expect(todosSelected()).toBe("false");
       await act(async () => void expect(chord(document.body)).toBe(true));
-      await expect.poll(dialogOpen).toBe(true);
-      await act(async () => void expect(chord(document.body)).toBe(true));
-      await expect.poll(dialogOpen).toBe(false);
+      await expect.poll(todosSelected).toBe("true");
     });
 
-    it("leaves the chord alone while the drawer has no data", async () => {
-      using stub = installStub();
-      await using _screen = await mount();
-      await expect.poll(() => stub.listCalls).toBe(1);
+    it("opens the sheet on the Todos tab from the rail", async () => {
+      using _stub = installStub();
+      await page.viewport(700, 900);
+      await using _screen = await render(dock());
+      await expect
+        .poll(() =>
+          document
+            .querySelector("[data-umcode-orch-dock-layout]")
+            ?.getAttribute("data-umcode-orch-dock-layout"),
+        )
+        .toBe("rail");
+      await act(async () => void expect(chord(document.body)).toBe(true));
+      await expect.poll(dialogOpen).toBe(true);
+      await expect.element(page.getByRole("tab", { name: /^Todos/, selected: true })).toBeVisible();
+    });
+
+    it("leaves the chord alone without a dock", async () => {
+      using _stub = installStub();
       await act(async () => void expect(chord(document.body)).toBe(false));
       expect(dialogOpen()).toBe(false);
     });
 
     it("ignores the chord inside an input, a textarea, repeats, IME and handled events", async () => {
-      using stub = installStub();
-      stub.items = [item("a", "parked")];
+      using _stub = installStub();
       await using _screen = await mount();
-      await expect.element(page.getByRole("button", { name: "Fronts 1" })).toBeVisible();
+      await selectTab(/^Scripts/);
       const field = document.createElement("input");
       const area = document.createElement("textarea");
       document.body.append(field, area);
@@ -336,7 +377,7 @@ describe("FrontsDrawer", () => {
         } finally {
           document.removeEventListener("keydown", handled);
         }
-        expect(dialogOpen()).toBe(false);
+        expect(todosSelected()).toBe("false");
       } finally {
         field.remove();
         area.remove();

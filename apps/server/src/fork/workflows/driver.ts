@@ -16,6 +16,7 @@ import type * as Workflows from "../../workflows/Workflows.ts";
 import type { WorkflowRun } from "../../workflows/WorkflowStore.ts";
 import { callName, canonicalJson, doneWait, hashOf, jsonText, parseJson } from "./names.ts";
 import { runWorkflowScript } from "./realm.ts";
+import { scriptHooks } from "./scriptHooks.ts";
 import { type JsonObject, schemaHooks } from "./schema.ts";
 import type {
   BudgetCharge,
@@ -391,6 +392,7 @@ export const makeDriver = (env: DriverEnv) => {
       body: SettleBody,
     ) {
       const known = budgetOf.get(entry.name);
+      yield* scriptHooks.release({ scriptRunId: runId, attemptKey: entry.name }, "terminal");
       if (entry.child === undefined || known !== undefined) {
         yield* db(store.appendSettle(runId, entry.name, body));
         if (known !== undefined) state.spent = Math.max(state.spent, known.spent);
@@ -581,7 +583,11 @@ export const makeDriver = (env: DriverEnv) => {
       name: string,
       call: AgentCall,
     ) {
-      const started = yield* startAgent(call);
+      const attempt = { callerThreadId: call.callerThreadId, scriptRunId: runId, attemptKey: name };
+      const verdict = yield* scriptHooks.admit(attempt);
+      const started = verdict.ok
+        ? yield* startAgent(call)
+        : Result.fail({ message: verdict.reason });
       if (Result.isFailure(started)) {
         yield* Effect.logWarning("A workflow agent run was refused.", {
           call: name,
@@ -590,10 +596,12 @@ export const makeDriver = (env: DriverEnv) => {
         yield* db(
           store.patchCall(runId, name, { startRefused: { reason: started.failure.message } }),
         );
+        yield* scriptHooks.release(attempt, "refused");
         settleQ.push({ name, body: { outcome: { ok: false, reason: started.failure.message } } });
         yield* wakeInbox;
         return;
       }
+      yield* scriptHooks.bind(attempt, started.success.runId);
       childOf.set(name, started.success.runId);
       yield* db(store.setChild(runId, name, started.success.runId));
       if (!settledNames.has(name)) yield* watchChild(name, started.success.runId);
@@ -886,6 +894,9 @@ export const makeDriver = (env: DriverEnv) => {
         ),
       { concurrency: 8, discard: true },
     );
+    for (const event of openCalls(yield* db(store.events(runId)))) {
+      yield* scriptHooks.release({ scriptRunId: runId, attemptKey: event.callName! }, "stopped");
+    }
     const charged = new Set(
       (yield* db(store.budgets(runId))).flatMap((event) =>
         event.callName === null ? [] : [event.callName],

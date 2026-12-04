@@ -61,7 +61,7 @@ it.effect("migrates a fresh file and a second open of it", () =>
         Layer.mergeAll(Store.layerFile(filename), NodeSqliteClient.layer({ filename })),
       ),
     );
-    expect(after.version).toBe(4);
+    expect(after.version).toBe(5);
     expect(after.indexes).toHaveLength(1);
     expect(after.job?.state).toBe("admitted");
     expect(after.job?.doneToken).toMatch(/^[0-9a-f]{64}$/);

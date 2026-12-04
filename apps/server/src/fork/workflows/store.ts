@@ -61,6 +61,13 @@ export interface JobInput {
   readonly payloadJson: string;
 }
 
+export interface ChildRunOrigin {
+  readonly callerThreadId: string;
+  readonly scriptRunId: string;
+  readonly callName: string;
+  readonly attempt: number;
+}
+
 export interface EventRow {
   readonly runId: string;
   readonly seq: number;
@@ -147,6 +154,14 @@ export class WorkflowsJobStore extends Context.Service<
       logLimit: number,
     ) => Effect.Effect<Snapshot | null, Failure>;
     readonly openJobs: () => Effect.Effect<ReadonlyArray<JobRow>, Failure>;
+    /** Every agent child run of the scripts this thread started, ended scripts included. */
+    readonly workersByCaller: (
+      callerThreadId: string,
+    ) => Effect.Effect<ReadonlyArray<ChildRunOrigin & { readonly childRunId: string }>, Failure>;
+    /** The thread that started the script whose agent call ran as this child run. */
+    readonly callerOfChildRun: (
+      childRunId: string,
+    ) => Effect.Effect<ChildRunOrigin | null, Failure>;
     readonly events: (runId: string) => Effect.Effect<ReadonlyArray<EventRow>, Failure>;
     readonly call: (runId: string, name: string) => Effect.Effect<EventRow | null, Failure>;
     readonly appendCall: (
@@ -308,6 +323,61 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
       `CREATE INDEX IF NOT EXISTS fork_wf_jobs_caller ON fork_wf_jobs (caller_thread_id, created_at)`,
     ],
   ],
+  [
+    5,
+    [
+      `CREATE INDEX IF NOT EXISTS fork_wf_events_child ON fork_wf_events (child_run_id) WHERE child_run_id IS NOT NULL`,
+      `CREATE TABLE IF NOT EXISTS fork_wf_attempts (
+        run_id         TEXT NOT NULL,
+        call_name      TEXT NOT NULL,
+        attempt_index  INTEGER NOT NULL CHECK (attempt_index BETWEEN 0 AND 3),
+        attempt_key    TEXT NOT NULL,
+        child_run_id   TEXT,
+        payload_json   TEXT NOT NULL,
+        payload_hash   TEXT NOT NULL,
+        model_json     TEXT,
+        route_json     TEXT,
+        decision_json  TEXT,
+        status         TEXT NOT NULL CHECK (status IN ('journaled','held','admitted','settled','refused','stopped')),
+        hold_reason    TEXT CHECK (hold_reason IN ('paused','capacity')),
+        reservation_id TEXT,
+        token_delta    INTEGER,
+        token_unknown  INTEGER NOT NULL DEFAULT 0 CHECK (token_unknown IN (0,1)),
+        charged        INTEGER NOT NULL DEFAULT 0 CHECK (charged IN (0,1)),
+        outcome_json   TEXT,
+        created_at     TEXT NOT NULL,
+        updated_at     TEXT NOT NULL,
+        PRIMARY KEY (run_id, attempt_key),
+        UNIQUE (run_id, call_name, attempt_index),
+        CHECK ((status = 'held') = (hold_reason IS NOT NULL)),
+        CHECK (status <> 'admitted' OR reservation_id IS NOT NULL)
+      )`,
+      `CREATE INDEX IF NOT EXISTS fork_wf_attempts_child ON fork_wf_attempts (child_run_id) WHERE child_run_id IS NOT NULL`,
+      `ALTER TABLE fork_wf_jobs ADD COLUMN paused_at TEXT`,
+      `ALTER TABLE fork_wf_jobs ADD COLUMN paused_by TEXT CHECK (paused_by IN ('agent','owner'))`,
+      `ALTER TABLE fork_wf_jobs ADD COLUMN pause_seq INTEGER NOT NULL DEFAULT 0`,
+      `CREATE TABLE IF NOT EXISTS fork_wf_steers (
+        run_id            TEXT NOT NULL,
+        seq               INTEGER NOT NULL,
+        call_name         TEXT NOT NULL,
+        attempt_index     INTEGER NOT NULL,
+        child_run_id      TEXT NOT NULL,
+        child_thread_id   TEXT NOT NULL,
+        target_run_id     TEXT NOT NULL,
+        client_request_id TEXT NOT NULL UNIQUE,
+        command_id        TEXT NOT NULL UNIQUE,
+        message_id        TEXT NOT NULL UNIQUE,
+        text              TEXT NOT NULL,
+        by                TEXT NOT NULL CHECK (by IN ('agent','owner')),
+        state             TEXT NOT NULL CHECK (state IN ('pending','queued','steered','started_followup','rejected')),
+        landed_run_id     TEXT,
+        error             TEXT,
+        at                TEXT NOT NULL,
+        updated_at        TEXT NOT NULL,
+        PRIMARY KEY (run_id, seq)
+      )`,
+    ],
+  ],
 ];
 
 const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
@@ -424,7 +494,16 @@ const make = Effect.gen(function* () {
         }
         for (const [version, statements] of MIGRATIONS) {
           if (version <= current) continue;
-          for (const statement of statements) yield* sql.unsafe(statement);
+          for (const statement of statements) {
+            const added = /^ALTER TABLE (\w+) ADD COLUMN (\w+)/.exec(statement);
+            if (added !== null) {
+              const columns = yield* sql.unsafe<{ readonly name: string }>(
+                `PRAGMA table_info(${added[1]})`,
+              );
+              if (columns.some((column) => column.name === added[2])) continue;
+            }
+            yield* sql.unsafe(statement);
+          }
           yield* sql.unsafe(`PRAGMA user_version = ${version}`);
         }
       }),
@@ -836,6 +915,88 @@ const make = Effect.gen(function* () {
       }),
     );
 
+  const callerOfChildRun = Effect.fn("forkWorkflows.callerOfChildRun")(function* (
+    childRunId: string,
+  ) {
+    return yield* Effect.gen(function* () {
+      const viaAttempt = yield* sql<{
+        readonly caller_thread_id: string;
+        readonly run_id: string;
+        readonly call_name: string;
+        readonly attempt_index: number;
+      }>`SELECT j.caller_thread_id, a.run_id, a.call_name, a.attempt_index FROM fork_wf_attempts a
+        JOIN fork_wf_jobs j ON j.run_id = a.run_id
+        WHERE a.child_run_id = ${childRunId} LIMIT 1`;
+      const attempt = viaAttempt[0];
+      if (attempt !== undefined) {
+        return {
+          callerThreadId: attempt.caller_thread_id,
+          scriptRunId: attempt.run_id,
+          callName: attempt.call_name,
+          attempt: attempt.attempt_index,
+        };
+      }
+      const viaEvent = yield* sql<{
+        readonly caller_thread_id: string;
+        readonly run_id: string;
+        readonly call_name: string;
+      }>`SELECT j.caller_thread_id, e.run_id, e.call_name FROM fork_wf_events e
+        JOIN fork_wf_jobs j ON j.run_id = e.run_id
+        WHERE e.kind = 'call' AND e.child_run_id = ${childRunId} LIMIT 1`;
+      const event = viaEvent[0];
+      return event === undefined
+        ? null
+        : {
+            callerThreadId: event.caller_thread_id,
+            scriptRunId: event.run_id,
+            callName: event.call_name,
+            attempt: 0,
+          };
+    }).pipe(Effect.mapError(storeError("Could not look up a workflow child.")));
+  });
+
+  const workersByCaller = Effect.fn("forkWorkflows.workersByCaller")(function* (
+    callerThreadId: string,
+  ) {
+    return yield* Effect.gen(function* () {
+      const fromEvents = yield* sql<{
+        readonly child_run_id: string;
+        readonly run_id: string;
+        readonly call_name: string;
+      }>`SELECT e.child_run_id, e.run_id, e.call_name FROM fork_wf_events e
+        JOIN fork_wf_jobs j ON j.run_id = e.run_id
+        WHERE e.kind = 'call' AND e.child_run_id IS NOT NULL AND j.caller_thread_id = ${callerThreadId}`;
+      const fromAttempts = yield* sql<{
+        readonly child_run_id: string;
+        readonly run_id: string;
+        readonly call_name: string;
+        readonly attempt_index: number;
+      }>`SELECT a.child_run_id, a.run_id, a.call_name, a.attempt_index FROM fork_wf_attempts a
+        JOIN fork_wf_jobs j ON j.run_id = a.run_id
+        WHERE a.child_run_id IS NOT NULL AND j.caller_thread_id = ${callerThreadId}`;
+      const found = new Map<string, ChildRunOrigin & { readonly childRunId: string }>();
+      for (const row of fromEvents) {
+        found.set(row.child_run_id, {
+          childRunId: row.child_run_id,
+          callerThreadId,
+          scriptRunId: row.run_id,
+          callName: row.call_name,
+          attempt: 0,
+        });
+      }
+      for (const row of fromAttempts) {
+        found.set(row.child_run_id, {
+          childRunId: row.child_run_id,
+          callerThreadId,
+          scriptRunId: row.run_id,
+          callName: row.call_name,
+          attempt: row.attempt_index,
+        });
+      }
+      return [...found.values()];
+    }).pipe(Effect.mapError(storeError("Could not list workflow children.")));
+  });
+
   const callerOf = Effect.fn("forkWorkflows.callerOf")(function* (runId: string) {
     const known = callers.get(runId);
     if (known !== undefined) return known;
@@ -874,6 +1035,8 @@ const make = Effect.gen(function* () {
     readSnapshot,
     readSnapshotForThread,
     openJobs,
+    callerOfChildRun,
+    workersByCaller,
     events,
     call,
     appendCall: announcing(appendCall),

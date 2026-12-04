@@ -12,12 +12,16 @@ import * as Stream from "effect/Stream";
 import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import * as SessionStore from "../../auth/SessionStore.ts";
 import * as ServerConfig from "../../config.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import * as McpSessionRegistry from "../../mcp/McpSessionRegistry.ts";
 import * as MilestoneHub from "../../milestones/MilestoneHub.ts";
 import * as ServerSettings from "../../serverSettings.ts";
-import { routeLayer } from "./http.ts";
+import { applyMode } from "../orchestration/membership.ts";
+import { resetForTests } from "../orchestration/membershipCache.ts";
+import { OrchStore, storeLayer as orchStoreLayer } from "../orchestration/store.ts";
+import { routeLayer } from "../http.ts";
 import { handlerServices, scopeFor, threads } from "./testkit.ts";
 
 const auth = Layer.mock(EnvironmentAuth.EnvironmentAuth)({
@@ -44,6 +48,15 @@ it.live(
     Effect.scoped(
       Effect.gen(function* () {
         const config = yield* ServerConfig.ServerConfig;
+        resetForTests();
+        yield* Effect.forEach(["direct", "deferred", "proxy"], (token) =>
+          Effect.gen(function* () {
+            const store = yield* OrchStore;
+            applyMode(
+              yield* store.putMode(`thread-${token}`, { enabled: true, source: "owner" }, null),
+            );
+          }),
+        ).pipe(Effect.provide(orchStoreLayer));
         yield* HttpRouter.serve(Layer.mergeAll(McpHttpServer.layer, routeLayer), {
           disableListenLog: true,
           disableLogger: true,
@@ -54,7 +67,8 @@ it.live(
               MilestoneHub.layer,
               threads,
               auth,
-              sessions(["direct", "deferred", "proxy"]),
+              Layer.succeed(SessionStore.SessionStore, {} as never),
+              sessions(["direct", "deferred", "proxy", "outsider"]),
             ),
           ),
           Layer.provide(ServerSettings.layerTest()),
@@ -175,6 +189,42 @@ it.live(
 
         const fileSystem = yield* FileSystem.FileSystem;
         expect(yield* fileSystem.exists(`${config.stateDir}/fork/fronts.sqlite`)).toBe(true);
+        expect(yield* fileSystem.exists(`${config.stateDir}/fork/orchestration.sqlite`)).toBe(true);
+
+        const memberTools = (yield* direct.tools).map((tool) => tool.name);
+        expect(memberTools).toContain("t3_orch_tree");
+        const outsider = yield* session("outsider");
+        const outsiderTools = (yield* outsider.tools).map((tool) => tool.name);
+        for (const name of ["t3_fronts", "t3_orch_tree", "t3_workflow_script"]) {
+          expect(outsiderTools).not.toContain(name);
+        }
+        const refused = yield* outsider.call("t3_fronts", { action: "list" });
+        expect(JSON.stringify(refused)).toContain("not found");
+        const tree = yield* direct.call("t3_orch_tree", {});
+        expect(tree.result.structuredContent).toMatchObject({
+          rootThreadId: "thread-direct",
+          maxDepth: 3,
+          maxActive: 24,
+          truncated: false,
+        });
+        expect(tree.result.structuredContent.nodes).toHaveLength(1);
+
+        const modes = yield* httpClient
+          .get("/api/fork/orchestration/modes")
+          .pipe(Effect.flatMap((response) => response.json));
+        expect(modes).toMatchObject({ version: 1, truncated: false });
+        expect((modes as any).roots.map((root: any) => root.threadId)).toContain("thread-direct");
+        expect((modes as any).roles.length).toBeGreaterThanOrEqual(3);
+        const member = yield* httpClient.get("/api/fork/orchestration/members/thread-direct");
+        expect(member.status).toBe(200);
+        expect(
+          (yield* httpClient.get("/api/fork/orchestration/members/thread-outsider")).status,
+        ).toBe(404);
+        const ops = yield* httpClient
+          .get("/api/fork/orchestration/threads/thread-direct/ops")
+          .pipe(Effect.flatMap((response) => response.json));
+        expect(ops).toMatchObject({ version: 1, summary: { active: 0 } });
+        expect((ops as any).tree).toHaveLength(1);
       }).pipe(
         Effect.provide(
           Layer.mergeAll(

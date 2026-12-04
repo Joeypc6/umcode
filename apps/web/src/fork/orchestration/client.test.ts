@@ -1,0 +1,540 @@
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
+import * as Stream from "effect/Stream";
+import { HttpClient, HttpClientResponse } from "effect/http";
+
+import {
+  applyModesEvent,
+  fetchMemberAt,
+  fetchModesAt,
+  modesStreamAt,
+  type ModesState,
+  opsStreamAt,
+  type OpsState,
+  putModeAt,
+  putModeWithRetry,
+  readyModes,
+  type ReadyModes,
+} from "./client";
+import type { ModesResponse } from "./wire";
+
+const THREAD = "thread-1";
+
+const respond = (
+  status: number,
+  body: string,
+  contentType = "application/json",
+): HttpClient.HttpClient =>
+  HttpClient.make((request) =>
+    Effect.succeed(
+      HttpClientResponse.fromWeb(
+        request,
+        new Response(body, { status, headers: { "content-type": contentType } }),
+      ),
+    ),
+  );
+
+const root = (threadId: string, active = 0, activeScripts = 0, revision = 1) => ({
+  threadId,
+  maxDepth: 3,
+  maxActive: 24,
+  revision,
+  summary: { active, activeScripts },
+});
+
+const ROLE = {
+  slug: "reviewer",
+  label: "Reviewer",
+  kind: "core",
+  glyph: "scan-eye",
+  tint: "amber",
+};
+
+const modesBody = (over: Partial<Record<keyof ModesResponse, unknown>> = {}) =>
+  JSON.stringify({
+    version: 1,
+    roots: [root(THREAD, 2, 1)],
+    members: [{ threadId: "child-1", rootThreadId: THREAD, roleSlug: "reviewer" }],
+    roles: [ROLE],
+    truncated: false,
+    ...over,
+  });
+
+const MODE = {
+  threadId: THREAD,
+  enabled: true,
+  revision: 4,
+  source: "owner",
+  maxDepth: 3,
+  maxActive: 24,
+  quietAfterMs: 540_000,
+  scriptsForLeads: true,
+};
+
+const NODE = {
+  threadId: THREAD,
+  taskId: null,
+  parentThreadId: null,
+  depth: 0,
+  kind: "root",
+  title: "Coordinator",
+  link: "/e/t",
+  status: "working",
+  providerInstanceId: "codex",
+  model: "gpt",
+  effort: null,
+  tokens: { total: 12_400, unknown: false },
+  role: null,
+  failedOver: false,
+  todo: null,
+  flags: [],
+  activeBackground: 0,
+  pendingQuestion: false,
+  startedAt: null,
+  endedAt: null,
+};
+
+const opsBody = (active: number) =>
+  JSON.stringify({
+    version: 1,
+    mode: MODE,
+    summary: { active, activeScripts: 0 },
+    tree: [NODE],
+  });
+
+const UNSUPPORTED = { _tag: "Unsupported" };
+
+describe("fetchModesAt", () => {
+  const fetchWith = (client: HttpClient.HttpClient) =>
+    fetchModesAt("http://x/api/fork/orchestration/modes").pipe(
+      Effect.provideService(HttpClient.HttpClient, client),
+    );
+
+  it.effect("accepts a v1 snapshot with roots, members and roles", () =>
+    Effect.gen(function* () {
+      const result = yield* fetchWith(respond(200, modesBody()));
+      expect(result).toMatchObject({ _tag: "Ok" });
+      if (result._tag !== "Ok") return;
+      expect(result.data.roots[0]?.summary).toEqual({ active: 2, activeScripts: 1 });
+      expect(result.data.roles[0]?.glyph).toBe("scan-eye");
+    }),
+  );
+
+  it.effect("reads a stock server as Unsupported, never as an error", () =>
+    Effect.gen(function* () {
+      expect(yield* fetchWith(respond(200, "<html></html>", "text/html"))).toEqual(UNSUPPORTED);
+      expect(yield* fetchWith(respond(404, "not found", "text/plain"))).toEqual(UNSUPPORTED);
+      expect(yield* fetchWith(respond(404, "{}"))).toEqual(UNSUPPORTED);
+      expect(yield* fetchWith(respond(200, '{"version":2}'))).toEqual(UNSUPPORTED);
+      expect(
+        yield* fetchWith(respond(200, modesBody({ roles: [{ ...ROLE, glyph: "rocket-x" }] }))),
+      ).toEqual(UNSUPPORTED);
+    }),
+  );
+
+  it.effect("marks a 5xx retryable and relays the fork's own error message", () =>
+    Effect.gen(function* () {
+      expect(yield* fetchWith(respond(503, "down", "text/plain"))).toEqual({
+        _tag: "Failed",
+        message: "The server answered 503.",
+        retryable: true,
+      });
+      const body = JSON.stringify({ error: "forbidden", message: "No access." });
+      expect(yield* fetchWith(respond(403, body))).toEqual({
+        _tag: "Failed",
+        message: "No access.",
+      });
+    }),
+  );
+});
+
+describe("fetchMemberAt", () => {
+  const fetchWith = (client: HttpClient.HttpClient) =>
+    fetchMemberAt("http://x/api/fork/orchestration/members/child-1").pipe(
+      Effect.provideService(HttpClient.HttpClient, client),
+    );
+
+  it.effect("reads a member with its role", () =>
+    Effect.gen(function* () {
+      const body = JSON.stringify({
+        version: 1,
+        threadId: "child-1",
+        rootThreadId: THREAD,
+        depth: 2,
+        kind: "subagent",
+        role: ROLE,
+      });
+      const result = yield* fetchWith(respond(200, body));
+      expect(result).toMatchObject({ _tag: "Ok" });
+    }),
+  );
+
+  it.effect("tells a non-member (the fork's own 404) from a stock server", () =>
+    Effect.gen(function* () {
+      const body = JSON.stringify({ error: "member_not_found", message: "Not a member." });
+      expect(yield* fetchWith(respond(404, body))).toEqual({ _tag: "NotFound" });
+      expect(yield* fetchWith(respond(404, "not found", "text/plain"))).toEqual(UNSUPPORTED);
+    }),
+  );
+});
+
+const readyOf = (response: string): ReadyModes =>
+  readyModes(JSON.parse(response) as ModesResponse, null);
+
+describe("applyModesEvent", () => {
+  const ready = readyOf(modesBody());
+
+  it("applies a summary to the root in place, without a refetch", () => {
+    const step = applyModesEvent(ready, {
+      type: "summary",
+      threadId: THREAD as never,
+      summary: { active: 5, activeScripts: 2 },
+    });
+    expect(step.refetch).toBe(false);
+    const next = step.state as ReadyModes;
+    expect(next.roots.get(THREAD)?.summary).toEqual({ active: 5, activeScripts: 2 });
+    expect(next.members).toBe(ready.members);
+  });
+
+  it("ignores a summary that changes nothing or names no root", () => {
+    const same = applyModesEvent(ready, {
+      type: "summary",
+      threadId: THREAD as never,
+      summary: { active: 2, activeScripts: 1 },
+    });
+    expect(same).toEqual({ state: null, refetch: false });
+    const other = applyModesEvent(ready, {
+      type: "summary",
+      threadId: "elsewhere" as never,
+      summary: { active: 1, activeScripts: 1 },
+    });
+    expect(other).toEqual({ state: null, refetch: false });
+  });
+
+  it("bumps the epoch, which ends every cached miss, only when a root is switched on", () => {
+    const on = applyModesEvent(ready, {
+      type: "changed",
+      threadId: THREAD as never,
+      enabled: true,
+    });
+    expect(on.refetch).toBe(true);
+    expect((on.state as ReadyModes).epoch).toBe(ready.epoch + 1);
+    const off = applyModesEvent(ready, {
+      type: "changed",
+      threadId: THREAD as never,
+      enabled: false,
+    });
+    expect(off.refetch).toBe(true);
+    expect((off.state as ReadyModes).epoch).toBe(ready.epoch);
+  });
+
+  it("bumps the epoch of each thread a members event names", () => {
+    const step = applyModesEvent(ready, {
+      type: "members",
+      rootThreadId: THREAD as never,
+      threadIds: ["child-1" as never, "child-2" as never],
+    });
+    const next = step.state as ReadyModes;
+    expect(step.refetch).toBe(true);
+    expect(next.memberEpochs.get("child-1")).toBe(1);
+    expect(next.memberEpochs.get("child-2")).toBe(1);
+    expect(next.memberEpochs.get("child-3")).toBeUndefined();
+  });
+
+  it("reads again on ready and on roles", () => {
+    expect(applyModesEvent(ready, { type: "ready" }).refetch).toBe(true);
+    expect(applyModesEvent(ready, { type: "roles" }).refetch).toBe(true);
+  });
+});
+
+describe("readyModes", () => {
+  it("keeps the identity of an entry a refetch did not change", () => {
+    const first = readyOf(modesBody());
+    const second = readyModes(
+      JSON.parse(
+        modesBody({ roots: [root(THREAD, 2, 1), root("thread-2", 1, 0)] }),
+      ) as ModesResponse,
+      first,
+    );
+    expect(second.roots.get(THREAD)).toBe(first.roots.get(THREAD));
+    expect(second.members.get("child-1")).toBe(first.members.get("child-1"));
+    expect(second.roles.get("reviewer")).toBe(first.roles.get("reviewer"));
+    expect(second.roots.has("thread-2")).toBe(true);
+  });
+
+  it("carries the epochs over", () => {
+    const first = {
+      ...readyOf(modesBody()),
+      epoch: 3,
+      memberEpochs: new Map([["child-1", 2]]),
+    };
+    const second = readyModes(JSON.parse(modesBody()) as ModesResponse, first);
+    expect(second.epoch).toBe(3);
+    expect(second.memberEpochs.get("child-1")).toBe(2);
+  });
+});
+
+const sse = (...events: ReadonlyArray<object>) =>
+  events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+
+const NO_RETRY = { read: Schedule.recurs(0), reconnect: Schedule.recurs(1) };
+
+interface Served {
+  readonly snapshots: { count: number };
+  readonly connections: { count: number };
+  readonly client: HttpClient.HttpClient;
+}
+
+// Each events connection plays its body and closes; later ones are absent routes, so the stream ends.
+const serve = (options: {
+  readonly snapshot: (call: number) => { status: number; body: string; type?: string };
+  readonly streams: ReadonlyArray<string>;
+}): Served => {
+  const snapshots = { count: 0 };
+  const connections = { count: 0 };
+  const client = HttpClient.make((request) => {
+    const path = new URL(request.url).pathname;
+    if (path.endsWith("/events")) {
+      const body = options.streams[connections.count++];
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          body === undefined
+            ? new Response("nope", { status: 404, headers: { "content-type": "text/plain" } })
+            : new Response(body, { headers: { "content-type": "text/event-stream" } }),
+        ),
+      );
+    }
+    const reply = options.snapshot(snapshots.count++);
+    return Effect.succeed(
+      HttpClientResponse.fromWeb(
+        request,
+        new Response(reply.body, {
+          status: reply.status,
+          headers: { "content-type": reply.type ?? "application/json" },
+        }),
+      ),
+    );
+  });
+  return { snapshots, connections, client };
+};
+
+const collect = <A>(
+  stream: Stream.Stream<A, never, HttpClient.HttpClient>,
+  client: HttpClient.HttpClient,
+) => {
+  const seen: Array<A> = [];
+  return stream.pipe(
+    Stream.runForEach((value) => Effect.sync(() => seen.push(value))),
+    Effect.provideService(HttpClient.HttpClient, client),
+    Effect.as(seen),
+  );
+};
+
+const URLS = { snapshot: "http://x/modes", events: "http://x/modes/events" };
+
+describe("modesStreamAt", () => {
+  it.effect("ends after one Unsupported on a stock server and never opens the stream", () =>
+    Effect.gen(function* () {
+      const served = serve({
+        snapshot: () => ({ status: 200, body: "<html></html>", type: "text/html" }),
+        streams: [sse({ type: "ready" })],
+      });
+      const seen = yield* collect(modesStreamAt(URLS, NO_RETRY), served.client);
+      expect(seen).toEqual([UNSUPPORTED]);
+      expect(served.connections.count).toBe(0);
+    }),
+  );
+
+  it.effect("applies a summary in place and reads the snapshot again for a mode change", () =>
+    Effect.gen(function* () {
+      const served = serve({
+        snapshot: (call) => ({
+          status: 200,
+          body: modesBody({ roots: [root(THREAD, 2 + call, 0, 1 + call)] }),
+        }),
+        streams: [
+          sse(
+            { type: "summary", threadId: THREAD, summary: { active: 9, activeScripts: 3 } },
+            { type: "changed", threadId: THREAD, enabled: true },
+          ),
+        ],
+      });
+      const seen: Array<ModesState> = yield* collect(modesStreamAt(URLS, NO_RETRY), served.client);
+      const actives = seen.flatMap((state) =>
+        state._tag === "Ready" ? [state.roots.get(THREAD)?.summary.active] : [],
+      );
+      // snapshot 2, the pushed 9, the changed event's snapshot 3, then the reconnect's snapshot 4
+      expect(actives.slice(0, 3)).toEqual([2, 9, 3]);
+      expect(served.snapshots.count).toBeGreaterThanOrEqual(2);
+      const ready = seen.at(-1) as ReadyModes;
+      expect(ready.epoch).toBe(1);
+    }),
+  );
+
+  it.effect("does not read the snapshot again for a summary", () =>
+    Effect.gen(function* () {
+      const served = serve({
+        snapshot: () => ({ status: 200, body: modesBody() }),
+        streams: [
+          sse({ type: "summary", threadId: THREAD, summary: { active: 7, activeScripts: 0 } }),
+        ],
+      });
+      yield* collect(modesStreamAt(URLS, NO_RETRY), served.client);
+      // The first read and the reconnect's; the summary read nothing.
+      expect(served.snapshots.count).toBe(2);
+    }),
+  );
+
+  it.effect("keeps the last snapshot when a read fails after the first", () =>
+    Effect.gen(function* () {
+      const served = serve({
+        snapshot: (call) =>
+          call === 0
+            ? { status: 200, body: modesBody() }
+            : { status: 400, body: JSON.stringify({ error: "bad_request", message: "no" }) },
+        streams: [sse({ type: "roles" })],
+      });
+      const seen = yield* collect(modesStreamAt(URLS, NO_RETRY), served.client);
+      expect(seen.every((state) => state._tag === "Ready")).toBe(true);
+      expect(seen.length).toBeGreaterThanOrEqual(2);
+    }),
+  );
+});
+
+describe("opsStreamAt", () => {
+  const OPS_URLS = { snapshot: "http://x/ops", events: "http://x/events" };
+
+  it.effect("reads the snapshot again on each announced change", () =>
+    Effect.gen(function* () {
+      const served = serve({
+        snapshot: (call) => ({ status: 200, body: opsBody(call) }),
+        streams: [sse({ type: "ready" }, { type: "changed", sections: ["summary", "tree"] })],
+      });
+      const seen: Array<OpsState> = yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client);
+      const actives = seen.flatMap((state) =>
+        state._tag === "Ok" ? [state.data.summary.active] : [],
+      );
+      // The first read, one per event, then the reconnect's.
+      expect(actives).toEqual([0, 1, 2, 3]);
+    }),
+  );
+
+  it.effect("reports a thread that is not part of an orchestration, and a stock server", () =>
+    Effect.gen(function* () {
+      const notFound = serve({
+        snapshot: () => ({
+          status: 404,
+          body: JSON.stringify({ error: "thread_not_found", message: "Unknown thread." }),
+        }),
+        streams: [],
+      });
+      expect(yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), notFound.client)).toEqual([
+        { _tag: "NotFound" },
+      ]);
+      const stock = serve({
+        snapshot: () => ({ status: 404, body: "not found", type: "text/plain" }),
+        streams: [],
+      });
+      expect(yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), stock.client)).toEqual([UNSUPPORTED]);
+      expect(stock.connections.count).toBe(0);
+    }),
+  );
+});
+
+describe("putModeAt", () => {
+  const put = (client: HttpClient.HttpClient, expectedRevision = 1) =>
+    putModeAt("http://x/mode", { enabled: true, expectedRevision }).pipe(
+      Effect.provideService(HttpClient.HttpClient, client),
+    );
+
+  it.effect("returns the mode the server stored", () =>
+    Effect.gen(function* () {
+      const result = yield* put(respond(200, JSON.stringify({ version: 1, mode: MODE })));
+      expect(result).toMatchObject({ _tag: "Done", mode: { revision: 4, enabled: true } });
+    }),
+  );
+
+  it.effect("reports a stale revision with the current one", () =>
+    Effect.gen(function* () {
+      const body = JSON.stringify({ error: "stale", message: "Stale.", currentRevision: 7 });
+      expect(yield* put(respond(409, body))).toEqual({ _tag: "Stale", currentRevision: 7 });
+    }),
+  );
+
+  it.effect("relays a refusal and survives a transport failure", () =>
+    Effect.gen(function* () {
+      const refusal = JSON.stringify({
+        error: "not_top_level",
+        message: "Only top-level threads.",
+      });
+      expect(yield* put(respond(422, refusal))).toEqual({
+        _tag: "Failed",
+        message: "Only top-level threads.",
+      });
+      const broken = HttpClient.make(() => Effect.die(new Error("boom")));
+      expect(yield* put(broken).pipe(Effect.exit)).toBeDefined();
+    }),
+  );
+});
+
+describe("putModeWithRetry", () => {
+  it.effect("retries once with the revision the 409 named", () =>
+    Effect.gen(function* () {
+      const sent: Array<number> = [];
+      const client = HttpClient.make((request) =>
+        Effect.sync(() => {
+          const body = JSON.parse(
+            new TextDecoder().decode((request.body as { body: Uint8Array }).body),
+          ) as { expectedRevision: number };
+          sent.push(body.expectedRevision);
+          return HttpClientResponse.fromWeb(
+            request,
+            body.expectedRevision === 7
+              ? new Response(JSON.stringify({ version: 1, mode: MODE }), {
+                  headers: { "content-type": "application/json" },
+                })
+              : new Response(
+                  JSON.stringify({ error: "stale", message: "Stale.", currentRevision: 7 }),
+                  { status: 409, headers: { "content-type": "application/json" } },
+                ),
+          );
+        }),
+      );
+      const result = yield* putModeWithRetry("http://x/mode", {
+        enabled: true,
+        expectedRevision: 1,
+      }).pipe(Effect.provideService(HttpClient.HttpClient, client));
+      expect(sent).toEqual([1, 7]);
+      expect(result._tag).toBe("Done");
+    }),
+  );
+
+  it.effect("gives up after one retry", () =>
+    Effect.gen(function* () {
+      let calls = 0;
+      const client = HttpClient.make((request) => {
+        calls += 1;
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(
+              JSON.stringify({ error: "stale", message: "Stale.", currentRevision: 9 }),
+              {
+                status: 409,
+                headers: { "content-type": "application/json" },
+              },
+            ),
+          ),
+        );
+      });
+      const result = yield* putModeWithRetry("http://x/mode", {
+        enabled: false,
+        expectedRevision: 1,
+      }).pipe(Effect.provideService(HttpClient.HttpClient, client));
+      expect(calls).toBe(2);
+      expect(result._tag).toBe("Stale");
+    }),
+  );
+});
