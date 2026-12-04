@@ -79,7 +79,15 @@ const provide = (caller: Caller) => {
     workflows: caller.workflows ?? true,
     ...(caller.ceiling === undefined ? {} : { runtimeModeCeiling: caller.ceiling }),
   };
+  const landed = new Map<string, string>();
   const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
+    dispatch: (command) =>
+      Effect.sync(() => {
+        if (command.type === "message.dispatch" && command.dispatchMode.type === "steer_active") {
+          landed.set(command.messageId, command.dispatchMode.targetRunId);
+        }
+        return { replayed: false, storedEvents: [] } as never;
+      }),
     getThreadShell: () =>
       Effect.succeed({
         ...liveThreadShell(threadId, {
@@ -91,7 +99,7 @@ const provide = (caller: Caller) => {
           ? { linkOrigin: { sessionId: "link-1", label: "peer", access: "full-access" as const } }
           : {}),
       }),
-    getThreadRecords: () => {
+    getThreadRecords: (_id, _fields, filter) => {
       if (caller.readFails === true) {
         return Effect.fail({ _tag: "OrchestratorProjectionError", threadId }) as never;
       }
@@ -103,6 +111,9 @@ const provide = (caller: Caller) => {
         runs: [{ id: "run:mcp-test", activeAttemptId: "attempt:1" }],
         attempts: [{ id: "attempt:1", ...(modes === null ? {} : { startedModes: modes }) }],
         turnItems: [{ nativeItemRef: { nativeId: "bypass-policy-downgrade:old-turn" } }],
+        messages: [...landed]
+          .filter(([id]) => filter?.messageIds?.some((wanted) => wanted === id) === true)
+          .map(([id, runId]) => ({ id, runId })),
       }) as never;
     },
   });
@@ -995,5 +1006,52 @@ it.effect("refuses a steer without a label or text before reaching the worker", 
     expect(decode({ action: "steer", label: "x".repeat(120), text: "t".repeat(4000) })._tag).toBe(
       "Success",
     );
+  }),
+);
+
+it.effect("steers a running worker of this thread's script and reports where it landed", () =>
+  Effect.gen(function* () {
+    const { call, store: getStore } = yield* session({
+      get: (runId) =>
+        Effect.succeed(
+          runId === "child-worker"
+            ? ({ run: {}, steps: [{ threadId: "thread:worker" }], references: [] } as never)
+            : runRecord(),
+        ),
+    });
+    const store = yield* getStore;
+    yield* seedJob(store, "run-steer");
+    yield* store.appendCall("run-steer", "worker~1", { label: "Worker", callHash: "h", call: {} });
+    yield* store.journalAttempt({
+      runId: "run-steer",
+      callName: "worker~1",
+      payloadJson: "{}",
+      payloadHash: "h",
+      reservationId: "res-worker",
+    });
+    yield* store.bindAttemptChild("run-steer", "worker~1", "child-worker");
+    expect(
+      yield* call({ action: "steer", runId: "run-steer", label: "work", text: " use the cache " }),
+    ).toEqual({
+      runId: "run-steer",
+      status: "steered",
+      next: "steered the active turn",
+      steer: {
+        seq: 1,
+        callName: "worker~1",
+        attemptIndex: 0,
+        childThreadId: "thread:worker",
+        targetRunId: "run:mcp-test",
+        state: "steered",
+        landedRunId: "run:mcp-test",
+        message: "steered the active turn",
+        error: null,
+      },
+    });
+    expect(yield* store.getSteer("run-steer", 1)).toMatchObject({
+      by: "agent",
+      text: "use the cache",
+      state: "steered",
+    });
   }),
 );

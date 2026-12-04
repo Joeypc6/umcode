@@ -696,12 +696,16 @@ describe("run actions", () => {
         threadId: "t",
         label: "Read files",
         text: "go left",
+        callName: "a·1",
+        attemptIndex: 2,
       }).pipe(Effect.provideService(HttpClient.HttpClient, steer.client));
       expect(steered).toMatchObject({ _tag: "Done", value: { state: "queued" } });
       expect(JSON.parse(steer.seen[0]!.body)).toEqual({
         threadId: "t",
         label: "Read files",
         text: "go left",
+        callName: "a·1",
+        attemptIndex: 2,
       });
     }),
   );

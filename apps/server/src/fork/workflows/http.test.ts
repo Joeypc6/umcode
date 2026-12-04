@@ -1,6 +1,11 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -12,6 +17,7 @@ import { HttpRouter } from "effect/http";
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
 import * as ServerConfig from "../../config.ts";
+import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
 import { resetBurnForTests } from "../orchestration/usage/burn.ts";
@@ -26,6 +32,7 @@ const OTHER_THREAD = "thread-other";
 interface Options {
   readonly runStatus?: "running" | "completed" | "stopped";
   readonly getFails?: boolean;
+  readonly workerTurn?: string;
 }
 
 const seedJob = (
@@ -101,10 +108,28 @@ const harness = (options: Options = {}) =>
       legacyCookieName: undefined,
       awaitInvalidation: () => Effect.never,
     });
+    const landed = new Map<string, string>();
+    const dispatched: Array<{ readonly threadId: string; readonly messageId: string }> = [];
     const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
-      getThreadShell: () => Effect.succeed(null as never),
-      getThreadRecords: () =>
+      getThreadShell: (id) =>
+        Effect.succeed(
+          options.workerTurn === undefined
+            ? (null as never)
+            : liveThreadShell(ThreadId.make(id), { activeRunId: RunId.make(options.workerTurn) }),
+        ),
+      dispatch: (command) =>
+        Effect.sync(() => {
+          if (command.type === "message.dispatch" && command.dispatchMode.type === "steer_active") {
+            dispatched.push({ threadId: command.threadId, messageId: command.messageId });
+            landed.set(command.messageId, command.dispatchMode.targetRunId);
+          }
+          return { replayed: false, storedEvents: [] } as never;
+        }),
+      getThreadRecords: (_id, _fields, filter) =>
         Effect.succeed({
+          messages: [...landed]
+            .filter(([id]) => filter?.messageIds?.some((wanted) => wanted === id) === true)
+            .map(([id, runId]) => ({ id, runId })),
           providerTurns: [
             {
               id: "turn-1",
@@ -164,7 +189,7 @@ const harness = (options: Options = {}) =>
           json: text === "" ? null : (JSON.parse(text) as Record<string, any>),
         };
       });
-    return { call, seedStore };
+    return { call, seedStore, dispatched };
   });
 
 const run = <A, E>(
@@ -491,6 +516,63 @@ it.live("serves the run's timeline with worker tokens per attempt", () =>
           },
         ],
       });
+    }),
+  ),
+);
+
+const seedWorker = (store: Store.WorkflowsJobStore["Service"], name: string, childRunId: string) =>
+  Effect.gen(function* () {
+    yield* store.appendCall(RUN, name, { label: "worker", callHash: name, call: {} });
+    yield* store.journalAttempt({
+      runId: RUN,
+      callName: name,
+      payloadJson: "{}",
+      payloadHash: name,
+      reservationId: `res-${name}`,
+    });
+    yield* store.bindAttemptChild(RUN, name, childRunId);
+  });
+
+it.live("steers the pinned worker and refuses a settled one instead of its namesake", () =>
+  run(
+    Effect.gen(function* () {
+      const { call, seedStore, dispatched } = yield* harness({ workerTurn: "turn-worker" });
+      yield* seedWorker(seedStore, "w·1", "child-w1");
+      yield* seedWorker(seedStore, "w·2", "child-w2");
+      yield* seedStore.appendSettle(RUN, "w·1", { outcome: { ok: true } });
+      const route = `runs/${RUN}/steer`;
+      const pinned = { threadId: THREAD, label: "worker", text: "focus" };
+      const settled = yield* call(route, post({ ...pinned, callName: "w·1", attemptIndex: 0 }));
+      expect(settled.status).toBe(400);
+      expect(settled.json).toMatchObject({
+        error: "bad_request",
+        message: "worker is not running",
+      });
+      const stale = yield* call(route, post({ ...pinned, callName: "w·2", attemptIndex: 3 }));
+      expect(stale.status).toBe(400);
+      expect(dispatched).toEqual([]);
+      const steered = yield* call(route, post({ ...pinned, callName: "w·2", attemptIndex: 0 }));
+      expect(steered.status).toBe(200);
+      expect(steered.json).toEqual({
+        version: 1,
+        runId: RUN,
+        seq: 1,
+        callName: "w·2",
+        attemptIndex: 0,
+        childThreadId: "thread-child",
+        targetRunId: "turn-worker",
+        state: "steered",
+        landedRunId: "turn-worker",
+        message: "steered the active turn",
+        error: null,
+      });
+      expect(dispatched).toEqual([
+        { threadId: "thread-child", messageId: Store.steerIds(RUN, 1).messageId },
+      ]);
+      const timeline = yield* call(`runs/${RUN}/timeline?threadId=${THREAD}`);
+      expect(timeline.json?.steers).toEqual([
+        expect.objectContaining({ seq: 1, callName: "w·2", state: "steered" }),
+      ]);
     }),
   ),
 );

@@ -82,6 +82,17 @@ describe("FlowView", () => {
     );
   });
 
+  it("lays out horizontally when a wide view mounts empty and calls arrive later", async () => {
+    await using screen = await render(<FlowView timeline={timeline()} />, {
+      container: inWidth(720),
+    });
+    expect(screen.container.querySelector("svg")).toBeNull();
+    await screen.rerender(<FlowView timeline={looping} />);
+    expect(screen.container.querySelector("svg")?.getAttribute("data-orientation")).toBe(
+      "horizontal",
+    );
+  });
+
   it("shows the empty state without phases or calls", async () => {
     await using screen = await render(<FlowView timeline={timeline()} />);
     expect(screen.container.textContent).toContain("No phases recorded yet.");

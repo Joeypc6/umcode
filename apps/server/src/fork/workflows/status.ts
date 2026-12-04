@@ -79,7 +79,10 @@ export const scriptStatus = Effect.fn("forkWorkflows.scriptStatus")(function* (s
     const label = body.label ?? null;
     const latest = attempts.get(name)?.at(-1);
     const modelPart = latest === undefined ? {} : { model: modelOf(latest.modelJson) };
-    const childRunId = latest?.childRunId ?? event.childRunId;
+    const childRunId =
+      latest === undefined || latest.attemptIndex === 0
+        ? (latest?.childRunId ?? event.childRunId)
+        : latest.childRunId;
     const base = { callName: name, label, childRunId };
     const settled = settles.get(name);
     if (body.refused !== undefined) {

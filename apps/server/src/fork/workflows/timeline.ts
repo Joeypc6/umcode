@@ -13,13 +13,16 @@ import type {
   ScriptTimelineCall,
   ScriptTimelineOutcome,
   ScriptTimelinePhase,
+  ScriptTimelineSteer,
 } from "./httpWire.ts";
 import { parseJson } from "./names.ts";
 import { attemptsByCall, modelOf } from "./status.ts";
+import { steerMessageFor } from "./steer.ts";
 import {
   type AttemptRow,
   type EventRow,
   type Snapshot,
+  type SteerRow,
   WorkflowsJobStore,
   type WorkflowsStoreError,
 } from "./store.ts";
@@ -67,6 +70,20 @@ const rowOutcome = (
       return null;
   }
 };
+
+const steerOf = (row: SteerRow): ScriptTimelineSteer => ({
+  seq: row.seq,
+  callName: row.callName,
+  attemptIndex: row.attemptIndex,
+  childThreadId: row.childThreadId,
+  targetRunId: row.targetRunId,
+  state: row.state,
+  landedRunId: row.landedRunId,
+  message: steerMessageFor(row.state, row.error),
+  error: row.error,
+  at: row.at,
+  updatedAt: row.updatedAt,
+});
 
 const isTerminal = (row: AttemptRow) =>
   row.status === "settled" || row.status === "refused" || row.status === "stopped";
@@ -213,6 +230,7 @@ export const buildScriptTimeline = Effect.fn("forkWorkflows.buildScriptTimeline"
   });
 
   const timelineCalls = yield* Effect.forEach(calls, callOf, { concurrency: 8 });
+  const steers = (yield* store.listSteers(runId)).map(steerOf);
   const times = Result.isSuccess(parent)
     ? { startedAt: parent.success.run.startedAt, endedAt: parent.success.run.endedAt }
     : yield* fallbackTimes(snapshot, [...attempts.values()].flat());
@@ -223,5 +241,6 @@ export const buildScriptTimeline = Effect.fn("forkWorkflows.buildScriptTimeline"
     concurrency: effectiveConcurrency(payload) ?? defaultConcurrency(NodeOS.availableParallelism()),
     phases,
     calls: timelineCalls,
+    steers,
   } satisfies ScriptTimeline;
 });

@@ -18,6 +18,7 @@ import {
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -56,6 +57,11 @@ interface FakeRun {
   readonly status: OrchestrationV2Run["status"];
 }
 
+interface FakeRecords {
+  readonly messages: ReadonlyArray<{ readonly id: string; readonly runId: string | null }>;
+  readonly runs: ReadonlyArray<FakeRun>;
+}
+
 const fakeThreads = () => {
   const state = {
     shells: new Map<string, OrchestrationV2ThreadShell | null>(),
@@ -67,21 +73,29 @@ const fakeThreads = () => {
     land: (command: Dispatch): string | null =>
       command.dispatchMode.type === "steer_active" ? command.dispatchMode.targetRunId : null,
     fail: null as string | null,
+    onRead: null as ((count: number) => Effect.Effect<void>) | null,
+    view: null as ((records: FakeRecords, count: number) => FakeRecords) | null,
   };
   const layer = Layer.mock(ThreadManagementService.ThreadManagementService)({
     getThreadShell: (id) => Effect.succeed(state.shells.get(id) ?? null),
     hasReceipt: (commandId) => Effect.succeed(state.receipts.has(commandId)),
     getThreadRecords: (id, fields, filter) =>
-      Effect.sync(() => {
+      Effect.suspend(() => {
         state.reads.push(`${id}:${fields.join(",")}`);
-        return {
-          messages: [...state.messages]
-            .filter(([messageId]) => filter?.messageIds?.includes(MessageId.make(messageId)))
-            .map(([messageId, runId]) => ({ id: messageId, runId })),
-          runs: [...state.runs.values()].filter((run) =>
-            filter?.runIds?.includes(RunId.make(run.id)),
-          ),
-        };
+        const count = state.reads.length;
+        return (state.onRead?.(count) ?? Effect.void).pipe(
+          Effect.map(() => {
+            const records: FakeRecords = {
+              messages: [...state.messages]
+                .filter(([messageId]) => filter?.messageIds?.includes(MessageId.make(messageId)))
+                .map(([messageId, runId]) => ({ id: messageId, runId })),
+              runs: [...state.runs.values()].filter((run) =>
+                filter?.runIds?.includes(RunId.make(run.id)),
+              ),
+            };
+            return state.view === null ? records : state.view(records, count);
+          }),
+        );
       }) as never,
     dispatch: (command) =>
       Effect.suspend(() => {
@@ -355,6 +369,124 @@ it.effect("reads queued, follow-up and dropped landings from the projection", ()
       yield* reconcileQueuedSteersForThread("worker-auth");
       expect((yield* store.getSteer(RUN, 2))?.state).toBe("rejected");
       expect(world.threads.state.dispatched).toHaveLength(2);
+    }),
+  ),
+);
+
+it.effect("keeps a worker indexed when a steer is queued while an older one reconciles", () =>
+  withUnitWorld((world, store) =>
+    Effect.gen(function* () {
+      const { state } = world.threads;
+      yield* seedCall(store, "fix-auth~1", "Fix auth", "child-auth");
+      state.land = () => "queued-1";
+      state.runs.set("queued-1", { id: "queued-1", status: "queued" });
+      expect((yield* steerScriptWorker(input())).state).toBe("queued");
+      state.runs.set("queued-1", { id: "queued-1", status: "running" });
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      state.onRead = () => {
+        state.onRead = null;
+        return Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)));
+      };
+      const reconciling = yield* reconcileQueuedSteersForThread("worker-auth").pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.await(entered);
+      state.land = () => "queued-2";
+      state.runs.set("queued-2", { id: "queued-2", status: "queued" });
+      expect((yield* steerScriptWorker(input())).state).toBe("queued");
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(reconciling);
+      expect((yield* store.getSteer(RUN, 1))?.state).toBe("started_followup");
+      expect((yield* store.getSteer(RUN, 2))?.state).toBe("queued");
+      expect(hasQueuedSteer("worker-auth")).toBe(true);
+      state.runs.set("queued-2", { id: "queued-2", status: "running" });
+      yield* reconcileQueuedSteersForThread("worker-auth");
+      expect(yield* store.getSteer(RUN, 2)).toMatchObject({
+        state: "started_followup",
+        landedRunId: "queued-2",
+      });
+      expect(hasQueuedSteer("worker-auth")).toBe(false);
+    }),
+  ),
+);
+
+it.effect("never records a steer rejected while promotion moves it into the pinned run", () =>
+  withUnitWorld((world, store) =>
+    Effect.gen(function* () {
+      const { state } = world.threads;
+      yield* seedCall(store, "fix-auth~1", "Fix auth", "child-auth");
+      const promote = (seq: number, placeholder: string) => {
+        state.messages.set(Store.steerIds(RUN, seq).messageId, "turn-auth");
+        state.runs.set(placeholder, { id: placeholder, status: "cancelled" });
+      };
+      state.land = () => "placeholder-1";
+      state.runs.set("placeholder-1", { id: "placeholder-1", status: "queued" });
+      expect((yield* steerScriptWorker(input())).state).toBe("queued");
+      const before = state.reads.length;
+      state.onRead = (count) =>
+        Effect.sync(() => {
+          if (count === before + 2) promote(1, "placeholder-1");
+        });
+      yield* reconcileQueuedSteersForThread("worker-auth");
+      expect(yield* store.getSteer(RUN, 1)).toMatchObject({
+        state: "steered",
+        landedRunId: "turn-auth",
+      });
+
+      state.onRead = null;
+      state.land = () => "placeholder-2";
+      state.runs.set("placeholder-2", { id: "placeholder-2", status: "queued" });
+      expect((yield* steerScriptWorker(input())).state).toBe("queued");
+      const torn = state.reads.length + 2;
+      const stale = Store.steerIds(RUN, 2).messageId;
+      state.onRead = (count) =>
+        Effect.sync(() => {
+          if (count === torn) promote(2, "placeholder-2");
+        });
+      state.view = (records, count) =>
+        count !== torn
+          ? records
+          : {
+              ...records,
+              messages: records.messages.map((message) =>
+                message.id === stale ? { ...message, runId: "placeholder-2" } : message,
+              ),
+            };
+      yield* reconcileQueuedSteersForThread("worker-auth");
+      expect(yield* store.getSteer(RUN, 2)).toMatchObject({
+        state: "steered",
+        landedRunId: "turn-auth",
+      });
+      expect(hasQueuedSteer("worker-auth")).toBe(false);
+    }),
+  ),
+);
+
+it.effect("steers only the pinned call and attempt, never a sibling with the same label", () =>
+  withUnitWorld((world, store) =>
+    Effect.gen(function* () {
+      yield* seedCall(store, "worker~1", "worker", "child-auth");
+      yield* seedCall(store, "worker~2", "worker", "child-api");
+      yield* store.appendSettle(RUN, "worker~1", { outcome: { ok: true } });
+      const settled = yield* steerScriptWorker(
+        input({ label: "worker", callName: "worker~1", attemptIndex: 0 }),
+      ).pipe(Effect.flip);
+      expect(settled).toMatchObject({ code: "not_running", message: "worker is not running" });
+      const stale = yield* steerScriptWorker(
+        input({ label: "worker", callName: "worker~2", attemptIndex: 1 }),
+      ).pipe(Effect.flip);
+      expect(stale.code).toBe("not_running");
+      expect(world.threads.state.dispatched).toEqual([]);
+      expect(yield* store.listSteers(RUN)).toEqual([]);
+      const pinned = yield* steerScriptWorker(
+        input({ label: "worker", callName: "worker~2", attemptIndex: 0 }),
+      );
+      expect(pinned).toMatchObject({
+        callName: "worker~2",
+        childThreadId: "worker-api",
+        state: "steered",
+      });
     }),
   ),
 );

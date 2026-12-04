@@ -1901,11 +1901,14 @@ it.effect("journals without a reservation when no admission hook is installed", 
   }).pipe(ok, Effect.scoped),
 );
 
-it.effect("starts no agent when the cancel fence trips after admission", () =>
+const ANCESTOR_CANCELLING = "an ancestor is cancelling this script";
+
+it.effect("stops an admitted attempt whose cancel fence trips, and settles it cancelling", () =>
   Effect.gen(function* () {
     const { kit } = yield* setup();
     const seen = recordingHooks({
-      fence: () => Effect.succeed({ ok: false, reason: "this subtree is being cancelled" }),
+      fence: () =>
+        Effect.succeed({ ok: false, reason: "this subtree is being cancelled", cancelling: true }),
     });
     installScriptHooks(seen.hooks);
     yield* serve(
@@ -1920,10 +1923,96 @@ it.effect("starts no agent when the cancel fence trips after admission", () =>
         const attempt = yield* kit
           .inspect((store) => store.attempt(runId, call.callName!))
           .pipe(Effect.orDie);
+        expect(attempt).toMatchObject({
+          status: "stopped",
+          refusal: { kind: "refused", reason: ANCESTOR_CANCELLING },
+        });
+        const settle = yield* kit
+          .inspect((store) => store.settleOf(runId, call.callName!))
+          .pipe(Effect.orDie);
+        expect(settle?.body).toMatchObject({ outcome: { ok: false, reason: ANCESTOR_CANCELLING } });
+        const releases = seen.log.filter((line) => line.startsWith("release:"));
+        expect(releases[0]).toBe("release:cancelling");
+        expect(releases).not.toContain("release:refused");
+        expect(releases).not.toContain("release:stopped");
+      }),
+    );
+  }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect("closes an attempt refused at the fence for any other reason as refused", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    const seen = recordingHooks({
+      fence: () => Effect.succeed({ ok: false, reason: "its slot was released" }),
+    });
+    installScriptHooks(seen.hooks);
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(`return (await agent("x")) === null;`);
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: true });
+        const call = yield* callOf(kit, runId);
+        const attempt = yield* kit
+          .inspect((store) => store.attempt(runId, call.callName!))
+          .pipe(Effect.orDie);
         expect(attempt?.status).toBe("refused");
         expect(seen.log).toContain("release:refused");
       }),
     );
+  }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect("settles a cancel-stopped attempt on replay when the crash beat its settle", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    installScriptHooks(recordingHooks({ admit: () => Effect.never }).hooks);
+    const script = `return (await agent("x", { label: "x" })) === null ? "null" : "value";`;
+    const { runId } = yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const submitted = yield* kit.submit(script);
+        yield* untilStore(kit, (store) =>
+          store.calls(submitted.runId).pipe(Effect.map((calls) => calls.length === 1)),
+        );
+        return submitted;
+      }),
+    );
+    const call = yield* callOf(kit, runId);
+    yield* kit
+      .inspect((store) =>
+        store
+          .journalAttempt({
+            runId,
+            callName: call.callName!,
+            payloadJson: "{}",
+            payloadHash: "h",
+            reservationId: "res-1",
+          })
+          .pipe(
+            Effect.andThen(
+              store.closeUnboundAttempt(runId, call.callName!, {
+                status: "stopped",
+                refusal: { kind: "refused", reason: ANCESTOR_CANCELLING },
+              }),
+            ),
+          ),
+      )
+      .pipe(Effect.orDie);
+    const seen = recordingHooks();
+    installScriptHooks(seen.hooks);
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: "null" });
+      }),
+    );
+    expect(kit.agents.starts).toHaveLength(0);
+    expect(seen.log.filter((line) => line.startsWith("admit:"))).toEqual([]);
+    const settle = yield* kit
+      .inspect((store) => store.settleOf(runId, call.callName!))
+      .pipe(Effect.orDie);
+    expect(settle?.body).toMatchObject({ outcome: { ok: false, reason: ANCESTOR_CANCELLING } });
   }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
 );
 
@@ -2850,15 +2939,18 @@ it.effect("holds calls at a full tree and admits them in call order once a slot 
         yield* untilStore(kit, (store) =>
           store.heldCountsOfRun(runId).pipe(Effect.map((held) => held.capacity === 2)),
         );
+        yield* untilStore(kit, (store) =>
+          store.recentLogs(runId, 50).pipe(Effect.map((rows) => rows.length === 1)),
+        );
         expect(yield* logTexts(kit, runId)).toEqual(["both issued"]);
         expect(seen.log.some((line) => line.startsWith("release:"))).toBe(false);
         const before = seen.log.length;
         capacity.free = 1;
-        capacityFreed(() => true);
+        capacityFreed();
         yield* until(() => kit.agents.countFor("a") === 1);
         expect(kit.agents.countFor("b")).toBe(0);
         capacity.free = 1;
-        capacityFreed(() => true);
+        capacityFreed();
         expect(yield* finished(runId)).toMatchObject({ status: "completed", result: 2 });
         const admits = seen.log.slice(before).filter((line) => line.startsWith("admit:"));
         expect(admits[0]).toMatch(/^admit:a/);
@@ -2964,5 +3056,77 @@ it.effect("drains a finished script without starting its held call", () =>
       }),
     );
     expect(kit.agents.countFor("later")).toBe(0);
+  }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect("re-decides a call whose last occupied slot freed while it was being held", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    const capacity = { free: 0, freedDuringAdmit: false };
+    const seen = keyedHooks();
+    installScriptHooks({
+      ...seen.hooks,
+      admit: (attempt) =>
+        Effect.sync(() => {
+          seen.log.push(`admit:${attempt.attemptKey}`);
+          if (capacity.free > 0) {
+            capacity.free -= 1;
+            return { ok: true, reservationId: `res:${attempt.attemptKey}` } as const;
+          }
+          if (!capacity.freedDuringAdmit) {
+            capacity.freedDuringAdmit = true;
+            capacity.free = 1;
+            capacityFreed();
+          }
+          return { ok: false, hold: "capacity", reason: "the tree is full" } as const;
+        }),
+    });
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(`return await agent("a", { label: "a" });`);
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: "PONG" });
+        expect(seen.log.filter((line) => line.startsWith("admit:"))).toHaveLength(2);
+        expect(kit.agents.countFor("a")).toBe(1);
+      }),
+    );
+  }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect("re-decides a call held paused when resume commits during its reservation release", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    const seen = keyedHooks();
+    const admit = seen.hooks.admit;
+    let resumed = false;
+    installScriptHooks({
+      ...seen.hooks,
+      admit: (attempt) =>
+        resumed
+          ? admit(attempt)
+          : pause(kit, attempt.scriptRunId).pipe(Effect.andThen(admit(attempt))),
+      release: (attempt, reason) =>
+        seen.hooks
+          .release(attempt, reason)
+          .pipe(
+            Effect.andThen(
+              reason === "held" && !resumed
+                ? Effect.sync(() => void (resumed = true)).pipe(
+                    Effect.andThen(resume(kit, attempt.scriptRunId)),
+                  )
+                : Effect.void,
+            ),
+          ),
+    });
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(`return await agent("a", { label: "a" });`);
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: "PONG" });
+        expect(resumed).toBe(true);
+        expect(seen.log.filter((line) => line.startsWith("admit:"))).toHaveLength(2);
+        expect(kit.agents.countFor("a")).toBe(1);
+      }),
+    );
   }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
 );

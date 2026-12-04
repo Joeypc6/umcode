@@ -411,15 +411,15 @@ export const checkFence = Effect.fn("OrchAdmission.checkFence")(function* (
     if (row !== null && (yield* store.releaseReservation(row.id, "cancelling"))) {
       publishSummary(row.rootThreadId);
     }
-    return { ok: false, reason: CANCELLING_REASON } as const;
+    return { ok: false, reason: CANCELLING_REASON, cancelling: true } as const;
   }
   if (reservationId === null) return { ok: true } as const;
   const row = yield* store.getReservation(reservationId);
+  if (row?.state === "released" && row.releaseReason === "cancelling") {
+    return { ok: false, reason: CANCELLING_REASON, cancelling: true } as const;
+  }
   if (row === null || row.state !== "reserved") {
-    return {
-      ok: false,
-      reason: row?.releaseReason === "cancelling" ? CANCELLING_REASON : UNRESERVED_REASON,
-    } as const;
+    return { ok: false, reason: UNRESERVED_REASON } as const;
   }
   return { ok: true } as const;
 });
@@ -691,8 +691,7 @@ export const admissionLayer = Layer.effectDiscard(
     yield* Effect.forkScoped(
       Stream.runForEach(feed, (event) =>
         Effect.sync(() => {
-          if (event.type !== "summary") return;
-          capacityFreed((caller) => rootOfCaller(caller) === event.rootThreadId);
+          if (event.type === "summary") capacityFreed();
         }),
       ),
     );

@@ -200,7 +200,7 @@ it.effect.each([["hydration"], ["backoff"]] as const)(
     }).pipe(Effect.ensuring(reset)),
 );
 
-it("routes admitHeld offers by run, by caller and by the tree that freed a slot", () => {
+it("routes admitHeld offers by run and by caller, and a freed slot offers every live run", () => {
   const offers: Array<string> = [];
   const run = (id: string, callerThreadId: string) =>
     registerHeldRun(id, { callerThreadId, offer: () => void offers.push(id) });
@@ -209,9 +209,8 @@ it("routes admitHeld offers by run, by caller and by the tree that freed a slot"
   offerAdmitHeld("run-a");
   offerAdmitHeld("run-missing");
   offerAdmitHeldForCallers(["thread-b", "thread-x"]);
-  capacityFreed((caller) => caller === "thread-a");
   capacityFreed();
-  expect(offers).toEqual(["run-a", "run-b", "run-a", "run-a", "run-b"]);
+  expect(offers).toEqual(["run-a", "run-b", "run-a", "run-b"]);
   const stale = stopA;
   const stopA2 = run("run-a", "thread-a");
   stale();

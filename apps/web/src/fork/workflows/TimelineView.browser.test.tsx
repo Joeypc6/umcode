@@ -9,8 +9,13 @@ import { act, render } from "../../../test/render";
 import { getClientSettings } from "~/hooks/useSettings";
 import { rightPanelHostRef, useRightPanelStore } from "~/rightPanelStore";
 import type { Mutated } from "../orchestration/client";
-import { TimelineView, type SteerOutcome } from "./TimelineView";
-import type { ScriptSteerResponse, ScriptTimeline, ScriptTimelineAttempt } from "./wire";
+import { TimelineView, type SteerOutcome, type SteerRequest } from "./TimelineView";
+import type {
+  ScriptSteerResponse,
+  ScriptTimeline,
+  ScriptTimelineAttempt,
+  ScriptTimelineSteer,
+} from "./wire";
 
 const ENVIRONMENT = "environment-timeline" as EnvironmentId;
 const ROOT = "root-timeline" as ThreadId;
@@ -113,9 +118,24 @@ const steerResponse = (over: Partial<ScriptSteerResponse>): Mutated<ScriptSteerR
   },
 });
 
+const steerRecord = (over: Partial<ScriptTimelineSteer>): ScriptTimelineSteer => ({
+  seq: 1,
+  callName: "a·1",
+  attemptIndex: 1,
+  childThreadId: "child-1",
+  targetRunId: "a1",
+  state: "queued",
+  landedRunId: null,
+  message: "ok",
+  error: null,
+  at: iso(2_000),
+  updatedAt: iso(2_000),
+  ...over,
+});
+
 const mount = async (
   data: ScriptTimeline,
-  onSteer: (label: string, text: string) => Promise<SteerOutcome> = async () => steerResponse({}),
+  onSteer: (request: SteerRequest) => Promise<SteerOutcome> = async () => steerResponse({}),
   operate = true,
 ) => {
   state.operate = operate;
@@ -227,6 +247,73 @@ describe("TimelineView interaction", () => {
     await using _screen = await mount(liveTimeline(), onSteer);
     await steerWith("go left");
     await expect.element(page.getByText(text)).toBeVisible();
-    expect(onSteer).toHaveBeenCalledExactlyOnceWith("Read files", "go left");
+    expect(onSteer).toHaveBeenCalledExactlyOnceWith({
+      label: "Read files",
+      text: "go left",
+      callName: "a·1",
+      attemptIndex: 1,
+    });
+  });
+
+  it("follows a queued steer to the state the timeline records for it", async () => {
+    const onSteer = vi.fn(async () => steerResponse({ seq: 7, state: "queued" }));
+    await using screen = await mount(liveTimeline(), onSteer);
+    await steerWith("go left");
+    await expect.element(page.getByText(/^Queued to steer/)).toBeVisible();
+    const rerender = (steers: ReadonlyArray<ScriptTimelineSteer>) =>
+      screen.rerender(
+        <TimelineView timeline={{ ...liveTimeline(), steers }} threadRef={ref} onSteer={onSteer} />,
+      );
+    await rerender([steerRecord({ seq: 7, state: "steered" })]);
+    await expect.element(page.getByText(/^Steered: the worker took/)).toBeVisible();
+    await rerender([
+      steerRecord({ seq: 7, state: "rejected", error: "The worker is gone." }),
+      steerRecord({ seq: 8, state: "steered" }),
+    ]);
+    await expect.element(page.getByText("Rejected: The worker is gone.")).toBeVisible();
+    await rerender([steerRecord({ seq: 7, state: "started_followup", landedRunId: "f2" })]);
+    await expect.element(page.getByText(/^The worker's turn had just ended/)).toBeVisible();
+  });
+
+  it("keeps the POST's answer when the timeline has no record of the steer yet", async () => {
+    const onSteer = vi.fn(async () => steerResponse({ seq: 7, state: "queued" }));
+    await using screen = await mount(liveTimeline(), onSteer);
+    await steerWith("go left");
+    await screen.rerender(
+      <TimelineView
+        timeline={{ ...liveTimeline(), steers: [steerRecord({ seq: 3, state: "steered" })] }}
+        threadRef={ref}
+        onSteer={onSteer}
+      />,
+    );
+    await expect.element(page.getByText(/^Queued to steer/)).toBeVisible();
+  });
+
+  it("links a started follow-up's landed run to the worker's thread", async () => {
+    const onSteer = vi.fn(async () =>
+      steerResponse({
+        state: "started_followup",
+        landedRunId: "follow-9",
+        childThreadId: "child-followup",
+      }),
+    );
+    await using screen = await mount(liveTimeline(), onSteer);
+    await steerWith("go left");
+    const link = page.getByRole("button", { name: "Open follow-up follow-9" });
+    await expect.element(link).toBeVisible();
+    await act(() => (link.element() as HTMLElement).click());
+    const key = scopedThreadKey(rightPanelHostRef(ref));
+    if (getClientSettings().sideThreadOpenTarget === "panel") {
+      await expect
+        .poll(
+          () =>
+            (useRightPanelStore.getState().byThreadKey[key]?.surfaces ?? []).filter(
+              (surface) => surface.kind === "thread",
+            ).length,
+        )
+        .toBe(1);
+    } else {
+      await expect.poll(() => screen.router?.state.location.pathname).toContain("child-followup");
+    }
   });
 });

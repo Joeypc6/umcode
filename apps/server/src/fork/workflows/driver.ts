@@ -297,6 +297,7 @@ interface LaunchFailure {
   readonly held?: boolean;
   readonly startRefused?: boolean;
   readonly stopping?: boolean;
+  readonly cancelling?: boolean;
 }
 
 type Launched = Result.Result<{ readonly runId: string }, LaunchFailure>;
@@ -323,6 +324,7 @@ const routedClose = (failure: LaunchFailure): UnboundClose => ({
 });
 
 const STOPPING_REASON = "the script stopped before this agent was admitted";
+const CANCELLING_REASON = "an ancestor is cancelling this script";
 const PAUSED_REASON = "the script is paused; the agent starts after resume";
 const CLOSED_REASON = "this attempt was already closed";
 const FULL_REASON = "the orchestration tree is full; the agent waits for a slot";
@@ -332,6 +334,12 @@ const FULL: AttemptCapacity = { _tag: "Full" };
 const stoppingClose = (failure: LaunchFailure): UnboundClose => ({
   status: "stopped",
   settle: { error: { name: "ScriptStopping", message: failure.message } },
+});
+
+// The settle is not journaled here: it must enter the log in delivery order, and `repair` re-queues it from the refusal.
+const cancellingClose = (failure: LaunchFailure): UnboundClose => ({
+  status: "stopped",
+  refusal: { kind: "refused", reason: failure.message },
 });
 
 const attemptFor = (runId: string, name: string, call: AgentCall, routing?: CallRouting) => {
@@ -526,7 +534,13 @@ export const makeDriver = (env: DriverEnv) => {
     reservationId: string | null,
   ) {
     const fenced = yield* scriptHooks.fence(attemptFor(runId, name, call), reservationId);
-    if (!fenced.ok) return Result.fail({ message: fenced.reason }) as Launched;
+    if (!fenced.ok) {
+      return Result.fail(
+        fenced.cancelling === true
+          ? { message: CANCELLING_REASON, cancelling: true }
+          : { message: fenced.reason },
+      ) as Launched;
+    }
     const started = yield* startAgent(call);
     return Result.isSuccess(started)
       ? (started as Launched)
@@ -639,14 +653,21 @@ export const makeDriver = (env: DriverEnv) => {
     }
     if (started.failure.held === true) return { held: true } satisfies Recovered;
     const closing =
-      started.failure.stopping === true ? stoppingClose(started.failure) : close(started.failure);
+      started.failure.stopping === true
+        ? stoppingClose(started.failure)
+        : started.failure.cancelling === true
+          ? cancellingClose(started.failure)
+          : close(started.failure);
     const raced = yield* db(store.closeUnboundAttempt(runId, name, closing, key));
     if (raced !== null) return yield* adoptChild(runId, event, call, raced);
     yield* Effect.logWarning("A workflow agent run was not started.", {
       call: key,
       message: started.failure.message,
     });
-    yield* scriptHooks.release(attemptFor(runId, name, call), closing.status);
+    yield* scriptHooks.release(
+      attemptFor(runId, name, call),
+      started.failure.cancelling === true ? "cancelling" : closing.status,
+    );
     return {
       closed: started.failure.message,
       startRefused: started.failure.startRefused === true,
@@ -759,8 +780,9 @@ export const makeDriver = (env: DriverEnv) => {
       Effect.sync(() =>
         registerHeldRun(runId, {
           callerThreadId: job.callerThreadId,
+          // Never filtered on `held`: a wake may land while the call that will be held is still being decided.
           offer: () => {
-            if (offered.admitHeld || held.size === 0) return;
+            if (offered.admitHeld) return;
             offered.admitHeld = true;
             Queue.offerUnsafe(inbox, { t: "admitHeld" });
           },
@@ -1117,6 +1139,7 @@ export const makeDriver = (env: DriverEnv) => {
 
     // Re-decides held attempts in call order; while paused nothing is re-decided, so a release never loops back here.
     const admitHeld = Effect.fn("forkWorkflows.admitHeld")(function* () {
+      if (held.size === 0) return;
       if (((yield* db(store.jobByRun(runId)))?.pausedAt ?? null) !== null) return;
       for (const row of yield* db(store.heldAttempts(runId))) {
         if (state.closed) return;
@@ -1235,7 +1258,12 @@ export const makeDriver = (env: DriverEnv) => {
           : (parseJson(latest.payloadJson) as AgentCall);
       current.set(name, call);
       if (latest !== null && closedAttempt(latest)) {
-        if (latest.status !== "refused") return;
+        if (
+          latest.status === "settled" ||
+          (latest.status === "stopped" && latest.refusal === null)
+        ) {
+          return;
+        }
         const reason = latest.refusal?.reason ?? "the agent was not started";
         if (latest.refusal?.kind === "start_refused" && retryable(name)) {
           return yield* retryCall(name, null, reason, "start_refused");
@@ -1378,7 +1406,7 @@ export const makeDriver = (env: DriverEnv) => {
             .pipe(Effect.andThen(maybeDeliver));
         case "admitHeld":
           offered.admitHeld = false;
-          return held.size === 0 ? Effect.void : lock.withPermits(1)(admitHeld());
+          return lock.withPermits(1)(admitHeld());
         case "done":
           if (state.cursor < recorded.length) {
             return diverge("the script finished before its recorded events were replayed");

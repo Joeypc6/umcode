@@ -27,7 +27,7 @@ import * as Bus from "./bus.ts";
 import { putMember } from "./membershipCache.ts";
 import { layerFile, OrchStore } from "./store.ts";
 import { FakeRouting, FakeWorld, fakeProvider, layerWithRoots } from "./testkit.ts";
-import { resetRolesSnapshotForTests } from "./roles/store.ts";
+import { resetRolesSnapshotForTests, saveRole } from "./roles/store.ts";
 import { resolveWorkerTerminalState } from "./workerTerminal.ts";
 import {
   WorkflowInputError,
@@ -308,7 +308,7 @@ it.effect("releases a reservation at the fence when the barrier rose after admis
     raiseBarrier(["root"], "t");
     const fenced = yield* scriptHooks.fence(attemptOf("a"));
     lowerBarrier(["root"], "t");
-    expect(fenced).toMatchObject({ ok: false });
+    expect(fenced).toMatchObject({ ok: false, cancelling: true });
     expect((yield* store.reservationByKey("script_attempt", "run/a"))?.releaseReason).toBe(
       "cancelling",
     );
@@ -466,7 +466,7 @@ it.effect(
       lowerBarrier(["root"], "t");
       expect(barrierOver("root")).toBeUndefined();
       const fenced = yield* scriptHooks.fence(attemptOf("a"), verdict.reservationId);
-      expect(fenced.ok).toBe(false);
+      expect(fenced).toMatchObject({ ok: false, cancelling: true });
       expect(yield* checkFence(attemptOf("a"), verdict.reservationId)).toMatchObject({ ok: false });
       expect(yield* checkFence(attemptOf("a"), null)).toEqual({ ok: true });
       installScriptHooks(undefined);
@@ -814,42 +814,34 @@ it.effect("repairs every script crash point of the admission table on boot", () 
   }).pipe(Effect.provide(scriptEnv())),
 );
 
-it.effect("offers admitHeld only to live runs whose caller is in the tree that freed a slot", () =>
-  Effect.gen(function* () {
+it.effect("wakes a run held in another tree when a slot under a shared role limit frees", () => {
+  const fake = new FakeWorld();
+  fake.add("root-a");
+  fake.add("root-b");
+  return Effect.gen(function* () {
     yield* Layer.build(admissionLayer);
-    putMember("lead", { rootThreadId: "root", depth: 1, kind: "subagent", parentThreadId: "root" });
-    const offers: Array<string> = [];
+    yield* saveRole("reviewer", { chain: [], maxConcurrent: 1, expectedRevision: 1 });
+    const attempt = (tree: string) => ({
+      callerThreadId: `root-${tree}`,
+      scriptRunId: `run-${tree}`,
+      attemptKey: "a",
+      roleSlug: "reviewer",
+    });
+    expect(yield* scriptHooks.admit(attempt("a"))).toMatchObject({ ok: true });
+    expect(yield* scriptHooks.admit(attempt("b"))).toMatchObject({ ok: false, hold: "capacity" });
     const offered = yield* Deferred.make<void>();
-    const stops = [
-      registerHeldRun("run-lead", {
-        callerThreadId: "lead",
-        offer: () => {
-          offers.push("run-lead");
-          Deferred.doneUnsafe(offered, Effect.void);
-        },
-      }),
-      registerHeldRun("run-stranger", {
-        callerThreadId: "stranger",
-        offer: () => void offers.push("run-stranger"),
-      }),
-    ];
-    const store = yield* OrchStore;
-    yield* store.reserve(
-      {
-        id: "res-free",
-        rootThreadId: "root",
-        parentThreadId: "lead",
-        kind: "script_attempt",
-        requestKey: scriptRequestKey("run-lead", "a"),
-      },
-      5,
-    );
-    const row = (yield* store.getReservation("res-free"))!;
-    yield* releaseSlot(row, "terminal");
+    const stop = registerHeldRun("run-b", {
+      callerThreadId: "root-b",
+      offer: () => Deferred.doneUnsafe(offered, Effect.void),
+    });
+    yield* scriptHooks.release(attempt("a"), "terminal");
     yield* Deferred.await(offered);
-    expect(offers).toContain("run-lead");
-    expect(offers).not.toContain("run-stranger");
-    for (const stop of stops) stop();
+    expect(yield* scriptHooks.admit(attempt("b"))).toMatchObject({ ok: true });
+    stop();
     installScriptHooks(undefined);
-  }).pipe(Effect.scoped, Effect.provide(env())),
-);
+  }).pipe(
+    Effect.ensuring(Effect.sync(resetRolesSnapshotForTests)),
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(layerWithRoots(["root-a", "root-b"]), fake.layer)),
+  );
+});

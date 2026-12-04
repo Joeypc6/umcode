@@ -39,6 +39,8 @@ export interface SteerInput {
   readonly senderThreadId?: ThreadId | undefined;
   readonly agentLimits?: CallerLimits | undefined;
   readonly seq?: number | undefined;
+  readonly callName?: string | undefined;
+  readonly attemptIndex?: number | undefined;
 }
 
 export interface SteerOutcome {
@@ -77,6 +79,13 @@ const DROPPED = "the queued steer was dropped before the worker took it";
 
 // Worker threads holding a `queued` steer, so the follower skips SQLite for every other thread.
 const queuedThreads = new Set<string>();
+// Bumped on every queued write, so a reconcile that read before it never drops the thread from the index.
+const queuedGen = new Map<string, number>();
+
+const trackQueued = (childThreadId: string) => {
+  queuedThreads.add(childThreadId);
+  queuedGen.set(childThreadId, (queuedGen.get(childThreadId) ?? 0) + 1);
+};
 
 export const hasQueuedSteer = (childThreadId: string): boolean => queuedThreads.has(childThreadId);
 
@@ -107,6 +116,53 @@ const shellOf = (threads: ThreadManagementService.ThreadManagementServiceShape, 
 
 const update = (patch: SteerUpdate): SteerUpdate => patch;
 
+interface LandingRecords {
+  readonly messages: ReadonlyArray<{ readonly id: string; readonly runId: string | null }>;
+  readonly runs: ReadonlyArray<{ readonly id: string; readonly status: string }>;
+}
+
+/** Classifies one projection snapshot; a string is a run the snapshot did not include. */
+const classify = (
+  row: SteerRow,
+  { messages, runs }: LandingRecords,
+  asked: ReadonlyArray<string>,
+): SteerUpdate | string => {
+  const message = messages.find((candidate) => candidate.id === row.messageId);
+  if (message === undefined) return update({ state: "rejected", error: NEVER_ARRIVED });
+  if (message.runId === null) return update({ state: "queued" });
+  if (message.runId === row.targetRunId) {
+    return update({ state: "steered", landedRunId: row.targetRunId });
+  }
+  const run = runs.find((candidate) => candidate.id === message.runId);
+  if (run === undefined) {
+    return asked.includes(message.runId)
+      ? update({ state: "rejected", error: DROPPED })
+      : message.runId;
+  }
+  if (run.status === "queued") return update({ state: "queued", landedRunId: null });
+  if (run.status === "cancelled" || run.status === "rolled_back") {
+    return update({ state: "rejected", error: DROPPED });
+  }
+  return update({ state: "started_followup", landedRunId: run.id });
+};
+
+/** Reads the message and the run it points at in one projection read, widening the read when the pointer moved. */
+const readLanding = Effect.fn("forkWorkflows.steerReadLanding")(function* (row: SteerRow) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  let asked: ReadonlyArray<string> = [row.targetRunId];
+  for (let round = 0; round < 3; round += 1) {
+    const records = yield* threads.getThreadRecords(
+      ThreadId.make(row.childThreadId),
+      ["messages", "runs"],
+      { messageIds: [MessageId.make(row.messageId)], runIds: asked.map((id) => RunId.make(id)) },
+    );
+    const verdict = classify(row, records, asked);
+    if (typeof verdict !== "string") return verdict;
+    asked = [row.targetRunId, verdict];
+  }
+  return null;
+});
+
 /** What upstream did with the steer's message, read from the worker thread's projection; null when it cannot be read. */
 const landing = Effect.fn("forkWorkflows.steerLanding")(function* (row: SteerRow) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -115,26 +171,10 @@ const landing = Effect.fn("forkWorkflows.steerLanding")(function* (row: SteerRow
     if (shell === null || shell.deletedAt !== null) {
       return update({ state: "rejected", error: THREAD_GONE });
     }
-    const threadId = ThreadId.make(row.childThreadId);
-    const { messages } = yield* threads.getThreadRecords(threadId, ["messages"], {
-      messageIds: [MessageId.make(row.messageId)],
-    });
-    const message = messages.find((candidate) => candidate.id === row.messageId);
-    if (message === undefined) return update({ state: "rejected", error: NEVER_ARRIVED });
-    if (message.runId === null) return update({ state: "queued" });
-    if (message.runId === row.targetRunId) {
-      return update({ state: "steered", landedRunId: row.targetRunId });
-    }
-    const { runs } = yield* threads.getThreadRecords(threadId, ["runs"], {
-      runIds: [message.runId],
-    });
-    const run = runs.find((candidate) => candidate.id === message.runId);
-    if (run === undefined) return update({ state: "rejected", error: DROPPED });
-    if (run.status === "queued") return update({ state: "queued", landedRunId: null });
-    if (run.status === "cancelled" || run.status === "rolled_back") {
-      return update({ state: "rejected", error: DROPPED });
-    }
-    return update({ state: "started_followup", landedRunId: run.id });
+    const first = yield* readLanding(row);
+    if (first?.state !== "rejected") return first;
+    // Promotion cancels the placeholder as it moves the message, so a rejection is confirmed once.
+    return yield* readLanding(row);
   }).pipe(
     Effect.catch((error) =>
       Effect.logWarning("Could not read a workflow steer's landing.", {
@@ -153,11 +193,12 @@ const persist = Effect.fn("forkWorkflows.steerPersist")(function* (
 ) {
   const store = yield* WorkflowsJobStore;
   if (patch === null || patch.state === row.state) {
-    if (row.state === "queued") queuedThreads.add(row.childThreadId);
+    if (row.state === "queued") trackQueued(row.childThreadId);
     return row;
   }
+  if (patch.state === "queued") trackQueued(row.childThreadId);
   const next = (yield* store.updateSteer(row.runId, row.seq, patch)) ?? row;
-  if (next.state === "queued") queuedThreads.add(next.childThreadId);
+  if (next.state === "queued") trackQueued(next.childThreadId);
   return next;
 });
 
@@ -230,6 +271,23 @@ const resolveCall = Effect.fn("forkWorkflows.steerResolveCall")(function* (
   return matches[0]!;
 });
 
+/** A call pinned by name answers only for that call and, when given, that attempt. */
+const pinnedCall = (calls: ReadonlyArray<LiveCall>, label: string, input: SteerInput) => {
+  const call = calls.find((candidate) => candidate.callName === input.callName);
+  if (call === undefined) {
+    return Effect.fail(new SteerError({ code: "not_running", message: `${label} is not running` }));
+  }
+  if (input.attemptIndex !== undefined && call.attemptIndex !== input.attemptIndex) {
+    return Effect.fail(
+      new SteerError({
+        code: "not_running",
+        message: `${label} attempt ${input.attemptIndex + 1} is no longer running`,
+      }),
+    );
+  }
+  return Effect.succeed(call);
+};
+
 const dispatchSteer = Effect.fn("forkWorkflows.steerDispatch")(function* (
   row: SteerRow,
   input: SteerInput,
@@ -277,7 +335,10 @@ const steerWorker = Effect.fn("forkWorkflows.steerScriptWorker")(function* (inpu
     if (known !== null) return yield* settleExisting(known);
   }
   const calls = yield* liveCalls(input.runId).pipe(Effect.mapError(internal));
-  const call = yield* resolveCall(calls, label);
+  const call =
+    input.callName === undefined
+      ? yield* resolveCall(calls, label)
+      : yield* pinnedCall(calls, label, input);
   const worker = yield* workflows.get(call.childRunId).pipe(Effect.option);
   const childThreadId = Option.match(worker, {
     onNone: () => null,
@@ -348,12 +409,24 @@ const reconcileRow = Effect.fn("forkWorkflows.steerReconcileRow")(function* (
   return yield* persist(row, yield* landing(row));
 });
 
-const forgetSettledThreads = (rows: ReadonlyArray<SteerRow>, threadIds: Iterable<string>) => {
+/** Drops threads with no queued row left, unless a steer was queued on them since `gens` was taken. */
+const forgetSettledThreads = Effect.fn("forkWorkflows.steerForgetSettled")(function* (
+  threadIds: Iterable<string>,
+) {
+  const store = yield* WorkflowsJobStore;
+  const ids = [...new Set(threadIds)];
+  const gens = new Map(ids.map((id) => [id, queuedGen.get(id) ?? 0]));
   const open = new Set(
-    rows.filter((row) => row.state === "queued").map((row) => row.childThreadId),
+    (yield* store.pendingOrQueuedSteers())
+      .filter((row) => row.state === "queued")
+      .map((row) => row.childThreadId),
   );
-  for (const id of threadIds) if (!open.has(id)) queuedThreads.delete(id);
-};
+  for (const id of ids) {
+    if (open.has(id) || (queuedGen.get(id) ?? 0) !== gens.get(id)) continue;
+    queuedThreads.delete(id);
+    queuedGen.delete(id);
+  }
+});
 
 const warnStore = (message: string) =>
   Effect.catch((error: { readonly message: string }) =>
@@ -365,11 +438,8 @@ const reconcileBoot = Effect.fn("forkWorkflows.steerReconcileBoot")(function* (
 ) {
   const store = yield* WorkflowsJobStore;
   const open = yield* store.pendingOrQueuedSteers();
-  const settled = yield* Effect.forEach(open, (row) => reconcileRow(row, hasReceipt));
-  forgetSettledThreads(
-    settled,
-    open.map((row) => row.childThreadId),
-  );
+  yield* Effect.forEach(open, (row) => reconcileRow(row, hasReceipt));
+  yield* forgetSettledThreads(open.map((row) => row.childThreadId));
 }, warnStore("Could not reconcile workflow steers at startup."));
 
 const reconcileThread = Effect.fn("forkWorkflows.steerReconcileThread")(function* (
@@ -379,10 +449,10 @@ const reconcileThread = Effect.fn("forkWorkflows.steerReconcileThread")(function
   const queued = (yield* store.pendingOrQueuedSteers()).filter(
     (row) => row.state === "queued" && row.childThreadId === childThreadId,
   );
-  const settled = yield* Effect.forEach(queued, (row) =>
+  yield* Effect.forEach(queued, (row) =>
     Effect.flatMap(landing(row), (patch) => persist(row, patch)),
   );
-  forgetSettledThreads(settled, [childThreadId]);
+  yield* forgetSettledThreads([childThreadId]);
 }, warnStore("Could not reconcile a worker's queued workflow steers."));
 
 export const reconcileSteersOnBoot = (

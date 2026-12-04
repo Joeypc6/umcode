@@ -433,6 +433,8 @@ const steerRoute = (store: WorkflowsJobStore["Service"]) =>
           text: body.text,
           by: "owner",
           callerLink: "owner",
+          callName: body.callName,
+          attemptIndex: body.attemptIndex,
         }).pipe(Effect.provideService(WorkflowsJobStore, jobs), Effect.mapError(steerFailure));
         return ok({ version: SCRIPT_RUNS_API_VERSION, ...outcome });
       }),

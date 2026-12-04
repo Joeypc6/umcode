@@ -16,7 +16,13 @@ export interface ScriptAttempt {
 
 export type ScriptAdmission =
   | { readonly ok: true; readonly reservationId?: string }
-  | { readonly ok: false; readonly reason: string; readonly hold?: "capacity" };
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      readonly hold?: "capacity";
+      /** Set by the launch fence when the caller or a member ancestor is being cancelled. */
+      readonly cancelling?: true;
+    };
 
 export type ScriptTarget = NonNullable<AgentCall["model"]>;
 
@@ -77,11 +83,9 @@ export const offerAdmitHeldForCallers = (callerThreadIds: ReadonlyArray<string>)
   for (const run of heldRuns.values()) if (callers.has(run.callerThreadId)) run.offer();
 };
 
-/** A slot freed: every live run whose caller `inTree` accepts (all when omitted) re-decides its held attempts. */
-export const capacityFreed = (inTree?: (callerThreadId: string) => boolean): void => {
-  for (const run of heldRuns.values()) {
-    if (inTree === undefined || inTree(run.callerThreadId)) run.offer();
-  }
+/** A slot freed: every live run re-decides, since role and pool limits span trees and a hold may not be journaled yet. */
+export const capacityFreed = (): void => {
+  for (const run of heldRuns.values()) run.offer();
 };
 
 export interface ScriptHooks {

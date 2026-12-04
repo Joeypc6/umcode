@@ -19,12 +19,38 @@ const state = vi.hoisted(() => ({
   primary: "environment-scripts",
   atoms: new Map<string, unknown>(),
   operate: true,
+  cancelable: true,
+  confirm: true,
+  confirms: [] as Array<string>,
+  cancels: [] as Array<unknown>,
 }));
 
 vi.mock("~/state/session", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/state/session")>()),
   useEnvironmentScope: () => state.operate,
 }));
+
+vi.mock("~/confirmDialog", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/confirmDialog")>()),
+  requestConfirmDialog: (message: string) => {
+    state.confirms.push(message);
+    return Promise.resolve(state.confirm);
+  },
+}));
+
+vi.mock("~/state/use-atom-command", async (importOriginal) => {
+  const original = await importOriginal<typeof import("~/state/use-atom-command")>();
+  return {
+    ...original,
+    useAtomCommand: ((command: never, options?: { readonly label?: string }) =>
+      options?.label === "workflow cancel"
+        ? (value: unknown) => {
+            state.cancels.push(value);
+            return Promise.resolve({ _tag: "Success", value: undefined });
+          }
+        : original.useAtomCommand(command, options)) as typeof original.useAtomCommand,
+  };
+});
 
 vi.mock("~/components/workflows/useWorkflowEnvironmentIds", () => ({
   useWorkflowEnvironmentIds: () => state.environments,
@@ -38,6 +64,8 @@ vi.mock("~/state/environments", async (importOriginal) => ({
 vi.mock("~/state/server", async (importOriginal) => {
   const original = await importOriginal<typeof import("~/state/server")>();
   const { Atom, AsyncResult } = await import("effect/reactivity");
+  const canCancel = Atom.make(true);
+  const cannotCancel = Atom.make(false);
   const memo = (key: string, make: () => unknown) => {
     if (!state.atoms.has(key)) state.atoms.set(key, make());
     return state.atoms.get(key);
@@ -46,6 +74,10 @@ vi.mock("~/state/server", async (importOriginal) => {
     ...original,
     serverEnvironment: {
       ...original.serverEnvironment,
+      cancelWorkflowRun: {
+        ...original.serverEnvironment.cancelWorkflowRun,
+        permissionAtom: () => (state.cancelable ? canCancel : cannotCancel),
+      },
       workflowRunsAbout: (target: { environmentId: string; input: { subject: string } }) =>
         memo(`about:${target.input.subject}`, () =>
           Atom.make((get) => {
@@ -223,6 +255,10 @@ function installStub(): Stub & Disposable {
   state.environments = [ENVIRONMENT];
   state.primary = ENVIRONMENT;
   state.operate = true;
+  state.cancelable = true;
+  state.confirm = true;
+  state.confirms = [];
+  state.cancels = [];
   state.about = {
     runs: [scriptRun("s1"), agentRun("a1", "s1"), agentRun("a2", "s1")],
     questions: [],
@@ -292,13 +328,28 @@ function installStub(): Stub & Disposable {
       active.timelineReads++;
       return json(200, active.timeline(decodeURIComponent(timeline[1]!)));
     }
-    const action = /\/runs\/([^/]+)\/(pause|resume)$/.exec(url.pathname);
+    const action = /\/runs\/([^/]+)\/(pause|resume|steer)$/.exec(url.pathname);
     if (action !== null && request.method === "POST") {
       active.posts.push({ action: action[2]!, body: await request.json() });
       if (active.actionStatus !== 200) {
         return json(active.actionStatus, {
           error: "forbidden",
           message: "Operate scope required.",
+        });
+      }
+      if (action[2] === "steer") {
+        return json(200, {
+          version: 1,
+          runId: decodeURIComponent(action[1]!),
+          seq: 1,
+          callName: "a·1",
+          attemptIndex: 1,
+          childThreadId: "thread-child-1",
+          targetRunId: "a1",
+          state: "queued",
+          landedRunId: null,
+          message: "queued",
+          error: null,
         });
       }
       return json(200, {
@@ -383,7 +434,7 @@ describe("Scripts tab", () => {
     expect(document.querySelector("[data-umcode-orch-dock]")).toBeNull();
   });
 
-  it("shows the script's phases, agents, budget and live log lines, and offers no Stop", async () => {
+  it("shows the script's phases, agents, budget and live log lines, and offers Stop", async () => {
     using stub = installStub();
     stub.threadRuns = [threadRunOf("s1")];
     await using _screen = await mount();
@@ -397,7 +448,7 @@ describe("Scripts tab", () => {
     await expect.element(page.getByText("[Plan] reading the diff")).toBeVisible();
     expect(page.getByRole("button", { name: /Read files/ }).elements().length).toBe(1);
     expect(page.getByRole("button", { name: /Write summary/ }).elements().length).toBe(0);
-    expect(page.getByRole("button", { name: "Stop", exact: true }).elements().length).toBe(0);
+    await expect.element(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
     const open = page
       .getByRole("link", { name: "Open in Workflows" })
       .element() as HTMLAnchorElement;
@@ -686,6 +737,82 @@ describe("Scripts tab", () => {
       await selectTab(/^Scripts 1$/);
       await expect.element(page.getByText("Read files")).toBeVisible();
       expect(page.getByRole("button", { name: /^(Pause|Resume)$/ }).elements()).toHaveLength(0);
+    });
+
+    it("posts the bar's call name and attempt when steering from the timeline", async () => {
+      using stub = installStub();
+      stub.threadRuns = [threadRunOf("s1")];
+      await using _screen = await mountLive("timeline");
+      await selectTab(/^Scripts 1$/);
+      await press(/^Steer Read files$/);
+      await page.getByRole("textbox", { name: "Steer Read files with" }).fill("go left");
+      await press(/^Send$/);
+      await expect
+        .element(page.getByText("Queued to steer or follow up when the worker accepts input."))
+        .toBeVisible();
+      expect(stub.posts).toEqual([
+        {
+          action: "steer",
+          body: {
+            threadId: THREAD,
+            label: "Read files",
+            text: "go left",
+            callName: "a·1",
+            attemptIndex: 1,
+          },
+        },
+      ]);
+    });
+
+    it("stops a live script through workflow cancellation after confirming", async () => {
+      using stub = installStub();
+      stub.threadRuns = [threadRunOf("s1")];
+      await using _screen = await mount();
+      await selectTab(/^Scripts 1$/);
+      await press(/^Stop$/);
+      await expect
+        .poll(() => state.cancels)
+        .toEqual([{ environmentId: ENVIRONMENT, input: { runId: "s1" } }]);
+      expect(state.confirms).toHaveLength(1);
+    });
+
+    it("does not stop a script when the confirmation is declined", async () => {
+      using stub = installStub();
+      stub.threadRuns = [threadRunOf("s1")];
+      state.confirm = false;
+      await using _screen = await mount();
+      await selectTab(/^Scripts 1$/);
+      await press(/^Stop$/);
+      await expect.poll(() => state.confirms.length).toBe(1);
+      await expect.element(page.getByRole("button", { name: "Stop", exact: true })).toBeEnabled();
+      expect(state.cancels).toEqual([]);
+    });
+
+    it("offers no Stop without cancel permission", async () => {
+      using stub = installStub();
+      stub.threadRuns = [threadRunOf("s1")];
+      state.cancelable = false;
+      await using _screen = await mount();
+      await selectTab(/^Scripts 1$/);
+      await expect.element(page.getByText("Read files")).toBeVisible();
+      expect(page.getByRole("button", { name: "Stop", exact: true }).elements()).toHaveLength(0);
+    });
+
+    it("offers no Stop on an ended script", async () => {
+      using stub = installStub();
+      state.about = {
+        runs: [{ ...scriptRun("s1"), status: "completed", endedAt: "2026-01-01T00:01:00.000Z" }],
+        questions: [],
+      };
+      stub.events = (runId) =>
+        eventsFor(runId, {
+          job: { name: "review", status: "completed", state: "ended", outcome: "completed" },
+        });
+      await using _screen = await mount();
+      await selectTab(/^Scripts$/);
+      await expect.element(page.getByText("review the diff")).toBeVisible();
+      await expect.poll(() => stub.reads.length).toBe(1);
+      expect(page.getByRole("button", { name: "Stop", exact: true }).elements()).toHaveLength(0);
     });
 
     it("shows a paused run, its held counts and each held worker's reason", async () => {

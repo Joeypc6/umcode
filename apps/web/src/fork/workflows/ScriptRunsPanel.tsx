@@ -1,5 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
-import { useAtomSet } from "@effect/atom-react";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import {
@@ -13,9 +13,12 @@ import { use, useEffect, useState, useSyncExternalStore } from "react";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { requestConfirmDialog } from "~/confirmDialog";
 import { SideThreadsOpenContext, useSideThreadTrigger } from "~/hooks/useSideThreadTrigger";
 import { openSideThread } from "~/lib/sideChatPane";
+import { serverEnvironment } from "~/state/server";
 import { useEnvironmentScope } from "~/state/session";
+import { useAtomCommand } from "~/state/use-atom-command";
 import { buildThreadRouteParams } from "~/threadRoutes";
 import type { CardState, ScriptSheet, SheetState, SheetTarget } from "./client";
 import {
@@ -25,7 +28,7 @@ import {
   scriptSteerAtom,
 } from "./clientAtoms";
 import { FlowView } from "./FlowView";
-import { TimelineView, type SteerOutcome } from "./TimelineView";
+import { TimelineView, type SteerOutcome, type SteerRequest } from "./TimelineView";
 import {
   buildScriptRun,
   groupScriptRuns,
@@ -245,6 +248,10 @@ function ScriptRunCard({
   const pause = useAtomSet(scriptPauseAtom, { mode: "promiseExit" });
   const resume = useAtomSet(scriptResumeAtom, { mode: "promiseExit" });
   const steer = useAtomSet(scriptSteerAtom, { mode: "promiseExit" });
+  const canCancel = useAtomValue(
+    serverEnvironment.cancelWorkflowRun.permissionAtom(threadRef.environmentId),
+  );
+  const cancel = useAtomCommand(serverEnvironment.cancelWorkflowRun, { label: "workflow cancel" });
   const [override, setOverride] = useState<{ events: unknown; paused: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -265,8 +272,24 @@ function ScriptRunCard({
     if (result._tag === "Done") setOverride({ events: card?.events, paused: result.value.paused });
     else setActionNotice(result._tag === "Failed" ? result.message : "The run changed; try again.");
   };
-  const onSteer = async (label: string, text: string): Promise<SteerOutcome> => {
-    const exit = await steer({ threadId: threadRef.threadId, runId: script.runId, label, text });
+  const stopRun = async () => {
+    if (busy) return;
+    setBusy(true);
+    setActionNotice(null);
+    const confirmed = await (requestConfirmDialog(
+      `Stop ${script.title}? Its agents stop and the run cannot be resumed.`,
+      { variant: "destructive" },
+    ) ?? Promise.resolve(false));
+    if (!confirmed) return setBusy(false);
+    const result = await cancel({
+      environmentId: threadRef.environmentId,
+      input: { runId: script.runId },
+    });
+    setBusy(false);
+    if (result._tag === "Failure") setActionNotice("Could not stop the run.");
+  };
+  const onSteer = async (request: SteerRequest): Promise<SteerOutcome> => {
+    const exit = await steer({ threadId: threadRef.threadId, runId: script.runId, ...request });
     return Exit.isFailure(exit)
       ? { _tag: "Failed", message: "Could not reach the server." }
       : exit.value;
@@ -291,6 +314,16 @@ function ScriptRunCard({
         {view.active && canOperate && card?.events !== undefined ? (
           <Button size="xs" variant="outline" disabled={busy} onClick={() => void togglePause()}>
             {paused === true ? "Resume" : "Pause"}
+          </Button>
+        ) : null}
+        {view.active && canCancel ? (
+          <Button
+            size="xs"
+            variant="ghost-destructive"
+            disabled={busy}
+            onClick={() => void stopRun()}
+          >
+            Stop
           </Button>
         ) : null}
       </div>

@@ -1001,9 +1001,12 @@ const make = Effect.gen(function* () {
     ),
   );
 
+  // Ordered by the call's journal seq, so a retry journaled later still resumes in its call's place.
   const heldAttempts = read("Could not read workflow attempts.", (runId: string) =>
-    sql<AttemptDbRow>`SELECT * FROM fork_wf_attempts
-      WHERE run_id = ${runId} AND status = 'held' ORDER BY created_at, rowid`.pipe(
+    sql<AttemptDbRow>`SELECT a.* FROM fork_wf_attempts a
+      LEFT JOIN fork_wf_events e ON e.run_id = a.run_id AND e.kind = 'call' AND e.call_name = a.call_name
+      WHERE a.run_id = ${runId} AND a.status = 'held'
+      ORDER BY COALESCE(e.seq, 9223372036854775807), a.attempt_index, a.rowid`.pipe(
       Effect.map((rows) => rows.map(toAttempt)),
     ),
   );

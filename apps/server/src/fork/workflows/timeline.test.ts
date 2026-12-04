@@ -149,11 +149,18 @@ const seed = Effect.gen(function* () {
 });
 
 const build = (
-  options: { readonly parentEndedAt?: string | null; readonly parentMissing?: boolean } = {},
+  options: {
+    readonly parentEndedAt?: string | null;
+    readonly parentMissing?: boolean;
+    readonly seedMore?: (
+      store: Store.WorkflowsJobStore["Service"],
+    ) => Effect.Effect<unknown, Store.WorkflowsStoreError>;
+  } = {},
 ) =>
   Effect.gen(function* () {
     resetBurnForTests();
     const store = yield* seed;
+    if (options.seedMore !== undefined) yield* options.seedMore(store);
     const snapshot = (yield* store.readSnapshot(RUN, 10))!;
     return yield* buildScriptTimeline(snapshot);
   }).pipe(
@@ -303,5 +310,62 @@ it.effect("reads the span from the upstream run, or from the journal when it is 
     expect(missing.startedAt).not.toBe("2026-01-01T00:00:00.000Z");
     expect(missing.startedAt <= missing.calls[0]!.attempts[0]!.startedAt).toBe(true);
     expect(missing.endedAt).toBeNull();
+  }),
+);
+
+it.effect("carries each steer with its reconciled state and landed run", () =>
+  Effect.gen(function* () {
+    expect((yield* build()).steers).toEqual([]);
+    const steer = (store: Store.WorkflowsJobStore["Service"], seq: number) =>
+      store.insertSteer({
+        runId: RUN,
+        callName: "running",
+        attemptIndex: 0,
+        childRunId: "child-r",
+        childThreadId: "thread-r",
+        targetRunId: "turn-r",
+        text: `steer ${seq}`,
+        by: "owner",
+        seq,
+      });
+    const timeline = yield* build({
+      seedMore: (store) =>
+        Effect.gen(function* () {
+          yield* steer(store, 1);
+          yield* store.updateSteer(RUN, 1, { state: "queued" });
+          yield* store.updateSteer(RUN, 1, { state: "started_followup", landedRunId: "followup" });
+          yield* steer(store, 2);
+          yield* store.updateSteer(RUN, 2, { state: "rejected", error: "Run turn-r is stopping." });
+          yield* steer(store, 3);
+          yield* store.updateSteer(RUN, 3, { state: "queued" });
+        }),
+    });
+    expect(timeline.steers).toEqual([
+      {
+        seq: 1,
+        callName: "running",
+        attemptIndex: 0,
+        childThreadId: "thread-r",
+        targetRunId: "turn-r",
+        state: "started_followup",
+        landedRunId: "followup",
+        message: "the worker's turn had just ended; your text started a follow-up turn",
+        error: null,
+        at: expect.any(String),
+        updatedAt: expect.any(String),
+      },
+      expect.objectContaining({
+        seq: 2,
+        state: "rejected",
+        landedRunId: null,
+        message: "Run turn-r is stopping.",
+        error: "Run turn-r is stopping.",
+      }),
+      expect.objectContaining({
+        seq: 3,
+        state: "queued",
+        message: "queued to steer or follow up when the worker accepts input",
+      }),
+    ]);
   }),
 );

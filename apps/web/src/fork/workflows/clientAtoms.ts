@@ -92,13 +92,22 @@ export const scriptResumeAtom = scriptRunsRuntime.fn<RunActionInput>()(({ thread
 interface SteerInput extends RunActionInput {
   readonly label: string;
   readonly text: string;
+  readonly callName?: string;
+  readonly attemptIndex?: number;
 }
 
 export const scriptSteerAtom = scriptRunsRuntime.fn<SteerInput>()(
-  ({ threadId, runId, label, text }) =>
+  ({ threadId, runId, label, text, callName, attemptIndex }) =>
     orOff(
       () => runActionUrl(runId, "steer"),
-      (url) => postSteerAt(url, { threadId, label, text }),
+      (url) =>
+        postSteerAt(url, {
+          threadId,
+          label,
+          text,
+          ...(callName === undefined ? {} : { callName }),
+          ...(attemptIndex === undefined ? {} : { attemptIndex }),
+        }),
     ),
 );
 

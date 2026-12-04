@@ -10,7 +10,10 @@ import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../../config.ts";
+import * as Workflows from "../../workflows/Workflows.ts";
 import { onJobChange } from "./changes.ts";
+import { attemptKeyOf } from "./names.ts";
+import { scriptStatus } from "./status.ts";
 import * as Store from "./store.ts";
 
 const job = (key: string, over: Partial<Store.JobInput> = {}): Store.JobInput => ({
@@ -851,6 +854,73 @@ it.effect("reads attempts and held attempts in call order, with counts and open 
       expect(yield* store.openRunsWithHeldAttempts()).toEqual(["run-1", "run-3"]);
       expect(yield* store.openRunsWithHeldAttempts(["thread-b"])).toEqual(["run-3"]);
       expect(yield* store.openRunsWithHeldAttempts([])).toEqual([]);
+    }),
+  ),
+);
+
+const retryHeldBehind = (store: Store.WorkflowsJobStore["Service"]) =>
+  Effect.gen(function* () {
+    yield* store.admit(job("key", { payloadJson: JSON.stringify({ meta: { name: "probe" } }) }));
+    yield* store.started("key", "run-1");
+    yield* store.appendCall("run-1", "a", { callHash: "a", label: "a", call: {} });
+    yield* store.appendCall("run-1", "b", { callHash: "b", label: "b", call: {} });
+    yield* store.decideAttempt(decision("a", reserved("res-a")));
+    yield* store.setChild("run-1", "a", "child-a0");
+    yield* store.decideAttempt(decision("b", { _tag: "Full" }));
+    const retry = attemptKeyOf("a", 1);
+    const model = { instanceId: "next", model: "model-2" };
+    yield* store.appendAttempt({
+      runId: "run-1",
+      callName: "a",
+      attemptIndex: 1,
+      attemptKey: retry,
+      payloadJson: "{}",
+      payloadHash: "hash-a1",
+      modelJson: JSON.stringify(model),
+      routeJson: null,
+      decisionJson: "{}",
+      failed: { attemptKey: "a", tokenDelta: 0, tokenUnknown: false },
+    });
+    yield* store.pauseJob("run-1", "owner");
+    yield* store.decideAttempt(
+      decision("a", reserved("res-a1"), { attemptKey: retry, attemptIndex: 1 }),
+    );
+    return retry;
+  });
+
+it.effect("resumes a retry held after a later call in its call's place", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      const retry = yield* retryHeldBehind(store);
+      expect((yield* store.heldAttempts("run-1")).map((row) => row.attemptKey)).toEqual([
+        retry,
+        "b",
+      ]);
+    }),
+  ),
+);
+
+it.effect("reports a held retry without attempt 0's child, with its own model", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      yield* retryHeldBehind(store);
+      const snapshot = (yield* store.readSnapshot("run-1", 10))!;
+      const status = yield* scriptStatus(snapshot).pipe(
+        Effect.provideService(Workflows.Workflows, {
+          get: (runId: string) => Effect.fail(new Workflows.WorkflowRunNotFoundError({ runId })),
+        } as never),
+        Effect.provideService(Store.WorkflowsJobStore, store),
+      );
+      const children = status.phases.flatMap((phase) => phase.children);
+      expect(children.find((child) => child.callName === "a")).toEqual({
+        callName: "a",
+        label: "a",
+        childRunId: null,
+        threadId: null,
+        status: "held",
+        holdReason: "paused",
+        model: "model-2",
+      });
     }),
   ),
 );

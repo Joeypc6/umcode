@@ -113,6 +113,8 @@ export const ScriptSteerRequest = Schema.Struct({
   threadId: Schema.String,
   label: Schema.String,
   text: Schema.String,
+  callName: Schema.optionalKey(Schema.String),
+  attemptIndex: Schema.optionalKey(Schema.Int),
 });
 export type ScriptSteerRequest = typeof ScriptSteerRequest.Type;
 
@@ -168,6 +170,21 @@ export const ScriptTimelinePhase = Schema.Struct({
 });
 export type ScriptTimelinePhase = typeof ScriptTimelinePhase.Type;
 
+export const ScriptTimelineSteer = Schema.Struct({
+  seq: Schema.Int,
+  callName: Schema.String,
+  attemptIndex: Schema.Int,
+  childThreadId: Schema.String,
+  targetRunId: Schema.String,
+  state: ScriptSteerState,
+  landedRunId: Schema.NullOr(Schema.String),
+  message: Schema.String,
+  error: Schema.NullOr(Schema.String),
+  at: Schema.String,
+  updatedAt: Schema.String,
+});
+export type ScriptTimelineSteer = typeof ScriptTimelineSteer.Type;
+
 export const ScriptTimeline = Schema.Struct({
   version: Schema.Literal(1),
   runId: Schema.String,
@@ -176,6 +193,7 @@ export const ScriptTimeline = Schema.Struct({
   concurrency: Schema.Int,
   phases: Schema.Array(ScriptTimelinePhase),
   calls: Schema.Array(ScriptTimelineCall),
+  steers: Schema.optionalKey(Schema.Array(ScriptTimelineSteer)),
 });
 export type ScriptTimeline = typeof ScriptTimeline.Type;
 

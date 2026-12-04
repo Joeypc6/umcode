@@ -19,7 +19,7 @@ import { useEnvironmentScope } from "~/state/session";
 import { buildThreadRouteParams } from "~/threadRoutes";
 import type { Mutated } from "../orchestration/client";
 import { buildTimelineLayout, formatDuration, formatTokens, type TimelineBar } from "./timeline";
-import type { ScriptSteerResponse, ScriptTimeline } from "./wire";
+import type { ScriptSteerResponse, ScriptTimeline, ScriptTimelineSteer } from "./wire";
 
 const LANE_PX = 28;
 const STEER_MIN_REM = 6.5;
@@ -34,10 +34,23 @@ const OUTCOME_VARIANT = {
 
 export type SteerOutcome = Mutated<ScriptSteerResponse>;
 
-const steerNotice = (outcome: SteerOutcome): { text: string; failed: boolean } => {
-  if (outcome._tag === "Failed") return { text: outcome.message, failed: true };
-  if (outcome._tag === "Stale") return { text: "The run changed; try again.", failed: true };
-  const { state, error, message } = outcome.value;
+export interface SteerRequest {
+  readonly label: string;
+  readonly text: string;
+  readonly callName: string;
+  readonly attemptIndex: number;
+}
+
+type SteerRecord = Pick<
+  ScriptTimelineSteer,
+  "state" | "error" | "message" | "landedRunId" | "childThreadId"
+>;
+
+const recordNotice = ({
+  state,
+  error,
+  message,
+}: SteerRecord): { text: string; failed: boolean } => {
   switch (state) {
     case "steered":
       return { text: "Steered: the worker took your text into its current turn.", failed: false };
@@ -58,6 +71,21 @@ const steerNotice = (outcome: SteerOutcome): { text: string; failed: boolean } =
   }
 };
 
+/** What a steer shows now: the timeline's record of it once it has one, else the POST's answer. */
+const steerShown = (
+  outcome: SteerOutcome,
+  steers: ReadonlyArray<ScriptTimelineSteer> | undefined,
+): { text: string; failed: boolean; followUp: SteerRecord | null } => {
+  if (outcome._tag === "Failed") return { text: outcome.message, failed: true, followUp: null };
+  if (outcome._tag === "Stale") {
+    return { text: "The run changed; try again.", failed: true, followUp: null };
+  }
+  const record = steers?.find((steer) => steer.seq === outcome.value.seq) ?? outcome.value;
+  const followUp =
+    record.state === "started_followup" && record.landedRunId !== null ? record : null;
+  return { ...recordNotice(record), followUp };
+};
+
 /** A clock for running bars that ticks once a second, and only while something is running. */
 function useNow(live: boolean): number {
   const [now, setNow] = useState(() => Date.now());
@@ -70,29 +98,55 @@ function useNow(live: boolean): number {
   return now;
 }
 
+function useOpenWorker(threadRef: ScopedThreadRef) {
+  const navigate = useNavigate();
+  return (threadId: string, intent: SideThreadOpenIntent) =>
+    openSideThread({
+      threadRef: scopeThreadRef(threadRef.environmentId, threadId as ThreadId),
+      panelRef: threadRef,
+      intent,
+      navigate: (target) =>
+        void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(target) }),
+    });
+}
+
 function SteerPopover({
-  label,
+  bar,
+  threadRef,
+  steers,
   onSteer,
 }: {
-  readonly label: string;
-  readonly onSteer: (label: string, text: string) => Promise<SteerOutcome>;
+  readonly bar: TimelineBar;
+  readonly threadRef: ScopedThreadRef;
+  readonly steers: ReadonlyArray<ScriptTimelineSteer> | undefined;
+  readonly onSteer: (request: SteerRequest) => Promise<SteerOutcome>;
 }) {
+  const trigger = useSideThreadTrigger();
+  const canOpen = use(SideThreadsOpenContext);
+  const openWorker = useOpenWorker(threadRef);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
-  const [notice, setNotice] = useState<{ text: string; failed: boolean } | null>(null);
+  const [sent, setSent] = useState<SteerOutcome | null>(null);
+  const shown = sent === null ? null : steerShown(sent, steers);
   const send = async () => {
     const trimmed = text.trim();
     if (trimmed === "" || sending) return;
     setSending(true);
-    const outcome = await onSteer(label, trimmed);
+    const outcome = await onSteer({
+      label: bar.label,
+      text: trimmed,
+      callName: bar.callName,
+      attemptIndex: bar.attempt,
+    });
     setSending(false);
-    const result = steerNotice(outcome);
-    setNotice(result);
-    if (!result.failed) setText("");
+    setSent(outcome);
+    if (!steerShown(outcome, steers).failed) setText("");
   };
   return (
     <Popover>
-      <PopoverTrigger render={<Button size="xs" variant="outline" aria-label={`Steer ${label}`} />}>
+      <PopoverTrigger
+        render={<Button size="xs" variant="outline" aria-label={`Steer ${bar.label}`} />}
+      >
         Steer
       </PopoverTrigger>
       <PopoverPopup width="md" align="end">
@@ -104,7 +158,7 @@ function SteerPopover({
           }}
         >
           <Textarea
-            aria-label={`Steer ${label} with`}
+            aria-label={`Steer ${bar.label} with`}
             value={text}
             onChange={(event) => setText(event.target.value)}
             placeholder="Tell this worker what to do differently"
@@ -113,13 +167,26 @@ function SteerPopover({
             <Button type="submit" size="xs" disabled={sending || text.trim() === ""}>
               Send
             </Button>
-            {notice === null ? null : (
-              <p
-                role="status"
-                className={notice.failed ? "text-xs text-destructive-foreground" : "text-xs"}
-              >
-                {notice.text}
-              </p>
+            {shown === null ? null : (
+              <div className="flex flex-col gap-1">
+                <p
+                  role="status"
+                  className={shown.failed ? "text-xs text-destructive-foreground" : "text-xs"}
+                >
+                  {shown.text}
+                </p>
+                {shown.followUp === null ? null : canOpen ? (
+                  <button
+                    type="button"
+                    className="text-left text-xs underline"
+                    {...trigger((intent) => openWorker(shown.followUp!.childThreadId, intent))}
+                  >
+                    {`Open follow-up ${shown.followUp.landedRunId}`}
+                  </button>
+                ) : (
+                  <span className="text-xs">{`Follow-up ${shown.followUp.landedRunId}`}</span>
+                )}
+              </div>
             )}
           </div>
         </form>
@@ -133,30 +200,25 @@ function Bar({
   layout,
   threadRef,
   steerable,
+  steers,
   onSteer,
 }: {
   readonly bar: TimelineBar;
   readonly layout: { readonly originMs: number; readonly spanMs: number };
   readonly threadRef: ScopedThreadRef;
   readonly steerable: boolean;
-  readonly onSteer: (label: string, text: string) => Promise<SteerOutcome>;
+  readonly steers: ReadonlyArray<ScriptTimelineSteer> | undefined;
+  readonly onSteer: (request: SteerRequest) => Promise<SteerOutcome>;
 }) {
   const trigger = useSideThreadTrigger();
   const canOpen = use(SideThreadsOpenContext);
-  const navigate = useNavigate();
+  const openWorker = useOpenWorker(threadRef);
   const model = bar.model ?? "unknown model";
   const summary = `${bar.label} · ${model} · ${formatDuration(bar.durationMs)}`;
   const outcome = bar.outcome === null ? "running" : bar.outcome;
-  const threadId = bar.threadId as ThreadId | null;
+  const threadId = bar.threadId;
   const open = (intent: SideThreadOpenIntent) => {
-    if (threadId === null) return;
-    openSideThread({
-      threadRef: scopeThreadRef(threadRef.environmentId, threadId),
-      panelRef: threadRef,
-      intent,
-      navigate: (target) =>
-        void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(target) }),
-    });
+    if (threadId !== null) openWorker(threadId, intent);
   };
   const left = ((bar.startMs - layout.originMs) / layout.spanMs) * 100;
   const width = (bar.durationMs / layout.spanMs) * 100;
@@ -200,7 +262,9 @@ function Bar({
           {body}
         </button>
       )}
-      {steerable ? <SteerPopover label={bar.label} onSteer={onSteer} /> : null}
+      {steerable ? (
+        <SteerPopover bar={bar} threadRef={threadRef} steers={steers} onSteer={onSteer} />
+      ) : null}
     </div>
   );
 }
@@ -231,7 +295,7 @@ export function TimelineView({
 }: {
   readonly timeline: ScriptTimeline;
   readonly threadRef: ScopedThreadRef;
-  readonly onSteer: (label: string, text: string) => Promise<SteerOutcome>;
+  readonly onSteer: (request: SteerRequest) => Promise<SteerOutcome>;
 }) {
   const canOperate = useEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope);
   const live = timeline.endedAt === null;
@@ -272,6 +336,7 @@ export function TimelineView({
                   layout={layout}
                   threadRef={threadRef}
                   steerable={canOperate && bar.outcome === null}
+                  steers={timeline.steers}
                   onSteer={onSteer}
                 />
               ))}
