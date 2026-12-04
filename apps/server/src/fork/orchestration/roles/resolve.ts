@@ -100,9 +100,39 @@ const excludedBy = (
     models.some((model) => excluded === model || excluded === `${instanceId}/${model}`),
   );
 
+/** A target matches `excludeModels` by the model as named or by its catalog slug. */
+const excludesTarget = (
+  exclude: ReadonlyArray<string>,
+  target: { readonly instanceId: string; readonly model: string },
+  provider: ServerProvider | undefined,
+): boolean =>
+  excludedBy(
+    exclude,
+    target.instanceId,
+    provider === undefined
+      ? [target.model]
+      : [target.model, canonicalModel(provider, target.model)],
+  );
+
+/** A role with no chain keeps the inherited or default target, which must pass `excludeModels` too; an unknown one cannot. */
+export const inheritedExclusionText = (
+  roleSlug: string,
+  exclude: ReadonlyArray<string> | undefined,
+  target: { readonly instanceId: string; readonly model: string } | null,
+  provider: ServerProvider | undefined,
+): string | undefined => {
+  if (exclude === undefined || exclude.length === 0) return undefined;
+  if (target === null) {
+    return `Role ${roleSlug} has no chain and the model it would inherit is unknown, so excludeModels cannot be honored; give the role a chain or drop excludeModels.`;
+  }
+  return excludesTarget(exclude, target, provider)
+    ? `Role ${roleSlug} has no chain and would inherit ${target.instanceId}/${target.model}, which excludeModels rules out; give the role a chain or drop excludeModels.`
+    : undefined;
+};
+
 const isoOf = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
-/** The §3.13 walk: the first entry that passes every check wins; same inputs, same route. */
+/** The §3.13 walk: the first entry that passes every check wins and is sent as configured, so upstream resolves it like a direct target. */
 export const pickTarget = (
   chain: ReadonlyArray<EffectiveChainEntry>,
   input: PickInput,
@@ -234,16 +264,19 @@ export const pickTarget = (
       skip("cooldown", { until: isoOf(Math.max(...cooled)) });
       continue;
     }
-    const options = checked.value;
+    const sent =
+      entry.options === undefined && input.callerOptions === undefined
+        ? undefined
+        : overlay(ownOptions, input.callerOptions ?? []);
     return {
       roleSlug: input.roleSlug,
       via: from,
       entryIndex: index,
       target: {
         providerInstanceId: provider.instanceId,
-        model: canonical,
-        ...(options === undefined || options.length === 0 ? {} : { options }),
-        effort: antigravity?.thinking.value ?? effortOf(provider, canonical, options),
+        model: entry.model,
+        ...(sent === undefined ? {} : { options: sent }),
+        effort: antigravity?.thinking.value ?? effortOf(provider, canonical, checked.value),
       },
       skipped,
     };

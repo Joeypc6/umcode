@@ -8,7 +8,9 @@ import type {
   RoleConfigView,
   RoleOption,
   RoleRoute,
+  RoleSaveRequest,
   RoleSkip,
+  RootOverrideRequest,
   SkipReason,
 } from "../wire";
 
@@ -45,7 +47,7 @@ export function moveEntry<A>(chain: ReadonlyArray<A>, from: number, to: number):
   return next;
 }
 
-export const removeEntry = <A>(chain: ReadonlyArray<A>, index: number): ReadonlyArray<A> =>
+const removeEntry = <A>(chain: ReadonlyArray<A>, index: number): ReadonlyArray<A> =>
   chain.filter((_, position) => position !== index);
 
 export function toggleDisabled(
@@ -82,6 +84,100 @@ export function chainView(role: RoleConfigView, scope: ChainScope): ChainView {
       ? role.effectiveChain.map((row) => row.entry)
       : (editable ?? []);
   return { editable, inherited: scope === "root" && !role.overridden ? [] : inherited, shown };
+}
+
+export interface RoleLimits {
+  readonly maxConcurrent: number | null;
+  readonly poolName: string | null;
+}
+
+/** One user edit, kept as an operation so a stale save can re-apply it to fresher state. */
+export type RoleEdit =
+  | { readonly kind: "addEntry"; readonly entry: RoleChainEntry }
+  | { readonly kind: "removeEntry"; readonly entry: RoleChainEntry; readonly index: number }
+  | { readonly kind: "toggleEntry"; readonly entry: RoleChainEntry; readonly index: number }
+  | {
+      readonly kind: "moveEntry";
+      readonly entry: RoleChainEntry;
+      readonly index: number;
+      readonly delta: number;
+    }
+  | { readonly kind: "setLimits"; readonly limits: RoleLimits }
+  | { readonly kind: "setOverride"; readonly on: boolean };
+
+/** What an edit sends: the revision it is based on and the body for that scope's route. */
+export type RoleWrite =
+  | {
+      readonly scope: "global";
+      readonly revision: number;
+      readonly request: Omit<RoleSaveRequest, "expectedRevision">;
+    }
+  | {
+      readonly scope: "root";
+      readonly revision: number;
+      readonly request: Omit<RootOverrideRequest, "expectedRevision">;
+    };
+
+const sameEntry = (a: RoleChainEntry, b: RoleChainEntry) =>
+  a.providerInstanceId === b.providerInstanceId &&
+  a.model === b.model &&
+  (a.disabled ?? false) === (b.disabled ?? false) &&
+  JSON.stringify(a.options ?? []) === JSON.stringify(b.options ?? []);
+
+/** The entry's position: where the user saw it, else its only twin; -1 when gone or ambiguous. */
+function locateEntry(chain: ReadonlyArray<RoleChainEntry>, entry: RoleChainEntry, index: number) {
+  const seen = chain[index];
+  if (seen !== undefined && sameEntry(seen, entry)) return index;
+  const twins = chain.flatMap((candidate, position) =>
+    sameEntry(candidate, entry) ? [position] : [],
+  );
+  return twins.length === 1 ? twins[0]! : -1;
+}
+
+function editChain(
+  chain: ReadonlyArray<RoleChainEntry>,
+  edit: Extract<RoleEdit, { entry: RoleChainEntry }>,
+  rebased: boolean,
+): ReadonlyArray<RoleChainEntry> | null {
+  if (edit.kind === "addEntry") {
+    return rebased && chain.some((candidate) => sameEntry(candidate, edit.entry))
+      ? null
+      : [...chain, edit.entry];
+  }
+  const index = locateEntry(chain, edit.entry, edit.index);
+  if (index < 0) return null;
+  if (edit.kind === "removeEntry") return removeEntry(chain, index);
+  if (edit.kind === "toggleEntry") return toggleDisabled(chain, index);
+  const next = moveEntry(chain, index, index + edit.delta);
+  return next === chain ? null : next;
+}
+
+/** Applies an edit to a role as shown; `rebased` is stricter, for a role read after a stale save. Null when it does not apply. */
+export function applyRoleEdit(
+  role: RoleConfigView,
+  scope: ChainScope,
+  edit: RoleEdit,
+  rebased = false,
+): RoleWrite | null {
+  if (edit.kind === "setLimits") {
+    return scope === "global"
+      ? { scope, revision: role.revision, request: { chain: role.chain, ...edit.limits } }
+      : null;
+  }
+  if (edit.kind === "setOverride") {
+    if (scope !== "root" || (rebased && edit.on && role.overridden)) return null;
+    return {
+      scope,
+      revision: role.rootRevision,
+      request: { chain: edit.on ? role.chain : null },
+    };
+  }
+  const chain = chainView(role, scope).editable;
+  const next = chain === null ? null : editChain(chain, edit, rebased);
+  if (next === null) return null;
+  return scope === "global"
+    ? { scope, revision: role.revision, request: { chain: next } }
+    : { scope, revision: role.rootRevision, request: { chain: next } };
 }
 
 const matchesSkip = (skip: RoleSkip, entry: RoleChainEntry) =>

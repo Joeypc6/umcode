@@ -41,6 +41,19 @@ export const callName = (
   return occurrence <= 1 ? base : `${base}#${occurrence}`;
 };
 
+/** Attempt `n > 0` of a script call runs under its own key, `name~a{n}`. */
+export const attemptKeyOf = (name: string, attempt: number): string =>
+  attempt === 0 ? name : `${name}~a${attempt}`;
+
+export const splitAttemptKey = (
+  key: string,
+): { readonly callName: string; readonly attempt: number } => {
+  const match = /^(.*)~a(\d+)$/.exec(key);
+  return match === null
+    ? { callName: key, attempt: 0 }
+    : { callName: match[1]!, attempt: Number(match[2]) };
+};
+
 export const jsonText = (value: unknown): string => JSON.stringify(value) ?? "null";
 
 export const parseJson = (text: string): unknown => JSON.parse(text);

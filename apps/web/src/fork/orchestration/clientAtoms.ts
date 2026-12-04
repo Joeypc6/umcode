@@ -24,7 +24,7 @@ import {
   putRoleAt,
   putRoleOrderAt,
   putRootOverrideAt,
-  retryStale,
+  saveRebased,
   UNSUPPORTED_STATE,
   type ModesState,
   type OpsState,
@@ -35,11 +35,12 @@ import type {
   CooldownRequest,
   ModeRequest,
   OpsSection,
-  RoleChainEntry,
+  RoleConfigView,
   RoleSaveRequest,
   RoleView,
   RootEntry,
 } from "./wire";
+import { applyRoleEdit, type ChainScope, type RoleEdit } from "./roles/rolesLogic";
 
 const API = "/api/fork/orchestration";
 
@@ -201,10 +202,7 @@ export const setModeAtom = orchestrationRuntime.fn<SetModeInput>()(setModeEffect
 export const setModeNow = (input: SetModeInput): Promise<ModeMutation> =>
   Effect.runPromise(setModeEffect(input).pipe(Effect.provide(PrimaryEnvironmentHttpLayer.layer)));
 
-const urlOrOff = <A, R>(
-  build: () => string,
-  run: (url: string) => Effect.Effect<Mutated<A>, never, R>,
-) =>
+const urlOrOff = <U, A, R>(build: () => U, run: (urls: U) => Effect.Effect<Mutated<A>, never, R>) =>
   Effect.try({ try: build, catch: () => NOT_FOUND_URL }).pipe(
     Effect.flatMap(run),
     Effect.orElseSucceed((): Mutated<A> => ({
@@ -216,23 +214,59 @@ const urlOrOff = <A, R>(
 const roleUrl = (slug: string) =>
   resolvePrimaryEnvironmentHttpUrl(`${API}/roles/${encodeURIComponent(slug)}`);
 
-export interface RoleSaveInput {
+export interface RoleCreateInput {
   readonly slug: string;
-  /** Applied on the revision the server holds; re-run once when it moved. */
   readonly request: Omit<RoleSaveRequest, "expectedRevision">;
-  readonly expectedRevision: number;
 }
 
-export const roleSaveAtom = orchestrationRuntime.fn<RoleSaveInput>()(
-  ({ slug, request, expectedRevision }) =>
-    urlOrOff(
-      () => roleUrl(slug),
-      (url) =>
-        retryStale((revision) =>
-          putRoleAt(url, { ...request, expectedRevision: revision ?? expectedRevision }),
-        ),
-    ),
+/** Revision 0 only: a 409 means the slug exists now, and it is never overwritten. */
+export const roleCreateAtom = orchestrationRuntime.fn<RoleCreateInput>()(({ slug, request }) =>
+  urlOrOff(
+    () => roleUrl(slug),
+    (url) => putRoleAt(url, { ...request, expectedRevision: 0 }),
+  ),
 );
+
+export interface RoleEditInput {
+  readonly threadId: string;
+  readonly role: RoleConfigView;
+  readonly scope: ChainScope;
+  readonly edit: RoleEdit;
+}
+
+/** The edit is sent on the shown role; when stale it is re-applied once to freshly read roles. */
+export const roleEditAtom = orchestrationRuntime.fn<RoleEditInput>()(({
+  threadId,
+  role,
+  scope,
+  edit,
+}) => {
+  const first = applyRoleEdit(role, scope, edit);
+  if (first === null)
+    return Effect.succeed<Mutated<never>>({ _tag: "Stale", currentRevision: undefined });
+  return urlOrOff(
+    () => ({
+      write:
+        scope === "global"
+          ? roleUrl(role.slug)
+          : threadUrl(threadId, `roles/${encodeURIComponent(role.slug)}`),
+      ops: threadUrl(threadId, "ops"),
+    }),
+    (urls) =>
+      saveRebased({
+        opsUrl: urls.ops,
+        first,
+        send: (write) =>
+          write.scope === "global"
+            ? putRoleAt(urls.write, { ...write.request, expectedRevision: write.revision })
+            : putRootOverrideAt(urls.write, { ...write.request, expectedRevision: write.revision }),
+        rebase: (fresh) => {
+          const found = fresh.roles.find((candidate) => candidate.slug === role.slug);
+          return found === undefined ? null : applyRoleEdit(found, scope, edit, true);
+        },
+      }),
+  );
+});
 
 export const roleDeleteAtom = orchestrationRuntime.fn<string>()((slug) =>
   urlOrOff(() => roleUrl(slug), deleteRoleAt),
@@ -243,24 +277,6 @@ export const roleOrderAtom = orchestrationRuntime.fn<ReadonlyArray<string>>()((s
     () => resolvePrimaryEnvironmentHttpUrl(`${API}/roles/order`),
     (url) => putRoleOrderAt(url, slugs),
   ),
-);
-
-export interface RootOverrideInput {
-  readonly threadId: string;
-  readonly slug: string;
-  readonly chain: ReadonlyArray<RoleChainEntry> | null;
-  readonly expectedRevision: number;
-}
-
-export const rootRoleOverrideAtom = orchestrationRuntime.fn<RootOverrideInput>()(
-  ({ threadId, slug, chain, expectedRevision }) =>
-    urlOrOff(
-      () => threadUrl(threadId, `roles/${encodeURIComponent(slug)}`),
-      (url) =>
-        retryStale((revision) =>
-          putRootOverrideAt(url, { chain, expectedRevision: revision ?? expectedRevision }),
-        ),
-    ),
 );
 
 export const cooldownSetAtom = orchestrationRuntime.fn<CooldownRequest>()((request) =>

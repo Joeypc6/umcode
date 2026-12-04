@@ -9,6 +9,7 @@ import {
   reorderRoles,
   resetRolesSnapshotForTests,
   roleRow,
+  rootRoleViews,
   saveRole,
   setRootOverride,
 } from "./store.ts";
@@ -140,6 +141,20 @@ it.effect("orders roles, overrides a root's chain and inherits the base without 
       );
       expect(yield* setRootOverride("root", "reviewer", null, 1)).toEqual({
         overridden: false,
+        revision: 2,
+      });
+      expect((yield* rootRoleViews("root")).find((view) => view.slug === "reviewer")).toMatchObject(
+        { overridden: false, rootChain: null, rootRevision: 2 },
+      );
+      expect(yield* setRootOverride("root", "reviewer", [gpt], 2)).toEqual({
+        overridden: true,
+        revision: 3,
+      });
+      expect(yield* Effect.flip(setRootOverride("root", "reviewer", [opus], 1))).toEqual(
+        new OrchStale({ currentRevision: 3 }),
+      );
+      expect(yield* setRootOverride("root", "critic", null, 0)).toEqual({
+        overridden: false,
         revision: 0,
       });
       expect(yield* Effect.flip(setRootOverride("root", "nobody", [], 0))).toMatchObject({
@@ -187,6 +202,35 @@ it.effect("caps a role or pool across trees inside the reservation transaction",
       expect(yield* store.reserve(reservation("c", "reviewer"), 24, cap)).toMatchObject({
         created: true,
       });
+    }),
+  ),
+);
+
+it.effect("a revived reservation passes the same role cap as a new one, across roots", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const cap = { slugs: ["reviewer"], limit: 1 };
+      const a = yield* store.reserve(reservation("a", "reviewer"), 24, cap);
+      if (a === "full" || a === "role_full") return expect.unreachable();
+      yield* store.releaseReservation(a.row.id, "refused");
+      const b = yield* store.reserve(
+        { ...reservation("b", "reviewer"), rootThreadId: "other-root" },
+        24,
+        cap,
+      );
+      expect(b).toMatchObject({ created: true });
+      expect(yield* store.reserve(reservation("a", "reviewer"), 24, cap)).toBe("role_full");
+      expect(yield* store.getReservation(a.row.id)).toMatchObject({ state: "released" });
+      if (b === "full" || b === "role_full") return expect.unreachable();
+      yield* store.releaseReservation(b.row.id, "terminal");
+      expect(yield* store.reserve(reservation("a", "reviewer"), 24, cap)).toMatchObject({
+        created: true,
+        row: { id: a.row.id, state: "reserved" },
+      });
+      yield* store.releaseReservation(a.row.id, "refused");
+      yield* store.reserve({ ...reservation("c", "implementer"), rootThreadId: "root-a" }, 1, null);
+      expect(yield* store.reserve(reservation("a", "reviewer"), 1, null)).toBe("full");
     }),
   ),
 );

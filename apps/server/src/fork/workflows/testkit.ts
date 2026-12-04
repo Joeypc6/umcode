@@ -32,7 +32,7 @@ import { unavailable, WorkflowForge } from "../../workflows/WorkflowForge.ts";
 import * as WorkflowRuntime from "../../workflows/WorkflowRuntime.ts";
 import type { WorkflowDefinition } from "../../workflows/workflow.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
-import { WorkflowInputError } from "../../workflows/Workflows.ts";
+import { WorkflowInputError, WorkflowRunNotFoundError } from "../../workflows/Workflows.ts";
 import * as WorkflowStore from "../../workflows/WorkflowStore.ts";
 import { kickDrivers, whileAdmitting } from "./driver.ts";
 import { hostedWith } from "./host.ts";
@@ -231,6 +231,7 @@ export interface Faults {
   dieAppendSettle: boolean;
   failCallReads: number;
   failNotice: number;
+  failAgentReads: number;
 }
 
 export interface KitOptions {
@@ -288,6 +289,7 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
     dieAppendSettle: false,
     failCallReads: 0,
     failNotice: 0,
+    failAgentReads: 0,
   };
   const defaults = { model: { instanceId: "codex", model: "gpt-5" } as ModelRef | undefined };
   const faulty = Layer.effect(
@@ -302,6 +304,16 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
           }
           return service.signal(...input);
         },
+        get: (runId) =>
+          service.get(runId).pipe(
+            Effect.flatMap((detail) => {
+              if (detail.run.workflow !== HOST_AGENT || faults.failAgentReads <= 0) {
+                return Effect.succeed(detail);
+              }
+              faults.failAgentReads -= 1;
+              return Effect.fail(new WorkflowRunNotFoundError({ runId }));
+            }),
+          ),
         start: (name, input, startOptions) => {
           if (name === HOST_AGENT && faults.failAgentStart > 0) {
             faults.failAgentStart -= 1;

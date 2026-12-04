@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import type { CooldownView, RoleChainEntry, RoleRoute } from "../wire";
+import type { CooldownView, RoleChainEntry, RoleConfigView, RoleRoute } from "../wire";
 import {
+  applyRoleEdit,
   entryState,
   moveEntry,
   parseConcurrency,
@@ -54,6 +55,139 @@ describe("chain edits", () => {
     expect(off[1]).toEqual({ ...entry("b"), disabled: true });
     expect(off[0]).toBe(chain[0]);
     expect(toggleDisabled(off, 1)[1]).toEqual(entry("b"));
+  });
+});
+
+describe("applyRoleEdit", () => {
+  const [a, b, c] = [entry("a"), entry("b"), entry("c")] as [
+    RoleChainEntry,
+    RoleChainEntry,
+    RoleChainEntry,
+  ];
+  const role = (over: Partial<RoleConfigView> = {}): RoleConfigView => ({
+    slug: "reviewer",
+    label: "Reviewer",
+    kind: "core",
+    glyph: "scan-eye",
+    tint: "amber",
+    inheritsFrom: null,
+    upstreamRole: "review",
+    chain: [a, b],
+    effectiveChain: [],
+    overridden: false,
+    rootChain: null,
+    rootRevision: 4,
+    maxConcurrent: null,
+    poolName: null,
+    sortKey: 0,
+    revision: 7,
+    ...over,
+  });
+  const chainOf = (write: ReturnType<typeof applyRoleEdit>) => write?.request.chain;
+
+  it("sends a global chain edit on the shown role's revision", () => {
+    expect(applyRoleEdit(role(), "global", { kind: "addEntry", entry: c })).toEqual({
+      scope: "global",
+      revision: 7,
+      request: { chain: [a, b, c] },
+    });
+    expect(
+      chainOf(applyRoleEdit(role(), "global", { kind: "removeEntry", entry: a, index: 0 })),
+    ).toEqual([b]);
+    expect(
+      chainOf(applyRoleEdit(role(), "global", { kind: "moveEntry", entry: a, index: 0, delta: 1 })),
+    ).toEqual([b, a]);
+    expect(
+      chainOf(applyRoleEdit(role(), "global", { kind: "toggleEntry", entry: b, index: 1 })),
+    ).toEqual([a, { ...b, disabled: true }]);
+  });
+
+  it("sends a root chain edit only on an override, on the root revision", () => {
+    const overridden = role({ overridden: true, rootChain: [c] });
+    expect(applyRoleEdit(overridden, "root", { kind: "addEntry", entry: a })).toEqual({
+      scope: "root",
+      revision: 4,
+      request: { chain: [c, a] },
+    });
+    expect(applyRoleEdit(role(), "root", { kind: "addEntry", entry: a })).toBeNull();
+  });
+
+  it("keeps the other editor's chain when only the limits are edited", () => {
+    const fresh = role({ chain: [a, b, c], revision: 9 });
+    const limits = { maxConcurrent: 2, poolName: "gpu" };
+    expect(applyRoleEdit(fresh, "global", { kind: "setLimits", limits }, true)).toEqual({
+      scope: "global",
+      revision: 9,
+      request: { chain: [a, b, c], ...limits },
+    });
+    expect(applyRoleEdit(fresh, "root", { kind: "setLimits", limits }, true)).toBeNull();
+  });
+
+  it("appends to the fresh chain so both editors' fallbacks stay, unless it is already there", () => {
+    const fresh = role({ chain: [a, b, c], revision: 9 });
+    const d = entry("d");
+    expect(chainOf(applyRoleEdit(fresh, "global", { kind: "addEntry", entry: d }, true))).toEqual([
+      a,
+      b,
+      c,
+      d,
+    ]);
+    expect(applyRoleEdit(fresh, "global", { kind: "addEntry", entry: c }, true)).toBeNull();
+    expect(chainOf(applyRoleEdit(fresh, "global", { kind: "addEntry", entry: c }))).toEqual([
+      a,
+      b,
+      c,
+      c,
+    ]);
+  });
+
+  it("finds the same entry where it moved, and refuses when it is gone, changed or ambiguous", () => {
+    const shifted = role({ chain: [c, a, b], revision: 9 });
+    expect(
+      chainOf(applyRoleEdit(shifted, "global", { kind: "removeEntry", entry: b, index: 1 }, true)),
+    ).toEqual([c, a]);
+    expect(
+      chainOf(
+        applyRoleEdit(shifted, "global", { kind: "moveEntry", entry: a, index: 0, delta: 1 }, true),
+      ),
+    ).toEqual([c, b, a]);
+    const gone = role({ chain: [a, c], revision: 9 });
+    expect(
+      applyRoleEdit(gone, "global", { kind: "removeEntry", entry: b, index: 1 }, true),
+    ).toBeNull();
+    const changed = role({ chain: [a, { ...b, disabled: true }], revision: 9 });
+    expect(
+      applyRoleEdit(changed, "global", { kind: "toggleEntry", entry: b, index: 1 }, true),
+    ).toBeNull();
+    const twins = role({ chain: [c, b, b], revision: 9 });
+    expect(
+      applyRoleEdit(twins, "global", { kind: "removeEntry", entry: b, index: 0 }, true),
+    ).toBeNull();
+    expect(
+      chainOf(applyRoleEdit(twins, "global", { kind: "removeEntry", entry: b, index: 2 }, true)),
+    ).toEqual([c, b]);
+  });
+
+  it("refuses a move that would leave the chain", () => {
+    expect(
+      applyRoleEdit(role(), "global", { kind: "moveEntry", entry: b, index: 1, delta: 1 }),
+    ).toBeNull();
+  });
+
+  it("copies the fresh chain into an override, and refuses when another editor already did", () => {
+    const fresh = role({ chain: [a, b, c], revision: 9, rootRevision: 6 });
+    expect(applyRoleEdit(fresh, "root", { kind: "setOverride", on: true }, true)).toEqual({
+      scope: "root",
+      revision: 6,
+      request: { chain: [a, b, c] },
+    });
+    const taken = role({ overridden: true, rootChain: [c] });
+    expect(applyRoleEdit(taken, "root", { kind: "setOverride", on: true }, true)).toBeNull();
+    expect(applyRoleEdit(taken, "root", { kind: "setOverride", on: false }, true)).toEqual({
+      scope: "root",
+      revision: 4,
+      request: { chain: null },
+    });
   });
 });
 

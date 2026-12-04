@@ -1,5 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 
 import * as McpToolAccessTestkit from "../../../mcp/McpToolAccess.testkit.ts";
@@ -8,7 +10,13 @@ import { turnsUsage } from "../../workflows/driver.ts";
 import { resetLiveRolesForTests, setProviders } from "../roles/cache.ts";
 import { layerMemory, OrchStore } from "../store.ts";
 import { fakeProvider } from "../testkit.ts";
-import { invalidateThreadBurn, resetBurnForTests, threadBurnOf, treeBurn } from "./burn.ts";
+import {
+  invalidateThreadBurn,
+  resetBurnForTests,
+  threadBurn,
+  threadBurnOf,
+  treeBurn,
+} from "./burn.ts";
 
 const done = (id: string, attempt: string | null, tokens: number, over: object = {}) => ({
   id,
@@ -220,4 +228,40 @@ it.effect(
       yield* treeBurn("root");
       expect(calls.slice(before)).toEqual(["lead"]);
     }).pipe(Effect.provide(Layer.mergeAll(layerMemory, threads))),
+);
+
+it.effect("never caches a read that an invalidation overtook", () =>
+  Effect.gen(function* () {
+    resetBurnForTests();
+    let tokens = 10;
+    const gate = yield* Deferred.make<void>();
+    const reading = yield* Deferred.make<void>();
+    let held = true;
+    const slow = Layer.mock(ThreadManagementService.ThreadManagementService)({
+      getThreadShell: (id) =>
+        Effect.succeed({
+          ...McpToolAccessTestkit.liveThreadShell(id),
+          modelSelection: SHELL,
+        } as never),
+      getThreadRecords: () => {
+        const snapshot = records([done("t", null, tokens)]);
+        if (!held) return Effect.succeed(snapshot as never);
+        held = false;
+        return Deferred.succeed(reading, undefined).pipe(
+          Effect.andThen(Deferred.await(gate)),
+          Effect.as(snapshot as never),
+        );
+      },
+    });
+    yield* Effect.gen(function* () {
+      const stale = yield* Effect.forkChild(threadBurn("thread"));
+      yield* Deferred.await(reading);
+      tokens = 20;
+      invalidateThreadBurn("thread", undefined);
+      yield* Deferred.succeed(gate, undefined);
+      expect((yield* Fiber.join(stale)).tokens).toBe(10);
+      expect((yield* threadBurn("thread")).tokens).toBe(20);
+      expect((yield* threadBurn("thread")).tokens).toBe(20);
+    }).pipe(Effect.provide(slow));
+  }),
 );

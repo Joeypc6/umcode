@@ -605,15 +605,12 @@ describe("roles view", () => {
     });
   });
 
-  it("adds a fallback from the model picker with a reasoning effort", async () => {
-    const { stub, screen } = await openRoles();
-    using _s = stub;
-    await using _m = screen;
-    await clickButton("Add fallback to Reviewer");
+  const addFallback = async (roleLabel: string, providerName: string) => {
+    await clickButton(`Add fallback to ${roleLabel}`);
     const picker = page.getByRole("dialog");
     await expect.element(picker).toBeVisible();
     await act(() =>
-      (picker.getByRole("button", { name: "Codex" }).element() as HTMLElement).click(),
+      (picker.getByRole("button", { name: providerName }).element() as HTMLElement).click(),
     );
     const option = picker.getByRole("option", { name: /^GPT 6\.2 Sol/ });
     await expect.element(option).toBeVisible();
@@ -624,6 +621,13 @@ describe("roles view", () => {
     );
     await act(() => (page.getByRole("option", { name: "High" }).element() as HTMLElement).click());
     await clickButton("Add");
+  };
+
+  it("adds a fallback from the model picker with a reasoning effort", async () => {
+    const { stub, screen } = await openRoles();
+    using _s = stub;
+    await using _m = screen;
+    await addFallback("Reviewer", "Codex");
     await expect.poll(() => lastCall(stub)?.path).toBe("/roles/reviewer");
     const body = lastCall(stub)?.body as {
       chain: Array<Record<string, unknown>>;
@@ -739,14 +743,27 @@ describe("roles view", () => {
     });
   });
 
-  it("retries a stale save once on the current revision and says it reloaded", async () => {
+  const STALE = { status: 409, body: { error: "stale", message: "Stale.", currentRevision: 9 } };
+  const CHANGED = "Changed elsewhere; reloaded.";
+
+  const changedElsewhere = (stub: Stub, replacement: { slug: string }) => {
+    stub.roles = stub.roles.map((candidate) =>
+      (candidate as { slug: string }).slug === replacement.slug ? replacement : candidate,
+    );
+  };
+
+  const reviewerWith = (over: Record<string, unknown>) =>
+    role("reviewer", "Reviewer", { glyph: "scan-eye", tint: "amber", ...over });
+
+  it("retries a stale reorder once on the fresh revision and says it reloaded", async () => {
     const { stub, screen } = await openRoles();
     using _s = stub;
     await using _m = screen;
-    stub.responses.push({
-      status: 409,
-      body: { error: "stale", message: "Stale.", currentRevision: 9 },
-    });
+    changedElsewhere(
+      stub,
+      role("implementer", "Implementer", { chain: [entry("claude"), entry("codex")], revision: 9 }),
+    );
+    stub.responses.push(STALE);
     const handle = page.getByRole("article", { name: "Implementer" }).getByRole("button", {
       name: "Reorder Primary",
     });
@@ -754,7 +771,135 @@ describe("roles view", () => {
     await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
     await expect.poll(() => stub.calls.length).toBe(2);
     expect(stub.calls.map((call) => call.body?.expectedRevision)).toEqual([7, 9]);
-    await expect.element(page.getByText("Changed elsewhere; reloaded.")).toBeVisible();
+    await expect.element(page.getByText(CHANGED)).toBeVisible();
+  });
+
+  it("keeps another editor's chain when a stale limits save is retried", async () => {
+    const { stub, screen } = await openRoles();
+    using _s = stub;
+    await using _m = screen;
+    changedElsewhere(
+      stub,
+      reviewerWith({ chain: [entry("cursor"), entry("claude")], revision: 9 }),
+    );
+    stub.responses.push(STALE);
+    const reviewer = page.getByRole("article", { name: "Reviewer" });
+    await userEvent.fill(reviewer.getByLabelText("Max concurrent"), "4");
+    await userEvent.tab();
+    await expect.poll(() => stub.calls.length).toBe(2);
+    expect(stub.calls[0]?.body).toMatchObject({ chain: [entry("cursor")], expectedRevision: 7 });
+    expect(stub.calls[1]?.body).toEqual({
+      chain: [entry("cursor"), entry("claude")],
+      maxConcurrent: 4,
+      poolName: null,
+      expectedRevision: 9,
+    });
+    await expect.element(page.getByText(CHANGED)).toBeVisible();
+  });
+
+  it("keeps both fallbacks when another editor added one to the global chain", async () => {
+    const { stub, screen } = await openRoles();
+    using _s = stub;
+    await using _m = screen;
+    changedElsewhere(
+      stub,
+      reviewerWith({ chain: [entry("cursor"), entry("claude")], revision: 9 }),
+    );
+    stub.responses.push(STALE);
+    await addFallback("Reviewer", "Codex");
+    await expect.poll(() => stub.calls.length).toBe(2);
+    expect(stub.calls[1]?.path).toBe("/roles/reviewer");
+    expect(stub.calls[1]?.body).toEqual({
+      chain: [
+        entry("cursor"),
+        entry("claude"),
+        entry("codex", "gpt-6.2-sol", { options: [{ id: "effort", value: "high" }] }),
+      ],
+      expectedRevision: 9,
+    });
+    await expect.element(page.getByText(CHANGED)).toBeVisible();
+  });
+
+  it("keeps both fallbacks when another editor added one to this root's override", async () => {
+    const mine = reviewerWith({
+      chain: [entry("cursor")],
+      overridden: true,
+      rootChain: [entry("codex")],
+      effectiveChain: effective([entry("codex")], "reviewer"),
+    });
+    const { stub, screen } = await openRoles({ roles: [IMPLEMENTER, SPECCER, mine] });
+    using _s = stub;
+    await using _m = screen;
+    changedElsewhere(
+      stub,
+      reviewerWith({
+        chain: [entry("cursor")],
+        overridden: true,
+        rootChain: [entry("codex"), entry("claude")],
+        rootRevision: 6,
+        effectiveChain: effective([entry("codex"), entry("claude")], "reviewer"),
+      }),
+    );
+    stub.responses.push(STALE);
+    await clickButton("This root");
+    await addFallback("Reviewer", "Codex");
+    await expect.poll(() => stub.calls.length).toBe(2);
+    expect(stub.calls[1]?.path).toMatch(/^\/threads\/root-usage-\d+\/roles\/reviewer$/);
+    expect(stub.calls[1]?.body).toEqual({
+      chain: [
+        entry("codex"),
+        entry("claude"),
+        entry("codex", "gpt-6.2-sol", { options: [{ id: "effort", value: "high" }] }),
+      ],
+      expectedRevision: 6,
+    });
+    await expect.element(page.getByText(CHANGED)).toBeVisible();
+  });
+
+  it.each([
+    ["Disable", "removed"],
+    ["Remove", "changed"],
+  ])(
+    "does not send a second save when %s meets an entry another editor %s",
+    async (action, how) => {
+      const { stub, screen } = await openRoles();
+      using _s = stub;
+      await using _m = screen;
+      const fresh =
+        how === "removed"
+          ? [entry("claude")]
+          : [entry("claude"), entry("codex", "gpt-6.2-sol", { disabled: true })];
+      changedElsewhere(stub, role("implementer", "Implementer", { chain: fresh, revision: 9 }));
+      stub.responses.push(STALE);
+      await clickButton("Actions for Fallback 1 gpt-6.2-sol");
+      await act(() =>
+        (page.getByRole("menuitem", { name: action }).element() as HTMLElement).click(),
+      );
+      await expect.element(page.getByText(CHANGED)).toBeVisible();
+      expect(stub.calls).toHaveLength(1);
+      expect(stub.calls[0]?.body).toMatchObject({ expectedRevision: 7 });
+    },
+  );
+
+  it("does not overwrite a custom role another editor just created", async () => {
+    const { stub, screen } = await openRoles();
+    using _s = stub;
+    await using _m = screen;
+    stub.responses.push(STALE);
+    await clickButton(/^Specialized & custom roles/);
+    await clickButton("Add role");
+    const form = page.getByRole("form", { name: "Add role" });
+    await userEvent.fill(form.getByLabelText("Slug"), "docs-writer");
+    await userEvent.fill(form.getByLabelText("Label"), "Docs Writer");
+    await act(() =>
+      (page.getByRole("button", { name: "Create role" }).element() as HTMLElement).click(),
+    );
+    await expect.element(page.getByText(CHANGED)).toBeVisible();
+    expect(stub.calls).toHaveLength(1);
+    expect(stub.calls[0]).toMatchObject({
+      path: "/roles/docs-writer",
+      body: { expectedRevision: 0 },
+    });
   });
 
   it("shows the banner and keeps the old chain when the retry is stale too", async () => {

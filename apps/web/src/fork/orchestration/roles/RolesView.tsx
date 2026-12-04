@@ -21,10 +21,10 @@ import { cn } from "~/lib/utils";
 import {
   cooldownClearAtom,
   cooldownSetAtom,
+  roleCreateAtom,
   roleDeleteAtom,
+  roleEditAtom,
   roleOrderAtom,
-  roleSaveAtom,
-  rootRoleOverrideAtom,
 } from "../clientAtoms";
 import type { Mutated } from "../client";
 import type { RoleChainEntry, RoleConfigView, RootRoles } from "../wire";
@@ -62,10 +62,10 @@ export function RolesView({
   const nowMinute = useNowMinute();
   const now = Date.parse(`${nowMinute}:00Z`);
 
-  const saveRole = useAtomSet(roleSaveAtom, { mode: "promiseExit" });
+  const createRole = useAtomSet(roleCreateAtom, { mode: "promiseExit" });
+  const editRole = useAtomSet(roleEditAtom, { mode: "promiseExit" });
   const deleteRole = useAtomSet(roleDeleteAtom, { mode: "promiseExit" });
   const orderRoles = useAtomSet(roleOrderAtom, { mode: "promiseExit" });
-  const overrideRole = useAtomSet(rootRoleOverrideAtom, { mode: "promiseExit" });
   const setCooldown = useAtomSet(cooldownSetAtom, { mode: "promiseExit" });
   const clearCooldown = useAtomSet(cooldownClearAtom, { mode: "promiseExit" });
 
@@ -90,38 +90,8 @@ export function RolesView({
   };
 
   const actions: RoleCardActions = {
-    setChain: async (role, chain) =>
-      settle(
-        scope === "global"
-          ? await saveRole({
-              slug: role.slug,
-              expectedRevision: role.revision,
-              request: { chain },
-            })
-          : await overrideRole({
-              threadId: root.threadId,
-              slug: role.slug,
-              chain,
-              expectedRevision: role.rootRevision,
-            }),
-      ),
-    setOverride: async (role, on) =>
-      settle(
-        await overrideRole({
-          threadId: root.threadId,
-          slug: role.slug,
-          chain: on ? role.chain : null,
-          expectedRevision: role.rootRevision,
-        }),
-      ),
-    setLimits: async (role, limits) =>
-      settle(
-        await saveRole({
-          slug: role.slug,
-          expectedRevision: role.revision,
-          request: { chain: role.chain, ...limits },
-        }),
-      ),
+    edit: async (role, edit) =>
+      settle(await editRole({ threadId: root.threadId, role, scope, edit })),
     remove: async (role) => settle(await deleteRole(role.slug)),
     move: (role, direction) => {
       const slugs = other.map((candidate) => candidate.slug);
@@ -145,8 +115,7 @@ export function RolesView({
       }).then(settle),
   };
 
-  const create = async ({ slug, request }: NewRole) =>
-    settle(await saveRole({ slug, request, expectedRevision: 0 }));
+  const create = async ({ slug, request }: NewRole) => settle(await createRole({ slug, request }));
 
   const card = (role: RoleConfigView) => (
     <RoleCard

@@ -17,48 +17,49 @@ const before = (text: string, first: string, second: string) => {
 };
 
 const limit = { class: "usage_limit", message: "limit", code: null, retryable: false } as const;
+const auth = { class: "permission_error", message: "auth", code: null, retryable: false } as const;
 
-describe("entry gate 2.0: a provider turn row exists before the prompt leaves", () => {
-  it("Claude announces the running provider turn, then offers the user message", () => {
+const DRIVERS = ["claudeAgent", "acpRegistry", "antigravity", "kiro", "fx", "codex", null];
+
+describe("entry gate 2.0: no adapter proves its turn row is stored before the prompt leaves", () => {
+  it("Claude and ACP only queue the running turn; a separate consumer stores it", () => {
     const claude = source("apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts");
-    const attach = claude.indexOf("// An init that arrived before this turn attached");
-    before(claude.slice(attach), 'type: "provider_turn.updated"', "const offerUserMessage =");
-    expect(claude.slice(attach)).toContain(
-      "yield* attachTurn;\n              yield* offerUserMessage;",
-    );
-    expect(isPreExecutionFailure(limit, 0, "claudeAgent")).toBe(true);
-  });
-
-  it("ACP emits the running provider turn before runtime.prompt, for every ACP-built driver", () => {
-    const acp = source("packages/provider-acp/src/server/adapter.ts");
     before(
-      acp,
-      'type: "provider_turn.updated",\n              driver,\n              threadId: turnInput.threadId,\n              providerTurn: runningTurn,',
-      "runtime.prompt({ prompt: promptParts!.prompt }, promptOptions)",
+      claude,
+      "const emitProviderEvent = (event: ProviderAdapter.ProviderAdapterV2Event) => {",
+      "return Queue.offer(events, event).pipe(Effect.asVoid);",
     );
-    for (const path of [
-      "apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts",
-      "packages/provider-acp-registry/src/server/adapter.ts",
-      "packages/provider-kiro/src/server/adapter.ts",
-      "packages/provider-fx/src/server/adapter.ts",
-    ]) {
-      expect(source(path), path).toContain("makeAcpAdapterV2");
-    }
-    for (const driver of ["acpRegistry", "antigravity", "kiro", "fx"]) {
-      expect(isPreExecutionFailure(limit, 0, driver), driver).toBe(true);
-    }
+    const acp = source("packages/provider-acp/src/server/adapter.ts");
+    expect(acp).toContain(
+      "const emitProviderEvent = (event: ProviderAdapter.ProviderAdapterV2Event) =>\n          Queue.offer(events, event).pipe(Effect.asVoid);",
+    );
+    const runs = source("apps/server/src/orchestration-v2/RunExecutionService.ts");
+    before(runs, "const providerEventFiber = yield* eventSink", ".consumeProviderEvents(");
   });
 
-  it("Codex sends turn/start before it registers the provider turn, so it retries only start refusals", () => {
+  it("a failed start interrupts that consumer, so a missing turn row proves nothing", () => {
+    const runs = source("apps/server/src/orchestration-v2/RunExecutionService.ts");
+    before(
+      runs,
+      '"orchestration V2 provider turn start failed"',
+      "Effect.andThen(Fiber.interrupt(providerEventFiber))",
+    );
+  });
+
+  it("Codex sends turn/start before it registers the provider turn", () => {
     const codex = source("apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts");
     before(
       codex,
       '.request("turn/start", turnStartParams)',
       "yield* registerRootTurn({\n              ...pendingTurn,",
     );
-    expect(TURN_BEFORE_PROMPT.has("codex")).toBe(false);
-    expect(isPreExecutionFailure(limit, 0, "codex")).toBe(false);
-    expect(isPreExecutionFailure(limit, 1, "claudeAgent")).toBe(false);
-    expect(isPreExecutionFailure(limit, 0, null)).toBe(false);
+  });
+
+  it("so every driver retries only positively identified start refusals", () => {
+    expect(TURN_BEFORE_PROMPT.size).toBe(0);
+    for (const driver of DRIVERS) {
+      expect(isPreExecutionFailure(limit, 0, driver), String(driver)).toBe(false);
+      expect(isPreExecutionFailure(auth, 0, driver), String(driver)).toBe(false);
+    }
   });
 });

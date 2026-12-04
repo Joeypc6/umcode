@@ -822,6 +822,60 @@ it.effect("keeps counting a worker whose script is still running", () => {
   }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), fake.layer, workflowsLayer)));
 });
 
+it.effect("keeps a live fallback attempt counted in the tree and its role cap", () => {
+  const fake = new FakeWorld();
+  fake.add("root");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const jobs = yield* WorkflowsJobStore;
+    yield* openJob(jobs, "key", "script-root", "root");
+    yield* journalWorker(jobs, "root", "a", "run-a0", "settled");
+    yield* jobs.appendAttempt({
+      runId: "script-root",
+      callName: "a",
+      attemptIndex: 1,
+      attemptKey: "a~a1",
+      payloadJson: "{}",
+      payloadHash: "a~a1",
+      modelJson: null,
+      routeJson: null,
+      decisionJson: "{}",
+      failed: { attemptKey: "a", tokenDelta: 0, tokenUnknown: false },
+    });
+    yield* jobs.journalAttempt({
+      runId: "script-root",
+      callName: "a",
+      attemptKey: "a~a1",
+      attemptIndex: 1,
+      payloadJson: "{}",
+      payloadHash: "a~a1",
+      reservationId: "res-a1",
+    });
+    yield* jobs.bindAttemptChild("script-root", "a~a1", "run-a1");
+    const slot = {
+      id: "res-a1",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      kind: "script_attempt" as const,
+      requestKey: "script-root/a~a1",
+      roleSlug: "reviewer",
+      roleSource: "script_opt",
+    };
+    yield* store.reserve(slot, 24);
+    yield* store.bindReservation("res-a1", { childRunId: "run-a1" });
+    expect(yield* handleStoredEvent(createdWorker(1, "worker-a1", "run-a1"))).toBe(true);
+    expect(yield* store.getMember("worker-a1")).toMatchObject({
+      attempt: 1,
+      endedAt: null,
+      roleSlug: "reviewer",
+    });
+    expect(yield* store.activeCount("root")).toBe(1);
+    const other = { ...slot, id: "res-b", requestKey: "script-root/b", rootThreadId: "other" };
+    expect(yield* store.reserve(other, 24, { slugs: ["reviewer"], limit: 1 })).toBe("role_full");
+    expect(yield* store.reserve({ ...other, rootThreadId: "root" }, 1, null)).toBe("full");
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), fake.layer, workflowsLayer)));
+});
+
 const failingOrigin = (state: { failures: number }) =>
   Layer.effect(
     WorkflowsJobStore,

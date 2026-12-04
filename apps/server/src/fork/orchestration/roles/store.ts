@@ -196,7 +196,11 @@ const loadOverrides = Effect.fn("OrchRoles.loadOverrides")(function* (rootThread
   const store = yield* OrchStore;
   const rows = yield* store.listRootRoles(rootThreadId);
   return {
-    chains: new Map(rows.map((row) => [row.slug, parseChain(row.chainJson)] as const)),
+    chains: new Map(
+      rows.flatMap((row) =>
+        row.chainJson === null ? [] : [[row.slug, parseChain(row.chainJson)] as const],
+      ),
+    ),
     revisions: new Map(rows.map((row) => [row.slug, row.revision] as const)),
   } satisfies RootOverrides;
 });
@@ -346,5 +350,5 @@ export const setRootOverride = Effect.fn("OrchRoles.override")(function* (
     expectedRevision,
   );
   publishRoles(rootThreadId);
-  return { overridden: saved !== null, revision: saved?.revision ?? 0 };
+  return { overridden: saved?.chainJson != null, revision: saved?.revision ?? 0 };
 });

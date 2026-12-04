@@ -566,7 +566,7 @@ it.live("routes a role in the ops roles section, with root overrides and owner c
           `/api/fork/orchestration/threads/${ROOT}/roles/reviewer`,
           { body: json({ chain: null, expectedRevision: 1 }) },
         );
-        expect(yield* removed.json).toEqual({ version: 1, overridden: false, revision: 0 });
+        expect(yield* removed.json).toEqual({ version: 1, overridden: false, revision: 2 });
       }),
     OWNER,
     routing,

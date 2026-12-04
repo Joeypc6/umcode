@@ -7,7 +7,13 @@ import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
 import { layerMemory } from "../store.ts";
 import { FakeRouting, fakeProvider } from "../testkit.ts";
 import type { EffectiveChainEntry, RoleChainEntry } from "../wire.ts";
-import { noTargetText, pickTarget, resolveRoleTarget, type PickInput } from "./resolve.ts";
+import {
+  inheritedExclusionText,
+  noTargetText,
+  pickTarget,
+  resolveRoleTarget,
+  type PickInput,
+} from "./resolve.ts";
 import { resetRolesSnapshotForTests, saveRole } from "./store.ts";
 
 const NOW = Date.parse("2026-12-04T12:00:00.000Z");
@@ -217,7 +223,7 @@ describe("pickTarget", () => {
     expect(canonical).toMatchObject({ entryIndex: 1, skipped: [{ reason: "excluded_by_caller" }] });
   });
 
-  it("records the alias's canonical slug and the effort from the reasoning option", () => {
+  it("sends an alias as configured, as upstream would, with the effort from the reasoning option", () => {
     const withAlias = {
       ...claude,
       models: [{ ...claude.models[0]!, aliases: ["opus"] }],
@@ -232,7 +238,7 @@ describe("pickTarget", () => {
     );
     expect(route.target).toEqual({
       providerInstanceId: "claudeAgent",
-      model: "claude-opus",
+      model: "Opus",
       options: [{ id: "effort", value: "high" }],
       effort: "high",
     });
@@ -278,7 +284,7 @@ describe("pickTarget", () => {
     expect(route).toMatchObject({ entryIndex: 1, skipped: [{ reason: "start_refused" }] });
   });
 
-  it("strips an Antigravity suffixed id into model plus thinking level", () => {
+  it("accepts an Antigravity suffixed id and sends it as configured for upstream to split", () => {
     const thinking = { ...reasoning, id: "thinking", options: [{ id: "high", label: "High" }] };
     const agy = fakeProvider({
       instanceId: "antigravity",
@@ -292,8 +298,7 @@ describe("pickTarget", () => {
     expect(route.skipped).toEqual([]);
     expect(route.target).toEqual({
       providerInstanceId: "antigravity",
-      model: "gemini-3-pro",
-      options: [{ id: "thinking", value: "high" }],
+      model: "gemini-3-pro-high",
       effort: "high",
     });
   });
@@ -333,4 +338,18 @@ it.effect("refreshes a skipped instance once before a model_missing skip is fina
     expect(gone.entryIndex).toBe(1);
     expect(routing.refreshed).toEqual(["claudeAgent", "claudeAgent"]);
   }).pipe(Effect.provide(Layer.mergeAll(layerMemory, routing.layer())));
+});
+
+describe("inheritedExclusionText", () => {
+  it("passes without excludeModels, refuses an excluded or unknown inherited target", () => {
+    const target = { instanceId: "claudeAgent", model: "opus" };
+    const withAlias = { ...claude, models: [{ ...claude.models[0]!, aliases: ["opus"] }] } as never;
+    expect(inheritedExclusionText("reviewer", undefined, null, undefined)).toBeUndefined();
+    expect(inheritedExclusionText("reviewer", [], null, undefined)).toBeUndefined();
+    expect(inheritedExclusionText("reviewer", ["gpt-5"], target, withAlias)).toBeUndefined();
+    expect(inheritedExclusionText("reviewer", ["claude-opus"], target, withAlias)).toContain(
+      "would inherit claudeAgent/opus",
+    );
+    expect(inheritedExclusionText("reviewer", ["gpt-5"], null, undefined)).toContain("is unknown");
+  });
 });

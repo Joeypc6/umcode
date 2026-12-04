@@ -101,6 +101,13 @@ export interface AttemptRow {
   readonly tokenDelta: number | null;
   readonly tokenUnknown: boolean;
   readonly charged: boolean;
+  /** Why an attempt closed unstarted: only `start_refused` may retry, `refused` (fence or admission) settles. */
+  readonly refusal: AttemptRefusal | null;
+}
+
+export interface AttemptRefusal {
+  readonly kind: "start_refused" | "refused";
+  readonly reason: string;
 }
 
 /** The next attempt of a call, journaled in the same write that settles and charges the failed one. */
@@ -125,6 +132,7 @@ export interface UnboundClose {
   readonly status: "refused" | "stopped";
   readonly startRefused?: string;
   readonly settle?: unknown;
+  readonly refusal?: AttemptRefusal;
 }
 
 export interface EventRow {
@@ -284,11 +292,13 @@ export class WorkflowsJobStore extends Context.Service<
       name: string,
       charge: BudgetCharge,
     ) => Effect.Effect<EventRow, Failure>;
+    /** Settles a call with its budget event; with `attemptKey`, the final attempt is charged and closed in the same write. */
     readonly settleCharged: (
       runId: string,
       name: string,
       body: unknown,
       charge: BudgetCharge,
+      attemptKey?: string,
     ) => Effect.Effect<Charged, Failure>;
     readonly settleOf: (runId: string, name: string) => Effect.Effect<EventRow | null, Failure>;
     readonly calls: (runId: string) => Effect.Effect<ReadonlyArray<EventRow>, Failure>;
@@ -512,6 +522,7 @@ interface AttemptDbRow {
   readonly token_delta: number | null;
   readonly token_unknown: number;
   readonly charged: number;
+  readonly outcome_json: string | null;
 }
 
 interface EventDbRow {
@@ -786,7 +797,17 @@ const make = Effect.gen(function* () {
     tokenDelta: row.token_delta,
     tokenUnknown: row.token_unknown === 1,
     charged: row.charged === 1,
+    refusal: refusalOf(row.outcome_json),
   });
+
+  const refusalOf = (json: string | null): AttemptRefusal | null => {
+    if (json === null) return null;
+    const value = parseJson(json) as Partial<AttemptRefusal> | null;
+    return (value?.kind === "start_refused" || value?.kind === "refused") &&
+      typeof value.reason === "string"
+      ? { kind: value.kind, reason: value.reason }
+      : null;
+  };
 
   const attemptRow = (runId: string, name: string) =>
     sql<AttemptDbRow>`SELECT * FROM fork_wf_attempts
@@ -913,6 +934,7 @@ const make = Effect.gen(function* () {
           bound ?? (first ? (yield* callRow(runId, name))?.childRunId : null) ?? null;
         if (recorded !== null) return recorded;
         yield* sql`UPDATE fork_wf_attempts SET status = ${close.status}, hold_reason = NULL,
+            outcome_json = ${close.refusal === undefined ? null : jsonText(close.refusal)},
             updated_at = ${yield* now}
           WHERE run_id = ${runId} AND attempt_key = ${attemptKey} AND status IN ('journaled', 'admitted', 'held')
             AND child_run_id IS NULL`;
@@ -1077,11 +1099,19 @@ const make = Effect.gen(function* () {
     name,
     body,
     charge,
+    attemptKey,
   ) =>
     tx(
       "Could not record a workflow settle.",
       Effect.gen(function* () {
         const budget = yield* chargeIn(runId, name, charge);
+        if (attemptKey !== undefined) {
+          yield* sql`UPDATE fork_wf_attempts SET charged = 1, token_delta = ${charge.delta},
+              token_unknown = ${charge.usageUnknown ? 1 : 0}, hold_reason = NULL,
+              status = CASE WHEN status IN ('journaled', 'admitted', 'held') THEN 'settled' ELSE status END,
+              updated_at = ${yield* now}
+            WHERE run_id = ${runId} AND attempt_key = ${attemptKey} AND charged = 0`;
+        }
         const [existing] = yield* sql<EventDbRow>`SELECT * FROM fork_wf_events
           WHERE run_id = ${runId} AND call_name = ${name} AND kind = 'settle'`;
         const settle =

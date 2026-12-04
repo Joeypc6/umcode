@@ -4,12 +4,15 @@ import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 
 import * as Workflows from "../../workflows/Workflows.ts";
+import { attemptKeyOf } from "../workflows/names.ts";
 import { exitUnlessInterrupted } from "../workflows/scriptHooks.ts";
 import { type AttemptRow, WorkflowsJobStore } from "../workflows/store.ts";
 
+/** `callName` is the logical call; `attempt` picks its `name~a{n}` row, so a live fallback is never read as attempt 0. */
 export interface WorkerRef {
   readonly scriptRunId: string;
   readonly callName: string;
+  readonly attempt?: number | undefined;
   readonly childRunId?: string | null | undefined;
 }
 
@@ -44,11 +47,12 @@ const probeWorker = Effect.fn("OrchWorker.probe")(function* (
   worker: WorkerRef,
 ) {
   const { scriptRunId, callName } = worker;
-  const attempt = yield* jobs.attempt(scriptRunId, callName);
+  const index = worker.attempt ?? 0;
+  const attempt = yield* jobs.attempt(scriptRunId, attemptKeyOf(callName, index));
   const childRunId =
     worker.childRunId ??
     attempt?.childRunId ??
-    (yield* jobs.call(scriptRunId, callName))?.childRunId ??
+    (index === 0 ? (yield* jobs.call(scriptRunId, callName))?.childRunId : null) ??
     null;
   const state = (probe: WorkerProbe, failure?: string): WorkerTerminalState => ({
     probe,

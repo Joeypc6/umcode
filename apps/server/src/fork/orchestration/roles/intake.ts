@@ -9,6 +9,7 @@ import { OrchStore, type MemberRow } from "../store.ts";
 import { RoleRoute } from "../wire.ts";
 import { cooldownFromFailure, isPreExecutionFailure, limitReasonOf } from "./cooldowns.ts";
 import { cachedRootRoles, providerSnapshot } from "./cache.ts";
+import { canonicalModel } from "./modelMatch.ts";
 import { publishRoles, roleRow } from "./store.ts";
 
 const decodeRoute = Schema.decodeUnknownOption(Schema.fromJsonString(RoleRoute));
@@ -91,15 +92,18 @@ export const enqueueFailoverNote = Effect.fn("OrchCooldowns.failoverNote")(funct
   const reason = limitReasonOf(failure);
   if (reason === undefined) return;
   const target = route.target;
+  const provider = providerSnapshot(target.providerInstanceId);
+  const cooledModel =
+    provider === undefined ? target.model : canonicalModel(provider, target.model);
   const cooled = yield* store.listCooldowns(nowIso);
   const until =
     cooled.find(
       (row) =>
         row.providerInstanceId === target.providerInstanceId &&
-        (row.model === target.model || row.model === "*"),
+        (row.model === cooledModel || row.model === "*"),
     )?.untilAt ?? "unknown";
   const label = roleRow(route.roleSlug)?.label ?? route.roleSlug;
-  const driver = providerSnapshot(target.providerInstanceId)?.driver ?? null;
+  const driver = provider?.driver ?? null;
   const pre = isPreExecutionFailure(failure, records?.providerTurns?.length ?? 0, driver);
   const child = linkOf(member.threadId);
   const head = `[Umcode] ${child} (role ${label}, ${target.model})`;

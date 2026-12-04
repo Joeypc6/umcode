@@ -23,7 +23,7 @@ import {
   putRootOverrideAt,
   readyModes,
   type ReadyModes,
-  retryStale,
+  saveRebased,
   SNAPSHOT_SECTIONS,
 } from "./client";
 import {
@@ -923,25 +923,94 @@ describe("role mutations", () => {
     }),
   );
 
-  it.effect("retries a stale edit once on the revision the 409 named and marks it", () =>
-    Effect.gen(function* () {
-      const revisions: Array<number | null> = [];
-      const result = yield* retryStale((revision) => {
-        revisions.push(revision);
-        return Effect.succeed(
-          revision === null
-            ? ({ _tag: "Stale", currentRevision: 9 } as const)
-            : ({ _tag: "Done", value: "ok" } as const),
-        );
-      });
-      expect(revisions).toEqual([null, 9]);
-      expect(result).toEqual({ _tag: "Done", value: "ok", retried: true });
-      const again = yield* retryStale(() =>
-        Effect.succeed({ _tag: "Stale", currentRevision: 2 } as const),
+  describe("saveRebased", () => {
+    const FRESH_CHAIN = [ENTRY, { providerInstanceId: "claude", model: "opus" }];
+    const freshRoles = (chain: ReadonlyArray<object>) => ({
+      version: 1,
+      roles: {
+        roles: [{ ...ROLE_CONFIG, chain, revision: 9 }],
+        routes: {},
+        cooldowns: [],
+      },
+    });
+
+    const run = (
+      staleFirst: boolean,
+      opsBody: unknown,
+      rebase: (fresh: RootRoles) => string | null,
+    ) => {
+      const reads: Array<string> = [];
+      const sent: Array<string> = [];
+      const client = HttpClient.make((req) =>
+        Effect.sync(() => {
+          reads.push(req.url);
+          return HttpClientResponse.fromWeb(
+            req,
+            new Response(JSON.stringify(opsBody), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        }),
       );
-      expect(again._tag).toBe("Stale");
-    }),
-  );
+      const effect = saveRebased({
+        opsUrl: "http://x/threads/t/ops",
+        first: "stale-write",
+        send: (write: string) =>
+          Effect.sync(() => {
+            sent.push(write);
+            return write === "stale-write" && staleFirst
+              ? ({ _tag: "Stale", currentRevision: 9 } as const)
+              : ({ _tag: "Done", value: write } as const);
+          }),
+        rebase,
+      }).pipe(Effect.provideService(HttpClient.HttpClient, client));
+      return { effect, reads, sent };
+    };
+
+    it.effect("reads fresh roles on a 409 and sends only the rebased write, marked retried", () =>
+      Effect.gen(function* () {
+        const { effect, reads, sent } = run(
+          true,
+          freshRoles(FRESH_CHAIN),
+          (fresh) => `rebased:${fresh.roles[0]?.chain.length}`,
+        );
+        const result = yield* effect;
+        expect(reads).toEqual(["http://x/threads/t/ops?sections=roles"]);
+        expect(sent).toEqual(["stale-write", "rebased:2"]);
+        expect(result).toEqual({ _tag: "Done", value: "rebased:2", retried: true });
+      }),
+    );
+
+    it.effect("keeps the Stale and sends nothing more when the edit no longer applies", () =>
+      Effect.gen(function* () {
+        const { effect, sent } = run(true, freshRoles(FRESH_CHAIN), () => null);
+        const result = yield* effect;
+        expect(sent).toEqual(["stale-write"]);
+        expect(result).toEqual({ _tag: "Stale", currentRevision: 9 });
+      }),
+    );
+
+    it.effect("keeps the Stale when the fresh roles cannot be read", () =>
+      Effect.gen(function* () {
+        const { effect, reads, sent } = run(true, { version: 1 }, () => "never");
+        const result = yield* effect;
+        expect(reads).toHaveLength(1);
+        expect(sent).toEqual(["stale-write"]);
+        expect(result._tag).toBe("Stale");
+      }),
+    );
+
+    it.effect("does not read or retry when the first write lands", () =>
+      Effect.gen(function* () {
+        const { effect, reads, sent } = run(false, freshRoles(FRESH_CHAIN), () => "never");
+        const result = yield* effect;
+        expect(reads).toEqual([]);
+        expect(sent).toEqual(["stale-write"]);
+        expect(result).toEqual({ _tag: "Done", value: "stale-write" });
+      }),
+    );
+  });
 });
 
 describe("limits ordering and used-by", () => {

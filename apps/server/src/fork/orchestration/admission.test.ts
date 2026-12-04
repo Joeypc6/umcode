@@ -25,7 +25,8 @@ import {
 import * as Bus from "./bus.ts";
 import { putMember } from "./membershipCache.ts";
 import { layerFile, OrchStore } from "./store.ts";
-import { FakeWorld, layerWithRoots } from "./testkit.ts";
+import { FakeRouting, FakeWorld, fakeProvider, layerWithRoots } from "./testkit.ts";
+import { resetRolesSnapshotForTests } from "./roles/store.ts";
 import { resolveWorkerTerminalState } from "./workerTerminal.ts";
 import {
   WorkflowInputError,
@@ -201,6 +202,47 @@ it.effect("admits script attempts of a member against the same ledger and releas
     ).toEqual({ ok: true });
     installScriptHooks(undefined);
   }).pipe(Effect.scoped, Effect.provide(env())),
+);
+
+it.effect("refuses a chainless script role whose inherited target excludeModels rules out", () =>
+  Effect.gen(function* () {
+    resetRolesSnapshotForTests();
+    yield* Layer.build(admissionLayer);
+    const route = (
+      excludeModels: ReadonlyArray<string>,
+      inherited: { readonly instanceId: string; readonly model: string } | null,
+    ) =>
+      scriptHooks.route({
+        callerThreadId: "root",
+        projectId: "p",
+        runtimeMode: "full-access",
+        roleSlug: "reviewer",
+        excludeModels,
+        inherited,
+      });
+    const gpt = { instanceId: "codex", model: "gpt-5" };
+    expect(yield* route(["gpt-5"], gpt)).toMatchObject({
+      kind: "refused",
+      message: expect.stringContaining("would inherit codex/gpt-5"),
+    });
+    expect(yield* route(["codex/gpt-5"], gpt)).toMatchObject({ kind: "refused" });
+    expect(yield* route(["gpt-5"], null)).toMatchObject({
+      kind: "refused",
+      message: expect.stringContaining("is unknown"),
+    });
+    expect(yield* route(["claude-opus"], gpt)).toMatchObject({ kind: "routed", target: null });
+    installScriptHooks(undefined);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        env(),
+        new FakeRouting([
+          fakeProvider({ instanceId: "codex", driver: "codex", models: ["gpt-5"] }),
+        ]).layer(),
+      ),
+    ),
+  ),
 );
 
 it.effect("refuses a script attempt while its subtree is being cancelled", () =>

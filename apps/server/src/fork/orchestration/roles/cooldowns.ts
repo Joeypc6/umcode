@@ -13,14 +13,8 @@ const CAP_MS = 24 * 60 * MINUTE;
 const RATE_LIMIT = /rate.?limit|429|too many requests/i;
 const CAPACITY = /overloaded|capacity|529|503|unavailable/i;
 
-// Entry gate 2.0 (entryGate.test.ts): these adapters record the provider turn before the prompt leaves; Codex sends first.
-export const TURN_BEFORE_PROMPT: ReadonlySet<string> = new Set([
-  "claudeAgent",
-  "acpRegistry",
-  "antigravity",
-  "kiro",
-  "fx",
-]);
+// Entry gate 2.0 (entryGate.test.ts): no adapter persists its turn row before the prompt leaves, so only start refusals retry.
+export const TURN_BEFORE_PROMPT: ReadonlySet<string> = new Set<string>();
 
 type Failure = Pick<OrchestrationV2ProviderFailure, "class" | "message" | "code" | "retryable"> & {
   readonly resetAt?: string | null | undefined;
@@ -36,7 +30,7 @@ export const limitReasonOf = (failure: Failure): Exclude<CooldownReason, "owner"
   return undefined;
 };
 
-/** A failure that proves the prompt never reached the provider: a limit or auth refusal with no provider turn, on an adapter that records the turn first. */
+/** A failure that proves the prompt never reached the provider: a limit or auth refusal with no provider turn, on an adapter proven to persist the turn first. */
 export const isPreExecutionFailure = (
   failure: Failure,
   providerTurns: number,

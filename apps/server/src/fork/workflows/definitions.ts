@@ -15,7 +15,7 @@ import {
 } from "../../workflows/workflow.ts";
 import { agent } from "../../workflows/workflowAgent.ts";
 import type { AgentLaunch } from "../../workflows/WorkflowAgents.ts";
-import { doneWait, hashOf, parseJson } from "./names.ts";
+import { doneWait, hashOf, parseJson, splitAttemptKey } from "./names.ts";
 import { compileOrNull, type JsonObject } from "./schema.ts";
 import { scriptHooks } from "./scriptHooks.ts";
 import type { WorkflowsJobStore } from "./store.ts";
@@ -182,7 +182,7 @@ export const makeDefinitions = (store: WorkflowsJobStore["Service"]) => {
             callerThreadId: call.callerThreadId,
             scriptRunId: call.scriptRunId,
             attemptKey,
-            attemptIndex: Number(/~a(\d+)$/.exec(attemptKey)?.[1] ?? 0),
+            attemptIndex: splitAttemptKey(attemptKey).attempt,
           },
           run.runId,
         );

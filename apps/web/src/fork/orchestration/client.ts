@@ -30,6 +30,7 @@ import {
   type RootEntry,
   type RootOverrideRequest,
   RootOverrideResponse,
+  type RootRoles,
   type RoleView,
   type Summary,
   type Mode,
@@ -481,13 +482,26 @@ export const putCooldownAt = (url: string, body: CooldownRequest) =>
 
 export const deleteCooldownAt = (url: string) => mutateAt(del(url), CooldownClearResponse);
 
-/** A stale revision is read from the 409 and the edit is sent once more on it. */
-export const retryStale = Effect.fn("orchestration.retryStale")(function* <A, R>(
-  attempt: (revision: number | null) => Effect.Effect<Mutated<A>, never, R>,
-) {
-  const first = yield* attempt(null);
-  if (first._tag !== "Stale" || first.currentRevision === undefined) return first;
-  const second = yield* attempt(first.currentRevision);
+/** Fresh roles for rebasing; null when unreadable, so the edit is reported rather than guessed. */
+const fetchRolesAt = (opsUrl: string) =>
+  fetchJsonAt(sectionsUrl(opsUrl, ["roles"]), OpsPartialResponse).pipe(
+    Effect.map((fetched) => (fetched._tag === "Ok" ? (fetched.data.roles ?? null) : null)),
+    Effect.orElseSucceed(() => null),
+  );
+
+/** A stale write is never replayed: fresh roles are read and the edit re-applied to them once, else the Stale stands. */
+export const saveRebased = Effect.fn("orchestration.saveRebased")(function* <W, R>(input: {
+  readonly opsUrl: string;
+  readonly first: W;
+  readonly send: (write: W) => Effect.Effect<Mutated<unknown>, never, R>;
+  readonly rebase: (fresh: RootRoles) => W | null;
+}) {
+  const first = yield* input.send(input.first);
+  if (first._tag !== "Stale") return first;
+  const fresh = yield* fetchRolesAt(input.opsUrl);
+  const next = fresh === null ? null : input.rebase(fresh);
+  if (next === null) return first;
+  const second = yield* input.send(next);
   return second._tag === "Done" ? { ...second, retried: true as const } : second;
 });
 

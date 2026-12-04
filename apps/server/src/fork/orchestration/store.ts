@@ -155,6 +155,7 @@ export interface ReservationInput {
   readonly routeJson?: string | null | undefined;
 }
 
+/** One origin request's dispatch owner: the attempt it is on and whether that attempt's start was refused. */
 export interface RequestRoute {
   readonly originCommandId: string;
   readonly rootThreadId: string;
@@ -164,7 +165,11 @@ export interface RequestRoute {
   readonly activeReservationId: string;
   readonly targetJson: string;
   readonly routeJson: string;
+  readonly state: "dispatching" | "refused";
+  readonly failedJson: string;
 }
+
+export type RouteClaim = Omit<RequestRoute, "state" | "failedJson">;
 
 export interface OutboxRow {
   readonly commandId: string;
@@ -217,10 +222,11 @@ export interface RoleRow {
 
 export type RoleWrite = Omit<RoleRow, "sortKey" | "revision" | "updatedAt">;
 
+/** A `null` chain is a removed override kept as a tombstone so its revision never goes back. */
 export interface RootRoleRow {
   readonly rootThreadId: string;
   readonly slug: string;
-  readonly chainJson: string;
+  readonly chainJson: string | null;
   readonly revision: number;
 }
 
@@ -292,6 +298,7 @@ export class OrchStore extends Context.Service<
         readonly reservationId: string | null;
       },
     ) => StoreResult<void>;
+    /** One admission for a new key and a revived released one: tree limit and role or pool cap; a non-script key released as terminal stays released. */
     readonly reserve: (
       input: ReservationInput,
       limit: number,
@@ -313,11 +320,6 @@ export class OrchStore extends Context.Service<
       },
     ) => StoreResult<ReservationRow | null>;
     readonly releaseReservation: (id: string, reason: ReleaseReason) => StoreResult<boolean>;
-    readonly reviveReservation: (
-      id: string,
-      leaseUntil: string | null,
-      limit: number,
-    ) => StoreResult<ReservationRow | "full" | null>;
     readonly releaseByChild: (
       child: {
         readonly taskId?: string | undefined;
@@ -334,7 +336,19 @@ export class OrchStore extends Context.Service<
     readonly pruneReleased: (beforeIso: string) => StoreResult<number>;
     readonly activeCount: (rootThreadId: string) => StoreResult<number>;
     readonly getRoute: (originCommandId: string) => StoreResult<RequestRoute | null>;
-    readonly putRoute: (route: RequestRoute) => StoreResult<void>;
+    /** Takes attempt 0 of a new request, or attempt n+1 strictly after attempt n was refused; false when another call moved first. */
+    readonly claimRoute: (claim: RouteClaim, refusedAttempt: number | null) => StoreResult<boolean>;
+    /** Marks the dispatching attempt refused with the cumulative failed targets; false when it is not the dispatching attempt. */
+    readonly refuseRoute: (
+      originCommandId: string,
+      attempt: number,
+      failedJson: string,
+    ) => StoreResult<boolean>;
+    /** Serializes the calls of one origin request in this process. */
+    readonly withRequestLock: <A, E, R>(
+      originCommandId: string,
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
     readonly enqueueOutbox: (input: OutboxInput) => StoreResult<OutboxRow>;
     readonly getOutbox: (commandId: string) => StoreResult<OutboxRow | null>;
     readonly pendingOutbox: (
@@ -501,11 +515,13 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
       `CREATE TABLE fork_orch_root_roles (
         root_thread_id TEXT NOT NULL,
         slug           TEXT NOT NULL REFERENCES fork_orch_roles (slug) ON DELETE CASCADE,
-        chain_json     TEXT NOT NULL,
+        chain_json     TEXT,
         revision       INTEGER NOT NULL,
         updated_at     TEXT NOT NULL,
         PRIMARY KEY (root_thread_id, slug)
       )`,
+      `ALTER TABLE fork_orch_request_routes ADD COLUMN state TEXT NOT NULL DEFAULT 'dispatching' CHECK (state IN ('dispatching','refused'))`,
+      `ALTER TABLE fork_orch_request_routes ADD COLUMN failed_json TEXT NOT NULL DEFAULT '[]'`,
       `CREATE TABLE fork_orch_cooldowns (
         provider_instance_id TEXT NOT NULL,
         model                TEXT NOT NULL,
@@ -695,6 +711,8 @@ interface RouteDb {
   readonly active_reservation_id: string;
   readonly target_json: string;
   readonly route_json: string;
+  readonly state: RequestRoute["state"];
+  readonly failed_json: string;
 }
 
 interface RoleDb {
@@ -885,7 +903,7 @@ const make = Effect.gen(function* () {
 
   const readRootRole = (rootThreadId: string, slug: string) =>
     sql<{
-      readonly chain_json: string;
+      readonly chain_json: string | null;
       readonly revision: number;
     }>`SELECT chain_json, revision FROM fork_orch_root_roles
       WHERE root_thread_id = ${rootThreadId} AND slug = ${slug}`.pipe(
@@ -1126,21 +1144,38 @@ const make = Effect.gen(function* () {
         WHERE thread_id = ${threadId}`.pipe(Effect.asVoid),
     );
 
+  const admits = Effect.fn("OrchStore.admits")(function* (
+    rootThreadId: string,
+    limit: number,
+    cap: RoleCap | null | undefined,
+  ) {
+    if ((yield* countActive(rootThreadId)) >= limit) return "full" as const;
+    if (cap != null && (yield* countRole(cap.slugs)) >= cap.limit) return "role_full" as const;
+    return "ok" as const;
+  });
+
   const reserve: OrchStore["Service"]["reserve"] = (input, limit, cap) =>
     query(
       "Could not reserve a slot.",
       sql.withTransaction(
         Effect.gen(function* () {
-          const existing = yield* sql<ReservationDb>`SELECT * FROM fork_orch_reservations
+          const [existing] = yield* sql<ReservationDb>`SELECT * FROM fork_orch_reservations
             WHERE kind = ${input.kind} AND request_key = ${input.requestKey}`;
-          if (existing[0] !== undefined) {
-            return { row: toReservation(existing[0]), created: false } as const;
+          const terminal =
+            existing?.kind !== "script_attempt" && existing?.release_reason === "terminal";
+          if (existing !== undefined && (existing.state !== "released" || terminal)) {
+            return { row: toReservation(existing), created: false } as const;
           }
-          if ((yield* countActive(input.rootThreadId)) >= limit) return "full" as const;
-          if (cap != null && (yield* countRole(cap.slugs)) >= cap.limit) {
-            return "role_full" as const;
-          }
+          const verdict = yield* admits(existing?.root_thread_id ?? input.rootThreadId, limit, cap);
+          if (verdict !== "ok") return verdict;
           const at = yield* now;
+          if (existing !== undefined) {
+            yield* sql`UPDATE fork_orch_reservations SET state = 'reserved', release_reason = NULL,
+                task_id = NULL, child_thread_id = NULL, child_run_id = NULL,
+                lease_until = ${input.leaseUntil ?? null}, updated_at = ${at}
+              WHERE id = ${existing.id} AND state = 'released'`;
+            return { row: (yield* readReservation(existing.id))!, created: true } as const;
+          }
           yield* sql`INSERT INTO fork_orch_reservations (
               id, root_thread_id, parent_thread_id, kind, request_key, request_namespace,
               client_request_id, environment_id, state, lease_until, role_slug, role_source,
@@ -1194,24 +1229,6 @@ const make = Effect.gen(function* () {
           WHERE id = ${id} AND state <> 'released' RETURNING id`;
         return rows.length > 0;
       }),
-    );
-
-  const reviveReservation: OrchStore["Service"]["reviveReservation"] = (id, leaseUntil, limit) =>
-    query(
-      "Could not reserve a slot.",
-      sql.withTransaction(
-        Effect.gen(function* () {
-          const row = yield* readReservation(id);
-          if (row === null || row.state !== "released") return row;
-          if ((yield* countActive(row.rootThreadId)) >= limit) return "full" as const;
-          const at = yield* now;
-          yield* sql`UPDATE fork_orch_reservations SET state = 'reserved', release_reason = NULL,
-              task_id = NULL, child_thread_id = NULL, child_run_id = NULL,
-              lease_until = ${leaseUntil}, updated_at = ${at}
-            WHERE id = ${id} AND state = 'released'`;
-          return yield* readReservation(id);
-        }),
-      ),
     );
 
   const releaseByChild: OrchStore["Service"]["releaseByChild"] = (child, reason) =>
@@ -1281,32 +1298,60 @@ const make = Effect.gen(function* () {
                 activeReservationId: row.active_reservation_id,
                 targetJson: row.target_json,
                 routeJson: row.route_json,
+                state: row.state,
+                failedJson: row.failed_json,
               };
         }),
       ),
     );
 
-  const putRoute: OrchStore["Service"]["putRoute"] = (route) =>
+  const claimRoute: OrchStore["Service"]["claimRoute"] = (claim, refusedAttempt) =>
     query(
-      "Could not write the request route.",
+      "Could not claim the request route.",
       Effect.gen(function* () {
         const at = yield* now;
-        yield* sql`INSERT INTO fork_orch_request_routes (
-            origin_command_id, root_thread_id, active_attempt, active_client_request_id,
-            active_command_id, active_reservation_id, target_json, route_json, updated_at
-          ) VALUES (
-            ${route.originCommandId}, ${route.rootThreadId}, ${route.activeAttempt},
-            ${route.activeClientRequestId}, ${route.activeCommandId}, ${route.activeReservationId},
-            ${route.targetJson}, ${route.routeJson}, ${at}
-          ) ON CONFLICT (origin_command_id) DO UPDATE SET
-            active_attempt = excluded.active_attempt,
-            active_client_request_id = excluded.active_client_request_id,
-            active_command_id = excluded.active_command_id,
-            active_reservation_id = excluded.active_reservation_id,
-            target_json = excluded.target_json, route_json = excluded.route_json,
-            updated_at = excluded.updated_at`;
+        const rows =
+          refusedAttempt === null
+            ? yield* sql<{
+                readonly origin_command_id: string;
+              }>`INSERT INTO fork_orch_request_routes (
+                  origin_command_id, root_thread_id, active_attempt, active_client_request_id,
+                  active_command_id, active_reservation_id, target_json, route_json, updated_at
+                ) VALUES (
+                  ${claim.originCommandId}, ${claim.rootThreadId}, ${claim.activeAttempt},
+                  ${claim.activeClientRequestId}, ${claim.activeCommandId}, ${claim.activeReservationId},
+                  ${claim.targetJson}, ${claim.routeJson}, ${at}
+                ) ON CONFLICT (origin_command_id) DO NOTHING RETURNING origin_command_id`
+            : yield* sql<{ readonly origin_command_id: string }>`UPDATE fork_orch_request_routes SET
+                  active_attempt = ${claim.activeAttempt},
+                  active_client_request_id = ${claim.activeClientRequestId},
+                  active_command_id = ${claim.activeCommandId},
+                  active_reservation_id = ${claim.activeReservationId},
+                  target_json = ${claim.targetJson}, route_json = ${claim.routeJson},
+                  state = 'dispatching', updated_at = ${at}
+                WHERE origin_command_id = ${claim.originCommandId} AND state = 'refused'
+                  AND active_attempt = ${refusedAttempt} AND ${claim.activeAttempt} = ${refusedAttempt} + 1
+                RETURNING origin_command_id`;
+        return rows.length > 0;
       }),
     );
+
+  const refuseRoute: OrchStore["Service"]["refuseRoute"] = (originCommandId, attempt, failedJson) =>
+    query(
+      "Could not record the refused attempt.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const rows = yield* sql<{
+          readonly origin_command_id: string;
+        }>`UPDATE fork_orch_request_routes SET state = 'refused', failed_json = ${failedJson}, updated_at = ${at}
+          WHERE origin_command_id = ${originCommandId} AND active_attempt = ${attempt} AND state = 'dispatching'
+          RETURNING origin_command_id`;
+        return rows.length > 0;
+      }),
+    );
+
+  const withRequestLock: OrchStore["Service"]["withRequestLock"] = (originCommandId, effect) =>
+    withLock(`request\u0000${originCommandId}`, effect);
 
   const enqueueOutbox: OrchStore["Service"]["enqueueOutbox"] = (input) =>
     query(
@@ -1441,7 +1486,7 @@ const make = Effect.gen(function* () {
       "Could not list role overrides.",
       sql<{
         readonly slug: string;
-        readonly chain_json: string;
+        readonly chain_json: string | null;
         readonly revision: number;
       }>`SELECT slug, chain_json, revision FROM fork_orch_root_roles
         WHERE root_thread_id = ${rootThreadId}`.pipe(
@@ -1471,11 +1516,7 @@ const make = Effect.gen(function* () {
           if (revision !== expectedRevision) {
             return yield* new OrchStale({ currentRevision: revision });
           }
-          if (chainJson === null) {
-            yield* sql`DELETE FROM fork_orch_root_roles
-              WHERE root_thread_id = ${rootThreadId} AND slug = ${slug}`;
-            return null;
-          }
+          if (chainJson === null && current === null) return null;
           const at = yield* now;
           yield* sql`INSERT INTO fork_orch_root_roles (root_thread_id, slug, chain_json, revision, updated_at)
             VALUES (${rootThreadId}, ${slug}, ${chainJson}, ${revision + 1}, ${at})
@@ -1541,7 +1582,6 @@ const make = Effect.gen(function* () {
     transaction,
     withThreadLock,
     withRootLock,
-    reviveReservation,
     threadRevision,
     getMode,
     listModes,
@@ -1568,7 +1608,9 @@ const make = Effect.gen(function* () {
     pruneReleased,
     activeCount,
     getRoute,
-    putRoute,
+    claimRoute,
+    refuseRoute,
+    withRequestLock,
     enqueueOutbox,
     getOutbox,
     pendingOutbox,

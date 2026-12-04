@@ -1,6 +1,6 @@
 import type { ServerProvider } from "@t3tools/contracts";
 
-// Mirrors the module-private `advertisedModel` and `antigravitySuffixedModel` in OrchestratorMcpService.ts; modelMatch.test.ts pins them to a real launch.
+// Mirrors the module-private `advertisedModel` and `antigravitySuffixedModel` in OrchestratorMcpService.ts; mcp.test.ts pins routing to upstream's own launch.
 export const advertisedModel = (provider: ServerProvider, model: string) =>
   provider.models.find((candidate) => candidate.slug === model) ??
   provider.models.find((candidate) =>

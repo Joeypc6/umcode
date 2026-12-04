@@ -22,6 +22,7 @@ import * as ServerConfig from "../../config.ts";
 import { ServerEnvironmentIdentity } from "../../environment/ServerEnvironment.ts";
 import { forkParked } from "../../serverActivation.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import { attemptKeyOf } from "../workflows/names.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import { holdScriptHooks, openScriptHooksAfter } from "../workflows/scriptHooks.ts";
 import * as Bus from "./bus.ts";
@@ -760,10 +761,9 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         source: "follower",
         defer,
       });
-      const key = origin.attempt === 0 ? origin.callName : `${origin.callName}~a${origin.attempt}`;
       const reservation = yield* store.reservationByKey(
         "script_attempt",
-        `${origin.scriptRunId}/${key}`,
+        `${origin.scriptRunId}/${attemptKeyOf(origin.callName, origin.attempt)}`,
       );
       if (reservation !== null && reservation.roleSlug !== null) {
         yield* store.setMemberIdentity(thread.id, {

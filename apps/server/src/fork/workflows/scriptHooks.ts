@@ -35,6 +35,8 @@ export interface ScriptRouteRequest {
   readonly runtimeMode: string;
   readonly roleSlug: string;
   readonly excludeModels?: ReadonlyArray<string> | undefined;
+  /** The target the call keeps if the role has no chain, `null` when it is unknown; sent only with `excludeModels`. */
+  readonly inherited?: ScriptTarget | null | undefined;
   readonly failed?: ReadonlyArray<ScriptFailedTarget> | undefined;
 }
 

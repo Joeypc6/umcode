@@ -15,7 +15,7 @@ import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as ServerSettingsService from "../../serverSettings.ts";
 import { forkParked } from "../../serverActivation.ts";
 import { onJobChange } from "../workflows/changes.ts";
-import { jsonText } from "../workflows/names.ts";
+import { jsonText, splitAttemptKey } from "../workflows/names.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import {
   capacityFreed,
@@ -33,7 +33,7 @@ import { putCooldown } from "./roles/cooldowns.ts";
 import { OrchStore, OrchStoreError, type ReservationKind, type ReservationRow } from "./store.ts";
 import { isPreExecutionFailure, limitReasonOf, cooldownFromFailure } from "./roles/cooldowns.ts";
 import { providerSnapshot } from "./roles/cache.ts";
-import { noTargetText, resolveRoleTarget } from "./roles/resolve.ts";
+import { inheritedExclusionText, noTargetText, resolveRoleTarget } from "./roles/resolve.ts";
 import { effectiveChain, loadRoles, roleRow, rolesSnapshot } from "./roles/store.ts";
 import { resolveWorkerTerminalState, terminalSourcesFromContext } from "./workerTerminal.ts";
 import { CommandId, ThreadId } from "@t3tools/contracts";
@@ -170,21 +170,8 @@ export const reserveSlot = Effect.fn("OrchAdmission.reserve")(function* (input: 
           limit,
         } as Slot;
       }
-      if (reserved.row.state !== "released") {
-        return { _tag: "Reserved", row: reserved.row, replay: !reserved.created } as Slot;
-      }
-      if (input.kind !== "script_attempt" && reserved.row.releaseReason === "terminal") {
-        return { _tag: "Terminal", row: reserved.row } as Slot;
-      }
-      const revived = yield* store.reviveReservation(reserved.row.id, leaseUntil ?? null, limit);
-      if (revived === "full" || revived === null) {
-        return {
-          _tag: "Full",
-          active: yield* store.activeCount(input.rootThreadId),
-          limit,
-        } as Slot;
-      }
-      return { _tag: "Reserved", row: revived, replay: false } as Slot;
+      if (reserved.row.state === "released") return { _tag: "Terminal", row: reserved.row } as Slot;
+      return { _tag: "Reserved", row: reserved.row, replay: !reserved.created } as Slot;
     }),
   );
   if (slot._tag === "Reserved" && !slot.replay) publishSummary(input.rootThreadId);
@@ -243,7 +230,7 @@ const reconcileScriptAttempt = Effect.fn("OrchAdmission.reconcileScript")(functi
   if (sources.jobs === undefined || separator < 0) return;
   const state = yield* resolveWorkerTerminalState(sources, {
     scriptRunId: row.requestKey.slice(0, separator),
-    callName: row.requestKey.slice(separator + 1),
+    ...splitAttemptKey(row.requestKey.slice(separator + 1)),
   });
   if (state.probe === "failed") {
     return yield* new ProbeFailed({
@@ -422,8 +409,7 @@ const makeScriptHooks = Effect.gen(function* () {
       registerAdmittedWorker(childRunId, {
         callerThreadId: attempt.callerThreadId,
         scriptRunId: attempt.scriptRunId,
-        callName: attempt.attemptKey.replace(/~a\d+$/, ""),
-        attempt: attempt.attemptIndex ?? 0,
+        ...splitAttemptKey(attempt.attemptKey),
       }),
     ).pipe(
       Effect.andThen(
@@ -456,7 +442,7 @@ const makeScriptHooks = Effect.gen(function* () {
           ? null
           : (yield* resolveWorkerTerminalState(
               { jobs, workflows: undefined },
-              { scriptRunId: attempt.scriptRunId, callName: attempt.attemptKey },
+              { scriptRunId: attempt.scriptRunId, ...splitAttemptKey(attempt.attemptKey) },
             )).childRunId;
       if (row === null) return yield* endWorkerOf(recorded);
       yield* releaseScriptRow(row, row.childRunId ?? recorded, reason);
@@ -498,6 +484,22 @@ const makeScriptHooks = Effect.gen(function* () {
             if (resolved.target === null && resolved.via !== "unconfigured") {
               return { kind: "refused", message: noTargetText(resolved) } satisfies ScriptRoute;
             }
+            const inherited = request.inherited ?? null;
+            const excluded =
+              resolved.target === null
+                ? inheritedExclusionText(
+                    request.roleSlug,
+                    request.excludeModels,
+                    inherited,
+                    inherited === null
+                      ? undefined
+                      : (yield* (yield* ProviderRegistry.ProviderRegistry).getProviders).find(
+                          (provider) => provider.instanceId === inherited.instanceId,
+                        ),
+                  )
+                : undefined;
+            if (excluded !== undefined)
+              return { kind: "refused", message: excluded } satisfies ScriptRoute;
             const target = resolved.target;
             return {
               kind: "routed",

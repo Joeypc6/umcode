@@ -1,6 +1,7 @@
 import {
   CommandId,
   OrchestratorMcpFailure,
+  ThreadId,
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpDelegateTaskResult,
 } from "@t3tools/contracts";
@@ -34,9 +35,15 @@ import { cachedMembership, putMember, rootModeOf } from "./membershipCache.ts";
 import { roleSlugFromUpstream } from "./roles/catalog.ts";
 import { routeOf } from "./roles/intake.ts";
 import { rootLaunchOf } from "./roles/live.ts";
-import { type FailedTarget, noTargetText, resolveRoleTarget } from "./roles/resolve.ts";
+import { providerSnapshot } from "./roles/cache.ts";
+import {
+  type FailedTarget,
+  inheritedExclusionText,
+  noTargetText,
+  resolveRoleTarget,
+} from "./roles/resolve.ts";
 import { OrchStore, type ReservationRow, type RoleSource } from "./store.ts";
-import { RoleTarget, type RoleRoute } from "./wire.ts";
+import { RoleTarget, SkipReason, type RoleRoute } from "./wire.ts";
 
 export { forkCancelTask } from "./cancel.ts";
 
@@ -70,9 +77,22 @@ const isRemote = (
 
 const FAILOVER_CODES: ReadonlySet<string> = new Set(["provider_unavailable", "model_unavailable"]);
 
-const jsonOf = (value: RoleRoute | RoleTarget): string => JSON.stringify(value);
+const jsonOf = (value: unknown): string => JSON.stringify(value);
 
 const decodeTarget = Schema.decodeUnknownOption(Schema.fromJsonString(RoleTarget));
+
+const FailedTargets = Schema.Array(
+  Schema.Struct({
+    providerInstanceId: Schema.String,
+    model: Schema.String,
+    reason: SkipReason,
+    until: Schema.optionalKey(Schema.String),
+    detail: Schema.optionalKey(Schema.String),
+  }),
+);
+const decodeFailed = Schema.decodeUnknownOption(Schema.fromJsonString(FailedTargets));
+
+const LAST_ATTEMPT = 5;
 
 /** A failed-over attempt's request id is derived, never random, so a replay finds the same command. */
 export const failoverClientRequestId = (originCommandId: string, attempt: number): string =>
@@ -88,6 +108,12 @@ const afterRun = Effect.fn("OrchDelegate.afterRun")(function* (input: {
   readonly roleSlug: string | null;
   readonly roleSource: RoleSource | null;
   readonly exit: Exit.Exit<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure>;
+  readonly owned?: {
+    readonly originKey: string;
+    readonly attempt: number;
+    readonly target: RoleTarget;
+    readonly failed: ReadonlyArray<FailedTarget>;
+  };
 }) {
   const store = yield* OrchStore;
   const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -128,6 +154,16 @@ const afterRun = Effect.fn("OrchDelegate.afterRun")(function* (input: {
   if (input.remote) return;
   const failure = Exit.isFailure(exit) ? Exit.findErrorOption(exit) : Option.none();
   const code = Option.isSome(failure) ? failure.value.code : undefined;
+  if (input.owned !== undefined && Option.isSome(failure) && FAILOVER_CODES.has(code!)) {
+    const { owned } = input;
+    const refused: FailedTarget = {
+      providerInstanceId: owned.target.providerInstanceId,
+      model: owned.target.model,
+      reason: "start_refused",
+      detail: failure.value.message.slice(0, 300),
+    };
+    yield* store.refuseRoute(owned.originKey, owned.attempt, jsonOf([...owned.failed, refused]));
+  }
   yield* releaseSlot(
     row,
     code === undefined ? "interrupted" : REFUSED_CODES.has(code) ? "refused" : "failed",
@@ -206,6 +242,13 @@ const unconfigured = (roleSlug: string): RoleRoute => ({
   skipped: [],
 });
 
+/** The attempt a routed call dispatches; `claim` is the CAS that makes this call its owner, null on a replay of the recorded attempt. */
+interface Owner {
+  readonly attempt: number;
+  readonly failed: ReadonlyArray<FailedTarget>;
+  readonly claim: { readonly refusedAttempt: number | null } | null;
+}
+
 /** The guarded, routed delegate: depth, brief line, routing, admission, synchronous failover and binding around upstream's call. */
 export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
   scope: McpInvocationContext.McpInvocationScope,
@@ -281,34 +324,14 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
     services,
     Effect.mapError((error) => refuse(error.message, "orchestration_error")),
   );
-  const prior = routed ? yield* services(store.value.getRoute(originKey)) : null;
-  const failed: Array<FailedTarget> = [];
-  let attempt = prior?.activeAttempt ?? 0;
-  let clientRequestId = prior?.activeClientRequestId ?? originRequestId;
-  let route: RoleRoute | null =
-    roleSlug === null
-      ? null
-      : remote
-        ? { ...unconfigured(roleSlug), via: "linked" }
-        : explicitTarget(input)
-          ? { ...unconfigured(roleSlug), via: "explicit" }
-          : routing === undefined
-            ? unconfigured(roleSlug)
-            : null;
-  if (prior !== null) {
-    route = routeOf(prior.routeJson) ?? null;
-    for (const skip of route?.skipped ?? []) {
-      if (skip.reason === "start_refused") failed.push({ ...skip.entry, reason: skip.reason });
-    }
-    const target = decodeTarget(prior.targetJson);
-    if (route !== null && target._tag === "Some") route = { ...route, target: target.value };
-  } else if (route === null && roleSlug !== null) {
-    route = yield* resolve([]);
-  }
-  for (;;) {
-    if (routed && route !== null && route.target === null && route.via !== "unconfigured") {
-      return yield* refuse(noTargetText(route));
-    }
+  const storeError = Effect.mapError((error: { readonly message: string }) =>
+    refuse(error.message, "orchestration_error"),
+  );
+  const attempt = Effect.fn("OrchDelegate.attempt")(function* (
+    clientRequestId: string,
+    route: RoleRoute | null,
+    owner?: Owner,
+  ) {
     const base: OrchestratorMcpDelegateTaskInput = { ...input, task, clientRequestId };
     const next = routed && route?.target != null ? withTarget(base, route.target) : base;
     const requestKey = delegateRequestKey(scope.requestNamespace, clientRequestId, remote);
@@ -328,9 +351,9 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
         roleSource,
         routeJson,
       }),
-    ).pipe(Effect.mapError((error) => refuse(error.message, "orchestration_error")));
+    ).pipe(storeError);
     if (slot._tag === "Terminal") {
-      return { result: yield* withOpenFronts(scope, yield* run(next)), route };
+      return { _tag: "Done", delegated: { result: yield* run(next), route } } as const;
     }
     if (slot._tag === "Full") {
       return yield* refuse(
@@ -338,19 +361,28 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
       );
     }
     if (slot._tag === "RoleFull") return yield* refuse(roleFullText(slot.cap));
-    if (attempt > 0 && route !== null && route.target !== null) {
-      yield* services(
-        store.value.putRoute({
-          originCommandId: originKey,
-          rootThreadId: root,
-          activeAttempt: attempt,
-          activeClientRequestId: clientRequestId,
-          activeCommandId: requestKey,
-          activeReservationId: slot.row.id,
-          targetJson: jsonOf(route.target),
-          routeJson: routeJson!,
-        }),
-      ).pipe(Effect.mapError((error) => refuse(error.message, "orchestration_error")));
+    const target = route?.target ?? null;
+    const owned = owner === undefined || target === null ? undefined : { ...owner, target };
+    if (owned?.claim != null) {
+      const claimed = yield* services(
+        store.value.claimRoute(
+          {
+            originCommandId: originKey,
+            rootThreadId: root,
+            activeAttempt: owned.attempt,
+            activeClientRequestId: clientRequestId,
+            activeCommandId: requestKey,
+            activeReservationId: slot.row.id,
+            targetJson: jsonOf(target),
+            routeJson: routeJson!,
+          },
+          owned.claim.refusedAttempt,
+        ),
+      ).pipe(storeError);
+      if (!claimed) {
+        if (!slot.replay) yield* services(releaseSlot(slot.row, "replayed")).pipe(Effect.ignore);
+        return { _tag: "Moved" } as const;
+      }
     }
     const blocked = barrierOver(callerId);
     if (blocked !== undefined) {
@@ -373,6 +405,16 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
               roleSlug,
               roleSource,
               exit: done,
+              ...(owned === undefined
+                ? {}
+                : {
+                    owned: {
+                      originKey,
+                      attempt: owned.attempt,
+                      target: owned.target,
+                      failed: owned.failed,
+                    },
+                  }),
             }),
           ).pipe(
             Effect.catch((error) =>
@@ -384,26 +426,108 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
         ),
       ),
     );
-    if (Exit.isSuccess(exit)) return { result: yield* withOpenFronts(scope, exit.value), route };
-    const failure = Option.getOrUndefined(Exit.findErrorOption(exit));
-    const target = route?.target ?? null;
-    const canFailOver =
-      routed &&
-      failure !== undefined &&
-      FAILOVER_CODES.has(failure.code) &&
-      target !== null &&
-      !(yield* services(threads.value.hasReceipt(CommandId.make(requestKey))));
-    if (!canFailOver) return yield* Effect.failCause(exit.cause);
-    failed.push({
-      providerInstanceId: target.providerInstanceId,
-      model: target.model,
-      reason: "start_refused",
-      detail: failure.message.slice(0, 300),
-    });
-    attempt += 1;
-    clientRequestId = failoverClientRequestId(originKey, attempt);
-    route = yield* resolve(failed);
+    if (Exit.isSuccess(exit))
+      return { _tag: "Done", delegated: { result: exit.value, route } } as const;
+    if (owned !== undefined) {
+      const after = yield* services(store.value.getRoute(originKey)).pipe(storeError);
+      if (after?.state === "refused" && after.activeAttempt === owned.attempt) {
+        return { _tag: "Refused" } as const;
+      }
+    }
+    return yield* Effect.failCause(exit.cause);
+  });
+  const finish = (delegated: Delegated) =>
+    withOpenFronts(scope, delegated.result).pipe(
+      Effect.map((result): Delegated => ({ result, route: delegated.route })),
+    );
+  const inheritedRefusal = Effect.fn("OrchDelegate.inheritedRefusal")(function* (
+    route: RoleRoute | null,
+  ) {
+    const exclude = role?.excludeModels;
+    if (route === null || route.target !== null || exclude === undefined || exclude.length === 0) {
+      return undefined;
+    }
+    const shell = yield* threads.value
+      .getThreadShell(ThreadId.make(callerId))
+      .pipe(Effect.orElseSucceed(() => null));
+    const inherited = shell == null ? null : shell.modelSelection;
+    const provider =
+      inherited === null
+        ? undefined
+        : routing === undefined
+          ? providerSnapshot(inherited.instanceId)
+          : (yield* routing(
+              Effect.gen(function* () {
+                return yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+              }),
+            )).find((candidate) => candidate.instanceId === inherited.instanceId);
+    return inheritedExclusionText(route.roleSlug, exclude, inherited, provider);
+  });
+  if (!routed) {
+    const route: RoleRoute | null =
+      roleSlug === null
+        ? null
+        : remote
+          ? { ...unconfigured(roleSlug), via: "linked" }
+          : explicitTarget(input)
+            ? { ...unconfigured(roleSlug), via: "explicit" }
+            : unconfigured(roleSlug);
+    const excluded = yield* inheritedRefusal(route);
+    if (excluded !== undefined) return yield* refuse(excluded);
+    const done = yield* attempt(originRequestId, route);
+    if (done._tag !== "Done")
+      return yield* refuse("The delegation was not started.", "orchestration_error");
+    return yield* finish(done.delegated);
   }
+  return yield* store.value.withRequestLock(
+    originKey,
+    Effect.gen(function* () {
+      for (;;) {
+        const row = yield* services(store.value.getRoute(originKey)).pipe(storeError);
+        let route: RoleRoute;
+        let owner: Owner;
+        let clientRequestId: string;
+        if (row === null) {
+          route = yield* resolve([]);
+          owner = { attempt: 0, failed: [], claim: { refusedAttempt: null } };
+          clientRequestId = originRequestId;
+        } else {
+          const failed = Option.getOrElse(decodeFailed(row.failedJson), () => []);
+          if (row.state === "dispatching") {
+            const recorded = routeOf(row.routeJson);
+            const target = decodeTarget(row.targetJson);
+            if (recorded === undefined || target._tag === "None") {
+              return yield* refuse(
+                "The recorded route of this request is unreadable.",
+                "orchestration_error",
+              );
+            }
+            route = { ...recorded, target: target.value };
+            owner = { attempt: row.activeAttempt, failed, claim: null };
+            clientRequestId = row.activeClientRequestId;
+          } else {
+            route = yield* resolve(failed);
+            if (route.target === null || row.activeAttempt >= LAST_ATTEMPT) {
+              return yield* refuse(noTargetText({ ...route, target: null }));
+            }
+            owner = {
+              attempt: row.activeAttempt + 1,
+              failed,
+              claim: { refusedAttempt: row.activeAttempt },
+            };
+            clientRequestId = failoverClientRequestId(originKey, owner.attempt);
+          }
+        }
+        if (route.target === null) {
+          if (route.via !== "unconfigured") return yield* refuse(noTargetText(route));
+          const excluded = yield* inheritedRefusal(route);
+          if (excluded !== undefined) return yield* refuse(excluded);
+        }
+        const done = yield* attempt(clientRequestId, route, owner);
+        if (done._tag === "Done") return yield* finish(done.delegated);
+      }
+    }),
+  );
 });
 
 /** Members get depth, brief-line, routing and admission guards around upstream's delegate; everyone else gets the plain call. */

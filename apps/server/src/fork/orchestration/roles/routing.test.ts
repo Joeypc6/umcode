@@ -4,7 +4,9 @@ import {
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpDelegateTaskResult,
 } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 
 import type * as McpInvocationContext from "../../../mcp/McpInvocationContext.ts";
@@ -250,6 +252,106 @@ it.effect(
     }).pipe(Effect.provide(layer));
   },
 );
+
+const busy = new OrchestratorMcpFailure({ code: "provider_unavailable", message: "busy" });
+
+it.effect("a concurrent duplicate request waits for the owner and attaches to its child", () => {
+  const { layer } = harness([freshClaude, codex]);
+  return Effect.gen(function* () {
+    yield* setup([opus, gpt]);
+    const entered = yield* Deferred.make<void>();
+    const gate = yield* Deferred.make<void>();
+    const children = new Map<string, string>();
+    const dispatched: Array<string> = [];
+    const run = (next: OrchestratorMcpDelegateTaskInput) =>
+      Effect.gen(function* () {
+        const id = next.clientRequestId!;
+        const known = children.get(id);
+        if (known !== undefined) return resultOf(`task-${known}`, known);
+        const target = next.target?.providerInstanceId;
+        dispatched.push(`${target}:${id}`);
+        if (target === "claudeAgent" && dispatched.length > 1) return yield* busy;
+        if (target === "claudeAgent") {
+          yield* Deferred.succeed(entered, undefined);
+          yield* Deferred.await(gate);
+        }
+        const child = `child-${children.size}`;
+        children.set(id, child);
+        return resultOf(`task-${child}`, child);
+      });
+    const request = { task: "Review it", clientRequestId: "req-1" } as never;
+    const call = () =>
+      delegateRouted(scope, request, run, { roleSlug: "reviewer" }).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+    const owner = yield* call();
+    yield* Deferred.await(entered);
+    const duplicate = yield* call();
+    for (let turn = 0; turn < 20; turn++) yield* Effect.yieldNow;
+    yield* Deferred.succeed(gate, undefined);
+    const [first, second] = [yield* Fiber.join(owner), yield* Fiber.join(duplicate)];
+    expect(second.result.childThreadId).toBe(first.result.childThreadId);
+    expect(children.size).toBe(1);
+    expect(dispatched).toEqual(["claudeAgent:req-1"]);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("a sequential replay never dispatches a fallback that was already refused", () => {
+  const { layer } = harness([freshClaude, codex]);
+  return Effect.gen(function* () {
+    yield* setup([opus, gpt]);
+    const dispatched: Array<string> = [];
+    const run = (next: OrchestratorMcpDelegateTaskInput) =>
+      Effect.sync(() => dispatched.push(`${next.target?.providerInstanceId}`)).pipe(
+        Effect.andThen(Effect.fail(busy)),
+      );
+    const request = { task: "Review it", clientRequestId: "req-1" } as never;
+    const first = yield* Effect.flip(delegateRouted(scope, request, run, { roleSlug: "reviewer" }));
+    expect(first.message).toContain("codex/gpt-5 → start_refused");
+    expect(dispatched).toEqual(["claudeAgent", "codex"]);
+    const replay = yield* Effect.flip(
+      delegateRouted(scope, request, run, { roleSlug: "reviewer" }),
+    );
+    expect(replay.message).toContain("No usable target for role reviewer");
+    expect(dispatched).toEqual(["claudeAgent", "codex"]);
+    const store = yield* OrchStore;
+    expect(yield* store.getRoute("command:mcp:ns:delegate-task:req-1")).toMatchObject({
+      activeAttempt: 1,
+      state: "refused",
+    });
+    expect(yield* store.activeCount("root")).toBe(0);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("refuses an unconfigured role whose inherited model excludeModels rules out", () => {
+  const { layer } = harness([freshClaude, codex]);
+  return Effect.gen(function* () {
+    yield* setup([]);
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    const run = (next: OrchestratorMcpDelegateTaskInput) => {
+      seen.push(next);
+      return Effect.succeed(resultOf("task-u", "child-u"));
+    };
+    for (const excludeModels of [["gpt-5"], ["codex/gpt-5"]]) {
+      const refused = yield* Effect.flip(
+        delegateRouted(scope, { task: "Review it" } as never, run, {
+          roleSlug: "reviewer",
+          excludeModels,
+        }),
+      );
+      expect(refused).toMatchObject({ code: "invalid_request" });
+      expect(refused.message).toContain("would inherit codex/gpt-5");
+    }
+    expect(seen).toHaveLength(0);
+    expect(yield* (yield* OrchStore).activeCount("root")).toBe(0);
+    const allowed = yield* delegateRouted(scope, { task: "Review it" } as never, run, {
+      roleSlug: "reviewer",
+      excludeModels: ["claude-opus"],
+    });
+    expect(allowed.route).toMatchObject({ via: "unconfigured", target: null });
+    expect(seen).toHaveLength(1);
+  }).pipe(Effect.provide(layer));
+});
 
 it.effect("refuses with every skip reason when no entry is usable", () => {
   const { layer, routing } = harness([claude]);

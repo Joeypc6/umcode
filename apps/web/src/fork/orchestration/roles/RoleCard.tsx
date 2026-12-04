@@ -25,20 +25,20 @@ import type {
 import { AddFallback } from "./AddFallback";
 import { RoleGlyph } from "./RoleGlyph";
 import {
+  applyRoleEdit,
   type ChainScope,
   type ChipTone,
   chainView,
   effortOf,
   entryState,
   inheritsLabel,
-  moveEntry,
   parseConcurrency,
   POOL_PATTERN,
   reasoningDescriptor,
-  removeEntry,
+  type RoleEdit,
+  type RoleLimits,
   routeSummary,
   rowLabel,
-  toggleDisabled,
 } from "./rolesLogic";
 
 const CHIP_VARIANT = {
@@ -49,15 +49,7 @@ const CHIP_VARIANT = {
 } as const satisfies Record<ChipTone, string>;
 
 export interface RoleCardActions {
-  readonly setChain: (
-    role: RoleConfigView,
-    chain: ReadonlyArray<RoleChainEntry>,
-  ) => Promise<boolean>;
-  readonly setOverride: (role: RoleConfigView, on: boolean) => Promise<boolean>;
-  readonly setLimits: (
-    role: RoleConfigView,
-    limits: { maxConcurrent: number | null; poolName: string | null },
-  ) => Promise<boolean>;
+  readonly edit: (role: RoleConfigView, edit: RoleEdit) => Promise<boolean>;
   readonly remove: (role: RoleConfigView) => Promise<boolean>;
   readonly move: (role: RoleConfigView, direction: -1 | 1) => void;
   readonly cooldown: (entry: RoleChainEntry, duration: CooldownDuration) => void;
@@ -203,7 +195,7 @@ function LimitFields({
 }: {
   readonly role: RoleConfigView;
   readonly disabled: boolean;
-  readonly onSave: RoleCardActions["setLimits"];
+  readonly onSave: (limits: RoleLimits) => Promise<boolean>;
 }) {
   const [cap, setCap] = useState(role.maxConcurrent === null ? "" : String(role.maxConcurrent));
   const [pool, setPool] = useState(role.poolName ?? "");
@@ -213,7 +205,7 @@ function LimitFields({
     if (!parsedCap.ok || !poolValid) return;
     const nextPool = pool === "" ? null : pool;
     if (parsedCap.value === role.maxConcurrent && nextPool === role.poolName) return;
-    void onSave(role, { maxConcurrent: parsedCap.value, poolName: nextPool });
+    void onSave({ maxConcurrent: parsedCap.value, poolName: nextPool });
   };
   return (
     <div className="flex flex-wrap items-end gap-2 text-xs">
@@ -278,15 +270,17 @@ export function RoleCard(props: CardProps) {
   const summary = routeSummary(route, nameOf);
   const inherits = inheritsLabel(role, roles);
 
-  const commit = async (chain: ReadonlyArray<RoleChainEntry>) => {
-    setPending({ base: baseRevision, chain });
-    const ok = await actions.setChain(role, chain);
+  const commit = async (edit: RoleEdit) => {
+    const write = applyRoleEdit(role, scope, edit);
+    if (write === null || write.request.chain === null) return;
+    setPending({ base: baseRevision, chain: write.request.chain });
+    const ok = await actions.edit(role, edit);
     if (!ok) setPending(null);
   };
   const move = (from: number, to: number) => {
-    if (editable === null) return;
-    const next = moveEntry(editable, from, to);
-    if (next !== editable) void commit(next);
+    const entry = rows[from];
+    if (entry !== undefined)
+      void commit({ kind: "moveEntry", entry, index: from, delta: to - from });
   };
   const onHandleKey = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     if (!event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
@@ -389,7 +383,7 @@ export function RoleCard(props: CardProps) {
             checked={role.overridden}
             disabled={!props.canEdit}
             aria-label={`Override for this root, ${role.label}`}
-            onCheckedChange={(on) => void actions.setOverride(role, on)}
+            onCheckedChange={(on) => void actions.edit(role, { kind: "setOverride", on })}
           />
           Override for this root
         </label>
@@ -454,8 +448,8 @@ export function RoleCard(props: CardProps) {
                 cooling={cooling}
                 canEdit={canEditChain}
                 canCool={props.canCool}
-                onToggle={() => void commit(toggleDisabled(rows, index))}
-                onRemove={() => void commit(removeEntry(rows, index))}
+                onToggle={() => void commit({ kind: "toggleEntry", entry, index })}
+                onRemove={() => void commit({ kind: "removeEntry", entry, index })}
                 actions={actions}
               />
             </li>
@@ -494,7 +488,7 @@ export function RoleCard(props: CardProps) {
           entries={entries}
           modelOptions={props.modelOptions}
           label={role.label}
-          onAdd={(entry) => void commit([...rows, entry])}
+          onAdd={(entry) => void commit({ kind: "addEntry", entry })}
         />
       ) : null}
       {scope === "global" && (props.canEdit || hasLimit) ? (
@@ -502,7 +496,7 @@ export function RoleCard(props: CardProps) {
           key={role.revision}
           role={role}
           disabled={!props.canEdit}
-          onSave={actions.setLimits}
+          onSave={(limits) => actions.edit(role, { kind: "setLimits", limits })}
         />
       ) : null}
       {role.kind === "custom" && scope === "global" && props.canEdit ? (

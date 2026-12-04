@@ -2258,7 +2258,7 @@ it.effect(
           const rows = yield* attemptsOf(kit, runId, name);
           expect(rows.map((row) => [row.attemptKey, row.reservationId, row.charged])).toEqual([
             [name, `res:${name}`, true],
-            [`${name}~a1`, `res:${name}~a1`, false],
+            [`${name}~a1`, `res:${name}~a1`, true],
           ]);
           for (const row of rows) expect(row.payloadHash).toBe(hashOf(JSON.parse(row.payloadJson)));
           expect(JSON.parse(rows[1]!.decisionJson!)).toMatchObject({
@@ -2353,4 +2353,155 @@ it.effect("replays a retried call after a restart without routing or starting it
     const events = yield* callEvents(kit, first.runId, name);
     expect([events.calls.length, events.settles.length, events.budgets.length]).toEqual([1, 1, 1]);
   }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect(
+  "settles a routed call whose fence refused it after a crash before the settle, never retrying",
+  () =>
+    Effect.gen(function* () {
+      const { kit } = yield* setup();
+      kit.faults.dieAppendSettle = true;
+      let fenced = 0;
+      const seen = routedHooks(kit);
+      installScriptHooks({
+        ...seen.hooks,
+        fence: () =>
+          Effect.sync(() =>
+            ++fenced === 1
+              ? { ok: false, reason: "this subtree is being cancelled." }
+              : { ok: true },
+          ),
+      });
+      yield* serve(
+        kit,
+        Effect.gen(function* () {
+          const { runId } = yield* kit.submit(
+            `return await agent("x", { label: "x", role: "reviewer" });`,
+          );
+          expect(yield* finished(runId)).toMatchObject({ status: "completed", result: null });
+          expect(kit.faults.dieAppendSettle).toBe(false);
+          const name = (yield* callOf(kit, runId)).callName!;
+          const rows = yield* attemptsOf(kit, runId, name);
+          expect(rows.map((row) => [row.attemptKey, row.status, row.refusal?.kind])).toEqual([
+            [name, "refused", "refused"],
+          ]);
+          expect(seen.routes).toHaveLength(1);
+          const events = yield* callEvents(kit, runId, name);
+          expect([events.calls.length, events.settles.length, events.budgets.length]).toEqual([
+            1, 1, 0,
+          ]);
+        }),
+      );
+      expect(kit.agents.starts).toHaveLength(0);
+    }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect(
+  "charges a call exhausted by two start refusals with one budget event and its settle",
+  () =>
+    Effect.gen(function* () {
+      const { kit } = yield* setup();
+      kit.usage.set("p1", [usageTurn(60, 50)]);
+      const gate = kit.agents.hold("p1");
+      const seen = routedHooks(kit);
+      installScriptHooks(seen.hooks);
+      yield* serve(
+        kit,
+        Effect.gen(function* () {
+          const { runId } = yield* kit.submit(
+            `await agent("p1", { label: "one" });
+           return [await agent("x", { label: "x", role: "reviewer" }), budget.spent()];`,
+            { tokenBudget: 1000 },
+          );
+          yield* until(() => kit.agents.countFor("p1") === 1);
+          kit.faults.failAgentStart = 2;
+          yield* gate.release({});
+          expect(yield* finished(runId)).toMatchObject({
+            status: "completed",
+            result: [null, 110],
+          });
+          const name = (yield* kit.inspect((store) => store.calls(runId)).pipe(Effect.orDie)).find(
+            (event) => event.callName !== null && event.callName.startsWith("x"),
+          )!.callName!;
+          const rows = yield* attemptsOf(kit, runId, name);
+          expect(
+            rows.map((row) => [row.attemptKey, row.status, row.charged, row.refusal?.kind]),
+          ).toEqual([
+            [name, "settled", true, "start_refused"],
+            [`${name}~a1`, "refused", true, "start_refused"],
+          ]);
+          const events = yield* callEvents(kit, runId, name);
+          expect([events.calls.length, events.settles.length, events.budgets.length]).toEqual([
+            1, 1, 1,
+          ]);
+          expect(events.budgets[0]!.body).toMatchObject({ delta: 0, spent: 110 });
+          expect(yield* kit.inspect((store) => store.spentTotal(runId)).pipe(Effect.orDie)).toBe(
+            110,
+          );
+        }),
+      );
+      expect(kit.agents.starts.map((start) => start.model?.model)).toEqual([undefined]);
+    }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect("never retries a failed worker whose run cannot be read", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    kit.agents.answer("x", { ending: "failed", detail: "usage limit reached" });
+    kit.faults.failAgentReads = 1;
+    const seen = routedHooks(kit, () => kit.agents.answer("x", {}));
+    installScriptHooks({
+      ...seen.hooks,
+      classify: (threadId) => Effect.succeed({ preExecution: threadId === null }),
+    });
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const { runId } = yield* kit.submit(
+          `return await agent("x", { label: "x", role: "reviewer" });`,
+        );
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: null });
+        expect(kit.faults.failAgentReads).toBe(0);
+        const name = (yield* callOf(kit, runId)).callName!;
+        expect(yield* attemptsOf(kit, runId, name)).toHaveLength(1);
+      }),
+    );
+    expect([...new Set(kit.agents.starts.map((start) => start.model?.model))]).toEqual([
+      "claude-opus",
+    ]);
+  }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect(
+  "sends the target a chainless role would inherit with excludeModels, null when unknown",
+  () =>
+    Effect.gen(function* () {
+      const { kit } = yield* setup();
+      const routes: Array<ScriptRouteRequest> = [];
+      installScriptHooks(
+        recordingHooks({
+          route: (request) =>
+            Effect.sync(() => {
+              routes.push(request);
+              return { kind: "refused", message: "excluded" } as const;
+            }),
+        }).hooks,
+      );
+      const script = `try { await agent("x", { label: "x", role: "reviewer", excludeModels: ["gpt-5"] }); } catch (error) { return error.name; }`;
+      yield* serve(
+        kit,
+        Effect.gen(function* () {
+          const first = yield* kit.submit(script);
+          expect(yield* finished(first.runId)).toMatchObject({ result: "AgentRoleError" });
+          kit.defaults.model = undefined;
+          const second = yield* kit.submit(script);
+          expect(yield* finished(second.runId)).toMatchObject({ result: "AgentRoleError" });
+        }),
+      );
+      expect(routes.map((request) => request.inherited)).toEqual([
+        { instanceId: "codex", model: "gpt-5" },
+        null,
+      ]);
+      expect(kit.agents.starts).toHaveLength(0);
+    }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
 );

@@ -12,6 +12,7 @@ import {
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
@@ -224,11 +225,21 @@ const harness = () => {
 
 describe("t3_orch_delegate through the real OrchestratorMcpService", () => {
   it.effect.each([
-    ["an exact slug", { providerInstanceId: "claudeAgent", model: "claude-opus-4" }],
-    ["an alias in another case", { providerInstanceId: "claudeAgent", model: "OPUS" }],
+    ["an exact slug", { providerInstanceId: "claudeAgent", model: "claude-opus-4" }, true],
+    ["an alias in another case", { providerInstanceId: "claudeAgent", model: "OPUS" }, true],
+    [
+      "an alias in another case with an effort",
+      {
+        providerInstanceId: "claudeAgent",
+        model: "Opus",
+        options: [{ id: "effort", value: "high" }],
+      },
+      true,
+    ],
     [
       "an Antigravity suffixed id",
       { providerInstanceId: "antigravity", model: "gemini-3-pro-high" },
+      true,
     ],
     [
       "an ACP option-switched catalog",
@@ -237,30 +248,42 @@ describe("t3_orch_delegate through the real OrchestratorMcpService", () => {
         model: "agent-fast",
         options: [{ id: "model", value: "agent-fast" }],
       },
+      true,
     ],
-    ["an instance with an empty catalog", { providerInstanceId: "codex", model: "gpt-9" }],
-  ] as const)("records the model upstream launches for %s", ([, entry]) => {
+    ["an instance with an empty catalog", { providerInstanceId: "codex", model: "gpt-9" }, true],
+    ["an unadvertised model", { providerInstanceId: "claudeAgent", model: "claude-nope" }, false],
+  ] as const)("launches what upstream launches for the same target: %s", ([, entry, accepted]) => {
     const { commands, layer } = harness();
     return Effect.gen(function* () {
       resetRolesSnapshotForTests();
       resetLiveRolesForTests();
       yield* saveRole("reviewer", { chain: [entry as RoleChainEntry], expectedRevision: 1 });
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      const delegated = yield* delegateRouted(
-        scope,
-        { task: "Review the change.", clientRequestId: "parity" } as never,
-        (next) => service.delegateTask(scope, next),
-        { roleSlug: "reviewer" },
+      const direct = yield* Effect.exit(
+        service.delegateTask(scope, {
+          task: "Review the change.",
+          clientRequestId: "direct",
+          target: entry,
+        } as never),
       );
-      const launched = commands.find((command) => command.modelSelection !== undefined)
-        ?.modelSelection as { instanceId: string; model: string; options?: unknown };
-      expect(delegated.route?.target).toMatchObject({
-        providerInstanceId: launched.instanceId,
-        model: launched.model,
-      });
-      expect(delegated.route?.target?.options ?? []).toEqual(launched.options ?? []);
-      const status = yield* service.taskStatus(scope, delegated.result.taskId);
-      expect(status.taskId).toBe(delegated.result.taskId);
+      const launched = (from: number) =>
+        commands.slice(from).find((command) => command.modelSelection !== undefined);
+      const upstream = launched(0);
+      const before = commands.length;
+      const routed = yield* Effect.exit(
+        delegateRouted(
+          scope,
+          { task: "Review the change.", clientRequestId: "routed" } as never,
+          (next) => service.delegateTask(scope, next),
+          { roleSlug: "reviewer" },
+        ),
+      );
+      const fork = launched(before);
+      expect(Exit.isSuccess(direct)).toBe(accepted);
+      expect(Exit.isSuccess(routed)).toBe(accepted);
+      expect(fork?.modelSelection).toEqual(upstream?.modelSelection);
+      if (!accepted || Exit.isFailure(routed)) return;
+      const status = yield* service.taskStatus(scope, routed.value.result.taskId);
       expect(status.childThreadId).toBe(childThreadId);
     }).pipe(Effect.provide(layer));
   });

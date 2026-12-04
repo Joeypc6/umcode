@@ -14,7 +14,16 @@ import type * as ThreadManagementService from "../../orchestration-v2/ThreadMana
 import { subjectReference } from "../../workflows/WorkflowForge.ts";
 import type * as Workflows from "../../workflows/Workflows.ts";
 import type { WorkflowRun } from "../../workflows/WorkflowStore.ts";
-import { callName, canonicalJson, doneWait, hashOf, jsonText, parseJson } from "./names.ts";
+import {
+  attemptKeyOf,
+  callName,
+  canonicalJson,
+  doneWait,
+  hashOf,
+  jsonText,
+  parseJson,
+  splitAttemptKey,
+} from "./names.ts";
 import { runWorkflowScript } from "./realm.ts";
 import {
   awaitScriptHooks,
@@ -24,6 +33,7 @@ import {
 } from "./scriptHooks.ts";
 import { type JsonObject, schemaHooks } from "./schema.ts";
 import type {
+  AttemptRefusal,
   AttemptRow,
   BudgetCharge,
   DrainReason,
@@ -216,10 +226,7 @@ type Inbox =
 
 const MAX_ATTEMPTS = 4;
 
-const attemptKeyOf = (name: string, index: number): string =>
-  index === 0 ? name : `${name}~a${index}`;
-
-const indexOfKey = (key: string): number => Number(/~a(\d+)$/.exec(key)?.[1] ?? 0);
+const indexOfKey = (key: string): number => splitAttemptKey(key).attempt;
 
 const isOutcome = Schema.is(AgentOutcome);
 
@@ -285,16 +292,27 @@ type Recovered =
   | { readonly closed: string; readonly startRefused: boolean }
   | { readonly held: true };
 
-const refusedClose = (reason: string): UnboundClose => ({
+const refusalOf = (failure: LaunchFailure): AttemptRefusal => ({
+  kind: failure.startRefused === true ? "start_refused" : "refused",
+  reason: failure.message,
+});
+
+const refusedClose = (failure: LaunchFailure): UnboundClose => ({
   status: "refused",
-  startRefused: reason,
+  startRefused: failure.message,
+  refusal: refusalOf(failure),
+});
+
+const routedClose = (failure: LaunchFailure): UnboundClose => ({
+  status: "refused",
+  refusal: refusalOf(failure),
 });
 
 const STOPPING_REASON = "the script stopped before this agent was admitted";
 
-const stoppingClose = (reason: string): UnboundClose => ({
+const stoppingClose = (failure: LaunchFailure): UnboundClose => ({
   status: "stopped",
-  settle: { error: { name: "ScriptStopping", message: reason } },
+  settle: { error: { name: "ScriptStopping", message: failure.message } },
 });
 
 const attemptFor = (runId: string, name: string, call: AgentCall, routing?: CallRouting) => {
@@ -405,9 +423,10 @@ export const makeDriver = (env: DriverEnv) => {
   const { store, workflows, wakes, threads, defaultModel, scope } = env;
   const driving = new Set<string>();
 
+  // `undefined` when the run cannot be read: an unknown worker never proves the prompt stayed home.
   const workerThreadOf = Effect.fn("forkWorkflows.workerThreadOf")(function* (childRunId: string) {
     const detail = yield* workflows.get(childRunId).pipe(Effect.result);
-    if (Result.isFailure(detail)) return null;
+    if (Result.isFailure(detail)) return undefined;
     return detail.success.steps.find((step) => step.threadId !== null)?.threadId ?? null;
   });
 
@@ -562,7 +581,7 @@ export const makeDriver = (env: DriverEnv) => {
     call: AgentCall,
     prior: AttemptRow | null,
     launch: Effect.Effect<Launched>,
-    close: (reason: string) => UnboundClose,
+    close: (failure: LaunchFailure) => UnboundClose,
   ) {
     const name = event.callName!;
     const key = call.attemptKey ?? name;
@@ -574,7 +593,7 @@ export const makeDriver = (env: DriverEnv) => {
       return yield* adoptChild(runId, event, call, started.success.runId);
     }
     if (started.failure.held === true) return { held: true } satisfies Recovered;
-    const closing = close(started.failure.message);
+    const closing = close(started.failure);
     const raced = yield* db(store.closeUnboundAttempt(runId, name, closing, key));
     if (raced !== null) return yield* adoptChild(runId, event, call, raced);
     yield* Effect.logWarning("A workflow agent run was not started.", {
@@ -635,17 +654,23 @@ export const makeDriver = (env: DriverEnv) => {
       const key = keyOf(entry.name);
       held.delete(entry.name);
       yield* scriptHooks.release({ scriptRunId: runId, attemptKey: key }, "terminal");
-      if (entry.child === undefined || known !== undefined) {
+      const retried =
+        entry.child === undefined &&
+        known === undefined &&
+        (yield* db(store.attemptsOf(runId, entry.name))).some((row) => row.charged);
+      if ((entry.child === undefined && !retried) || known !== undefined) {
         yield* db(store.appendSettle(runId, entry.name, body));
         yield* db(store.closeAttempt(runId, key, "settled"));
         if (known !== undefined) state.spent = Math.max(state.spent, known.spent);
         return body;
       }
-      const usage = yield* usageOf(entry.child);
+      const usage =
+        entry.child === undefined ? { tokens: 0, unknown: false } : yield* usageOf(entry.child);
       const recorded: SettleBody =
         "outcome" in body && usage.model !== undefined ? { ...body, model: usage.model } : body;
-      const saved = yield* db(store.settleCharged(runId, entry.name, recorded, chargeOf(usage)));
-      yield* db(store.closeAttempt(runId, key, "settled"));
+      const saved = yield* db(
+        store.settleCharged(runId, entry.name, recorded, chargeOf(usage), key),
+      );
       const budget = saved.budget.body as BudgetBody;
       budgetOf.set(entry.name, budget);
       state.spent = Math.max(state.spent, budget.spent);
@@ -839,12 +864,17 @@ export const makeDriver = (env: DriverEnv) => {
           routing: { roleSlug, chainLength: 0, retryOnLimit: false, routeJson },
         } as const;
       }
+      const inherited =
+        excludeModels === undefined || excludeModels.length === 0
+          ? undefined
+          : (call.model ?? (yield* defaultModel(call.projectId)) ?? null);
       const routed = yield* scriptHooks.route({
         callerThreadId: job.callerThreadId,
         projectId: call.projectId,
         runtimeMode: call.runtimeMode,
         roleSlug,
         excludeModels,
+        ...(inherited === undefined ? {} : { inherited }),
       });
       if (routed.kind === "refused") return { call, refused: routed.message } as const;
       if (routed.kind === "unrouted") return { call } as const;
@@ -892,7 +922,7 @@ export const makeDriver = (env: DriverEnv) => {
         call,
         prior,
         admitAndStart(runId, name, call, prior, routingOf.get(name)),
-        routed ? () => ({ status: "refused" }) : refusedClose,
+        routed ? routedClose : refusedClose,
       );
       if ("held" in recovered) {
         held.add(name);
@@ -947,11 +977,13 @@ export const makeDriver = (env: DriverEnv) => {
       const call = current.get(name)!;
       const index = indexOfKey(call.attemptKey ?? name);
       const next = index + 1;
+      const spent =
+        total === undefined ? 0 : Math.max(state.spent, yield* db(store.spentTotal(runId)));
       if (
         state.closed ||
         next >= Math.min(routing.chainLength, MAX_ATTEMPTS) ||
         state.calls >= MAX_CALLS ||
-        (total !== undefined && state.spent >= total)
+        (total !== undefined && spent >= total)
       ) {
         return yield* exhausted(name, failedChild, reason);
       }
@@ -1013,7 +1045,9 @@ export const makeDriver = (env: DriverEnv) => {
         settleQ.push({ name, body: { outcome }, child });
         return yield* wakeInbox;
       }
-      const verdict = yield* scriptHooks.classify(yield* workerThreadOf(child));
+      const worker = yield* workerThreadOf(child);
+      const verdict =
+        worker === undefined ? { preExecution: false } : yield* scriptHooks.classify(worker);
       if (!verdict.preExecution) {
         settleQ.push({ name, body: { outcome }, child });
         return yield* wakeInbox;
@@ -1119,11 +1153,12 @@ export const makeDriver = (env: DriverEnv) => {
         }),
       );
 
-    // Follows the recorded attempts in order: the latest one is adopted, re-decided or retried, never re-routed.
+    // Follows the recorded attempts in order: the latest one is adopted, re-decided, retried only after a start refusal, or settled.
     const repair = Effect.fn("forkWorkflows.repair")(function* (event: EventRow, body: CallBody) {
       const name = event.callName!;
       const rows = yield* db(store.attemptsOf(runId, name));
       const latest = rows.at(-1) ?? null;
+      state.calls += Math.max(0, rows.length - 1);
       if (body.routing !== undefined) {
         routingOf.set(
           name,
@@ -1138,10 +1173,13 @@ export const makeDriver = (env: DriverEnv) => {
           : (parseJson(latest.payloadJson) as AgentCall);
       current.set(name, call);
       if (latest !== null && closedAttempt(latest)) {
-        if (latest.status === "refused" && retryable(name)) {
-          yield* retryCall(name, null, "the agent was not started", "start_refused");
+        if (latest.status !== "refused") return;
+        const reason = latest.refusal?.reason ?? "the agent was not started";
+        if (latest.refusal?.kind === "start_refused" && retryable(name)) {
+          return yield* retryCall(name, null, reason, "start_refused");
         }
-        return;
+        settleQ.push({ name, body: { outcome: { ok: false, reason } } });
+        return yield* wakeInbox;
       }
       yield* launchAttempt(event, call, latest);
     });

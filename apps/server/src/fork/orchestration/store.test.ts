@@ -203,8 +203,10 @@ it.effect("reserves up to the limit, replays a key and revives a released one", 
       expect(full).toBe("full");
       expect(yield* store.activeCount("root")).toBe(2);
       yield* store.releaseReservation("id-a", "refused");
-      const revived = yield* store.reviveReservation("id-a", null, 2);
-      expect(revived).toMatchObject({ state: "reserved", releaseReason: null });
+      expect(yield* store.reserve(reservation("a"), 2)).toMatchObject({
+        created: true,
+        row: { id: "id-a", state: "reserved", releaseReason: null },
+      });
     }),
   ),
 );

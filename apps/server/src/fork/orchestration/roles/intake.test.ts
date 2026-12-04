@@ -93,22 +93,24 @@ const member = (threadId: string, routeJson: string | null) =>
     });
   });
 
-it.effect("tells the parent once that a routed child was refused before its task started", () =>
-  Effect.gen(function* () {
-    yield* setup;
-    const store = yield* OrchStore;
-    const row = yield* member("thread-kid", JSON.stringify(route));
-    yield* enqueueFailoverNote(row, "task-1", "2026-12-04T12:00:00.000Z");
-    yield* enqueueFailoverNote(row, "task-1", "2026-12-04T12:00:00.000Z");
-    const notes = yield* store.pendingOutbox("2026-12-04T12:01:00.000Z", 10);
-    expect(notes).toHaveLength(1);
-    expect(notes[0]).toMatchObject({ threadId: "root", kind: "failover" });
-    expect(notes[0]!.text).toContain("before its task reached the provider");
-    expect(notes[0]!.text).toContain("t3_orch_delegate role=reviewer");
-    const unrouted = yield* member("thread-plain-kid", null);
-    yield* enqueueFailoverNote(unrouted, "task-2", "2026-12-04T12:00:00.000Z");
-    expect(yield* store.pendingOutbox("2026-12-04T12:01:00.000Z", 10)).toHaveLength(1);
-  }).pipe(Effect.provide(Layer.mergeAll(layerMemory, threads([])))),
+it.effect(
+  "tells the parent once, conservatively, even when a routed child left no provider turn",
+  () =>
+    Effect.gen(function* () {
+      yield* setup;
+      const store = yield* OrchStore;
+      const row = yield* member("thread-kid", JSON.stringify(route));
+      yield* enqueueFailoverNote(row, "task-1", "2026-12-04T12:00:00.000Z");
+      yield* enqueueFailoverNote(row, "task-1", "2026-12-04T12:00:00.000Z");
+      const notes = yield* store.pendingOutbox("2026-12-04T12:01:00.000Z", 10);
+      expect(notes).toHaveLength(1);
+      expect(notes[0]).toMatchObject({ threadId: "root", kind: "failover" });
+      expect(notes[0]!.text).toContain("after it started, so it may have done part of the task");
+      expect(notes[0]!.text).toContain("Check its thread before you re-delegate");
+      const unrouted = yield* member("thread-plain-kid", null);
+      yield* enqueueFailoverNote(unrouted, "task-2", "2026-12-04T12:00:00.000Z");
+      expect(yield* store.pendingOutbox("2026-12-04T12:01:00.000Z", 10)).toHaveLength(1);
+    }).pipe(Effect.provide(Layer.mergeAll(layerMemory, threads([])))),
 );
 
 it.effect("says a child that stopped after a provider turn may have done part of the task", () =>
