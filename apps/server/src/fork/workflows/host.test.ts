@@ -1928,25 +1928,89 @@ const heldCall = (kit: Kit) =>
     );
   });
 
-it.effect("sends a replayed call through admission again when its attempt has no reservation", () =>
+const crashedCall = (kit: Kit) =>
+  serve(
+    kit,
+    Effect.gen(function* () {
+      const submitted = yield* kit.submit(`agent("x"); return 1;`);
+      for (let i = 0; i < 200; i++) {
+        const events = yield* kit.inspect((s) => s.events(submitted.runId)).pipe(Effect.orDie);
+        if (events.some((event) => event.kind === "call")) break;
+        yield* real(10);
+      }
+      return submitted;
+    }),
+  );
+
+const drainAfterCrash = (kit: Kit, runId: string, hooks: ScriptHooks) =>
   Effect.gen(function* () {
-    const { kit } = yield* setup();
-    const first = yield* heldCall(kit);
-    const seen = recordingHooks();
-    installScriptHooks(seen.hooks);
+    yield* kit
+      .inspect((store) => store.stopping(runId, ["running"], "completed", '{"ok":true,"result":1}'))
+      .pipe(Effect.orDie);
+    installScriptHooks(hooks);
     yield* serve(
       kit,
       Effect.gen(function* () {
-        yield* until(() => seen.log.some((line) => line.startsWith("bind:")));
+        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: 1 });
       }),
     );
-    const call = yield* callOf(kit, first.runId);
-    const attempt = yield* kit
-      .inspect((store) => store.attempt(first.runId, call.callName!))
-      .pipe(Effect.orDie);
-    expect(seen.log[0]).toBe(`admit:${call.callName}`);
-    expect(attempt).toMatchObject({ status: "admitted", reservationId: "res-1" });
-  }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+    const call = yield* callOf(kit, runId);
+    return yield* kit.inspect((store) => store.attempt(runId, call.callName!)).pipe(Effect.orDie);
+  });
+
+const treeFull = (log: Array<string>) =>
+  recordingHooks({
+    admit: (attempt) =>
+      Effect.sync(() => void log.push(`admit:${attempt.attemptKey}`)).pipe(
+        Effect.as({ ok: false, reason: "the tree is full" } as const),
+      ),
+    fence: () => Effect.succeed({ ok: false, reason: "the tree is full" }),
+  });
+
+it.effect(
+  "reattaches a replayed journaled call to its live child at a full tree, and the drain stops it",
+  () =>
+    Effect.gen(function* () {
+      const { kit } = yield* setup();
+      const first = yield* heldCall(kit);
+      const call = yield* callOf(kit, first.runId);
+      expect(call.childRunId).not.toBeNull();
+      expect(
+        yield* kit
+          .inspect((store) => store.attempt(first.runId, call.callName!))
+          .pipe(Effect.orDie),
+      ).toMatchObject({ status: "journaled", childRunId: call.childRunId });
+      const log: Array<string> = [];
+      const seen = treeFull(log);
+      installScriptHooks(seen.hooks);
+      yield* serve(
+        kit,
+        Effect.gen(function* () {
+          yield* until(() => seen.log.includes(`bind:${call.childRunId}`));
+        }),
+      );
+      const replayed = yield* callOf(kit, first.runId);
+      expect(log).toHaveLength(0);
+      expect(seen.log).not.toContain("release:refused");
+      expect(replayed.body).not.toHaveProperty("startRefused");
+      expect(
+        yield* kit
+          .inspect((store) => store.attempt(first.runId, call.callName!))
+          .pipe(Effect.orDie),
+      ).toMatchObject({ status: "journaled", childRunId: call.childRunId });
+      const attempt = yield* drainAfterCrash(kit, first.runId, seen.hooks);
+      expect(attempt?.status).toBe("stopped");
+      expect(seen.log).toContain("release:stopped");
+      expect(seen.log).not.toContain("release:refused");
+      yield* serve(
+        kit,
+        Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          expect(ended((yield* workflows.get(call.childRunId!)).run)).toBe(true);
+        }),
+      );
+      expect(kit.agents.countFor("work")).toBe(1);
+    }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
 );
 
 it.effect(
@@ -1983,15 +2047,58 @@ it.effect(
     }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
 );
 
+const unboundChildOf = (kit: Kit, runId: string) =>
+  Effect.gen(function* () {
+    const call = yield* callOf(kit, runId);
+    const body = call.body as { readonly call: Schema.Json };
+    return yield* kit.seedChildUnderKey(runId, call.callName!, body.call);
+  });
+
+const bindingThenRefusing = (kit: Kit, runId: string, name: string, child: string) =>
+  kit
+    .inspect((store) => store.bindAttemptChild(runId, name, child))
+    .pipe(Effect.orDie, Effect.as({ ok: false, reason: "the tree is full" } as const));
+
 it.effect(
-  "refuses a replayed call that admission turns down, without starting its agent again",
+  "adopts a child that binds itself under the start key while repair is refused admission",
   () =>
     Effect.gen(function* () {
-      const { kit } = yield* setup();
-      const first = yield* heldCall(kit);
+      const { kit } = yield* setup({ crashOnce: ["umcode-agent"] });
+      const first = yield* crashedCall(kit);
+      const call = yield* callOf(kit, first.runId);
+      expect(call.childRunId).toBeNull();
+      const child = yield* unboundChildOf(kit, first.runId);
       const seen = recordingHooks({
-        admit: () => Effect.succeed({ ok: false, reason: "the tree is full" }),
+        admit: () => bindingThenRefusing(kit, first.runId, call.callName!, child),
       });
+      installScriptHooks(seen.hooks);
+      yield* serve(
+        kit,
+        Effect.gen(function* () {
+          yield* until(() => seen.log.includes(`bind:${child}`));
+        }),
+      );
+      const replayed = yield* callOf(kit, first.runId);
+      expect(replayed.childRunId).toBe(child);
+      expect(replayed.body).not.toHaveProperty("startRefused");
+      expect(seen.log).not.toContain("release:refused");
+      const attempt = yield* kit
+        .inspect((store) => store.attempt(first.runId, call.callName!))
+        .pipe(Effect.orDie);
+      expect(attempt?.childRunId).toBe(child);
+      expect(attempt?.status).not.toBe("refused");
+    }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect(
+  "refuses an unbound replayed call at a full tree, and its start-key child can no longer bind",
+  () =>
+    Effect.gen(function* () {
+      const { kit } = yield* setup({ crashOnce: ["umcode-agent"] });
+      const first = yield* crashedCall(kit);
+      const call = yield* callOf(kit, first.runId);
+      const child = yield* unboundChildOf(kit, first.runId);
+      const seen = treeFull([]);
       installScriptHooks(seen.hooks);
       yield* serve(
         kit,
@@ -1999,44 +2106,17 @@ it.effect(
           yield* until(() => seen.log.includes("release:refused"));
         }),
       );
-      const call = yield* callOf(kit, first.runId);
-      const attempt = yield* kit
-        .inspect((store) => store.attempt(first.runId, call.callName!))
-        .pipe(Effect.orDie);
-      expect(attempt?.status).toBe("refused");
-      expect(kit.agents.countFor("work")).toBe(1);
+      expect((yield* callOf(kit, first.runId)).body).toMatchObject({
+        startRefused: { reason: "the tree is full" },
+      });
+      expect(
+        yield* kit
+          .inspect((store) => store.bindAttemptChild(first.runId, call.callName!, child))
+          .pipe(Effect.orDie),
+      ).toBe(false);
+      expect(kit.agents.countFor("x")).toBe(0);
     }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
 );
-
-const crashedCall = (kit: Kit) =>
-  serve(
-    kit,
-    Effect.gen(function* () {
-      const submitted = yield* kit.submit(`agent("x"); return 1;`);
-      for (let i = 0; i < 200; i++) {
-        const events = yield* kit.inspect((s) => s.events(submitted.runId)).pipe(Effect.orDie);
-        if (events.some((event) => event.kind === "call")) break;
-        yield* real(10);
-      }
-      return submitted;
-    }),
-  );
-
-const drainAfterCrash = (kit: Kit, runId: string, hooks: ScriptHooks) =>
-  Effect.gen(function* () {
-    yield* kit
-      .inspect((store) => store.stopping(runId, ["running"], "completed", '{"ok":true,"result":1}'))
-      .pipe(Effect.orDie);
-    installScriptHooks(hooks);
-    yield* serve(
-      kit,
-      Effect.gen(function* () {
-        expect(yield* finished(runId)).toMatchObject({ status: "completed", result: 1 });
-      }),
-    );
-    const call = yield* callOf(kit, runId);
-    return yield* kit.inspect((store) => store.attempt(runId, call.callName!)).pipe(Effect.orDie);
-  });
 
 it.effect(
   "checks the fence before a drain starts an admitted call whose agent was never recorded",
@@ -2087,5 +2167,31 @@ it.effect("settles a journaled call as ScriptStopping on drain without starting 
       .inspect((store) => store.settleOf(first.runId, before.callName!))
       .pipe(Effect.orDie);
     expect(settle?.body).toMatchObject({ error: { name: "ScriptStopping" } });
+  }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect("adopts a start-key child that binds while the drain's fence refuses, and stops it", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup({ crashOnce: ["umcode-agent"] });
+    installScriptHooks(recordingHooks().hooks);
+    const first = yield* crashedCall(kit);
+    const call = yield* callOf(kit, first.runId);
+    const child = yield* unboundChildOf(kit, first.runId);
+    const seen = recordingHooks({
+      fence: () => bindingThenRefusing(kit, first.runId, call.callName!, child),
+    });
+    const attempt = yield* drainAfterCrash(kit, first.runId, seen.hooks);
+    expect(attempt).toMatchObject({ status: "stopped", childRunId: child });
+    expect(seen.log).toContain(`bind:${child}`);
+    expect(seen.log).not.toContain("release:refused");
+    expect((yield* callOf(kit, first.runId)).body).not.toHaveProperty("startRefused");
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        expect(ended((yield* workflows.get(child)).run)).toBe(true);
+      }),
+    );
+    expect(kit.agents.countFor("x")).toBe(0);
   }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
 );

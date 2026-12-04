@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import type * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 
 import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
@@ -39,6 +40,7 @@ import { jsonText } from "./names.ts";
 import * as Store from "./store.ts";
 import {
   HOST_AGENT,
+  HOST_AGENT_VERSION,
   HOST_SCRIPT,
   HOST_SCRIPT_VERSION,
   type ModelRef,
@@ -435,10 +437,26 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
         yield* store.runEnded(runId, "stopped", "seed", null);
       }
     }).pipe(Effect.provide(WorkflowStore.layer.pipe(Layer.provide(database))));
+  const seedChildUnderKey = (scriptRunId: string, callName: string, input: Schema.Json) =>
+    Effect.gen(function* () {
+      const store = yield* WorkflowStore.WorkflowStore;
+      const runId = `cut-off-${scriptRunId}`;
+      yield* store.runStarted({
+        runId,
+        workflow: HOST_AGENT,
+        version: HOST_AGENT_VERSION,
+        engineTag: `${HOST_AGENT}@${HOST_AGENT_VERSION}`,
+        idempotencyKey: `${scriptRunId}/${callName}`,
+        input,
+        parent: { runId: scriptRunId, wait: "agents" },
+      });
+      return runId;
+    }).pipe(Effect.provide(WorkflowStore.layer.pipe(Layer.provide(database))));
   return {
     defaults,
     usage,
     seedRuns,
+    seedChildUnderKey,
     crashes,
     faults,
     sql,

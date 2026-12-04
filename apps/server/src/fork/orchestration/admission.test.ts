@@ -26,6 +26,7 @@ import * as Bus from "./bus.ts";
 import { putMember } from "./membershipCache.ts";
 import { layerFile, OrchStore } from "./store.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
+import { resolveWorkerTerminalState } from "./workerTerminal.ts";
 import {
   WorkflowInputError,
   WorkflowRunNotFoundError,
@@ -640,4 +641,76 @@ it.effect("leaves a script reservation untouched when its child run cannot be pr
     expect(yield* read("flaky")).toMatchObject({ state: "reserved", childRunId: null });
     expect(yield* read("gone")).toMatchObject({ state: "released", releaseReason: "terminal" });
   }).pipe(Effect.provide(probingEnv)),
+);
+
+const busyEnv = (die: (runId: string) => boolean) =>
+  Layer.mergeAll(
+    env(),
+    workflowsLayer,
+    Layer.mock(Workflows)({
+      get: (runId: string) =>
+        die(runId)
+          ? Effect.die(new Error("SQLITE_BUSY: database is locked"))
+          : Effect.succeed({ run: { endedAt: null } } as never),
+    }),
+  );
+
+const journalBusy = Effect.gen(function* () {
+  const store = yield* reserveAttempt("busy");
+  const jobs = yield* WorkflowsJobStore;
+  yield* jobs.admit({
+    startKey: "key",
+    hostVersion: 1,
+    callerThreadId: "root",
+    projectId: "p",
+    payloadJson: "{}",
+  });
+  yield* jobs.started("key", "run");
+  yield* jobs.appendCall("run", "busy", { callHash: "busy", call: {} });
+  yield* jobs.journalAttempt({
+    runId: "run",
+    callName: "busy",
+    payloadJson: "{}",
+    payloadHash: "busy",
+    reservationId: "res-busy",
+  });
+  yield* jobs.bindAttemptChild("run", "busy", "child-busy");
+  return { store, jobs };
+});
+
+it.effect("classifies a SQLITE_BUSY defect from the child run probe as failed, not a crash", () =>
+  Effect.gen(function* () {
+    const { store, jobs } = yield* journalBusy;
+    const state = yield* resolveWorkerTerminalState(
+      { jobs, workflows: yield* Workflows },
+      { scriptRunId: "run", callName: "busy" },
+    );
+    expect(state).toMatchObject({ probe: "failed", childRunId: "child-busy" });
+    expect(state.failure).toContain("SQLITE_BUSY");
+    const failure = yield* reconcile().pipe(Effect.flip);
+    expect(failure.message).toContain("SQLITE_BUSY");
+    expect(yield* store.reservationByKey("script_attempt", "run/busy")).toMatchObject({
+      state: "reserved",
+      childRunId: null,
+    });
+  }).pipe(Effect.provide(busyEnv((runId) => runId === "child-busy"))),
+);
+
+it.effect("classifies a defect from the attempt journal read as a failed probe", () =>
+  Effect.gen(function* () {
+    const { store, jobs } = yield* journalBusy;
+    const dying = WorkflowsJobStore.of({
+      ...jobs,
+      attempt: () => Effect.die(new Error("SQLITE_BUSY: database is locked")),
+    });
+    const state = yield* resolveWorkerTerminalState(
+      { jobs: dying, workflows: yield* Workflows },
+      { scriptRunId: "run", callName: "busy" },
+    );
+    expect(state.probe).toBe("failed");
+    expect(state.failure).toContain("SQLITE_BUSY");
+    expect(yield* store.reservationByKey("script_attempt", "run/busy")).toMatchObject({
+      state: "reserved",
+    });
+  }).pipe(Effect.provide(busyEnv(() => false))),
 );

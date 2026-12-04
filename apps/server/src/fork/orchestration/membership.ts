@@ -5,6 +5,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -395,7 +396,12 @@ const encodeIntent = Schema.encodeEffect(Schema.fromJsonString(CascadeIntent));
 const cascadeKey = (intent: CascadeIntent) =>
   `${CASCADE_PREFIX}${intent.childThreadId}:${intent.taskId}`;
 
-/** Runs one persisted cascade and forgets it only once it is done; a failure leaves it for the next boot. */
+/** Retry pacing for cascades left unresolved; tests shorten it. */
+export const cascadeTuning = { baseMs: 1_000, capMs: 60_000 };
+
+const cascadesPending = Latch.makeUnsafe(false);
+
+/** Runs one persisted cascade and forgets it only once every step resolved; otherwise the pump retries it. */
 const runCascade = Effect.fn("OrchMembership.runCascade")(
   function* (key: string, intent: CascadeIntent) {
     const store = yield* OrchStore;
@@ -404,25 +410,58 @@ const runCascade = Effect.fn("OrchMembership.runCascade")(
       childThreadId: intent.childThreadId,
     });
     if (done) yield* store.deleteMeta(key);
+    return done;
   },
   (effect, key) =>
     effect.pipe(
-      Effect.catch((error) =>
-        Effect.logWarning("Could not stop the scripts of a cancelled task.", {
-          key,
-          message: String(error),
-        }),
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.failCause(cause as Cause.Cause<never>)
+          : Effect.logWarning("Could not stop the scripts of a cancelled task.", {
+              key,
+              cause: Cause.pretty(cause),
+            }).pipe(Effect.as(false)),
       ),
+      Effect.tap((done) => (done ? Effect.void : cascadesPending.open)),
     ),
 );
 
-/** Finishes every cascade a cancelled task committed but did not get to run. */
+/** Runs every cascade a cancelled task committed and answers how many are still unresolved. */
 export const drainPendingCascades = Effect.fn("OrchMembership.drainCascades")(function* () {
   const store = yield* OrchStore;
+  let left = 0;
   for (const { key, value } of yield* store.metaWithPrefix(CASCADE_PREFIX)) {
     const intent = yield* decodeIntent(value).pipe(Effect.option);
     if (Option.isNone(intent)) yield* store.deleteMeta(key);
-    else yield* runCascade(key, intent.value);
+    else if (!(yield* runCascade(key, intent.value))) left += 1;
+  }
+  return left;
+});
+
+/** One fiber: drains at boot, backs off while intents stay unresolved, then sleeps until a cascade fails again. */
+export const pumpCascades = Effect.fn("OrchMembership.pumpCascades")(function* () {
+  for (let failures = 0; ;) {
+    yield* cascadesPending.close;
+    const left = yield* drainPendingCascades().pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.failCause(cause as Cause.Cause<never>)
+          : Effect.logWarning("Pending orchestration cascades could not be read; retrying.", {
+              cause: Cause.pretty(cause),
+            }).pipe(Effect.as(1)),
+      ),
+    );
+    if (left === 0) {
+      failures = 0;
+      yield* cascadesPending.await;
+      continue;
+    }
+    failures += 1;
+    yield* Effect.sleep(
+      Duration.millis(
+        Math.min(cascadeTuning.capMs, cascadeTuning.baseMs * 2 ** Math.min(failures - 1, 16)),
+      ),
+    );
   }
 });
 
@@ -957,20 +996,13 @@ export const membershipDaemon = Effect.fn("OrchMembership.daemon")(function* () 
           warnOnly("The grandfather walk failed."),
         );
       }
-      yield* openScriptHooksAfter("membership", bootScan("boot"), (error, failures) =>
+      yield* openScriptHooksAfter("membership", bootScan("boot"), (cause, failures) =>
         Effect.logWarning("The orchestration boot scan failed; retrying.", {
-          message: String(error.message ?? error),
+          cause: Cause.pretty(cause),
           failures,
         }),
       );
-      yield* Effect.forkScoped(
-        awaitCancelRunner.pipe(
-          Effect.andThen(drainPendingCascades()),
-          warnOnly(
-            "Pending orchestration cascades could not be drained; they retry at the next start.",
-          ),
-        ),
-      );
+      yield* Effect.forkScoped(awaitCancelRunner.pipe(Effect.andThen(pumpCascades())));
       yield* follow(afterSequence);
     }),
   );

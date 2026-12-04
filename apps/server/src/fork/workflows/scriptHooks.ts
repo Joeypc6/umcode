@@ -1,6 +1,7 @@
+import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Result from "effect/Result";
+import * as Exit from "effect/Exit";
 
 export interface ScriptAttempt {
   readonly callerThreadId: string;
@@ -74,16 +75,27 @@ export const openScriptHooks = (daemon: string): void => {
   wakeWaiters();
 };
 
-/** Runs the hydration until it succeeds, then opens the hold; a failing hydration never lets scripts through. */
+/** The exit of `effect`, typed failures and defects alike; interruption is raised again, never returned. */
+export const exitUnlessInterrupted = <A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<Exit.Exit<A, E>, never, R> =>
+  Effect.exit(effect).pipe(
+    Effect.filterOrElse(
+      (exit) => !(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)),
+      (exit) => Effect.failCause((exit as Exit.Failure<A, E>).cause as Cause.Cause<never>),
+    ),
+  );
+
+/** Runs the hydration until it succeeds, then opens the hold; a failing hydration, a defect included, never lets scripts through. */
 export const openScriptHooksAfter = Effect.fn("ScriptHooks.openAfter")(function* <E, R>(
   daemon: string,
   hydrate: Effect.Effect<void, E, R>,
-  onFailure: (error: E, failures: number) => Effect.Effect<void>,
+  onFailure: (cause: Cause.Cause<E>, failures: number) => Effect.Effect<void>,
 ) {
   for (let failures = 1; ; failures++) {
-    const done = yield* Effect.result(hydrate);
-    if (Result.isSuccess(done)) return openScriptHooks(daemon);
-    yield* onFailure(done.failure, failures);
+    const done = yield* exitUnlessInterrupted(hydrate);
+    if (Exit.isSuccess(done)) return openScriptHooks(daemon);
+    yield* onFailure(done.cause, failures);
     yield* Effect.sleep(
       Duration.millis(
         Math.min(readinessTuning.capMs, readinessTuning.baseMs * 2 ** Math.min(failures, 16)),

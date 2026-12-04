@@ -1,8 +1,10 @@
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
-import * as Result from "effect/Result";
 
 import * as Workflows from "../../workflows/Workflows.ts";
+import { exitUnlessInterrupted } from "../workflows/scriptHooks.ts";
 import { type AttemptRow, WorkflowsJobStore } from "../workflows/store.ts";
 
 export interface WorkerRef {
@@ -36,20 +38,11 @@ export const terminalSourcesFromContext = Effect.gen(function* () {
   } satisfies TerminalSources;
 });
 
-/** The one answer to "is this script worker over": attempt journal, script job, child run and legacy settle event. */
-export const resolveWorkerTerminalState = Effect.fn("OrchWorker.terminalState")(function* (
-  sources: TerminalSources,
+const probeWorker = Effect.fn("OrchWorker.probe")(function* (
+  jobs: WorkflowsJobStore["Service"],
+  workflows: Workflows.Workflows["Service"] | undefined,
   worker: WorkerRef,
 ) {
-  const { jobs, workflows } = sources;
-  if (jobs === undefined) {
-    const childRunId = worker.childRunId ?? null;
-    return {
-      probe: childRunId === null ? "missing" : "live",
-      childRunId,
-      attempt: null,
-    } satisfies WorkerTerminalState;
-  }
   const { scriptRunId, callName } = worker;
   const attempt = yield* jobs.attempt(scriptRunId, callName);
   const childRunId =
@@ -68,10 +61,34 @@ export const resolveWorkerTerminalState = Effect.fn("OrchWorker.terminalState")(
   if ((yield* jobs.jobByRun(scriptRunId))?.state === "ended") return state("terminal");
   if (childRunId === null) return state("missing");
   if (workflows === undefined) return state("live");
-  const detail = yield* workflows.get(childRunId).pipe(Effect.result);
-  if (Result.isSuccess(detail))
-    return state(detail.success.run.endedAt === null ? "live" : "terminal");
-  return detail.failure._tag === "WorkflowRunNotFoundError"
-    ? state("missing")
-    : state("failed", detail.failure.message);
+  const detail = yield* exitUnlessInterrupted(workflows.get(childRunId));
+  if (Exit.isSuccess(detail)) return state(detail.value.run.endedAt === null ? "live" : "terminal");
+  const gone = Cause.findErrorOption(detail.cause).pipe(
+    Option.exists((error) => error._tag === "WorkflowRunNotFoundError"),
+  );
+  return gone ? state("missing") : state("failed", Cause.pretty(detail.cause));
+});
+
+/** The one answer to "is this script worker over": attempt journal, script job, child run and legacy settle event; any failed read, a defect included, is `failed`. */
+export const resolveWorkerTerminalState = Effect.fn("OrchWorker.terminalState")(function* (
+  sources: TerminalSources,
+  worker: WorkerRef,
+) {
+  const { jobs, workflows } = sources;
+  if (jobs === undefined) {
+    const childRunId = worker.childRunId ?? null;
+    return {
+      probe: childRunId === null ? "missing" : "live",
+      childRunId,
+      attempt: null,
+    } satisfies WorkerTerminalState;
+  }
+  const probed = yield* exitUnlessInterrupted(probeWorker(jobs, workflows, worker));
+  if (Exit.isSuccess(probed)) return probed.value;
+  return {
+    probe: "failed",
+    childRunId: worker.childRunId ?? null,
+    attempt: null,
+    failure: Cause.pretty(probed.cause),
+  } satisfies WorkerTerminalState;
 });

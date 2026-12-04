@@ -1,3 +1,4 @@
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -417,9 +418,9 @@ export const admissionLayer = Layer.effectDiscard(
       }),
     );
     yield* forkParked(
-      openScriptHooksAfter("admission", reconcile(), (error, failures) =>
+      openScriptHooksAfter("admission", reconcile(), (cause, failures) =>
         Effect.logWarning("The orchestration reconciler failed; retrying.", {
-          message: String(error),
+          cause: Cause.pretty(cause),
           failures,
         }),
       ).pipe(

@@ -6,6 +6,7 @@ import { expect, it } from "@effect/vitest";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  EnvironmentId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -14,20 +15,27 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
-import { HttpBody, HttpClient, HttpRouter } from "effect/http";
+import { HttpBody, HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import * as McpOAuth from "../../auth/McpOAuth.ts";
+import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
 import * as ServerConfig from "../../config.ts";
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import * as McpSessionRegistry from "../../mcp/McpSessionRegistry.ts";
 import * as McpAppModelContext from "../../mcpApps/McpAppModelContext.ts";
 import * as McpToolAccessTestkit from "../../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as MilestoneHub from "../../milestones/MilestoneHub.ts";
+import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import * as Workflows from "../../workflows/Workflows.ts";
 import { routeLayer } from "../http.ts";
 import { handlerServices, scopeFor } from "../fronts/testkit.ts";
+import { issueGuestShareTokens } from "./guestShare.testkit.ts";
 import { NOTE_KEY } from "./instructions.ts";
 import { reconcile, reserveSlot, resetBarriers } from "./admission.ts";
 import { applyMode, refreshCache } from "./membership.ts";
@@ -321,93 +329,197 @@ it.effect("keeps every Phase 1 seam wired into the fork and listed in SEAMS.md",
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-const guestScope = () => ({
-  ...scopeFor("guest"),
-  thread: undefined,
-  client: { sessionId: "guest", label: "Guest", access: "approval-required" as const },
-});
-
 const GUEST_CALLS = [
   ["t3_orch_tree", {}],
   ["t3_fronts", { action: "list" }],
   ["t3_workflow_script", { action: "status", runId: "script-run" }],
 ] as const;
 
-const headerAuth = Layer.mock(EnvironmentAuth.EnvironmentAuth)({
-  authenticateHttpRequest: (request) =>
-    request.headers.authorization === undefined
-      ? Effect.fail(new EnvironmentAuth.ServerAuthMissingCredentialError({}))
-      : Effect.succeed({
-          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
-        } as never),
+const ORCH = "/api/fork/orchestration";
+
+const FORK_ROUTES: ReadonlyArray<
+  readonly [method: "GET" | "PUT" | "POST", path: string, owner: number]
+> = [
+  ["GET", `${ORCH}/modes`, 200],
+  ["GET", `${ORCH}/modes/events`, 200],
+  ["GET", `${ORCH}/members/thread-lead`, 200],
+  ["GET", `${ORCH}/threads/thread-lead/ops`, 200],
+  ["GET", `${ORCH}/threads/thread-lead/ops/events`, 200],
+  ["PUT", `${ORCH}/threads/thread-lead/mode`, 400],
+  ["GET", "/api/fork/fronts?threadId=thread-lead", 200],
+  ["GET", "/api/fork/fronts/events?threadId=thread-lead", 200],
+  ["POST", "/api/fork/fronts/retire", 400],
+  ["POST", "/api/fork/fronts/unpark", 400],
+  ["GET", "/api/fork/workflows/runs/script-run/events?threadId=thread-lead", 200],
+  ["GET", "/api/fork/workflows/threads/thread-lead/runs", 200],
+  ["GET", "/api/fork/workflows/threads/thread-lead/events/stream", 200],
+];
+
+const authEnvironmentId = EnvironmentId.make("environment-orch-prod");
+
+const realAuth = McpOAuth.layerMcpClientAuthenticator.pipe(
+  Layer.provideMerge(Layer.mergeAll(EnvironmentAuth.layer, McpSessionRegistry.layer)),
+  Layer.provideMerge(
+    Layer.mock(ServerEnvironment.ServerEnvironment)({
+      getEnvironmentId: Effect.succeed(authEnvironmentId),
+    }),
+  ),
+  Layer.provideMerge(SqlitePersistence.layerMemory),
+  Layer.provide(ServerSecretStore.layer),
+  Layer.provide(ManagedPolicy.layerTest()),
+  Layer.provideMerge(ServerEnvironment.layerIdentity),
+);
+
+const runningScript = Layer.mock(Workflows.Workflows)({
+  get: () =>
+    Effect.succeed({
+      run: {
+        status: "running",
+        detail: null,
+        result: null,
+        startedAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        endedAt: null,
+      },
+      steps: [],
+      references: [],
+    } as never),
 });
 
-it.live(
-  "hides and refuses the orchestration tools for a guest client and a non-member thread",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        resetForTests();
-        yield* Effect.gen(function* () {
-          const store = yield* OrchStore;
-          yield* store.putMode("thread-lead", { enabled: true, source: "owner" }, null);
-        }).pipe(Effect.provide(orchStoreLayer));
-        yield* HttpRouter.serve(Layer.mergeAll(McpHttpServer.layer, routeLayer), {
-          disableListenLog: true,
-          disableLogger: true,
-        }).pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              handlerServices,
-              MilestoneHub.layer,
-              threads,
-              headerAuth,
-              Layer.succeed(SessionStore.SessionStore, {} as never),
-              Layer.mock(McpSessionRegistry.McpSessionRegistry)({
-                resolve: (token) =>
-                  Effect.succeed(
-                    token === "guest"
-                      ? (guestScope() as never)
-                      : TOKENS.includes(token)
-                        ? scopeFor(token)
-                        : undefined,
-                  ),
-              }),
-            ),
-          ),
-          Layer.provide(ServerSettings.layerTest()),
-          Layer.build,
-        );
-        const httpClient = yield* HttpClient.HttpClient;
-        const gated = (tool: string, response: any) =>
-          response.error?.message === `Tool '${tool}' not found` ||
-          JSON.stringify(response).includes("works only in Umcode Orchestration Mode threads");
-
-        const lead = yield* mcpSession(httpClient, "lead");
-        for (const [tool] of GUEST_CALLS) expect(yield* lead.tools).toContain(tool);
-        for (const [tool, args] of GUEST_CALLS) {
-          expect((yield* lead.call(tool, args)).error, `lead calls ${tool}`).toBeUndefined();
-        }
-        for (const token of ["guest", "outsider"]) {
-          const session = yield* mcpSession(httpClient, token);
-          const listed = yield* session.tools;
-          for (const [tool, args] of GUEST_CALLS) {
-            expect(listed, `${token} lists ${tool}`).not.toContain(tool);
-            const response = yield* session.call(tool, args);
-            expect(gated(tool, response), `${token} calls ${tool}`).toBe(true);
-            expect(JSON.stringify(response), `${token} calls ${tool}`).not.toContain(
-              "rootThreadId",
-            );
-          }
-        }
-        const anonymous = yield* httpClient.get("/api/fork/orchestration/modes");
-        expect(anonymous.status).toBe(401);
-        const signedIn = yield* httpClient.get("/api/fork/orchestration/modes", {
-          headers: { authorization: "Bearer lead" },
-        });
-        expect(signedIn.status).toBe(200);
-      }).pipe(Effect.provide(environment)),
+const rawMcp = (httpClient: HttpClient.HttpClient, token: string, method: string, params: object) =>
+  httpClient.post("/mcp", {
+    headers: {
+      accept: "application/json, text/event-stream",
+      authorization: `Bearer ${token}`,
+      "mcp-protocol-version": "2025-06-18",
+    },
+    body: HttpBody.text(
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }),
+      "application/json",
     ),
+  });
+
+const sendRoute = (
+  httpClient: HttpClient.HttpClient,
+  method: "GET" | "PUT" | "POST",
+  path: string,
+  authorization: string | undefined,
+) =>
+  HttpClient.withScope(httpClient)
+    .execute(
+      HttpClientRequest.make(method)(path).pipe(
+        HttpClientRequest.setHeaders(authorization === undefined ? {} : { authorization }),
+        method === "GET" ? (request) => request : HttpClientRequest.bodyJsonUnsafe({}),
+      ),
+    )
+    .pipe(
+      Effect.map((response) => response.status),
+      Effect.scoped,
+    );
+
+it.live("rejects an issued guest share token at /mcp and with 401 on every fork HTTP route", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      resetForTests();
+      yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* store.putMode("thread-lead", { enabled: true, source: "owner" }, null);
+        yield* refreshCache();
+      }).pipe(Effect.provide(orchStoreLayer));
+      const config = yield* ServerConfig.ServerConfig;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const forkDirectory = `${config.stateDir}/fork`;
+      yield* fileSystem.makeDirectory(forkDirectory, { recursive: true });
+      yield* Effect.gen(function* () {
+        const jobs = yield* WorkflowsJobStore;
+        yield* jobs.admit({
+          startKey: "key",
+          hostVersion: 1,
+          callerThreadId: "thread-lead",
+          projectId: "p",
+          payloadJson: JSON.stringify({ meta: { name: "review" } }),
+        });
+        yield* jobs.started("key", "script-run");
+      }).pipe(Effect.provide(workflowsLayerFile(`${forkDirectory}/workflows.sqlite`)));
+      const guest = yield* issueGuestShareTokens;
+      yield* HttpRouter.serve(Layer.mergeAll(McpHttpServer.layer, routeLayer), {
+        disableListenLog: true,
+        disableLogger: true,
+      }).pipe(
+        Layer.provide(Layer.mergeAll(handlerServices, MilestoneHub.layer, threads, runningScript)),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.build,
+      );
+      const httpClient = yield* HttpClient.HttpClient;
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      const registry = yield* McpSessionRegistry.McpSessionRegistry;
+      const owner = yield* auth.issueSession({ label: "owner" });
+      const issue = (threadId: string) =>
+        registry
+          .issue({ threadId: ThreadId.make(threadId), providerInstanceId: "codex" as never })
+          .pipe(Effect.map((issued) => issued.config.authorizationHeader.slice(7)));
+
+      const lead = yield* mcpSession(httpClient, yield* issue("thread-lead"));
+      const leadTools = yield* lead.tools;
+      for (const [tool, args] of GUEST_CALLS) {
+        expect(leadTools, `the lead lists ${tool}`).toContain(tool);
+        expect((yield* lead.call(tool, args)).error, `the lead calls ${tool}`).toBeUndefined();
+      }
+      const outsider = yield* mcpSession(httpClient, yield* issue("thread-outsider"));
+      const outsiderTools = yield* outsider.tools;
+      for (const [tool, args] of GUEST_CALLS) {
+        expect(outsiderTools, `the outsider lists ${tool}`).not.toContain(tool);
+        expect(JSON.stringify(yield* outsider.call(tool, args))).not.toContain("rootThreadId");
+      }
+
+      for (const [kind, token] of [
+        ["invite", guest.invite],
+        ["session", guest.session],
+      ] as const) {
+        const messages: ReadonlyArray<readonly [string, object]> = [
+          [
+            "initialize",
+            {
+              protocolVersion: "2025-06-18",
+              capabilities: {},
+              clientInfo: { name: "guest", version: "1.0.0" },
+            },
+          ],
+          ["tools/list", {}],
+          ...GUEST_CALLS.map(
+            ([tool, args]) => ["tools/call", { name: tool, arguments: args }] as const,
+          ),
+        ];
+        for (const [method, params] of messages) {
+          const response = yield* rawMcp(httpClient, token, method, params);
+          const label = `guest ${kind} ${method} ${JSON.stringify(params).slice(0, 40)}`;
+          expect(response.status, label).toBe(401);
+          expect(response.headers["www-authenticate"], label).toContain('error="invalid_token"');
+          expect(yield* response.json, label).toEqual({
+            error: "invalid_mcp_credential",
+            message: "A valid T3 Code MCP credential is required.",
+          });
+        }
+      }
+
+      for (const [method, path, ownerStatus] of FORK_ROUTES) {
+        for (const [who, authorization] of [
+          ["anonymous", undefined],
+          ["guest invite", `Bearer ${guest.invite}`],
+          ["guest session", `Bearer ${guest.session}`],
+        ] as const) {
+          expect(
+            yield* sendRoute(httpClient, method, path, authorization),
+            `${who} ${method} ${path}`,
+          ).toBe(401);
+        }
+        expect(
+          yield* sendRoute(httpClient, method, path, `Bearer ${owner.token}`),
+          `owner ${method} ${path}`,
+        ).toBe(ownerStatus);
+      }
+    }).pipe(Effect.provide(realAuth.pipe(Layer.provideMerge(environment)))),
+  ),
 );
 
 it.live(

@@ -11,7 +11,11 @@ import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
-import { Workflows } from "../../workflows/Workflows.ts";
+import {
+  WorkflowInputError,
+  WorkflowRunNotFoundError,
+  Workflows,
+} from "../../workflows/Workflows.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import {
   layerMemory as workflowsLayer,
@@ -24,11 +28,13 @@ import * as Bus from "./bus.ts";
 import {
   applyMode,
   bootScan,
+  cascadeTuning,
   drainPendingCascades,
   flushTreePings,
   follow,
   grandfather,
   handleStoredEvent,
+  pumpCascades,
   refreshCache,
   resolveMembership,
 } from "./membership.ts";
@@ -598,6 +604,110 @@ it.effect(
     );
   },
 );
+
+const leadCancelled = stored(7, "subagent.updated", "root", {
+  id: "task-lead",
+  threadId: "root",
+  childThreadId: "lead",
+  origin: "app_owned",
+  status: "cancelled",
+});
+
+const admitScript = (jobs: WorkflowsJobStore["Service"], runId: string, runtimeMode: string) =>
+  jobs
+    .admit({
+      startKey: `k-${runId}`,
+      hostVersion: 1,
+      callerThreadId: "lead",
+      projectId: "p",
+      payloadJson: JSON.stringify({ runtimeMode, interactionMode: "default" }),
+    })
+    .pipe(Effect.andThen(jobs.started(`k-${runId}`, runId)));
+
+const cascadeRows = Effect.gen(function* () {
+  const store = yield* OrchStore;
+  return (yield* store.metaWithPrefix("cascade:")).map((row) => row.key);
+});
+
+it.effect.each([
+  ["a typed error", () => Effect.fail(new WorkflowInputError({ problem: "SQLITE_BUSY" }))],
+  ["a defect", () => Effect.die(new Error("SQLITE_BUSY"))],
+] as const)(
+  "keeps a cascade intent when its stop fails with %s, and forgets it once a retry stops the script",
+  ([, transient]) => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.child("root", "lead", "task-lead");
+    const stopped: Array<string> = [];
+    let failures = 1;
+    const flaky = Layer.mock(Workflows)({
+      cancel: (runId: string) =>
+        failures-- > 0 ? transient() : Effect.sync(() => void stopped.push(runId)),
+    });
+    return Effect.gen(function* () {
+      yield* admitScript(yield* WorkflowsJobStore, "run-lead", "full-access");
+      yield* handleStoredEvent(leadCancelled);
+      expect(stopped).toEqual([]);
+      expect(yield* cascadeRows).toEqual(["cascade:lead:task-lead"]);
+      expect(yield* drainPendingCascades()).toBe(0);
+      expect(stopped).toEqual(["run-lead"]);
+      expect(yield* cascadeRows).toEqual([]);
+    }).pipe(
+      Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer, workflowsLayer, flaky)),
+    );
+  },
+);
+
+it.effect("forgets a cascade whose scripts are held by the ceiling or already gone", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  world.child("root", "lead", "task-lead");
+  world.threads.get("lead")!.runtimeMode = "auto-accept-edits";
+  const asked: Array<string> = [];
+  const gone = Layer.mock(Workflows)({
+    cancel: (runId: string) =>
+      Effect.sync(() => void asked.push(runId)).pipe(
+        Effect.andThen(Effect.fail(new WorkflowRunNotFoundError({ runId }))),
+      ),
+  });
+  return Effect.gen(function* () {
+    const jobs = yield* WorkflowsJobStore;
+    yield* admitScript(jobs, "run-high", "full-access");
+    yield* admitScript(jobs, "run-gone", "auto-accept-edits");
+    yield* handleStoredEvent(leadCancelled);
+    expect(asked).toEqual(["run-gone"]);
+    expect(yield* cascadeRows).toEqual([]);
+  }).pipe(
+    Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer, workflowsLayer, gone)),
+  );
+});
+
+it.effect("retries an unresolved cascade from one pump on backoff until it resolves", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  world.child("root", "lead", "task-lead");
+  const stopped: Array<string> = [];
+  let failures = 2;
+  const flaky = Layer.mock(Workflows)({
+    cancel: (runId: string) =>
+      failures-- > 0
+        ? Effect.fail(new WorkflowInputError({ problem: "SQLITE_BUSY" }))
+        : Effect.sync(() => void stopped.push(runId)),
+  });
+  return Effect.gen(function* () {
+    yield* admitScript(yield* WorkflowsJobStore, "run-lead", "full-access");
+    yield* handleStoredEvent(leadCancelled);
+    const pump = yield* Effect.forkChild(pumpCascades());
+    yield* Effect.yieldNow;
+    expect(yield* cascadeRows).toEqual(["cascade:lead:task-lead"]);
+    yield* TestClock.adjust(cascadeTuning.baseMs);
+    expect(stopped).toEqual(["run-lead"]);
+    expect(yield* cascadeRows).toEqual([]);
+    yield* Fiber.interrupt(pump);
+  }).pipe(
+    Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer, workflowsLayer, flaky)),
+  );
+});
 
 const collectBus = (count: number) =>
   Bus.subscribe.pipe(

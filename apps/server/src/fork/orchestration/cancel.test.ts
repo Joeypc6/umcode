@@ -465,23 +465,50 @@ it.effect("stops a linked child that appeared during the cancel, as its owner", 
   }).pipe(Effect.provide(env(fake)));
 });
 
-it.effect("clears every barrier id, the swept ones too, when the cancel dies midway", () => {
+it.effect(
+  "clears every barrier id, the swept ones too, when the cancel is interrupted midway",
+  () => {
+    const fake = tree();
+    const run = (
+      _scope: McpInvocationContext.McpInvocationScope,
+      input: OrchestratorMcpTaskCancelInput,
+    ) => {
+      if (input.taskId === "task-late") return Effect.interrupt;
+      fake.child("worker", "late", "task-late");
+      return Effect.succeed(cancelled);
+    };
+    return Effect.gen(function* () {
+      yield* seed;
+      const exit = yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
+        Effect.exit,
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+      for (const id of ["worker", "leaf", "late"]) expect(barrierOver(id)).toBeUndefined();
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect("still stops the rest of the plan and answers when one late stop dies", () => {
   const fake = tree();
+  const seen: Array<string> = [];
   const run = (
     _scope: McpInvocationContext.McpInvocationScope,
     input: OrchestratorMcpTaskCancelInput,
   ) => {
+    seen.push(input.taskId);
     if (input.taskId === "task-late") return Effect.die("boom");
-    fake.child("worker", "late", "task-late");
+    if (input.taskId === "task-worker") {
+      fake.child("worker", "late", "task-late");
+      fake.child("worker", "later", "task-later");
+    }
     return Effect.succeed(cancelled);
   };
   return Effect.gen(function* () {
     yield* seed;
-    const exit = yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
-      Effect.exit,
+    expect(yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run)).toEqual(
+      cancelled,
     );
-    expect(Exit.isFailure(exit)).toBe(true);
-    for (const id of ["worker", "leaf", "late"]) expect(barrierOver(id)).toBeUndefined();
+    expect(seen).toEqual(["task-worker", "task-late", "task-later"]);
   }).pipe(Effect.provide(env(fake)));
 });
 

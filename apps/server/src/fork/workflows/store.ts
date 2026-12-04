@@ -90,6 +90,12 @@ export interface AttemptRow {
   readonly reservationId: string | null;
 }
 
+export interface UnboundClose {
+  readonly status: "refused" | "stopped";
+  readonly startRefused?: string;
+  readonly settle?: unknown;
+}
+
 export interface EventRow {
   readonly runId: string;
   readonly seq: number;
@@ -202,6 +208,12 @@ export class WorkflowsJobStore extends Context.Service<
       name: string,
       status: "settled" | "refused" | "stopped",
     ) => Effect.Effect<void, Failure>;
+    /** Closes an open attempt with its call refusal or settle in one write while no child is bound; returns the bound child instead. */
+    readonly closeUnboundAttempt: (
+      runId: string,
+      name: string,
+      close: UnboundClose,
+    ) => Effect.Effect<string | null, Failure>;
     readonly events: (runId: string) => Effect.Effect<ReadonlyArray<EventRow>, Failure>;
     readonly call: (runId: string, name: string) => Effect.Effect<EventRow | null, Failure>;
     readonly appendCall: (
@@ -772,6 +784,32 @@ const make = Effect.gen(function* () {
     Effect.mapError(storeError("Could not close a workflow attempt.")),
   );
 
+  const closeUnboundAttempt: WorkflowsJobStore["Service"]["closeUnboundAttempt"] = (
+    runId,
+    name,
+    close,
+  ) =>
+    tx(
+      "Could not close a workflow attempt.",
+      Effect.gen(function* () {
+        const bound = (yield* attemptRow(runId, name))?.childRunId ?? null;
+        const recorded = bound ?? (yield* callRow(runId, name))?.childRunId ?? null;
+        if (recorded !== null) return recorded;
+        yield* sql`UPDATE fork_wf_attempts SET status = ${close.status}, updated_at = ${yield* now}
+          WHERE run_id = ${runId} AND attempt_key = ${name} AND status IN ('journaled', 'admitted')
+            AND child_run_id IS NULL`;
+        if (close.startRefused !== undefined) {
+          yield* sql`UPDATE fork_wf_events
+            SET body_json = json_patch(body_json, ${jsonText({ startRefused: { reason: close.startRefused } })})
+            WHERE run_id = ${runId} AND call_name = ${name} AND kind = 'call'`;
+        }
+        if (close.settle !== undefined && (yield* settleRow(runId, name)) === null) {
+          yield* insertEvent(runId, "settle", name, close.settle);
+        }
+        return null;
+      }),
+    );
+
   const patchCall: WorkflowsJobStore["Service"]["patchCall"] = (runId, name, fields) =>
     sql`UPDATE fork_wf_events SET body_json = json_patch(body_json, ${jsonText(fields)})
       WHERE run_id = ${runId} AND call_name = ${name} AND kind = 'call'`.pipe(
@@ -1201,6 +1239,7 @@ const make = Effect.gen(function* () {
     attempt,
     bindAttemptChild,
     closeAttempt,
+    closeUnboundAttempt: announcing(closeUnboundAttempt),
     events,
     call,
     appendCall: announcing(appendCall),
