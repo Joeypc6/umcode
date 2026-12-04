@@ -48,7 +48,8 @@ interface Stub {
     url: URL,
   ) =>
     | { messages: ReadonlyArray<object>; hasMore: boolean; nextBefore?: string | null }
-    | { status: number; body: unknown };
+    | { status: number; body: unknown }
+    | Response;
   historyRequests: Array<URL>;
   joins: Array<unknown>;
   leaves: Array<unknown>;
@@ -128,6 +129,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (path === "/history") {
     active.historyRequests.push(url);
     const result = active.history(url);
+    if (result instanceof Response) return result;
     if ("status" in result) return json(result.status, result.body);
     return json(200, { version: 1, identity: ME, ...result });
   }
@@ -465,6 +467,7 @@ describe("revoked binding", () => {
       { name: "#dm-ops", dm: false, joined: true, members: 2, topic: null },
       { name: dmKey, dm: true, joined: true, members: 2, topic: null },
     ];
+    stub.deferReady = true;
     await using _screen = await mount();
     await expect.element(page.getByRole("button", { name: "Load older" })).toBeVisible();
     await act(async () =>
@@ -987,6 +990,146 @@ describe("revoked binding", () => {
     );
     await expect.element(page.getByText("missed beyond reconcile cap")).toBeVisible();
     expect(stub.historyRequests.at(-1)?.searchParams.get("before")).toBe("m1_more");
+    expect(page.getByRole("button", { name: "Load older" }).elements()).toHaveLength(0);
+  });
+
+  it("walks past an empty Mentions baseline on reconnect ready and renders a missed mention on page 2", async () => {
+    let headCalls = 0;
+    using stub = installStub((url) => {
+      const before = url.searchParams.get("before");
+      if (before === "m1_init") {
+        return { messages: [], hasMore: true, nextBefore: "m1_old" };
+      }
+      if (before === "m1_fresh_p2") {
+        return {
+          messages: [
+            message("m-missed-empty", {
+              at: "2026-12-04T10:00:05.000Z",
+              mentions: [ME],
+              text: "missed on empty baseline",
+            }),
+          ],
+          hasMore: false,
+          nextBefore: null,
+        };
+      }
+      headCalls += 1;
+      if (headCalls === 1) {
+        return { messages: [], hasMore: true, nextBefore: "m1_init" };
+      }
+      return { messages: [], hasMore: true, nextBefore: "m1_fresh_p2" };
+    });
+    stub.deferReady = true;
+    await using _screen = await mount();
+    await expect.element(page.getByRole("button", { name: "Load older" })).toBeVisible();
+
+    await act(async () =>
+      (page.getByRole("button", { name: "Load older" }).element() as HTMLElement).click(),
+    );
+    await expect
+      .poll(() => stub.historyRequests.some((r) => r.searchParams.get("before") === "m1_init"))
+      .toBe(true);
+    await expect.element(page.getByRole("button", { name: "Load older" })).toBeEnabled();
+
+    await stub.publish({ type: "ready" });
+    await expect.element(page.getByText("missed on empty baseline")).toBeVisible();
+    expect(stub.historyRequests.some((r) => r.searchParams.get("before") === "m1_fresh_p2")).toBe(
+      true,
+    );
+    expect(stub.historyRequests.some((r) => r.searchParams.get("before") === "m1_old")).toBe(false);
+    expect(page.getByRole("button", { name: "Load older" }).elements()).toHaveLength(0);
+  });
+
+  it("replaces a stale empty Mentions cursor with the fresh continuation tail after hitting the reconcile cap", async () => {
+    let headCalls = 0;
+    let resolveTail!: () => void;
+    const tailConsumed = new Promise<void>((resolve) => {
+      resolveTail = resolve;
+    });
+    const tracked = (body: unknown, onDone: () => void) => {
+      let sent = false;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          pull(streamController) {
+            if (!sent) {
+              sent = true;
+              streamController.enqueue(encoder.encode(JSON.stringify(body)));
+            } else {
+              streamController.close();
+              onDone();
+            }
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    using stub = installStub((url) => {
+      const before = url.searchParams.get("before");
+      if (before === "m1_init") {
+        return { messages: [], hasMore: true, nextBefore: "m1_old" };
+      }
+      if (before === "m1_fresh_tail") {
+        return {
+          messages: [
+            message("m-missed-tail", {
+              at: "2026-12-04T10:00:06.000Z",
+              mentions: [ME],
+              text: "missed past fresh tail",
+            }),
+          ],
+          hasMore: false,
+          nextBefore: null,
+        };
+      }
+      if (before !== null && before.startsWith("m1_fresh_")) {
+        const index = Number(before.slice("m1_fresh_".length));
+        if (index === 5) {
+          return tracked(
+            {
+              version: 1,
+              identity: ME,
+              messages: [],
+              hasMore: true,
+              nextBefore: "m1_fresh_tail",
+            },
+            resolveTail,
+          );
+        }
+        return { messages: [], hasMore: true, nextBefore: `m1_fresh_${index + 1}` };
+      }
+      headCalls += 1;
+      if (headCalls === 1) {
+        return { messages: [], hasMore: true, nextBefore: "m1_init" };
+      }
+      return { messages: [], hasMore: true, nextBefore: "m1_fresh_1" };
+    });
+    stub.deferReady = true;
+    await using _screen = await mount();
+    await expect.element(page.getByRole("button", { name: "Load older" })).toBeVisible();
+
+    await act(async () =>
+      (page.getByRole("button", { name: "Load older" }).element() as HTMLElement).click(),
+    );
+    await expect
+      .poll(() => stub.historyRequests.some((r) => r.searchParams.get("before") === "m1_init"))
+      .toBe(true);
+    await expect.element(page.getByRole("button", { name: "Load older" })).toBeEnabled();
+
+    await stub.publish({ type: "ready" });
+    await act(async () => {
+      await tailConsumed;
+    });
+    await expect.element(page.getByRole("button", { name: "Load older" })).toBeVisible();
+    expect(stub.historyRequests.some((r) => r.searchParams.get("before") === "m1_fresh_tail")).toBe(
+      false,
+    );
+
+    await act(async () =>
+      (page.getByRole("button", { name: "Load older" }).element() as HTMLElement).click(),
+    );
+    await expect.element(page.getByText("missed past fresh tail")).toBeVisible();
+    expect(stub.historyRequests.at(-1)?.searchParams.get("before")).toBe("m1_fresh_tail");
+    expect(stub.historyRequests.some((r) => r.searchParams.get("before") === "m1_old")).toBe(false);
     expect(page.getByRole("button", { name: "Load older" }).elements()).toHaveLength(0);
   });
 });
