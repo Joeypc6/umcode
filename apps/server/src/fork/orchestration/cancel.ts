@@ -1,4 +1,5 @@
 import {
+  CommandId,
   NodeId,
   OrchestratorMcpFailure,
   ThreadId,
@@ -333,15 +334,27 @@ const taskActive = Effect.fn("OrchCancel.taskActive")(function* (
   return records.subagents.some((task) => task.id === taskId && ACTIVE.has(task.status));
 });
 
-const taskCancelled = Effect.fn("OrchCancel.taskCancelled")(function* (
+const cancelCommandId = (namespace: string, requestKey: string): string =>
+  `command:mcp:${encodeURIComponent(namespace)}:cancel-task:${encodeURIComponent(requestKey)}`;
+
+const taskStopCommitted = Effect.fn("OrchCancel.taskStopCommitted")(function* (
   services: Services,
   ownerId: string,
   taskId: string,
+  stopCommandId?: string,
 ) {
+  if (
+    stopCommandId !== undefined &&
+    (yield* services.threads.hasReceipt(CommandId.make(stopCommandId)))
+  ) {
+    return true;
+  }
   const records = yield* services.threads.getThreadRecords(ThreadId.make(ownerId), ["subagents"], {
     subagentIds: [NodeId.make(taskId)],
   });
-  return records.subagents.some((task) => task.id === taskId && task.status === "cancelled");
+  return records.subagents.some(
+    (task) => task.id === taskId && (task.status === "cancelled" || task.cancelledRunId != null),
+  );
 });
 
 export interface PersistedCascadePlan {
@@ -499,6 +512,7 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
   readonly ownerThreadId: string;
   readonly childThreadId: string;
   readonly taskId?: string | undefined;
+  readonly stopCommandId?: string | undefined;
   readonly prepared?: boolean | undefined;
   readonly persisted?: PersistedCascadePlan | undefined;
   readonly sweepPending?: boolean | undefined;
@@ -525,7 +539,7 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
     if (sweepActive()) return false;
     const stopped =
       input.taskId !== undefined &&
-      (yield* taskCancelled(services, input.ownerThreadId, input.taskId));
+      (yield* taskStopCommitted(services, input.ownerThreadId, input.taskId, input.stopCommandId));
     if (!stopped) {
       return input.discard === undefined ? true : yield* input.discard();
     }
@@ -751,6 +765,10 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
                   }).pipe(Effect.as(1)),
                 ),
               );
+        const cancelKey = input.clientRequestId ?? token;
+        const cancelRequest =
+          input.clientRequestId === undefined ? { ...input, clientRequestId: cancelKey } : input;
+        const stopCommandId = cancelCommandId(caller.requestNamespace, cancelKey);
         const recorded = yield* recordCascadeIntent(services.store, {
           ownerThreadId: ownerId,
           childThreadId: target.threadId,
@@ -758,9 +776,10 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
           plan: { effectiveCeiling, actions: initial.actions },
           sweepPending: true,
           state: "prepared",
+          stopCommandId,
         }).pipe(Effect.mapError(unexpected));
         journalKey = recorded.key;
-        const outcome = yield* run(ownerScope, input).pipe(
+        const outcome = yield* run(ownerScope, cancelRequest).pipe(
           Effect.onExit((exit) => {
             if (Exit.isSuccess(exit)) {
               handoffPending = true;
@@ -774,7 +793,9 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
                 ),
               );
             }
-            return exitUnlessInterrupted(taskCancelled(services, ownerId, input.taskId)).pipe(
+            return exitUnlessInterrupted(
+              taskStopCommitted(services, ownerId, input.taskId, stopCommandId),
+            ).pipe(
               Effect.flatMap((checked) => {
                 if (Exit.isFailure(checked)) {
                   handoffPending = true;

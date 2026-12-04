@@ -41,14 +41,26 @@ export const delegateRequestKey = (
 export const scriptRequestKey = (scriptRunId: string, attemptKey: string): string =>
   `${scriptRunId}/${attemptKey}`;
 
-const cancelling = new Map<string, string>();
+const cancelling = new Map<string, Set<string>>();
 
 export const raiseBarrier = (threadIds: Iterable<string>, token: string): void => {
-  for (const id of threadIds) cancelling.set(id, token);
+  for (const id of threadIds) {
+    let tokens = cancelling.get(id);
+    if (tokens === undefined) {
+      tokens = new Set<string>();
+      cancelling.set(id, tokens);
+    }
+    tokens.add(token);
+  }
 };
 
 export const lowerBarrier = (threadIds: Iterable<string>, token: string): void => {
-  for (const id of threadIds) if (cancelling.get(id) === token) cancelling.delete(id);
+  for (const id of threadIds) {
+    const tokens = cancelling.get(id);
+    if (tokens === undefined) continue;
+    tokens.delete(token);
+    if (tokens.size === 0) cancelling.delete(id);
+  }
 };
 
 /** The first thread on the caller's own chain (itself included) whose subtree is being cancelled. */

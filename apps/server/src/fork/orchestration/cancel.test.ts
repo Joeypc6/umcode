@@ -967,3 +967,142 @@ it.effect(
     );
   },
 );
+
+it.effect(
+  "preserves the original ancestor ceiling when upstream commits cancelledRunId and Stop receipt while the task is still running",
+  () => {
+    const fake = workerWorld();
+    for (const thread of fake.threads.values()) {
+      thread.runtimeMode = "auto-accept-edits";
+    }
+    const stopped: Array<string> = [];
+    return withSw(
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const jobs = yield* WorkflowsJobStore;
+        yield* seedWorker(stopped);
+        const run = (
+          _scope: McpInvocationContext.McpInvocationScope,
+          req: OrchestratorMcpTaskCancelInput,
+        ) =>
+          Effect.gen(function* () {
+            fake.threads.get("lead")!.tasks[0]!.cancelledRunId = "run-worker-1";
+            fake.receipts.add(
+              `command:mcp:ns:cancel-task:${encodeURIComponent(req.clientRequestId!)}`,
+            );
+            fake.threads.get("lead")!.runtimeMode = "full-access";
+            fake.threads.get("worker")!.runtimeMode = "full-access";
+            fake.threads.get("sw")!.runtimeMode = "full-access";
+            yield* jobs
+              .admit({
+                startKey: "k-elevated-running",
+                callerThreadId: "worker",
+                hostVersion: 1,
+                payloadJson: JSON.stringify({
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                }),
+                doneToken: "t-elevated-running",
+              })
+              .pipe(Effect.orDie);
+            yield* jobs.running("k-elevated-running", "run-elevated").pipe(Effect.orDie);
+            return yield* Effect.fail({
+              _tag: "OrchestratorMcpFailure",
+              code: "internal_error",
+              message: "queued-run cleanup failed",
+            } as never);
+          });
+        const exit = yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
+          Effect.exit,
+        );
+        expect(Exit.isFailure(exit)).toBe(true);
+        const rows = yield* store.metaWithPrefix("cascade:");
+        expect(rows.map((row) => row.key)).toEqual(["cascade:worker:task-worker"]);
+        const persisted = JSON.parse(rows[0]!.value) as {
+          state?: string;
+          plan?: { effectiveCeiling: { runtimeMode: string } };
+        };
+        expect(persisted.state).toBeUndefined();
+        expect(persisted.plan?.effectiveCeiling.runtimeMode).toBe("auto-accept-edits");
+        fake.threads.get("lead")!.tasks[0]!.status = "cancelled";
+        fake.threads.get("worker")!.tasks[0]!.status = "cancelled";
+        yield* handleStoredEvent({
+          sequence: 1,
+          commandId: null,
+          event: {
+            eventId: "e-stop-committed-running",
+            occurredAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+            type: "subagent.updated",
+            payload: {
+              id: "task-worker",
+              threadId: "lead",
+              childThreadId: "worker",
+              origin: "app_owned",
+              status: "cancelled",
+            },
+          },
+        } as never);
+        expect(yield* drainPendingCascades()).toBe(0);
+        expect(stopped).toEqual([]);
+        expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+      }).pipe(
+        Effect.provide(workerEnv(fake, stopped)),
+        Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "keeps the first cancel's barrier and prepared anchor intact when an overlapping cancel is interrupted",
+  () => {
+    const fake = workerWorld();
+    const stopped: Array<string> = [];
+    const entered = Deferred.makeUnsafe<void>();
+    const release = Deferred.makeUnsafe<void>();
+    const { seen, run: recordRun } = recorder();
+    const firstRun = (
+      scope: McpInvocationContext.McpInvocationScope,
+      req: OrchestratorMcpTaskCancelInput,
+    ) =>
+      req.taskId === "task-worker"
+        ? Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.andThen(recordRun(scope, req)),
+          )
+        : recordRun(scope, req);
+    return withSw(
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* seedWorker(stopped);
+        const first = yield* Effect.forkChild(
+          forkCancelTask(scopeOf("root"), cancelInput("task-worker"), firstRun),
+        );
+        yield* Deferred.await(entered);
+        const second = yield* Effect.forkChild(
+          forkCancelTask(scopeOf("root"), cancelInput("task-worker"), recordRun),
+        );
+        yield* Effect.yieldNow;
+        yield* Fiber.interrupt(second);
+        expect(barrierOver("worker")).toBe("worker");
+        expect(yield* drainPendingCascades()).toBe(1);
+        expect(stopped).toEqual([]);
+        const rows = yield* store.metaWithPrefix("cascade:");
+        expect(rows.map((row) => row.key)).toEqual(["cascade:worker:task-worker"]);
+        expect(JSON.parse(rows[0]!.value).state).toBe("prepared");
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(first);
+        expect(barrierOver("worker")).toBeUndefined();
+        expect(stopped).toEqual(["run-leaf"]);
+        expect(seen.map((entry) => `${entry.threadId}:${entry.taskId}`)).toEqual([
+          "lead:task-worker",
+          "sw:task-nested",
+        ]);
+        expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+      }).pipe(
+        Effect.provide(workerEnv(fake, stopped)),
+        Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),
+      ),
+    );
+  },
+);

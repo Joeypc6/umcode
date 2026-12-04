@@ -35,6 +35,7 @@ export interface FakeTask {
   readonly id: string;
   readonly childThreadId: string | null;
   status: string;
+  cancelledRunId?: string | null;
   readonly remote?: boolean;
   disposed?: boolean;
 }
@@ -144,6 +145,7 @@ export class FakeWorld {
             id: task.id,
             origin: "app_owned",
             status: task.status,
+            cancelledRunId: task.cancelledRunId ?? null,
             title: task.id,
             childThreadId: task.childThreadId,
             ...(task.remote === true

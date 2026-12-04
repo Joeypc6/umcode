@@ -428,6 +428,7 @@ const CascadeIntent = Schema.Struct({
   plan: Schema.optional(CascadePlan),
   sweepPending: Schema.optional(Schema.Boolean),
   state: Schema.optional(Schema.Literals(["prepared", "active"])),
+  stopCommandId: Schema.optional(Schema.String),
 });
 type CascadeIntent = typeof CascadeIntent.Type;
 const decodeIntent = Schema.decodeUnknownEffect(Schema.fromJsonString(CascadeIntent));
@@ -449,6 +450,8 @@ export const recordCascadeIntent = Effect.fn("OrchMembership.recordCascade")(fun
       const priorPlan = Option.isSome(prior) ? prior.value.plan : undefined;
       const priorSweep = Option.isSome(prior) ? prior.value.sweepPending === true : false;
       const priorActive = Option.isSome(prior) ? prior.value.state !== "prepared" : false;
+      const stopCommandId =
+        intent.stopCommandId ?? (Option.isSome(prior) ? prior.value.stopCommandId : undefined);
       const plan =
         priorPlan === undefined
           ? intent.plan
@@ -467,6 +470,7 @@ export const recordCascadeIntent = Effect.fn("OrchMembership.recordCascade")(fun
         ...(plan === undefined ? {} : { plan }),
         ...(sweepPending ? { sweepPending: true } : {}),
         ...(state === "prepared" ? { state: "prepared" } : {}),
+        ...(stopCommandId === undefined ? {} : { stopCommandId }),
       };
       yield* store.setMeta(key, yield* encodeIntent(next).pipe(Effect.mapError(storeFailure)));
       return next;
@@ -514,6 +518,7 @@ export const activatePreparedCascade = Effect.fn("OrchMembership.activatePrepare
           taskId: current.taskId,
           ...(current.plan === undefined ? {} : { plan: current.plan }),
           ...(current.sweepPending ? { sweepPending: true } : {}),
+          ...(current.stopCommandId === undefined ? {} : { stopCommandId: current.stopCommandId }),
         };
         yield* store.setMeta(key, yield* encodeIntent(active).pipe(Effect.mapError(storeFailure)));
         return true;
@@ -562,6 +567,7 @@ export const acknowledgeCascadeActions = Effect.fn("OrchMembership.acknowledgeCa
         plan: { effectiveCeiling: current.plan.effectiveCeiling, actions: remaining },
         ...(sweepPending ? { sweepPending: true } : {}),
         ...(current.state === "prepared" ? { state: "prepared" } : {}),
+        ...(current.stopCommandId === undefined ? {} : { stopCommandId: current.stopCommandId }),
       };
       yield* store.setMeta(key, yield* encodeIntent(updated).pipe(Effect.mapError(storeFailure)));
       return remaining.length + (sweepPending ? 1 : 0);
@@ -600,6 +606,7 @@ const runCascade = Effect.fn("OrchMembership.runCascade")(
       ownerThreadId: intent.ownerThreadId,
       childThreadId: intent.childThreadId,
       taskId: intent.taskId,
+      stopCommandId: intent.stopCommandId,
       prepared: intent.state === "prepared",
       persisted: intent.plan,
       sweepPending: intent.sweepPending,
