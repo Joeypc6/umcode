@@ -1,3 +1,5 @@
+import * as NodeSqlite from "node:sqlite";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import type {
   OrchestratorMcpTaskCancelInput,
@@ -8,9 +10,13 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import { CommandReceiptStoreV2 } from "../../orchestration-v2/CommandReceiptStore.ts";
 import { Workflows } from "../../workflows/Workflows.ts";
 import { layerMemory as workflowsLayer, WorkflowsJobStore } from "../workflows/store.ts";
 import { barrierOver } from "./admission.ts";
@@ -21,7 +27,7 @@ import {
   rememberCancelRunner,
 } from "./cancel.ts";
 import { drainPendingCascades, handleStoredEvent, pumpCascades } from "./membership.ts";
-import { putMember } from "./membershipCache.ts";
+import { openFallback, putMember, readAcceptedStopReceipt } from "./membershipCache.ts";
 import { OrchStore, OrchStoreError } from "./store.ts";
 import { FakeWorld, layerWithRoots, withProjection } from "./testkit.ts";
 
@@ -1105,4 +1111,156 @@ it.effect(
       ),
     );
   },
+);
+
+it.effect.each([
+  ["a rejected thread.stop receipt", "worker", "thread.stop", "rejected"],
+  ["an accepted receipt tied to a different thread", "other-thread", "thread.stop", "accepted"],
+  ["an accepted receipt for a different command type", "worker", "thread.turn.start", "accepted"],
+] as const)(
+  "does not activate a prepared cascade on %s when upstream refuses the Stop",
+  ([, receiptThreadId, commandType, status]) => {
+    const fake = workerWorld();
+    const stopped: Array<string> = [];
+    return withSw(
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* seedWorker(stopped);
+        const receiptById = new Map<
+          string,
+          { readonly threadId: string; readonly commandType: string; readonly status: string }
+        >();
+        const receipts = Layer.mock(CommandReceiptStoreV2)({
+          getByCommandId: (id) =>
+            Effect.succeed(
+              receiptById.has(id)
+                ? Option.some({
+                    commandId: id,
+                    ...receiptById.get(id)!,
+                    acceptedAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+                    resultSequence: 1,
+                    error: status === "rejected" ? "refused" : null,
+                  } as never)
+                : Option.none(),
+            ),
+        });
+        const run = (
+          _scope: McpInvocationContext.McpInvocationScope,
+          req: OrchestratorMcpTaskCancelInput,
+        ) => {
+          const id = `command:mcp:ns:cancel-task:${encodeURIComponent(req.clientRequestId!)}`;
+          receiptById.set(id, { threadId: receiptThreadId, commandType, status });
+          fake.receipts.add(id);
+          return Effect.fail({
+            _tag: "OrchestratorMcpFailure",
+            code: "task_not_cancellable",
+            message: "upstream refused",
+          } as never);
+        };
+        const exit = yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
+          Effect.provide(receipts),
+          Effect.exit,
+        );
+        expect(Exit.isFailure(exit)).toBe(true);
+        expect(stopped).toEqual([]);
+        expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+        expect(yield* drainPendingCascades().pipe(Effect.provide(receipts))).toBe(0);
+        expect(stopped).toEqual([]);
+      }).pipe(
+        Effect.provide(workerEnv(fake, stopped)),
+        Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "activates a prepared cascade when an accepted thread.stop receipt exists for the intended child thread even before cancelledRunId or status updates",
+  () => {
+    const fake = workerWorld();
+    const stopped: Array<string> = [];
+    return withSw(
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* seedWorker(stopped);
+        const receiptById = new Map<string, object>();
+        const receipts = Layer.mock(CommandReceiptStoreV2)({
+          getByCommandId: (id) =>
+            Effect.succeed(
+              receiptById.has(id) ? Option.some(receiptById.get(id)! as never) : Option.none(),
+            ),
+        });
+        const run = (
+          _scope: McpInvocationContext.McpInvocationScope,
+          req: OrchestratorMcpTaskCancelInput,
+        ) => {
+          const id = `command:mcp:ns:cancel-task:${encodeURIComponent(req.clientRequestId!)}`;
+          receiptById.set(id, {
+            commandId: id,
+            threadId: "worker",
+            commandType: "thread.stop",
+            acceptedAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+            resultSequence: 1,
+            status: "accepted",
+            error: null,
+          });
+          return Effect.fail({
+            _tag: "OrchestratorMcpFailure",
+            code: "internal_error",
+            message: "cleanup failed after Stop accepted",
+          } as never);
+        };
+        const exit = yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
+          Effect.provide(receipts),
+          Effect.exit,
+        );
+        expect(Exit.isFailure(exit)).toBe(true);
+        const rows = yield* store.metaWithPrefix("cascade:");
+        expect(rows.map((row) => row.key)).toEqual(["cascade:worker:task-worker"]);
+        expect(JSON.parse(rows[0]!.value).state).toBeUndefined();
+      }).pipe(
+        Effect.provide(workerEnv(fake, stopped)),
+        Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "readAcceptedStopReceipt matches only an accepted thread.stop receipt for the target child thread",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "fork-orch-receipt-" });
+      const file = path.join(dir, "statev2.sqlite");
+      const db = new NodeSqlite.DatabaseSync(file);
+      db.exec(`CREATE TABLE orchestration_command_receipts (
+      command_id TEXT PRIMARY KEY,
+      aggregate_kind TEXT NOT NULL,
+      aggregate_id TEXT NOT NULL,
+      command_type TEXT NOT NULL,
+      accepted_at TEXT NOT NULL,
+      result_sequence INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      error TEXT
+    )`);
+      const insert = db.prepare(
+        `INSERT INTO orchestration_command_receipts VALUES (?, 'thread', ?, ?, '2026-01-01T00:00:00.000Z', 1, ?, NULL)`,
+      );
+      insert.run("cmd-rejected", "worker", "thread.stop", "rejected");
+      insert.run("cmd-other-thread", "other", "thread.stop", "accepted");
+      insert.run("cmd-other-type", "worker", "thread.turn.start", "accepted");
+      insert.run("cmd-ok", "worker", "thread.stop", "accepted");
+      db.close();
+      const close = openFallback({ projectionPath: file, workflowsPath: undefined });
+      try {
+        expect(readAcceptedStopReceipt("cmd-rejected", "worker")).toBe(false);
+        expect(readAcceptedStopReceipt("cmd-other-thread", "worker")).toBe(false);
+        expect(readAcceptedStopReceipt("cmd-other-type", "worker")).toBe(false);
+        expect(readAcceptedStopReceipt("cmd-ok", "worker")).toBe(true);
+      } finally {
+        close();
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

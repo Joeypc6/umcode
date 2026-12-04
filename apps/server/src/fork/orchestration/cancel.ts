@@ -16,6 +16,7 @@ import * as Option from "effect/Option";
 
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import { interactionModeRank, runtimeModeRank } from "../../mcp/delegatedTaskModes.ts";
+import { CommandReceiptStoreV2 } from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
 import { exitUnlessInterrupted } from "../workflows/scriptHooks.ts";
@@ -30,7 +31,12 @@ import {
   resolveMembership,
   wakeCascades,
 } from "./membership.ts";
-import { environmentIdOf, MAX_WALK_HOPS, readRunThreadMap } from "./membershipCache.ts";
+import {
+  environmentIdOf,
+  MAX_WALK_HOPS,
+  readAcceptedStopReceipt,
+  readRunThreadMap,
+} from "./membershipCache.ts";
 import { enqueueAncestorCancel } from "./outbox.ts";
 import { OrchStore, type OrchStoreError } from "./store.ts";
 
@@ -62,6 +68,7 @@ export type Services = {
   readonly threads: ThreadManagementService.ThreadManagementService["Service"];
   readonly jobs: WorkflowsJobStore["Service"] | undefined;
   readonly workflows: Workflows.Workflows["Service"] | undefined;
+  readonly receipts: CommandReceiptStoreV2["Service"] | undefined;
 };
 
 const failure = (code: OrchestratorMcpFailure["code"], message: string) =>
@@ -340,14 +347,28 @@ const cancelCommandId = (namespace: string, requestKey: string): string =>
 const taskStopCommitted = Effect.fn("OrchCancel.taskStopCommitted")(function* (
   services: Services,
   ownerId: string,
+  childThreadId: string,
   taskId: string,
   stopCommandId?: string,
 ) {
-  if (
-    stopCommandId !== undefined &&
-    (yield* services.threads.hasReceipt(CommandId.make(stopCommandId)))
-  ) {
-    return true;
+  if (stopCommandId !== undefined) {
+    if (services.receipts !== undefined) {
+      const receipt = yield* services.receipts.getByCommandId(CommandId.make(stopCommandId));
+      if (
+        Option.isSome(receipt) &&
+        receipt.value.status === "accepted" &&
+        receipt.value.commandType === "thread.stop" &&
+        receipt.value.threadId === childThreadId
+      ) {
+        return true;
+      }
+    } else {
+      const accepted = yield* Effect.try({
+        try: () => readAcceptedStopReceipt(stopCommandId, childThreadId),
+        catch: unexpected,
+      });
+      if (accepted) return true;
+    }
   }
   const records = yield* services.threads.getThreadRecords(ThreadId.make(ownerId), ["subagents"], {
     subagentIds: [NodeId.make(taskId)],
@@ -533,13 +554,20 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const jobs = Option.getOrUndefined(yield* Effect.serviceOption(WorkflowsJobStore));
   const workflows = Option.getOrUndefined(yield* Effect.serviceOption(Workflows.Workflows));
-  const services: Services = { store, threads, jobs, workflows };
+  const receipts = Option.getOrUndefined(yield* Effect.serviceOption(CommandReceiptStoreV2));
+  const services: Services = { store, threads, jobs, workflows, receipts };
   const sweepActive = () => barrierOver(input.childThreadId) !== undefined;
   if (input.prepared === true) {
     if (sweepActive()) return false;
     const stopped =
       input.taskId !== undefined &&
-      (yield* taskStopCommitted(services, input.ownerThreadId, input.taskId, input.stopCommandId));
+      (yield* taskStopCommitted(
+        services,
+        input.ownerThreadId,
+        input.childThreadId,
+        input.taskId,
+        input.stopCommandId,
+      ));
     if (!stopped) {
       return input.discard === undefined ? true : yield* input.discard();
     }
@@ -632,7 +660,14 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
   const callerId = caller.thread.threadId;
   const jobs = Option.getOrUndefined(yield* Effect.serviceOption(WorkflowsJobStore));
   const workflows = Option.getOrUndefined(yield* Effect.serviceOption(Workflows.Workflows));
-  const services: Services = { store: store.value, threads: threads.value, jobs, workflows };
+  const receipts = Option.getOrUndefined(yield* Effect.serviceOption(CommandReceiptStoreV2));
+  const services: Services = {
+    store: store.value,
+    threads: threads.value,
+    jobs,
+    workflows,
+    receipts,
+  };
   const provided = <A, E>(
     effect: Effect.Effect<A, E, OrchStore | ThreadManagementService.ThreadManagementService>,
   ) =>
@@ -794,7 +829,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
               );
             }
             return exitUnlessInterrupted(
-              taskStopCommitted(services, ownerId, input.taskId, stopCommandId),
+              taskStopCommitted(services, ownerId, target.threadId, input.taskId, stopCommandId),
             ).pipe(
               Effect.flatMap((checked) => {
                 if (Exit.isFailure(checked)) {

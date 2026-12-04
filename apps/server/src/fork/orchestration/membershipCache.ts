@@ -420,6 +420,25 @@ const fallbackMembership = (threadId: string): Membership | undefined => {
   }
 };
 
+/** True only when statev2.sqlite holds an accepted `thread.stop` receipt for this command and child thread. */
+export const readAcceptedStopReceipt = (commandId: string, childThreadId: string): boolean => {
+  const db = handles.projection;
+  if (db === undefined) return false;
+  try {
+    const row = db
+      .prepare(
+        `SELECT 1 AS hit FROM orchestration_command_receipts
+         WHERE command_id = ? AND aggregate_kind = 'thread' AND aggregate_id = ?
+           AND command_type = 'thread.stop' AND status = 'accepted' LIMIT 1`,
+      )
+      .get(commandId, childThreadId) as { readonly hit: number } | undefined;
+    return row?.hit === 1;
+  } catch (cause) {
+    if (cause instanceof Error && cause.message.includes("no such table")) return false;
+    throw cause;
+  }
+};
+
 export const resetForTests = (): void => {
   members.clear();
   roots.clear();
