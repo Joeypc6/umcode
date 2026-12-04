@@ -4,17 +4,24 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   NodeId,
+  OrchestratorMcpFailure,
   ProjectId,
   ProviderInstanceId,
   RunId,
   ThreadId,
+  type OrchestratorMcpDelegateTaskInput,
   type ServerProvider,
 } from "@t3tools/contracts";
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { Tool } from "effect/ai";
 
 import type { McpInvocationScope } from "../../../mcp/McpInvocationContext.ts";
@@ -30,7 +37,9 @@ import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskServ
 import * as SecretRequests from "../../../secrets/SecretRequests.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
-import { delegateRouted } from "../delegate.ts";
+import { delegateRouted, failoverClientRequestId } from "../delegate.ts";
+import { applyMode } from "../membership.ts";
+import { OrchStore } from "../store.ts";
 import { layerWithRoots } from "../testkit.ts";
 import type { RoleChainEntry } from "../wire.ts";
 import { resetLiveRolesForTests } from "./cache.ts";
@@ -286,6 +295,274 @@ describe("t3_orch_delegate through the real OrchestratorMcpService", () => {
       const status = yield* service.taskStatus(scope, routed.value.result.taskId);
       expect(status.childThreadId).toBe(childThreadId);
     }).pipe(Effect.provide(layer));
+  });
+});
+
+const replayHarness = () => {
+  const commands: Array<Record<string, unknown>> = [];
+  const receipts = new Set<string>();
+  const tasks = new Map<string, Record<string, unknown>>();
+  const state = { parentActive: true, providers };
+  const watching = Deferred.makeUnsafe<void>();
+  const finished = Deferred.makeUnsafe<unknown>();
+  const parent = () => ({
+    thread: {
+      id: parentThreadId,
+      projectId,
+      title: "Parent",
+      createdBy: "user",
+      creationSource: "web",
+      modelSelection: { instanceId: "codex", model: "gpt-5" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+    },
+    runs: state.parentActive
+      ? [
+          {
+            id: RunId.make("run:roles-parent"),
+            ordinal: 1,
+            status: "running",
+            rootNodeId: NodeId.make("node:roles-root"),
+            providerInstanceId: "codex",
+            modelSelection: { instanceId: "codex", model: "gpt-5" },
+          },
+        ]
+      : [],
+    contextTransfers: [],
+    subagents: [...tasks.values()],
+  });
+  const child = {
+    thread: { id: childThreadId, title: "Child" },
+    runs: [],
+    contextTransfers: [],
+    messages: [],
+    subagents: [],
+    providerThreads: [],
+    providerTurns: [],
+    runtimeRequests: [],
+    turnItems: [],
+  };
+  const dependencies = Layer.mergeAll(
+    NodeServices.layer,
+    NodeCrypto.layer,
+    layerWithRoots([parentThreadId]),
+    Layer.mock(ThreadManagementService.ThreadManagementService)({
+      hasReceipt: (commandId) => Effect.sync(() => receipts.has(commandId)),
+      getThreadShell: (id) =>
+        Effect.sync(
+          () =>
+            ({
+              ...liveThreadShell(id, state.parentActive ? {} : { activeRunId: null }),
+              projectId,
+              modelSelection: { instanceId: "codex", model: "gpt-5" },
+              runtimeMode: "full-access",
+            }) as never,
+        ),
+      getThreadRecords: (threadId) =>
+        Effect.sync(() => (threadId === parentThreadId ? parent() : child) as never),
+      getThreadEventSequence: () => Deferred.succeed(watching, undefined).pipe(Effect.as(0)),
+      streamStoredEventsFrom: (input) =>
+        (input?.threadId === parentThreadId && input.eventType === "subagent.updated"
+          ? Stream.fromEffect(Deferred.await(finished))
+          : Stream.never) as never,
+      dispatch: (command) =>
+        Effect.sync(() => {
+          commands.push(command as never);
+          if (command.type !== "delegated_task.request") {
+            return { sequence: commands.length, storedEvents: [] } as never;
+          }
+          receipts.add(command.commandId);
+          const task = {
+            id: derive.delegatedTaskNode({ commandId: command.commandId }),
+            threadId: parentThreadId,
+            origin: "app_owned",
+            childThreadId,
+            providerInstanceId: command.modelSelection.instanceId,
+            model: command.modelSelection.model,
+            status: "running",
+            result: null,
+          };
+          tasks.set(task.id, task);
+          return {
+            sequence: commands.length,
+            storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+          } as never;
+        }),
+    }),
+    ServerSettings.layerTest(settings),
+    Layer.mock(ProviderRegistry.ProviderRegistry)({
+      getProviders: Effect.sync(() => state.providers),
+      refreshInstance: () => Effect.sync(() => state.providers),
+      refreshWorkspaceSnapshot: () => Effect.sync(() => state.providers),
+    }),
+    Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+      list: () => Effect.sync(() => state.providers.map((entry) => entry.instanceId)),
+      get: (instanceId) => Effect.succeed({ instanceId } as never),
+    }),
+    Layer.mock(ProjectService.ProjectService)({
+      getById: () => Effect.succeedSome({ id: projectId, workspaceRoot: "/work" } as never),
+      workspaceScanDirectory: (cwd) => Effect.succeed(cwd),
+    }),
+    Layer.mock(SecretRequests.SecretRequests)({}),
+    Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+    Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+  );
+  const service = OrchestratorMcpService.layer.pipe(
+    Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
+    Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+  );
+  return {
+    commands,
+    tasks,
+    state,
+    watching,
+    finished,
+    layer: Layer.provideMerge(service, dependencies),
+  };
+};
+
+const request = { task: "Review the change.", clientRequestId: "probe" };
+const fallbackRequestId = failoverClientRequestId(
+  "command:mcp:provider-session%3Aroles:delegate-task:probe",
+  1,
+);
+
+/** Codex's probe: commit a fallback delegation, remove its provider, prune its reservation and fill the tree. */
+const commitFallbackThenStrand = (h: ReturnType<typeof replayHarness>) =>
+  Effect.gen(function* () {
+    resetRolesSnapshotForTests();
+    resetLiveRolesForTests();
+    yield* saveRole("reviewer", {
+      chain: [
+        { providerInstanceId: "claudeAgent", model: "claude-opus-4" },
+        { providerInstanceId: "antigravity", model: "gemini-3-pro" },
+      ] as never,
+      expectedRevision: 1,
+    });
+    const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+    const run = (next: OrchestratorMcpDelegateTaskInput) =>
+      next.target?.providerInstanceId === "claudeAgent"
+        ? Effect.fail(new OrchestratorMcpFailure({ code: "provider_unavailable", message: "busy" }))
+        : service.delegateTask(scope, next);
+    const first = yield* delegateRouted(scope, request as never, run, { roleSlug: "reviewer" });
+    expect(first.result.providerInstanceId).toBe("antigravity");
+    h.state.providers = providers.filter((entry) => entry.instanceId !== "antigravity");
+    const store = yield* OrchStore;
+    for (const row of yield* store.liveReservations(parentThreadId)) {
+      yield* store.releaseReservation(row.id, "terminal");
+    }
+    yield* store.pruneReleased("9999-01-01T00:00:00.000Z");
+    applyMode(
+      yield* store.putMode(parentThreadId, { enabled: true, maxActive: 1, source: "owner" }, 1),
+    );
+    yield* store.reserve(
+      {
+        id: "filler",
+        rootThreadId: parentThreadId,
+        parentThreadId,
+        kind: "local_delegate",
+        requestKey: "command:mcp:ns:delegate-task:filler",
+      },
+      1,
+    );
+    const direct = yield* service
+      .delegateTask(scope, {
+        task: request.task,
+        clientRequestId: fallbackRequestId,
+        target: { providerInstanceId: "antigravity", model: "gemini-3-pro" },
+      } as never)
+      .pipe(Effect.flip);
+    expect(direct.code).toBe("provider_unavailable");
+    return { run, taskId: first.result.taskId };
+  });
+
+const launches = (h: ReturnType<typeof replayHarness>) =>
+  h.commands.filter((command) => command.type === "delegated_task.request").length;
+
+describe("a committed replay through the real OrchestratorMcpService", () => {
+  it.effect("returns the committed fallback task although its provider and slot are gone", () => {
+    const h = replayHarness();
+    return Effect.gen(function* () {
+      const { run, taskId: committed } = yield* commitFallbackThenStrand(h);
+      const before = launches(h);
+      const replay = yield* delegateRouted(scope, request as never, run, { roleSlug: "reviewer" });
+      expect(replay.result.taskId).toBe(committed);
+      expect(replay.result.providerInstanceId).toBe("antigravity");
+      expect(launches(h)).toBe(before);
+    }).pipe(Effect.provide(h.layer));
+  });
+
+  it.effect("waits for a committed task that finishes mid-wait", () => {
+    const h = replayHarness();
+    return Effect.gen(function* () {
+      const { run, taskId } = yield* commitFallbackThenStrand(h);
+      const waiting = yield* delegateRouted(
+        scope,
+        { ...request, mode: "wait", timeoutMs: 10_000 } as never,
+        run,
+        { roleSlug: "reviewer" },
+      ).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(h.watching);
+      h.tasks.set(taskId, { ...h.tasks.get(taskId), status: "completed", result: "Reviewed." });
+      yield* Deferred.succeed(h.finished, {
+        event: { type: "subagent.updated", payload: { id: taskId } },
+      });
+      const done = yield* Fiber.join(waiting);
+      expect(done.result).toMatchObject({ taskId, status: "completed", waitTimedOut: false });
+      expect(h.commands.some((command) => command.type === "delegated_task.wake-policy")).toBe(
+        false,
+      );
+    }).pipe(Effect.provide(h.layer));
+  });
+
+  it.effect("times a committed wait out and upgrades the task's wake", () => {
+    const h = replayHarness();
+    return Effect.gen(function* () {
+      const { run, taskId } = yield* commitFallbackThenStrand(h);
+      const waiting = yield* delegateRouted(
+        scope,
+        { ...request, mode: "wait", timeoutMs: 5_000 } as never,
+        run,
+        { roleSlug: "reviewer" },
+      ).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(h.watching);
+      yield* TestClock.adjust("6 seconds");
+      const done = yield* Fiber.join(waiting);
+      expect(done.result).toMatchObject({ taskId, status: "running", waitTimedOut: true });
+      expect(h.commands.filter((command) => command.type === "delegated_task.wake-policy")).toEqual(
+        [
+          {
+            type: "delegated_task.wake-policy",
+            commandId: `command:mcp:provider-session%3Aroles:delegate-task-wake-policy:${fallbackRequestId}`,
+            parentThreadId,
+            taskId,
+            completionWake: "always",
+          },
+        ],
+      );
+    }).pipe(Effect.provide(h.layer));
+  });
+
+  it.effect.each([
+    ["an inactive parent", "inactive"],
+    ["another provider's session", "foreign"],
+  ] as const)("keeps the caller check on a committed replay: %s", ([, caller]) => {
+    const h = replayHarness();
+    return Effect.gen(function* () {
+      const { run } = yield* commitFallbackThenStrand(h);
+      if (caller === "inactive") h.state.parentActive = false;
+      const callerScope =
+        caller === "foreign"
+          ? {
+              ...scope,
+              thread: { ...scope.thread!, providerInstanceId: ProviderInstanceId.make("claude") },
+            }
+          : scope;
+      const refused = yield* delegateRouted(callerScope, request as never, run, {
+        roleSlug: "reviewer",
+      }).pipe(Effect.flip);
+      expect(refused.code).toBe("parent_not_active");
+    }).pipe(Effect.provide(h.layer));
   });
 });
 

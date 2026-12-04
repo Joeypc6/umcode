@@ -11,6 +11,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import * as OrchestratorMcpService from "../../mcp/OrchestratorMcpService.ts";
 import * as PeerForwarding from "../../peer/PeerForwarding.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
@@ -47,6 +48,7 @@ import {
   noTargetText,
   resolveRoleTarget,
 } from "./roles/resolve.ts";
+import { replayCommitted } from "./replay.ts";
 import { OrchStore, type RequestRoute, type ReservationRow, type RoleSource } from "./store.ts";
 import { RoleTarget, SkipReason, type RoleRoute } from "./wire.ts";
 
@@ -289,6 +291,7 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
     );
   const store = yield* Effect.serviceOption(OrchStore);
   const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
+  const mcp = yield* Effect.serviceOption(OrchestratorMcpService.OrchestratorMcpService);
   if (scope.thread === undefined || Option.isNone(store) || Option.isNone(threads)) {
     return yield* plain(input);
   }
@@ -368,15 +371,27 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
       const requestKey = delegateRequestKey(scope.requestNamespace, clientRequestId, remote);
       const routeJson = route === null ? null : jsonOf(route);
       const kind = remote ? "remote_delegate" : "local_delegate";
-      if (input.clientRequestId !== undefined) {
+      const committed =
+        input.clientRequestId !== undefined &&
+        (yield* threads.value.hasReceipt(CommandId.make(requestKey)));
+      const launch =
+        committed && !remote && Option.isSome(mcp)
+          ? replayCommitted(
+              mcp.value,
+              scope as McpInvocationContext.McpThreadInvocationScope,
+              next,
+              requestKey,
+              run,
+            ).pipe(
+              Effect.provideService(ThreadManagementService.ThreadManagementService, threads.value),
+            )
+          : run(next);
+      if (committed) {
         const held = yield* services(store.value.reservationByKey(kind, requestKey)).pipe(
           storeError,
         );
-        const committed =
-          (held === null || held.state === "released") &&
-          (yield* threads.value.hasReceipt(CommandId.make(requestKey)));
-        if (committed) {
-          return { _tag: "Done", delegated: { result: yield* run(next), route } } as const;
+        if (held === null || held.state === "released") {
+          return { _tag: "Done", delegated: { result: yield* launch, route } } as const;
         }
       }
       const slot = yield* services(
@@ -396,7 +411,7 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
         }),
       ).pipe(storeError);
       if (slot._tag === "Terminal") {
-        return { _tag: "Done", delegated: { result: yield* run(next), route } } as const;
+        return { _tag: "Done", delegated: { result: yield* launch, route } } as const;
       }
       if (slot._tag === "Full") {
         return yield* refuse(
@@ -427,7 +442,7 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
           return { _tag: "Moved" } as const;
         }
       }
-      const blocked = barrierOver(callerId);
+      const blocked = committed ? undefined : barrierOver(callerId);
       if (blocked !== undefined) {
         yield* services(releaseSlot(slot.row, "cancelling")).pipe(Effect.ignore);
         return yield* refuse(
@@ -437,7 +452,7 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
       const exit = yield* Effect.exit(
         whileDispatching(
           slot.row,
-          run(next).pipe(
+          launch.pipe(
             Effect.onExit((done) =>
               services(
                 afterRun({

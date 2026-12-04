@@ -315,22 +315,23 @@ const reconcileOne = Effect.fn("OrchAdmission.reconcileOne")(function* (row: Res
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const now = (yield* DateTime.now).epochMilliseconds;
   if (row.kind === "script_attempt") return yield* reconcileScriptAttempt(row);
-  if (dispatching.has(row.id)) return;
-  const receipt = yield* threads.hasReceipt(CommandId.make(row.requestKey));
-  if (row.state !== "reserved") return;
-  if (receipt) {
-    yield* store.bindReservation(row.id, {});
-  } else if (row.kind === "local_delegate" && ageMs(row.createdAt, now) > ABANDON_AFTER_MS) {
-    const abandoned = yield* store.withRootLock(
-      row.rootThreadId,
-      Effect.suspend(() =>
-        dispatching.has(row.id)
-          ? Effect.succeed(false)
-          : store.abandonReservation(row.id, row.createdAt),
-      ),
-    );
-    if (abandoned) publishSummary(row.rootThreadId);
-  }
+  if (row.state !== "reserved" || dispatching.has(row.id)) return;
+  // Dispatch leaves `dispatching` only after its receipt is committed, so the receipt is read under the same lock.
+  const abandoned = yield* store.withRootLock(
+    row.rootThreadId,
+    Effect.gen(function* () {
+      if (dispatching.has(row.id)) return false;
+      if (yield* threads.hasReceipt(CommandId.make(row.requestKey))) {
+        yield* store.bindReservation(row.id, {});
+        return false;
+      }
+      if (row.kind !== "local_delegate" || ageMs(row.createdAt, now) <= ABANDON_AFTER_MS) {
+        return false;
+      }
+      return yield* store.abandonReservation(row.id, row.createdAt);
+    }),
+  );
+  if (abandoned) publishSummary(row.rootThreadId);
 });
 
 /** The boot reconciler: each kind's probe decides whether a stranded reservation is a child or a hole; an unanswered probe fails the pass so it is retried. */

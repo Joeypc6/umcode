@@ -10,14 +10,13 @@ import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
-import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { lowerBarrier, raiseBarrier, sweep } from "./admission.ts";
 import { forkDelegate } from "./delegate.ts";
 import { MEMBER_TASK_LIMIT } from "./instructions.ts";
 import { applyMode } from "./membership.ts";
 import { putMember } from "./membershipCache.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
-import { OrchStore } from "./store.ts";
+import { layerMemory, OrchStore } from "./store.ts";
 
 const scopeOf = (threadId: string, namespace = "ns"): McpInvocationContext.McpInvocationScope =>
   ({
@@ -327,46 +326,53 @@ it.effect("keeps a revived reservation whose launch is still in flight through a
   }).pipe(Effect.provide(env(fake)));
 });
 
+const staleRow = {
+  id: "stale",
+  rootThreadId: "root",
+  parentThreadId: "root",
+  kind: "local_delegate" as const,
+  requestKey: "command:mcp:ns:delegate-task:stale",
+  requestNamespace: "ns",
+  clientRequestId: "stale",
+};
+
+const sweepPausedBeforeRootLock = () => {
+  const gate = {
+    armed: false,
+    reached: Deferred.makeUnsafe<void>(),
+    resume: Deferred.makeUnsafe<void>(),
+  };
+  const layer = Layer.effect(
+    OrchStore,
+    Effect.map(Effect.service(OrchStore), (store) => ({
+      ...store,
+      withRootLock: <A, E, R>(rootThreadId: string, effect: Effect.Effect<A, E, R>) =>
+        Effect.suspend(() => {
+          if (!gate.armed) return store.withRootLock(rootThreadId, effect);
+          gate.armed = false;
+          return Deferred.succeed(gate.reached, undefined).pipe(
+            Effect.andThen(Deferred.await(gate.resume)),
+            Effect.andThen(store.withRootLock(rootThreadId, effect)),
+          );
+        }),
+    })),
+  ).pipe(Layer.provide(layerMemory));
+  return { gate, layer: layer as unknown as typeof layerMemory };
+};
+
 it.effect(
   "never abandons a stale reservation whose replay entered dispatch during the sweep",
   () => {
     const fake = world();
-    const swept = Deferred.makeUnsafe<void>();
-    const resume = Deferred.makeUnsafe<void>();
-    let paused = false;
-    const pausing = Layer.effect(
-      ThreadManagementService.ThreadManagementService,
-      Effect.map(Effect.service(ThreadManagementService.ThreadManagementService), (threads) => ({
-        ...threads,
-        hasReceipt: (commandId: Parameters<typeof threads.hasReceipt>[0]) =>
-          paused
-            ? Deferred.succeed(swept, undefined).pipe(
-                Effect.andThen(Deferred.await(resume)),
-                Effect.andThen(threads.hasReceipt(commandId)),
-              )
-            : threads.hasReceipt(commandId),
-      })),
-    ).pipe(Layer.provide(fake.layer));
+    const paused = sweepPausedBeforeRootLock();
     return Effect.gen(function* () {
       const store = yield* OrchStore;
       applyMode(yield* store.putMode("root", { enabled: true, maxActive: 1, source: "owner" }, 1));
-      yield* store.reserve(
-        {
-          id: "stale",
-          rootThreadId: "root",
-          parentThreadId: "root",
-          kind: "local_delegate",
-          requestKey: "command:mcp:ns:delegate-task:stale",
-          requestNamespace: "ns",
-          clientRequestId: "stale",
-        },
-        1,
-      );
+      yield* store.reserve(staleRow, 1);
       yield* TestClock.adjust("3 minutes");
-      paused = true;
+      paused.gate.armed = true;
       const sweeping = yield* sweep().pipe(Effect.forkChild({ startImmediately: true }));
-      yield* Deferred.await(swept);
-      paused = false;
+      yield* Deferred.await(paused.gate.reached);
       const dispatched = yield* Deferred.make<void>();
       const gate = yield* Deferred.make<void>();
       const replay = yield* forkDelegate(
@@ -379,7 +385,7 @@ it.effect(
           ),
       ).pipe(Effect.forkChild({ startImmediately: true }));
       yield* Deferred.await(dispatched);
-      yield* Deferred.succeed(resume, undefined);
+      yield* Deferred.succeed(paused.gate.resume, undefined);
       yield* Fiber.join(sweeping);
       expect(yield* store.getReservation("stale")).toMatchObject({ state: "reserved" });
       const second = yield* forkDelegate(scopeOf("root"), input(), () =>
@@ -388,7 +394,38 @@ it.effect(
       expect(second.message).toContain("already runs 1 agents (limit 1)");
       yield* Deferred.succeed(gate, undefined);
       expect((yield* Fiber.join(replay)).taskId).toBe("t-stale");
-    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), pausing)));
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"], paused.layer), fake.layer)));
+  },
+);
+
+it.effect(
+  "keeps a stale reservation whose replay committed and failed while the sweep waited for the root lock",
+  () => {
+    const fake = world();
+    const paused = sweepPausedBeforeRootLock();
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.reserve(staleRow, 1);
+      yield* TestClock.adjust("3 minutes");
+      paused.gate.armed = true;
+      const sweeping = yield* sweep().pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(paused.gate.reached);
+      const failed = yield* forkDelegate(
+        scopeOf("root"),
+        input({ clientRequestId: "stale" as never }),
+        () =>
+          Effect.sync(() => fake.receipts.add(staleRow.requestKey)).pipe(
+            Effect.andThen(Effect.fail(new Error("could not read the result") as never)),
+          ),
+      ).pipe(Effect.flip);
+      expect(failed).toBeInstanceOf(Error);
+      expect(yield* store.getReservation("stale")).toMatchObject({ state: "reserved" });
+      yield* Deferred.succeed(paused.gate.resume, undefined);
+      yield* Fiber.join(sweeping);
+      const row = yield* store.getReservation("stale");
+      expect(row).toMatchObject({ state: "bound", releaseReason: null });
+      expect(yield* store.activeCount("root")).toBe(1);
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"], paused.layer), fake.layer)));
   },
 );
 
