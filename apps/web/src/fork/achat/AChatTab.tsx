@@ -199,18 +199,19 @@ function AChatTabInner({ threadId, binding, onBindingRevoked }: TabProps) {
             {escapeBidiAndControls(pageError)}
           </p>
         )}
-        {history === undefined ? (
-          <p className="text-muted-foreground">Loading…</p>
-        ) : history._tag === "Forbidden" || history._tag === "Failed" ? (
+        {history !== undefined && (history._tag === "Forbidden" || history._tag === "Failed") ? (
           <p role="status" className="text-destructive-foreground">
             {escapeBidiAndControls(history.message)}
           </p>
-        ) : shown.length === 0 ? (
-          <p className="text-muted-foreground">No messages yet.</p>
-        ) : (
+        ) : null}
+        {shown.length > 0 ? (
           shown.map((message) => (
             <MessageRow key={message.id} message={message} threadId={threadId} />
           ))
+        ) : history === undefined ? (
+          <p className="text-muted-foreground">Loading…</p>
+        ) : history._tag === "Forbidden" || history._tag === "Failed" ? null : (
+          <p className="text-muted-foreground">No messages yet.</p>
         )}
       </div>
     </section>

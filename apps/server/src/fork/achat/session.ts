@@ -158,6 +158,7 @@ export const httpRequestStream = (input: HttpRequestInput): Promise<HttpStreamRe
     }
     let failure: AChatError | null = null;
     let responded = false;
+    let activeResponse: NodeHttp.IncomingMessage | null = null;
     const onAbort = () => fail(new AChatError("request aborted", "upstream_error"));
     const cleanup = () => {
       clearTimeout(timer);
@@ -167,6 +168,7 @@ export const httpRequestStream = (input: HttpRequestInput): Promise<HttpStreamRe
       if (failure !== null) return;
       failure = error;
       cleanup();
+      activeResponse?.destroy(error);
       request.destroy(error);
       if (!responded) reject(error);
     };
@@ -188,6 +190,7 @@ export const httpRequestStream = (input: HttpRequestInput): Promise<HttpStreamRe
         return;
       }
       responded = true;
+      activeResponse = response;
       response.on("error", () => fail(new AChatError(`can't reach ${url.host}`, "upstream_error")));
       response.on("end", cleanup);
       const tooLarge = () =>

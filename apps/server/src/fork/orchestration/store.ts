@@ -485,6 +485,7 @@ export class OrchStore extends Context.Service<
       rootThreadId: string,
       expectedRevision: number | null,
       reason?: string,
+      onlyIfDeleted?: boolean,
     ) => Effect.Effect<
       { readonly removed: boolean; readonly revision: number },
       OrchStoreError | OrchStale
@@ -1984,6 +1985,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     rootThreadId,
     expectedRevision,
     reason = ACHAT_BINDING_CHANGED,
+    onlyIfDeleted = false,
   ) =>
     withThreadLock(
       rootThreadId,
@@ -1993,6 +1995,12 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
           Effect.gen(function* () {
             const existing = yield* readAChatBinding(rootThreadId);
             const currentRevision = existing?.revision ?? 0;
+            if (onlyIfDeleted) {
+              const mode = yield* readMode(rootThreadId);
+              if (mode !== null && mode.deletedAt === null) {
+                return { removed: false, revision: currentRevision };
+              }
+            }
             if (expectedRevision !== null && expectedRevision !== currentRevision) {
               return yield* new OrchStale({ currentRevision });
             }

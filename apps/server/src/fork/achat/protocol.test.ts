@@ -664,4 +664,105 @@ describe("file transfer", () => {
       (await failure(downloadFileStream(client(), { fileId: "f1", approvedHosts: APPROVED }))).code,
     ).toBe("not_found");
   });
+
+  it("preserves dm-... conversation keys across channels and decoded messages", async () => {
+    route = (request) => {
+      if (request.path === "/api/v1/agent-chat/agent/channels") {
+        return {
+          status: 200,
+          body: {
+            channels: [
+              { name: "general", dm: false, joined: true, members: 2, topic: null },
+              { name: "dm-alice-bob", dm: true, joined: true, members: 2, topic: null },
+            ],
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          messages: [
+            {
+              id: "m1",
+              channel: "general",
+              from: "@bob/main",
+              text: "hi",
+              at: "2026-12-04T00:00:00Z",
+            },
+            {
+              id: "m2",
+              channel: "dm-alice-bob",
+              from: "@bob/main",
+              to: IDENTITY,
+              text: "dm",
+              at: "2026-12-04T00:00:01Z",
+            },
+          ],
+          more: false,
+        },
+      };
+    };
+    const listed = await channels(client());
+    expect(listed.map((c) => c.name)).toEqual(["#general", "dm-alice-bob"]);
+    const page = await history(client(), { channel: "dm-alice-bob" });
+    expect(page.messages.map((m) => m.channel)).toEqual(["#general", "dm-alice-bob"]);
+  });
+
+  it("aborts an in-flight download during the initial sniff and closes the upstream socket", async () => {
+    const wroteHead = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    const cert = NodeFS.readFileSync(NodePath.join(scratch, "tls.crt"));
+    const stallServer = NodeHttps.createServer(
+      { key: NodeFS.readFileSync(NodePath.join(scratch, "tls.key")), cert },
+      (req, res) => {
+        if (req.url === "/api/v1/auth/challenge") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ nonce: Buffer.from("n").toString("base64") }));
+          return;
+        }
+        if (req.url === "/api/v1/auth/login") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ sessionToken: "tok", expiresUnixMs: 9_999_999_999_000 }));
+          return;
+        }
+        if (req.url === "/api/v1/agent-chat/files:urls") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ urls: [{ url: "https://storage.test/stall" }] }));
+          return;
+        }
+        req.on("close", () => closed.resolve());
+        res.writeHead(200);
+        res.write(Buffer.from([0x89, 0x50, 0x4e, 0x47]), () => wroteHead.resolve());
+      },
+    );
+    await new Promise<void>((resolve) => stallServer.listen(0, "127.0.0.1", resolve));
+    const port = (stallServer.address() as { port: number }).port;
+    const stallAgent = new NodeHttps.Agent({ ca: cert });
+    Object.assign(stallAgent, {
+      createConnection: (options: NodeTls.ConnectionOptions, callback: () => void) =>
+        NodeTls.connect({ ...options, host: "127.0.0.1", port }, callback),
+    });
+    const controller = new AbortController();
+    const stallClient: AChatClientConfig = {
+      identity: identity(),
+      sessions: new AChatSessions({
+        sign: fakeSign,
+        transport: { httpsAgent: stallAgent, now: () => 0 },
+      }),
+    };
+    try {
+      const pending = downloadFileStream(stallClient, {
+        fileId: "f1",
+        approvedHosts: APPROVED,
+        signal: controller.signal,
+      });
+      await wroteHead.promise;
+      controller.abort();
+      expect((await failure(pending)).code).toBe("upstream_error");
+      await closed.promise;
+    } finally {
+      stallAgent.destroy();
+      await new Promise<void>((resolve) => stallServer.close(() => resolve()));
+    }
+  });
 });

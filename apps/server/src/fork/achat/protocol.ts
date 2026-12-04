@@ -105,9 +105,11 @@ const stringOrNull = (value: unknown): string | null =>
 const idString = (value: unknown): string | null =>
   typeof value === "string" ? value : typeof value === "number" ? String(value) : null;
 
-/** Agent Chat names rooms bare ("general"); Umcode's wire always says "#general". */
+/** Agent Chat names rooms bare ("general") and DMs as "dm-..." or "@..."; prefix "#" only on rooms. */
 const normalizeChannelName = (name: string): string =>
-  name === "" || name.startsWith("#") || name.startsWith("@") ? name : `#${name}`;
+  name === "" || name.startsWith("#") || name.startsWith("@") || name.startsWith("dm-")
+    ? name
+    : `#${name}`;
 
 const timestampOf = (record: Record<string, unknown>): string => {
   for (const key of ["at", "createdAt", "sentAt"]) {
@@ -198,6 +200,7 @@ export interface HistoryInput {
   readonly before?: string;
   readonly after?: string;
   readonly limit?: number;
+  readonly signal?: AbortSignal;
 }
 
 export const history = async (
@@ -218,6 +221,7 @@ export const history = async (
       after: input.after,
       pageSize: input.limit,
     })}`,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
   });
   return {
     messages: decodeMessages(reply.messages),
@@ -225,10 +229,14 @@ export const history = async (
   };
 };
 
-export const channels = async (config: AChatClientConfig): Promise<ReadonlyArray<AChatChannel>> => {
+export const channels = async (
+  config: AChatClientConfig,
+  signal?: AbortSignal,
+): Promise<ReadonlyArray<AChatChannel>> => {
   const reply = await config.sessions.call(config.identity, {
     method: "GET",
     path: "/api/v1/agent-chat/agent/channels",
+    ...(signal === undefined ? {} : { signal }),
   });
   const list = Array.isArray(reply.channels) ? reply.channels : [];
   return list.flatMap((raw): Array<AChatChannel> => {
@@ -501,6 +509,7 @@ export interface DownloadInput {
   readonly fileId: string;
   readonly approvedHosts: ReadonlyArray<string>;
   readonly maxBytes?: number;
+  readonly signal?: AbortSignal;
 }
 
 export interface DownloadStream {
@@ -520,6 +529,7 @@ export const downloadFileStream = async (
     method: "POST",
     path: "/api/v1/agent-chat/files:urls",
     body: { ids: [input.fileId] },
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
   });
   const first = Array.isArray(reply.urls) ? asRecord(reply.urls[0]) : null;
   if (first === null || typeof first.url !== "string") {
@@ -533,6 +543,7 @@ export const downloadFileStream = async (
     timeoutMs: STORAGE_TIMEOUT_MS,
     maxResponseBytes: input.maxBytes ?? MAX_FILE_BYTES,
     transport: config.sessions.transport,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
   });
   if (response.status < 200 || response.status >= 300) {
     response.destroy();

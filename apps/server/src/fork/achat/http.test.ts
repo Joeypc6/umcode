@@ -123,9 +123,9 @@ class FakeProtocol {
       this.histories.push(input);
       return { messages: [message("m1")], hasMore: true };
     },
-    poll: (_config, input = {}, signal) =>
+    poll: (_config, input = {}) =>
       new Promise((resolve) => {
-        const call = { input, signal, resolve };
+        const call = { input, signal: input.signal, resolve };
         this.polls.push(call);
         const waiter = this.#waiters.shift();
         if (waiter) waiter(call);
@@ -387,7 +387,9 @@ describe("channels and history", () => {
         const body = (yield* history.json) as any;
         expect(body).toMatchObject({ version: 1, identity: IDENTITY, hasMore: true });
         expect(body.messages[0].text).toBe("evil\\u202etxt\\u0007");
-        expect(fake.histories).toEqual([{ limit: 20, channel: "#general", before: "m9" }]);
+        expect(fake.histories).toEqual([
+          expect.objectContaining({ limit: 20, channel: "#general", before: "m9" }),
+        ]);
       }),
     ),
   );
@@ -411,23 +413,31 @@ describe("channels and history", () => {
           expect(yield* response.json).toMatchObject({ error: "bad_request" });
         }
         expect((yield* client.get(base, as("standard"))).status).toBe(200);
-        expect(fake.histories).toEqual([{ limit: 50 }]);
+        expect(fake.histories).toEqual([
+          expect.objectContaining({ channel: `gen${BIDI}`, limit: 50 }),
+        ]);
       }),
     ),
   );
 
-  it.live("accepts a bare channel name as Agent Chat lists it and sends it as #channel", () =>
+  it.live("accepts bare channels, #channels, @targets and dm-... keys consistently", () =>
     run((client, _revoked, fake) =>
       Effect.gen(function* () {
         yield* bind(ROOT);
         const base = `/api/fork/achat/threads/${ROOT}/history`;
-        for (const query of ["channel=general", "channel=%23general", "channel=%40bob%2Fmain"]) {
+        for (const query of [
+          "channel=general",
+          "channel=%23general",
+          "channel=%40bob%2Fmain",
+          "channel=dm-alice-bob",
+        ]) {
           expect((yield* client.get(`${base}?${query}`, as("standard"))).status, query).toBe(200);
         }
         expect(fake.histories).toEqual([
-          { limit: 50, channel: "#general" },
-          { limit: 50, channel: "#general" },
-          { limit: 50, channel: "@bob/main" },
+          expect.objectContaining({ limit: 50, channel: "#general" }),
+          expect.objectContaining({ limit: 50, channel: "#general" }),
+          expect.objectContaining({ limit: 50, channel: "@bob/main" }),
+          expect.objectContaining({ limit: 50, channel: "dm-alice-bob" }),
         ]);
       }),
     ),
@@ -660,12 +670,12 @@ describe("live feed fiber", () => {
       let failures = 0;
       const fake = new FakeProtocol();
       const live = makeLiveFeeds({
-        poll: (client, input, signal) => {
+        poll: (client, input) => {
           if (failures < 2) {
             failures += 1;
             return Promise.reject(new AChatError("down", "upstream_error"));
           }
-          return fake.api.poll(client, input, signal);
+          return fake.api.poll(client, input);
         },
         sessions: new AChatSessions(),
         waitS: 1,

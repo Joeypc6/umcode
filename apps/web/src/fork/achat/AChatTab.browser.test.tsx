@@ -44,7 +44,9 @@ const message = (id: string, over: Record<string, unknown> = {}) => ({
 
 interface Stub {
   channels: ReadonlyArray<object>;
-  history: (url: URL) => { messages: ReadonlyArray<object>; hasMore: boolean };
+  history: (
+    url: URL,
+  ) => { messages: ReadonlyArray<object>; hasMore: boolean } | { status: number; body: unknown };
   historyRequests: Array<URL>;
   publish: (event: object) => Promise<void>;
   eventsOpened: number;
@@ -82,7 +84,9 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (path === "/history") {
     active.historyRequests.push(url);
-    return json(200, { version: 1, identity: ME, ...active.history(url) });
+    const result = active.history(url);
+    if ("status" in result) return json(result.status, result.body);
+    return json(200, { version: 1, identity: ME, ...result });
   }
   return new Response("not found", { status: 404 });
 }) as typeof fetch;
@@ -380,5 +384,30 @@ describe("revoked binding", () => {
       message: message("m-rev2", { mentions: [ME], text: "live on rev 2" }),
     });
     await expect.element(page.getByText("live on rev 2")).toBeVisible();
+  });
+
+  it("keeps showing live mentions and dm-... messages even when history fails", async () => {
+    using stub = installStub(() => ({
+      status: 422,
+      body: { error: "bad_request", message: "channel required" },
+    }));
+    stub.channels = [
+      ...CHANNELS,
+      { name: "dm-carol", dm: true, joined: true, members: 2, topic: null },
+    ];
+    await using _screen = await mount();
+    await expect.element(page.getByText("channel required")).toBeVisible();
+    await stub.publish({
+      type: "message",
+      message: message("m-live-dm", {
+        channel: "dm-carol",
+        from: "@carol/x",
+        to: ME,
+        text: "live dm still visible",
+      }),
+    });
+    await expect.element(page.getByText("live dm still visible")).toBeVisible();
+    await openChannel("dm-carol");
+    await expect.element(page.getByText("live dm still visible")).toBeVisible();
   });
 });

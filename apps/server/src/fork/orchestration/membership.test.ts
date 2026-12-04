@@ -39,6 +39,7 @@ import {
   recordCascadeIntent,
   refreshCache,
   resolveMembership,
+  revokeDeletedRootAChat,
 } from "./membership.ts";
 import {
   activeBindingOf,
@@ -1466,5 +1467,44 @@ it.effect("deleting a root removes its a-chat binding and abandons its pending n
       lastError: "binding changed",
     });
     expect(activeBindingOf("root")).toBeUndefined();
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+it.effect("root deletion acquires the thread lock and boot sweep skips live bindings", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* bindWithPendingNote;
+    yield* revokeDeletedRootAChat("root");
+    expect(yield* store.getAChatBinding("root")).not.toBeNull();
+
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const holder = yield* store
+      .withThreadLock(
+        "root",
+        Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      )
+      .pipe(Effect.forkChild);
+    yield* Deferred.await(entered);
+
+    const deletion = yield* handleStoredEvent({
+      sequence: 2,
+      commandId: null,
+      event: {
+        type: "thread.deleted",
+        threadId: "root",
+        occurredAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+      },
+    } as never).pipe(Effect.forkChild);
+    yield* Effect.yieldNow;
+    yield* Effect.yieldNow;
+    expect(yield* store.getAChatBinding("root")).not.toBeNull();
+
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(holder);
+    yield* Fiber.join(deletion);
+    expect(yield* store.getAChatBinding("root")).toBeNull();
   }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
 });

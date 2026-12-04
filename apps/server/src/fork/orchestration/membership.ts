@@ -210,7 +210,7 @@ export const refreshCache = Effect.fn("OrchMembership.refreshCache")(function* (
 export const revokeDeletedRootAChat = Effect.fn("OrchMembership.revokeDeletedRootAChat")(
   function* (rootThreadId: string) {
     const store = yield* OrchStore;
-    const result = yield* store.deleteAChatBinding(rootThreadId, null);
+    const result = yield* store.deleteAChatBinding(rootThreadId, null, "thread_deleted", true);
     if (!result.removed) return;
     Bus.publish({
       type: "achat_revoked",
@@ -977,8 +977,8 @@ const commitStoredEvent = Effect.fn("OrchMembership.commitEvent")(function* (
   );
   // Lock before the transaction on root deletion so outbox delivery cannot race with binding removal.
   const relevant =
-    stored.type === "thread.deleted"
-      ? yield* store.withThreadLock(stored.threadId, run)
+    stored.event.type === "thread.deleted"
+      ? yield* store.withThreadLock(stored.event.threadId, run)
       : yield* run;
   for (const effect of after) yield* effect;
   return relevant;

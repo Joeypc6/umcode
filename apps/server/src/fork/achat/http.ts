@@ -21,7 +21,7 @@ import { resolveMembership } from "../orchestration/membership.ts";
 import { OrchStore, storeLayer, type AChatBindingRow } from "../orchestration/store.ts";
 import { listIdentities, resolveIdentity, type AChatIdentityConfig } from "./identities.ts";
 import * as Protocol from "./protocol.ts";
-import { escapeMessage, safeText } from "./safeText.ts";
+import { escapeMessage, isReviewFrame, safeText, wakes } from "./safeText.ts";
 import { AChatError, sharedSessions, type AChatSessions } from "./session.ts";
 import {
   ACHAT_API_VERSION,
@@ -32,6 +32,7 @@ import {
   type AChatErrorResponse,
   type AChatHistoryResponse,
   type AChatIdentitiesResponse,
+  type AChatMessage,
 } from "./wire.ts";
 
 const NO_STORE = { "cache-control": "no-store" };
@@ -49,13 +50,13 @@ const MAX_FILENAME_LENGTH = 128;
 const LIVE_QUEUE_CAPACITY = 256;
 const HEARTBEAT_INTERVAL = Duration.seconds(20);
 const BARE_CHANNEL = /^[a-z0-9_-]{1,64}$/;
+const DM_CHANNEL = /^dm-[A-Za-z0-9_.:@-]{1,128}$/;
+const MENTIONS_CHANNEL_CAP = 16;
 
 export interface AChatProtocol {
   readonly channels: typeof Protocol.channels;
   readonly history: typeof Protocol.history;
-  readonly poll: (
-    ...args: [...Parameters<typeof Protocol.poll>, signal?: AbortSignal]
-  ) => ReturnType<typeof Protocol.poll>;
+  readonly poll: typeof Protocol.poll;
   readonly downloadFileStream: typeof Protocol.downloadFileStream;
 }
 
@@ -121,7 +122,7 @@ const upstreamFailure = (error: unknown) => {
   }
 };
 
-const callProtocol = <A>(run: () => Promise<A>) =>
+const callProtocol = <A>(run: (signal: AbortSignal) => Promise<A>) =>
   Effect.tryPromise({ try: run, catch: upstreamFailure });
 
 const authorize = Effect.fn("achat.http.authorize")(function* (
@@ -230,7 +231,8 @@ export const makeLiveFeeds = (options: {
           ? { fromNow: true, waitS: options.waitS }
           : { after, waitS: options.waitS };
       const page = yield* Effect.tryPromise({
-        try: (signal) => options.poll({ identity, sessions: options.sessions }, input, signal),
+        try: (signal) =>
+          options.poll({ identity, sessions: options.sessions }, { ...input, signal }),
         catch: (cause) =>
           cause instanceof AChatError ? cause : new AChatError("poll failed", "upstream_error"),
       }).pipe(Effect.option);
@@ -376,7 +378,9 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
         Effect.gen(function* () {
           yield* authorize(AuthOrchestrationReadScope);
           const { binding, identity } = yield* boundRoot();
-          const list = yield* callProtocol(() => protocol.channels({ identity, sessions }));
+          const list = yield* callProtocol((signal) =>
+            protocol.channels({ identity, sessions }, signal),
+          );
           return ok({
             version: ACHAT_API_VERSION,
             identity: binding.identity,
@@ -407,28 +411,75 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
           }
           const rawChannel = params.get("channel") ?? undefined;
           const channel =
-            rawChannel !== undefined && BARE_CHANNEL.test(rawChannel)
-              ? `#${rawChannel}`
-              : rawChannel;
-          if (channel !== undefined && !ACHAT_TARGET_PATTERN.test(channel)) {
+            rawChannel === undefined
+              ? undefined
+              : DM_CHANNEL.test(rawChannel)
+                ? rawChannel
+                : BARE_CHANNEL.test(rawChannel)
+                  ? `#${rawChannel}`
+                  : rawChannel;
+          if (
+            channel !== undefined &&
+            !DM_CHANNEL.test(channel) &&
+            !ACHAT_TARGET_PATTERN.test(channel)
+          ) {
             return yield* Effect.fail(
-              fail(422, "bad_request", "channel must be #channel, @login or @login/agent."),
+              fail(422, "bad_request", "channel must be #channel, dm-..., @login or @login/agent."),
             );
           }
           const before = params.get("before") || undefined;
           const after = params.get("after") || undefined;
           const { binding, identity } = yield* boundRoot();
-          const page = yield* callProtocol(() =>
-            protocol.history(
-              { identity, sessions },
-              {
-                limit,
-                ...(channel === undefined ? {} : { channel }),
-                ...(before === undefined ? {} : { before }),
-                ...(after === undefined ? {} : { after }),
-              },
-            ),
-          );
+          const page = yield* callProtocol(async (signal) => {
+            if (channel !== undefined) {
+              return protocol.history(
+                { identity, sessions },
+                {
+                  channel,
+                  limit,
+                  ...(before === undefined ? {} : { before }),
+                  ...(after === undefined ? {} : { after }),
+                  signal,
+                },
+              );
+            }
+            const listed = await protocol.channels({ identity, sessions }, signal);
+            const active = listed
+              .filter((entry) => entry.dm || entry.joined)
+              .slice(0, MENTIONS_CHANNEL_CAP);
+            if (active.length === 0) return { messages: [], hasMore: false };
+            const pages = await Promise.all(
+              active.map(async (entry) => ({
+                dm: entry.dm,
+                page: await protocol.history(
+                  { identity, sessions },
+                  {
+                    channel: entry.name,
+                    limit,
+                    ...(before === undefined ? {} : { before }),
+                    ...(after === undefined ? {} : { after }),
+                    signal,
+                  },
+                ),
+              })),
+            );
+            const byId = new Map<string, AChatMessage>();
+            let hasMore = false;
+            for (const { dm, page: item } of pages) {
+              if (item.hasMore) hasMore = true;
+              for (const msg of item.messages) {
+                const keep = dm
+                  ? !isReviewFrame(msg) && msg.from !== binding.identity
+                  : wakes(msg, binding.identity, "mentions");
+                if (keep) byId.set(msg.id, msg);
+              }
+            }
+            const sorted = [...byId.values()].toSorted((a, b) =>
+              a.at < b.at ? -1 : a.at > b.at ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+            );
+            if (sorted.length > limit) hasMore = true;
+            return { messages: sorted.slice(-limit), hasMore };
+          });
           return ok({
             version: ACHAT_API_VERSION,
             identity: binding.identity,
@@ -507,10 +558,10 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
           }
           const name = (yield* searchParams()).get("name");
           const { binding, identity } = yield* boundRoot();
-          const download = yield* callProtocol(() =>
+          const download = yield* callProtocol((signal) =>
             protocol.downloadFileStream(
               { identity, sessions },
-              { fileId, approvedHosts: binding.storageHosts },
+              { fileId, approvedHosts: binding.storageHosts, signal },
             ),
           );
           const body = Stream.fromAsyncIterable(download.body, (cause) => cause).pipe(

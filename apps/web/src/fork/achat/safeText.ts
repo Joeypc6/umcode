@@ -31,6 +31,7 @@ export const isImageFile = (name: string): boolean => /\.(png|jpe?g|webp)$/i.tes
 export function isMentionMessage(message: AChatMessage, identity: string): boolean {
   if (message.from === identity) return false;
   if (message.to === identity) return true;
+  if (message.channel?.startsWith("dm-") === true && message.to === null) return true;
   const login = `@${identity.slice(1).split("/")[0] ?? ""}`;
   return message.mentions.some(
     (mention) => mention === identity || mention === login || mention === "@everyone",
