@@ -10,6 +10,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 
 import type * as McpInvocationContext from "../../../mcp/McpInvocationContext.ts";
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import { delegateRequestKey } from "../admission.ts";
 import { delegateRouted, failoverClientRequestId, forkDelegate } from "../delegate.ts";
 import { applyMode } from "../membership.ts";
@@ -528,3 +529,133 @@ it.effect("matches a refused target by catalog slug, so an alias of it is skippe
     expect(done.route).toMatchObject({ entryIndex: 2 });
   }).pipe(Effect.provide(layer));
 });
+
+it.effect(
+  "replays a committed fallback whose terminal reservation was pruned while the tree is full",
+  () => {
+    const { layer, world } = harness([freshClaude, codex]);
+    return Effect.gen(function* () {
+      yield* setup([opus, gpt]);
+      yield* singleSlot;
+      const store = yield* OrchStore;
+      const fake = upstream((next) => next.target?.providerInstanceId === "claudeAgent");
+      const request = { task: "Review it", clientRequestId: "req-1" } as never;
+      const first = yield* delegateRouted(scope, request, fake.run, { roleSlug: "reviewer" });
+      expect(first.result.childThreadId).toBe("child-0");
+      const fallbackId = failoverClientRequestId(ORIGIN, 1);
+      world.receipts.add(delegateRequestKey("ns", fallbackId, false));
+      yield* store.releaseByChild({ threadId: "child-0" }, "terminal");
+      yield* store.markEnded("child-0", "2026-01-01T00:00:00.000Z");
+      expect(yield* store.pruneReleased("9999-01-01T00:00:00.000Z")).toBeGreaterThan(0);
+      yield* forkDelegate(scope, { task: "Other work" } as never, () =>
+        Effect.succeed(resultOf("task-other", "child-other")),
+      );
+      expect(yield* store.activeCount("root")).toBe(1);
+      const replay = yield* delegateRouted(scope, request, fake.run, { roleSlug: "reviewer" });
+      expect(replay.result.childThreadId).toBe("child-0");
+      expect(fake.dispatched.at(-1)).toBe(`codex:${fallbackId}`);
+      expect(fake.children.size).toBe(1);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+const WORKSPACE = "/projects/ws";
+
+/** `current` names `global-model` on the machine and `workspace-model` in the caller's folder. */
+const aliasedCodex = (() => {
+  const base = fakeProvider({ instanceId: "codex", driver: "codex", models: ["global-model"] });
+  const model = (slug: string) => ({
+    slug,
+    name: slug,
+    isCustom: false,
+    capabilities: null,
+    aliases: ["current"],
+  });
+  return {
+    ...base,
+    models: [model("global-model")],
+    workspaceSnapshots: [
+      {
+        cwd: WORKSPACE,
+        checkedAt: "2026-12-01T00:00:00.000Z",
+        slashCommands: [],
+        skills: [],
+        models: [model("workspace-model")],
+      },
+    ],
+  } as unknown as typeof base;
+})();
+
+const workspaceHarness = (providers: ReadonlyArray<ReturnType<typeof fakeProvider>>) => {
+  const world = new FakeWorld();
+  world.add("root");
+  const routing = new FakeRouting(providers);
+  const inWorkspace = Layer.effect(
+    ThreadManagementService.ThreadManagementService,
+    Effect.map(Effect.service(ThreadManagementService.ThreadManagementService), (threads) => ({
+      ...threads,
+      getThreadShell: (id: Parameters<typeof threads.getThreadShell>[0]) =>
+        threads.getThreadShell(id).pipe(
+          Effect.map((shell) =>
+            shell == null
+              ? shell
+              : ({
+                  ...shell,
+                  worktreePath: WORKSPACE,
+                  modelSelection: { instanceId: "codex", model: "current" },
+                } as typeof shell),
+          ),
+        ),
+    })),
+  ).pipe(Layer.provide(world.layer));
+  return {
+    world,
+    layer: Layer.mergeAll(layerWithRoots(["root"]), inWorkspace, routing.layer()),
+  };
+};
+
+it.effect(
+  "refuses an inherited alias that excludeModels rules out in the caller's workspace",
+  () => {
+    const { layer } = workspaceHarness([aliasedCodex]);
+    return Effect.gen(function* () {
+      yield* setup([]);
+      const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+      const refused = yield* Effect.flip(
+        delegateRouted(
+          scope,
+          { task: "Review it" } as never,
+          (next) => {
+            seen.push(next);
+            return Effect.succeed(resultOf("task-u", "child-u"));
+          },
+          { roleSlug: "reviewer", excludeModels: ["workspace-model"] },
+        ),
+      );
+      expect(refused.message).toContain("would inherit codex/current");
+      expect(seen).toHaveLength(0);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "records a refused alias by its workspace slug, so the next attempt reaches the fallback",
+  () => {
+    const { layer } = workspaceHarness([aliasedCodex, freshClaude]);
+    return Effect.gen(function* () {
+      yield* setup([{ providerInstanceId: "codex", model: "current" }, opus]);
+      const fake = upstream((next) => next.target?.providerInstanceId === "codex");
+      const request = { task: "Review it", clientRequestId: "req-1" } as never;
+      const done = yield* delegateRouted(scope, request, fake.run, { roleSlug: "reviewer" });
+      expect(done.result.childThreadId).toBe("child-0");
+      expect(fake.dispatched).toEqual([
+        "codex:req-1",
+        `claudeAgent:${failoverClientRequestId(ORIGIN, 1)}`,
+      ]);
+      const route = yield* (yield* OrchStore).getRoute(ORIGIN);
+      expect(JSON.parse(route!.failedJson)).toEqual([
+        expect.objectContaining({ providerInstanceId: "codex", model: "workspace-model" }),
+      ]);
+    }).pipe(Effect.provide(layer));
+  },
+);

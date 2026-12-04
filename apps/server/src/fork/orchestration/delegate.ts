@@ -43,6 +43,7 @@ import { canonicalModel } from "./roles/modelMatch.ts";
 import {
   type FailedTarget,
   inheritedExclusionText,
+  launchProviders,
   noTargetText,
   resolveRoleTarget,
 } from "./roles/resolve.ts";
@@ -117,6 +118,7 @@ const afterRun = Effect.fn("OrchDelegate.afterRun")(function* (input: {
     readonly attempt: number;
     readonly target: RoleTarget;
     readonly failed: ReadonlyArray<FailedTarget>;
+    readonly canonicalModel: Effect.Effect<string>;
   };
 }) {
   const store = yield* OrchStore;
@@ -160,11 +162,9 @@ const afterRun = Effect.fn("OrchDelegate.afterRun")(function* (input: {
   const code = Option.isSome(failure) ? failure.value.code : undefined;
   if (input.owned !== undefined && Option.isSome(failure) && FAILOVER_CODES.has(code!)) {
     const { owned } = input;
-    const provider = providerSnapshot(owned.target.providerInstanceId);
     const refused: FailedTarget = {
       providerInstanceId: owned.target.providerInstanceId,
-      model:
-        provider === undefined ? owned.target.model : canonicalModel(provider, owned.target.model),
+      model: yield* owned.canonicalModel,
       reason: "start_refused",
       detail: failure.value.message.slice(0, 300),
     };
@@ -348,6 +348,14 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
             services,
             Effect.mapError((error) => refuse(error.message, "orchestration_error")),
           );
+    const catalogProvider = (instanceId: string) =>
+      routing === undefined
+        ? Effect.sync(() => providerSnapshot(instanceId))
+        : Effect.gen(function* () {
+            const launch = yield* rootLaunchOf(callerId);
+            const providers = yield* launchProviders(launch.cwd);
+            return providers.find((provider) => provider.instanceId === instanceId);
+          }).pipe((effect) => routing(effect), services);
     const attempt = Effect.fn("OrchDelegate.attempt")(function* (
       clientRequestId: string,
       route: RoleRoute | null,
@@ -359,11 +367,23 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
       const next = launchTarget === undefined ? base : withTarget(base, launchTarget);
       const requestKey = delegateRequestKey(scope.requestNamespace, clientRequestId, remote);
       const routeJson = route === null ? null : jsonOf(route);
+      const kind = remote ? "remote_delegate" : "local_delegate";
+      if (input.clientRequestId !== undefined) {
+        const held = yield* services(store.value.reservationByKey(kind, requestKey)).pipe(
+          storeError,
+        );
+        const committed =
+          (held === null || held.state === "released") &&
+          (yield* threads.value.hasReceipt(CommandId.make(requestKey)));
+        if (committed) {
+          return { _tag: "Done", delegated: { result: yield* run(next), route } } as const;
+        }
+      }
       const slot = yield* services(
         reserveSlot({
           rootThreadId: root,
           parentThreadId: callerId,
-          kind: remote ? "remote_delegate" : "local_delegate",
+          kind,
           requestKey,
           requestNamespace: scope.requestNamespace,
           clientRequestId,
@@ -416,7 +436,7 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
       }
       const exit = yield* Effect.exit(
         whileDispatching(
-          slot.row.id,
+          slot.row,
           run(next).pipe(
             Effect.onExit((done) =>
               services(
@@ -438,6 +458,13 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
                           attempt: owned.attempt,
                           target: owned.target,
                           failed: owned.failed,
+                          canonicalModel: catalogProvider(owned.target.providerInstanceId).pipe(
+                            Effect.map((provider) =>
+                              provider === undefined
+                                ? owned.target.model
+                                : canonicalModel(provider, owned.target.model),
+                            ),
+                          ),
                         },
                       }),
                 }),
@@ -450,10 +477,17 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
               ),
             ),
           ),
+        ).pipe(
+          services,
+          Effect.catchTags({
+            OrchStoreError: (error) => Effect.fail(refuse(error.message, "orchestration_error")),
+          }),
         ),
       );
-      if (Exit.isSuccess(exit))
-        return { _tag: "Done", delegated: { result: exit.value, route } } as const;
+      if (Exit.isSuccess(exit)) {
+        if (Option.isNone(exit.value)) return { _tag: "Moved" } as const;
+        return { _tag: "Done", delegated: { result: exit.value.value, route } } as const;
+      }
       if (owned !== undefined) {
         const after = yield* services(store.value.getRoute(originKey)).pipe(storeError);
         if (after?.state === "refused" && after.activeAttempt === owned.attempt) {
@@ -482,15 +516,7 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
         .pipe(Effect.orElseSucceed(() => null));
       const selection = shell == null ? null : shell.modelSelection;
       const provider =
-        selection === null
-          ? undefined
-          : routing === undefined
-            ? providerSnapshot(selection.instanceId)
-            : (yield* routing(
-                Effect.gen(function* () {
-                  return yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
-                }),
-              )).find((candidate) => candidate.instanceId === selection.instanceId);
+        selection === null ? undefined : yield* catalogProvider(selection.instanceId);
       const refusal = inheritedExclusionText(route.roleSlug, exclude, selection, provider);
       if (refusal !== undefined) return { refusal } as const;
       if (selection === null || remote || explicitTarget(input)) return {} as const;

@@ -33,7 +33,12 @@ import { putCooldown } from "./roles/cooldowns.ts";
 import { OrchStore, OrchStoreError, type ReservationKind, type ReservationRow } from "./store.ts";
 import { isPreExecutionFailure, limitReasonOf, cooldownFromFailure } from "./roles/cooldowns.ts";
 import { providerSnapshot } from "./roles/cache.ts";
-import { inheritedExclusionText, noTargetText, resolveRoleTarget } from "./roles/resolve.ts";
+import {
+  inheritedExclusionText,
+  launchProviders,
+  noTargetText,
+  resolveRoleTarget,
+} from "./roles/resolve.ts";
 import { effectiveChain, loadRoles, roleRow, rolesSnapshot } from "./roles/store.ts";
 import { resolveWorkerTerminalState, terminalSourcesFromContext } from "./workerTerminal.ts";
 import { CommandId, ThreadId } from "@t3tools/contracts";
@@ -219,23 +224,34 @@ export const releaseRefusedSlot = Effect.fn("OrchAdmission.releaseRefused")(func
 
 const dispatching = new Map<string, number>();
 
-/** Marks a reservation whose launch runs in this process, so a sweep never abandons it mid-dispatch. */
-export const whileDispatching = <A, E, R>(
-  reservationId: string,
+/** Marks a live reservation as dispatching under its root lock, the lock a sweep abandons under; none when it was released first. */
+export const whileDispatching = Effect.fn("OrchAdmission.whileDispatching")(function* <A, E, R>(
+  row: ReservationRow,
   effect: Effect.Effect<A, E, R>,
-): Effect.Effect<A, E, R> =>
-  Effect.acquireUseRelease(
-    Effect.sync(
-      () => void dispatching.set(reservationId, (dispatching.get(reservationId) ?? 0) + 1),
+) {
+  const store = yield* OrchStore;
+  return yield* Effect.acquireUseRelease(
+    store.withRootLock(
+      row.rootThreadId,
+      store.getReservation(row.id).pipe(
+        Effect.map((current) => current !== null && current.state !== "released"),
+        Effect.tap((live) =>
+          Effect.sync(() => {
+            if (live) dispatching.set(row.id, (dispatching.get(row.id) ?? 0) + 1);
+          }),
+        ),
+      ),
     ),
-    () => effect,
-    () =>
+    (live) => (live ? Effect.asSome(effect) : Effect.succeed(Option.none<A>())),
+    (live) =>
       Effect.sync(() => {
-        const left = (dispatching.get(reservationId) ?? 1) - 1;
-        if (left > 0) dispatching.set(reservationId, left);
-        else dispatching.delete(reservationId);
+        if (!live) return;
+        const left = (dispatching.get(row.id) ?? 1) - 1;
+        if (left > 0) dispatching.set(row.id, left);
+        else dispatching.delete(row.id);
       }),
   );
+});
 
 const ageMs = (iso: string, now: number) => now - Date.parse(iso);
 
@@ -305,7 +321,15 @@ const reconcileOne = Effect.fn("OrchAdmission.reconcileOne")(function* (row: Res
   if (receipt) {
     yield* store.bindReservation(row.id, {});
   } else if (row.kind === "local_delegate" && ageMs(row.createdAt, now) > ABANDON_AFTER_MS) {
-    yield* releaseSlot(row, "abandoned");
+    const abandoned = yield* store.withRootLock(
+      row.rootThreadId,
+      Effect.suspend(() =>
+        dispatching.has(row.id)
+          ? Effect.succeed(false)
+          : store.abandonReservation(row.id, row.createdAt),
+      ),
+    );
+    if (abandoned) publishSummary(row.rootThreadId);
   }
 });
 
@@ -516,9 +540,10 @@ const makeScriptHooks = Effect.gen(function* () {
               Effect.orElseSucceed(() => undefined),
             );
             const chain = yield* effectiveChain(root, request.roleSlug);
+            const cwd = project?.workspaceRoot ?? null;
             const resolved = yield* resolveRoleTarget(root, request.roleSlug, {
               projectId: request.projectId,
-              cwd: project?.workspaceRoot ?? null,
+              cwd,
               callerRuntimeMode: request.runtimeMode as never,
               excludeModels: request.excludeModels,
               failed: request.failed,
@@ -536,7 +561,7 @@ const makeScriptHooks = Effect.gen(function* () {
                     inherited,
                     inherited === null
                       ? undefined
-                      : (yield* (yield* ProviderRegistry.ProviderRegistry).getProviders).find(
+                      : (yield* launchProviders(cwd)).find(
                           (provider) => provider.instanceId === inherited.instanceId,
                         ),
                   )

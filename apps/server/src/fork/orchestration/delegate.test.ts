@@ -10,6 +10,7 @@ import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { lowerBarrier, raiseBarrier, sweep } from "./admission.ts";
 import { forkDelegate } from "./delegate.ts";
 import { MEMBER_TASK_LIMIT } from "./instructions.ts";
@@ -244,11 +245,12 @@ it.effect(
 
 it.effect("keeps a reservation that already has a receipt for the follower to bind", () => {
   const fake = world();
-  fake.receipts.add("command:mcp:ns:delegate-task:with-receipt");
   return Effect.gen(function* () {
     const store = yield* OrchStore;
     yield* forkDelegate(scopeOf("root"), input({ clientRequestId: "with-receipt" as never }), () =>
-      Effect.fail(new Error("late") as never),
+      Effect.sync(() => fake.receipts.add("command:mcp:ns:delegate-task:with-receipt")).pipe(
+        Effect.andThen(Effect.fail(new Error("late") as never)),
+      ),
     ).pipe(Effect.ignore);
     expect(
       (yield* store.reservationByKey("local_delegate", "command:mcp:ns:delegate-task:with-receipt"))
@@ -322,6 +324,94 @@ it.effect("keeps a revived reservation whose launch is still in flight through a
     expect(second.message).toContain("already runs 1 agents (limit 1)");
     yield* Deferred.succeed(gate, undefined);
     expect((yield* Fiber.join(revived)).taskId).toBe("t-slow");
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect(
+  "never abandons a stale reservation whose replay entered dispatch during the sweep",
+  () => {
+    const fake = world();
+    const swept = Deferred.makeUnsafe<void>();
+    const resume = Deferred.makeUnsafe<void>();
+    let paused = false;
+    const pausing = Layer.effect(
+      ThreadManagementService.ThreadManagementService,
+      Effect.map(Effect.service(ThreadManagementService.ThreadManagementService), (threads) => ({
+        ...threads,
+        hasReceipt: (commandId: Parameters<typeof threads.hasReceipt>[0]) =>
+          paused
+            ? Deferred.succeed(swept, undefined).pipe(
+                Effect.andThen(Deferred.await(resume)),
+                Effect.andThen(threads.hasReceipt(commandId)),
+              )
+            : threads.hasReceipt(commandId),
+      })),
+    ).pipe(Layer.provide(fake.layer));
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      applyMode(yield* store.putMode("root", { enabled: true, maxActive: 1, source: "owner" }, 1));
+      yield* store.reserve(
+        {
+          id: "stale",
+          rootThreadId: "root",
+          parentThreadId: "root",
+          kind: "local_delegate",
+          requestKey: "command:mcp:ns:delegate-task:stale",
+          requestNamespace: "ns",
+          clientRequestId: "stale",
+        },
+        1,
+      );
+      yield* TestClock.adjust("3 minutes");
+      paused = true;
+      const sweeping = yield* sweep().pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(swept);
+      paused = false;
+      const dispatched = yield* Deferred.make<void>();
+      const gate = yield* Deferred.make<void>();
+      const replay = yield* forkDelegate(
+        scopeOf("root"),
+        input({ clientRequestId: "stale" as never }),
+        () =>
+          Deferred.succeed(dispatched, undefined).pipe(
+            Effect.andThen(Deferred.await(gate)),
+            Effect.as(resultOf("t-stale", "c-stale")),
+          ),
+      ).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(dispatched);
+      yield* Deferred.succeed(resume, undefined);
+      yield* Fiber.join(sweeping);
+      expect(yield* store.getReservation("stale")).toMatchObject({ state: "reserved" });
+      const second = yield* forkDelegate(scopeOf("root"), input(), () =>
+        Effect.succeed(resultOf("t2", "c2")),
+      ).pipe(Effect.flip);
+      expect(second.message).toContain("already runs 1 agents (limit 1)");
+      yield* Deferred.succeed(gate, undefined);
+      expect((yield* Fiber.join(replay)).taskId).toBe("t-stale");
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), pausing)));
+  },
+);
+
+it.effect("never abandons a reservation revived after the sweep read it", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const request = {
+      id: "r",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      kind: "local_delegate" as const,
+      requestKey: "command:mcp:ns:delegate-task:revived",
+      requestNamespace: "ns",
+      clientRequestId: "revived",
+    };
+    yield* store.reserve(request, 1);
+    const observed = (yield* store.getReservation("r"))!;
+    yield* TestClock.adjust("3 minutes");
+    yield* store.releaseReservation("r", "failed");
+    yield* store.reserve(request, 1);
+    expect(yield* store.abandonReservation("r", observed.createdAt)).toBe(false);
+    expect(yield* store.getReservation("r")).toMatchObject({ state: "reserved" });
   }).pipe(Effect.provide(env(fake)));
 });
 

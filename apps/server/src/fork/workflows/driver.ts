@@ -388,21 +388,21 @@ const optionList = (value: unknown) =>
       )
     : undefined;
 
-const explicitModelOf = (opts: Record<string, unknown>): AgentCall["model"] => {
-  if (
-    !isRecord(opts.model) ||
-    typeof opts.model.instanceId !== "string" ||
-    typeof opts.model.model !== "string"
-  ) {
+/** A model as the launch contract takes it: option values narrowed to strings and booleans. */
+const launchModelOf = (value: unknown): AgentCall["model"] => {
+  if (!isRecord(value) || typeof value.instanceId !== "string" || typeof value.model !== "string") {
     return undefined;
   }
-  const options = optionList(opts.model.options);
+  const options = optionList(value.options);
   return {
-    instanceId: opts.model.instanceId,
-    model: opts.model.model,
+    instanceId: value.instanceId,
+    model: value.model,
     ...(options === undefined || options.length === 0 ? {} : { options }),
   };
 };
+
+const explicitModelOf = (opts: Record<string, unknown>): AgentCall["model"] =>
+  launchModelOf(opts.model);
 
 const EXCLUDE_LIMIT = 8;
 
@@ -871,7 +871,7 @@ export const makeDriver = (env: DriverEnv) => {
       const inherited =
         excludeModels === undefined || excludeModels.length === 0
           ? undefined
-          : (call.model ?? (yield* defaultModel(call.projectId)) ?? null);
+          : (call.model ?? launchModelOf(yield* defaultModel(call.projectId)) ?? null);
       const routed = yield* scriptHooks.route({
         callerThreadId: job.callerThreadId,
         projectId: call.projectId,

@@ -320,6 +320,8 @@ export class OrchStore extends Context.Service<
       },
     ) => StoreResult<ReservationRow | null>;
     readonly releaseReservation: (id: string, reason: ReleaseReason) => StoreResult<boolean>;
+    /** Abandons a reservation only while it is still reserved under the `created_at` the caller judged; a revived one is left alone. */
+    readonly abandonReservation: (id: string, createdAt: string) => StoreResult<boolean>;
     readonly releaseByChild: (
       child: {
         readonly taskId?: string | undefined;
@@ -1233,6 +1235,19 @@ const make = Effect.gen(function* () {
       }),
     );
 
+  const abandonReservation: OrchStore["Service"]["abandonReservation"] = (id, createdAt) =>
+    query(
+      "Could not abandon the reservation.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const rows = yield* sql<{
+          readonly id: string;
+        }>`UPDATE fork_orch_reservations SET state = 'released', release_reason = 'abandoned', updated_at = ${at}
+          WHERE id = ${id} AND state = 'reserved' AND created_at = ${createdAt} RETURNING id`;
+        return rows.length > 0;
+      }),
+    );
+
   const releaseByChild: OrchStore["Service"]["releaseByChild"] = (child, reason) =>
     query(
       "Could not release the reservation.",
@@ -1624,6 +1639,7 @@ const make = Effect.gen(function* () {
     reservationByKey,
     bindReservation,
     releaseReservation,
+    abandonReservation,
     releaseByChild,
     liveReservations,
     expireLeases,

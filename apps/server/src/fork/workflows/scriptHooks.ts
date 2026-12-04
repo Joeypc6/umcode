@@ -3,6 +3,8 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 
+import type { AgentCall } from "./wire.ts";
+
 export interface ScriptAttempt {
   readonly callerThreadId: string;
   readonly scriptRunId: string;
@@ -16,11 +18,7 @@ export type ScriptAdmission =
   | { readonly ok: true; readonly reservationId?: string }
   | { readonly ok: false; readonly reason: string; readonly hold?: "capacity" };
 
-export interface ScriptTarget {
-  readonly instanceId: string;
-  readonly model: string;
-  readonly options?: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>;
-}
+export type ScriptTarget = NonNullable<AgentCall["model"]>;
 
 export interface ScriptFailedTarget {
   readonly providerInstanceId: string;

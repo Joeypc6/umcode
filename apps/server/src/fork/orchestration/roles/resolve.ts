@@ -324,6 +324,14 @@ const capableInstances = Effect.fn("OrchRoles.capable")(function* () {
   return new Set<string>();
 });
 
+/** The catalog a launch in `cwd` resolves models against: exclusion, failover and cooldown matching all read this one. */
+export const launchProviders = Effect.fn("OrchRoles.launchProviders")(function* (
+  cwd: string | null,
+) {
+  const registry = yield* ProviderRegistry.ProviderRegistry;
+  return withWorkspaceModels(yield* registry.getProviders, cwd ?? undefined);
+});
+
 /** Resolves a role for a launch in `launch.projectId`, refreshing each skipped instance once before its skip is final. */
 export const resolveRoleTarget = Effect.fn("OrchRoles.resolve")(function* (
   rootThreadId: string | null,
@@ -340,7 +348,7 @@ export const resolveRoleTarget = Effect.fn("OrchRoles.resolve")(function* (
   const settings = yield* settingsService.getSettings.pipe(Effect.orDie);
   const now = (yield* DateTime.now).epochMilliseconds;
   const cooldowns = yield* store.listCooldowns(isoOf(now));
-  let providers = withWorkspaceModels(yield* registry.getProviders, cwd);
+  let providers = yield* launchProviders(launch.cwd);
   const refreshed = new Set<string>();
   for (;;) {
     const route = pickTarget(chain, {
