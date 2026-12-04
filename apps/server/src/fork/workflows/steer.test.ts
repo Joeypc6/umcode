@@ -25,6 +25,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import { CodexProviderCapabilitiesV2 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
@@ -633,6 +634,83 @@ it.effect(
             landedRunId: "followup-run",
           });
           expect((yield* store.getSteer(RUN, 2))?.state).toBe("pending");
+          yield* Fiber.interrupt(watcher);
+        }),
+      ),
+    ),
+);
+
+it.effect(
+  "recovers when the first updateSteer write fails and parks once accepted pending steers settle",
+  () =>
+    withUnitWorld((world, store) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { state } = world.threads;
+          yield* seedCall(store, "fix-auth~1", "Fix auth", "child-auth");
+          state.land = () => "followup-run";
+          state.runs.set("followup-run", { id: "followup-run", status: "running" });
+          const reconciled = yield* Deferred.make<void>();
+          let failWrites = 1;
+          let scansAfterSettle = 0;
+          let settled = false;
+          const flakyStore: Store.WorkflowsJobStore["Service"] = {
+            ...store,
+            pendingOrQueuedSteers: () =>
+              Effect.sync(() => {
+                if (settled) scansAfterSettle += 1;
+              }).pipe(Effect.andThen(store.pendingOrQueuedSteers())),
+            updateSteer: (runId, seq, patch) =>
+              failWrites > 0
+                ? Effect.sync(() => {
+                    failWrites -= 1;
+                  }).pipe(
+                    Effect.andThen(
+                      Effect.fail(new Store.WorkflowsStoreError({ message: "sqlite busy" })),
+                    ),
+                  )
+                : store.updateSteer(runId, seq, patch).pipe(
+                    Effect.tap((row) =>
+                      row?.state === "started_followup"
+                        ? Effect.sync(() => {
+                            settled = true;
+                          }).pipe(Effect.andThen(Deferred.succeed(reconciled, undefined)))
+                        : Effect.void,
+                    ),
+                  ),
+          };
+          // Seed a receipt-less pending steer on the same worker thread to ensure the watcher parks.
+          yield* store.insertSteer({
+            runId: RUN,
+            callName: "fix-auth~1",
+            attemptIndex: 0,
+            childRunId: "child-auth",
+            childThreadId: "worker-auth",
+            targetRunId: "turn-auth",
+            text: "not dispatched yet",
+            by: "agent",
+            seq: 9,
+          });
+          const watcher = yield* watchUnresolvedSteers(Duration.millis(5)).pipe(
+            Effect.provideService(Store.WorkflowsJobStore, flakyStore),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          const first = yield* steerScriptWorker(input()).pipe(
+            Effect.provideService(Store.WorkflowsJobStore, flakyStore),
+            Effect.flip,
+          );
+          expect(first.code).toBe("internal");
+          yield* Deferred.await(reconciled);
+          expect(yield* store.getSteer(RUN, 10)).toMatchObject({
+            state: "started_followup",
+            landedRunId: "followup-run",
+          });
+          // Drain the trailing cleanup, then advance TestClock well past retryEvery to confirm the watcher parks.
+          yield* Effect.yieldNow;
+          const baseline = scansAfterSettle;
+          yield* TestClock.adjust(Duration.millis(50));
+          expect(scansAfterSettle).toBe(baseline);
+          expect((yield* store.getSteer(RUN, 9))?.state).toBe("pending");
           yield* Fiber.interrupt(watcher);
         }),
       ),

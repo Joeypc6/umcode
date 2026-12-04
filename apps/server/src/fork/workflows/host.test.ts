@@ -2301,6 +2301,9 @@ it.effect(
         status: "stopped",
         refusal: { kind: "refused", reason: ANCESTOR_CANCELLING },
       });
+      expect(seen.log.filter((line) => line.startsWith("release:"))).toEqual([
+        "release:cancelling",
+      ]);
       const settle = yield* kit
         .inspect((store) => store.settleOf(first.runId, before.callName!))
         .pipe(Effect.orDie);

@@ -88,24 +88,28 @@ const DROPPED = "the queued steer was dropped before the worker took it";
 
 // Worker threads holding a queued or accepted-but-unresolved steer, so the follower skips SQLite for every other thread.
 const trackedThreads = new Set<string>();
-// Subset of trackedThreads with an accepted steer still pending, woken independently of future worker events.
-const pendingWakeThreads = new Set<string>();
+// Individual accepted pending steers (`runId:seq -> childThreadId`), so receipt-less rows never keep the watcher polling.
+const acceptedPending = new Map<string, string>();
 const wakeSubscribers = new Set<Queue.Queue<void>>();
 // A fresh, never-reused token per track, so a reconcile that read before it never drops the thread from the index.
 const trackedGen = new Map<string, number>();
 let nextTrackedGen = 0;
+
+const steerKey = (row: Pick<SteerRow, "runId" | "seq">) => `${row.runId}:${row.seq}`;
 
 const track = (childThreadId: string) => {
   trackedThreads.add(childThreadId);
   trackedGen.set(childThreadId, ++nextTrackedGen);
 };
 
-const trackPending = (childThreadId: string, wake: boolean) => {
-  track(childThreadId);
-  pendingWakeThreads.add(childThreadId);
-  if (wake) {
-    for (const queue of wakeSubscribers) Queue.offerUnsafe(queue, undefined);
-  }
+const signalWake = () => {
+  for (const queue of wakeSubscribers) Queue.offerUnsafe(queue, undefined);
+};
+
+const trackPending = (row: Pick<SteerRow, "runId" | "seq" | "childThreadId">, wake: boolean) => {
+  track(row.childThreadId);
+  acceptedPending.set(steerKey(row), row.childThreadId);
+  if (wake) signalWake();
 };
 
 export const hasQueuedSteer = (childThreadId: string): boolean => trackedThreads.has(childThreadId);
@@ -223,8 +227,12 @@ const persist = Effect.fn("forkWorkflows.steerPersist")(function* (
     if (patch.state === "queued") track(row.childThreadId);
     next = (yield* store.updateSteer(row.runId, row.seq, patch)) ?? row;
   }
-  if (next.state === "pending") trackPending(next.childThreadId, wakeOnPending);
-  else if (!TERMINAL.has(next.state)) track(next.childThreadId);
+  if (next.state === "pending") {
+    trackPending(next, wakeOnPending);
+  } else {
+    acceptedPending.delete(steerKey(next));
+    if (!TERMINAL.has(next.state)) track(next.childThreadId);
+  }
   return next;
 });
 
@@ -420,8 +428,11 @@ const send = Effect.fn("forkWorkflows.steerSend")(function* (
   }
   const failure = yield* dispatchSteer(row, input);
   if (failure !== null) return yield* finish(row, { state: "rejected", error: failure });
-  track(row.childThreadId);
-  const settled = yield* reconcileSent(row).pipe(Effect.mapError(internal));
+  trackPending(row, false);
+  const settled = yield* reconcileSent(row).pipe(
+    Effect.tapError(() => Effect.sync(signalWake)),
+    Effect.mapError(internal),
+  );
   if (TERMINAL.has(settled.state)) {
     yield* forgetSettledThreads([row.childThreadId]).pipe(Effect.ignore);
   }
@@ -446,7 +457,13 @@ const settleExisting = Effect.fn("forkWorkflows.steerExisting")(function* (row: 
   if (row.state === "pending" && !(yield* threads.hasReceipt(CommandId.make(row.commandId)))) {
     return outcomeOf(row);
   }
-  return outcomeOf(yield* reconcileSent(row).pipe(Effect.mapError(internal)));
+  if (row.state === "pending") trackPending(row, false);
+  return outcomeOf(
+    yield* reconcileSent(row).pipe(
+      Effect.tapError(() => Effect.sync(signalWake)),
+      Effect.mapError(internal),
+    ),
+  );
 });
 
 const reconcileRow = Effect.fn("forkWorkflows.steerReconcileRow")(function* (
@@ -456,7 +473,10 @@ const reconcileRow = Effect.fn("forkWorkflows.steerReconcileRow")(function* (
   if (row.state === "pending" && !(yield* hasReceipt(row.commandId))) {
     return yield* persist(row, { state: "rejected", error: NOT_SENT });
   }
-  return yield* persist(row, yield* landing(row));
+  if (row.state === "pending") trackPending(row, false);
+  return yield* persist(row, yield* landing(row)).pipe(
+    Effect.tapError(() => Effect.sync(signalWake)),
+  );
 });
 
 /** Drops threads with no open row left, unless one was tracked again since `gens` was taken. */
@@ -464,16 +484,22 @@ const forgetSettledThreads = Effect.fn("forkWorkflows.steerForgetSettled")(funct
   threadIds: Iterable<string>,
 ) {
   const store = yield* WorkflowsJobStore;
-  const ids = [...new Set(threadIds)];
-  const gens = new Map(ids.map((id) => [id, trackedGen.get(id)]));
+  const ids = new Set(threadIds);
+  const gens = new Map([...ids].map((id) => [id, trackedGen.get(id)]));
   const open = yield* store.pendingOrQueuedSteers();
   const openThreads = new Set(open.map((row) => row.childThreadId));
-  const pendingThreads = new Set(
-    open.filter((row) => row.state === "pending").map((row) => row.childThreadId),
-  );
+  const pendingKeys = new Set(open.filter((row) => row.state === "pending").map(steerKey));
+  for (const [key, threadId] of acceptedPending) {
+    if (
+      !pendingKeys.has(key) &&
+      ids.has(threadId) &&
+      trackedGen.get(threadId) === gens.get(threadId)
+    ) {
+      acceptedPending.delete(key);
+    }
+  }
   for (const id of ids) {
     if (trackedGen.get(id) !== gens.get(id)) continue;
-    if (!pendingThreads.has(id)) pendingWakeThreads.delete(id);
     if (!openThreads.has(id)) {
       trackedThreads.delete(id);
       trackedGen.delete(id);
@@ -540,16 +566,16 @@ export const watchUnresolvedSteers = Effect.fn("forkWorkflows.watchUnresolvedSte
     }),
     (created) => Effect.sync(() => void wakeSubscribers.delete(created)),
   );
-  if (pendingWakeThreads.size > 0) Queue.offerUnsafe(wake, undefined);
+  if (acceptedPending.size > 0) Queue.offerUnsafe(wake, undefined);
   for (;;) {
-    if (pendingWakeThreads.size === 0) {
+    if (acceptedPending.size === 0) {
       yield* Queue.take(wake);
     } else {
       yield* Queue.take(wake).pipe(
         Effect.timeoutOrElse({ duration: retryEvery, orElse: () => Effect.void }),
       );
     }
-    for (const threadId of Array.from(pendingWakeThreads)) {
+    for (const threadId of new Set(acceptedPending.values())) {
       yield* reconcileThread(threadId);
     }
   }
