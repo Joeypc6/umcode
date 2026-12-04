@@ -222,6 +222,136 @@ it.live(
     ),
 );
 
+it.live(
+  "enforces same-session mode switch-on and switch-off across tools/list, tool_search, and cached calls",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        resetForTests();
+        const leadOn = yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          const mode = yield* store.putMode(
+            "thread-lead",
+            { enabled: true, maxDepth: 2, source: "owner" },
+            null,
+          );
+          yield* store.upsertMember({
+            threadId: "thread-deep",
+            rootThreadId: "thread-lead",
+            parentThreadId: "thread-lead",
+            depth: 1,
+            kind: "subagent",
+            source: "delegate",
+          });
+          return mode;
+        }).pipe(Effect.provide(orchStoreLayer));
+        applyMode(leadOn);
+        putMember("thread-deep", {
+          rootThreadId: "thread-lead",
+          depth: 1,
+          kind: "subagent",
+          parentThreadId: "thread-lead",
+        });
+        yield* HttpRouter.serve(Layer.mergeAll(McpHttpServer.layer, routeLayer), {
+          disableListenLog: true,
+          disableLogger: true,
+        }).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              handlerServices,
+              MilestoneHub.layer,
+              threads,
+              auth,
+              Layer.succeed(SessionStore.SessionStore, {} as never),
+              sessions,
+            ),
+          ),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.build,
+        );
+        const httpClient = yield* HttpClient.HttpClient;
+
+        const outsiderEager = yield* mcpSession(httpClient, "outsider");
+        const outsiderDeferred = yield* mcpSession(httpClient, "outsider", "deferred");
+        const outsiderProxy = yield* mcpSession(httpClient, "outsider", "deferred-proxy");
+        expect(yield* outsiderEager.tools).not.toContain("t3_orch_tree");
+        expect(yield* outsiderEager.tools).not.toContain("t3_fronts");
+        expect(yield* outsiderEager.tools).not.toContain("t3_workflow_script");
+        const beforeDeferred = yield* outsiderDeferred.call("tool_search", {
+          query: "orchestration tree",
+        });
+        expect(
+          beforeDeferred.result.structuredContent.tools.map((tool: any) => tool.name),
+        ).not.toContain("t3_orch_tree");
+        const beforeProxy = yield* outsiderProxy.call("tool_search", {
+          query: "orchestration tree",
+        });
+        expect(
+          beforeProxy.result.structuredContent.tools.map((tool: any) => tool.name),
+        ).not.toContain("t3_orch_tree");
+
+        const switchedOn = yield* OrchStore.use((store) =>
+          store.putMode("thread-outsider", { enabled: true, source: "owner" }, null),
+        ).pipe(Effect.provide(orchStoreLayer));
+        applyMode(switchedOn);
+        const afterEager = yield* outsiderEager.tools;
+        expect(afterEager).toContain("t3_orch_tree");
+        expect(afterEager).toContain("t3_fronts");
+        expect(afterEager).toContain("t3_workflow_script");
+        const afterDeferred = yield* outsiderDeferred.call("tool_search", {
+          query: "orchestration tree",
+        });
+        expect(
+          afterDeferred.result.structuredContent.tools.map((tool: any) => tool.name),
+        ).toContain("t3_orch_tree");
+        expect(yield* outsiderDeferred.tools).toContain("t3_orch_tree");
+        const afterProxy = yield* outsiderProxy.call("tool_search", {
+          query: "orchestration tree",
+        });
+        expect(afterProxy.result.structuredContent.tools.map((tool: any) => tool.name)).toContain(
+          "t3_orch_tree",
+        );
+        const proxyCall = yield* outsiderProxy.call("tool_call", {
+          name: "t3_orch_tree",
+          arguments: {},
+        });
+        expect(proxyCall.result.structuredContent).toMatchObject({
+          rootThreadId: "thread-outsider",
+        });
+
+        const leadSession = yield* mcpSession(httpClient, "lead");
+        const deepSession = yield* mcpSession(httpClient, "deep");
+        const leadProxy = yield* mcpSession(httpClient, "lead", "deferred-proxy");
+        expect(yield* leadSession.tools).toContain("t3_orch_tree");
+        expect(yield* deepSession.tools).toContain("t3_orch_tree");
+        expect(yield* deepSession.tools).toContain("t3_fronts");
+        expect(
+          (yield* leadSession.call("t3_orch_tree", {})).result.structuredContent,
+        ).toMatchObject({ rootThreadId: "thread-lead" });
+
+        const switchedOff = yield* OrchStore.use((store) =>
+          store.putMode("thread-lead", { enabled: false, source: "owner" }, leadOn.revision),
+        ).pipe(Effect.provide(orchStoreLayer));
+        applyMode(switchedOff);
+        for (const call of [
+          yield* leadSession.call("t3_orch_tree", {}),
+          yield* deepSession.call("t3_orch_tree", {}),
+          yield* deepSession.call("t3_fronts", { action: "list" }),
+          yield* leadSession.call("t3_workflow_script", { action: "list" }),
+          yield* leadProxy.call("tool_call", { name: "t3_orch_tree", arguments: {} }),
+        ]) {
+          expect(call.error !== undefined || call.result?.isError === true).toBe(true);
+          expect(JSON.stringify(call)).toMatch(/not found|Orchestration Mode/i);
+        }
+        for (const tools of [yield* leadSession.tools, yield* deepSession.tools]) {
+          expect(tools).not.toContain("t3_orch_tree");
+          expect(tools).not.toContain("t3_fronts");
+          expect(tools).not.toContain("t3_workflow_script");
+        }
+      }).pipe(Effect.provide(environment)),
+    ),
+);
+
 const withModelContext = <A, E>(
   body: (context: McpAppModelContext.McpAppModelContext["Service"]) => Effect.Effect<A, E, never>,
 ) =>

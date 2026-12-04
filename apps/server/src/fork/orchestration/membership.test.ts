@@ -1068,3 +1068,71 @@ it.effect("drains a cascade whose intent committed with the watermark before a c
     );
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(workflowsLayer, NodeServices.layer)));
 });
+
+it.effect(
+  "retains and retries a worker's failed delegate stop even after its script ends and the worker settles",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.child("root", "lead", "task-lead");
+    world.add("sw");
+    world.child("sw", "nested", "task-nested");
+    const stopped: Array<string> = [];
+    const seen: Array<string> = [];
+    let failDelegate = true;
+    rememberCancelRunner((scope, input) => {
+      if (failDelegate) {
+        return Effect.fail({
+          _tag: "OrchestratorMcpFailure",
+          code: "transient",
+          message: "boom",
+        } as never);
+      }
+      seen.push(`${scope.thread!.threadId}:${input.taskId}`);
+      return Effect.succeed({ taskId: input.taskId, status: "cancel_requested" } as never);
+    });
+    return withProjection([{ id: "sw", payload: { workflowRun: { runId: "child-run" } } }], () =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const jobs = yield* WorkflowsJobStore;
+        yield* openJob(jobs, "k-settled", "script-lead", "lead");
+        yield* jobs.appendCall("script-lead", "a", { callHash: "a", call: {} });
+        yield* jobs.setChild("script-lead", "a", "child-run");
+        yield* handleStoredEvent(
+          stored(9, "subagent.updated", "root", {
+            id: "task-lead",
+            threadId: "root",
+            childThreadId: "lead",
+            origin: "app_owned",
+            status: "cancelled",
+          }),
+        );
+        expect(stopped).toEqual(["script-lead"]);
+        expect(seen).toEqual([]);
+        const rows = yield* store.metaWithPrefix("cascade:");
+        expect(rows.map((row) => row.key)).toEqual(["cascade:lead:task-lead"]);
+        const persisted = JSON.parse(rows[0]!.value) as {
+          plan?: { actions: Array<{ _tag: string; taskId?: string }> };
+        };
+        expect(persisted.plan?.actions).toEqual([
+          { _tag: "Task", taskId: "task-nested", ownerThreadId: "sw", childThreadId: "nested" },
+        ]);
+        yield* jobs.appendSettle("script-lead", "a", {
+          outcome: { ok: false, reason: "cancelled" },
+        });
+        yield* jobs.transition("script-lead", ["running"], "ended");
+        expect(yield* jobs.openJobsByCallerThread("lead")).toEqual([]);
+        expect(yield* jobs.liveWorkersOfRun("script-lead")).toEqual([]);
+        failDelegate = false;
+        expect(yield* drainPendingCascades()).toBe(0);
+        expect(seen).toEqual(["sw:task-nested"]);
+        expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(layerWithRoots(["root"]), world.layer, workflowsLayer, cancelSpy(stopped)),
+        ),
+        Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),
+      ),
+    );
+  },
+);

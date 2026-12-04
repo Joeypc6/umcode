@@ -1,5 +1,10 @@
 import * as NodeSqlite from "node:sqlite";
-import { ThreadId, type OrchestrationV2StoredEvent } from "@t3tools/contracts";
+import {
+  ProviderInteractionMode,
+  RuntimeMode,
+  ThreadId,
+  type OrchestrationV2StoredEvent,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -20,7 +25,12 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import { holdScriptHooks, openScriptHooksAfter } from "../workflows/scriptHooks.ts";
 import * as Bus from "./bus.ts";
-import { awaitCancelRunner, cascadeCancelledChild } from "./cancel.ts";
+import {
+  awaitCancelRunner,
+  cascadeCancelledChild,
+  mergePlanActions,
+  type PersistedCascadePlan,
+} from "./cancel.ts";
 import {
   adoptChain,
   admittedWorkerOf,
@@ -384,30 +394,93 @@ const workerTerminal = Effect.fn("OrchMembership.workerTerminal")(function* (
   return state.probe !== "live";
 });
 
+const CascadeModes = Schema.Struct({
+  runtimeMode: RuntimeMode,
+  interactionMode: ProviderInteractionMode,
+});
+const CascadeAction = Schema.Union([
+  Schema.Struct({
+    _tag: Schema.Literal("Script"),
+    runId: Schema.String,
+    modes: Schema.NullOr(CascadeModes),
+  }),
+  Schema.Struct({
+    _tag: Schema.Literal("Task"),
+    taskId: Schema.String,
+    ownerThreadId: Schema.String,
+    childThreadId: Schema.NullOr(Schema.String),
+  }),
+  Schema.Struct({
+    _tag: Schema.Literal("Linked"),
+    taskId: Schema.String,
+    ownerThreadId: Schema.String,
+  }),
+]);
+const CascadePlan = Schema.Struct({
+  effectiveCeiling: CascadeModes,
+  actions: Schema.Array(CascadeAction),
+});
 const CascadeIntent = Schema.Struct({
   ownerThreadId: Schema.String,
   childThreadId: Schema.String,
   taskId: Schema.String,
+  plan: Schema.optional(CascadePlan),
 });
 type CascadeIntent = typeof CascadeIntent.Type;
 const decodeIntent = Schema.decodeUnknownEffect(Schema.fromJsonString(CascadeIntent));
 const encodeIntent = Schema.encodeEffect(Schema.fromJsonString(CascadeIntent));
 
-const cascadeKey = (intent: CascadeIntent) =>
+const cascadeKey = (intent: Pick<CascadeIntent, "childThreadId" | "taskId">) =>
   `${CASCADE_PREFIX}${intent.childThreadId}:${intent.taskId}`;
+
+/** Merges a cascade intent into fork_orch_meta without dropping previously persisted unresolved actions. */
+export const recordCascadeIntent = Effect.fn("OrchMembership.recordCascade")(function* (
+  store: OrchStore["Service"],
+  intent: CascadeIntent,
+) {
+  const key = cascadeKey(intent);
+  const raw = yield* store.getMeta(key);
+  const prior = raw === null ? Option.none() : yield* decodeIntent(raw).pipe(Effect.option);
+  const priorPlan = Option.isSome(prior) ? prior.value.plan : undefined;
+  const plan =
+    priorPlan === undefined
+      ? intent.plan
+      : intent.plan === undefined
+        ? priorPlan
+        : {
+            effectiveCeiling: priorPlan.effectiveCeiling,
+            actions: mergePlanActions(priorPlan.actions, intent.plan.actions),
+          };
+  const merged: CascadeIntent = plan === undefined ? intent : { ...intent, plan };
+  yield* store.setMeta(key, yield* encodeIntent(merged).pipe(Effect.mapError(storeFailure)));
+  return { key, intent: merged };
+});
 
 /** Retry pacing for cascades left unresolved; tests shorten it. */
 export const cascadeTuning = { baseMs: 1_000, capMs: 60_000 };
 
 const cascadesPending = Latch.makeUnsafe(false);
 
+export const wakeCascades: Effect.Effect<void> = cascadesPending.open;
+
 /** Runs one persisted cascade and forgets it only once every step resolved; otherwise the pump retries it. */
 const runCascade = Effect.fn("OrchMembership.runCascade")(
-  function* (key: string, intent: CascadeIntent) {
+  function* (key: string, fallback: CascadeIntent) {
     const store = yield* OrchStore;
+    const raw = yield* store.getMeta(key);
+    if (raw === null) return true;
+    const decoded = yield* decodeIntent(raw).pipe(Effect.option);
+    const intent = Option.isSome(decoded) ? decoded.value : fallback;
+    const persist = (plan: PersistedCascadePlan) =>
+      encodeIntent({ ...intent, plan }).pipe(
+        Effect.mapError(storeFailure),
+        Effect.flatMap((encoded) => store.setMeta(key, encoded)),
+      );
     const done = yield* cascadeCancelledChild({
       ownerThreadId: intent.ownerThreadId,
       childThreadId: intent.childThreadId,
+      persisted: intent.plan,
+      persist,
     });
     if (done) yield* store.deleteMeta(key);
     return done;
@@ -589,14 +662,12 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         "terminal",
       );
       if (task.status === "cancelled" && task.childThreadId !== null && owner !== undefined) {
-        const intent = {
+        const recorded = yield* recordCascadeIntent(store, {
           ownerThreadId: task.threadId,
           childThreadId: task.childThreadId,
           taskId: task.id,
-        };
-        const key = cascadeKey(intent);
-        yield* store.setMeta(key, yield* encodeIntent(intent).pipe(Effect.mapError(storeFailure)));
-        defer(runCascade(key, intent));
+        });
+        defer(runCascade(recorded.key, recorded.intent));
       }
     }
     publish({ type: "summary", rootThreadId });

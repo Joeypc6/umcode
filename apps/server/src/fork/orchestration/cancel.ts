@@ -21,10 +21,10 @@ import { exitUnlessInterrupted } from "../workflows/scriptHooks.ts";
 import { type JobRow, WorkflowsJobStore } from "../workflows/store.ts";
 import { lowerBarrier, newId, raiseBarrier } from "./admission.ts";
 import { linkOf } from "./context.ts";
-import { resolveMembership } from "./membership.ts";
+import { recordCascadeIntent, resolveMembership, wakeCascades } from "./membership.ts";
 import { environmentIdOf, MAX_WALK_HOPS, readRunThreadMap } from "./membershipCache.ts";
 import { enqueueAncestorCancel } from "./outbox.ts";
-import { OrchStore } from "./store.ts";
+import { OrchStore, type OrchStoreError } from "./store.ts";
 
 /** Past this many threads a cancel refuses rather than stop work it did not check. */
 export const cancelLimits = { maxCollected: 2_000 };
@@ -325,10 +325,37 @@ const taskActive = Effect.fn("OrchCancel.taskActive")(function* (
   return records.subagents.some((task) => task.id === taskId && ACTIVE.has(task.status));
 });
 
+export interface PersistedCascadePlan {
+  readonly effectiveCeiling: Modes;
+  readonly actions: ReadonlyArray<PlanAction>;
+}
+
+const actionKey = (action: PlanAction): string =>
+  action._tag === "Script"
+    ? `script:${action.runId}`
+    : action._tag === "Task"
+      ? `task:${action.taskId}`
+      : `linked:${action.taskId}`;
+
+export const mergePlanActions = (
+  existing: ReadonlyArray<PlanAction>,
+  fresh: ReadonlyArray<PlanAction>,
+): Array<PlanAction> => {
+  const seen = new Set<string>();
+  const merged: Array<PlanAction> = [];
+  for (const action of [...existing, ...fresh]) {
+    const key = actionKey(action);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(action);
+  }
+  return merged;
+};
+
 /** Stops one task as its owner, after re-reading the owner and the child against the ceiling. */
 const stopTaskAsOwner = Effect.fn("OrchCancel.stopTask")(function* (
   services: Services,
-  plan: CancellationPlan,
+  plan: PersistedCascadePlan,
   input: ExecuteInput,
   taskId: string,
   ownerId: string,
@@ -357,7 +384,7 @@ const stopTaskAsOwner = Effect.fn("OrchCancel.stopTask")(function* (
 /** Live reads right before the interrupt: a script goes down only while none of its workers runs above the ceiling. */
 const stopScript = Effect.fn("OrchCancel.stopScript")(function* (
   services: Services,
-  plan: CancellationPlan,
+  plan: PersistedCascadePlan,
   input: ExecuteInput,
   action: Extract<PlanAction, { readonly _tag: "Script" }>,
 ) {
@@ -403,27 +430,28 @@ const stopScript = Effect.fn("OrchCancel.stopScript")(function* (
   return "resolved";
 });
 
-/** Every planned action, scripts first, each re-validated against live state; a failed step is reported unresolved and the rest still run. */
+/** Every planned action, scripts first, each re-validated against live state; returns the exact unresolved actions for retry. */
 const executeCancellationPlan = Effect.fn("OrchCancel.execute")(function* (
   services: Services,
-  plan: CancellationPlan,
+  plan: PersistedCascadePlan,
   input: ExecuteInput,
 ) {
-  const unresolved: Array<string> = [];
-  const attempt = <E>(what: string, step: Effect.Effect<Stop, E>) =>
+  const unresolved: Array<PlanAction> = [];
+  const attempt = <E>(what: string, action: PlanAction, step: Effect.Effect<Stop, E>) =>
     step.pipe(
       Effect.catchCause((cause) => failedStop(what, cause)),
-      Effect.map((stop) => void (stop === "unresolved" && unresolved.push(what))),
+      Effect.map((stop) => void (stop === "unresolved" && unresolved.push(action))),
     );
   for (const action of plan.actions) {
     if (action._tag === "Script") {
-      yield* attempt(`script ${action.runId}`, stopScript(services, plan, input, action));
+      yield* attempt(`script ${action.runId}`, action, stopScript(services, plan, input, action));
     }
   }
   for (const action of plan.actions) {
     if (action._tag === "Task") {
       yield* attempt(
         `task ${action.taskId}`,
+        action,
         stopTaskAsOwner(
           services,
           plan,
@@ -436,6 +464,7 @@ const executeCancellationPlan = Effect.fn("OrchCancel.execute")(function* (
     } else if (action._tag === "Linked") {
       yield* attempt(
         `task ${action.taskId}`,
+        action,
         stopTaskAsOwner(services, plan, input, action.taskId, action.ownerThreadId, null),
       );
     }
@@ -445,28 +474,41 @@ const executeCancellationPlan = Effect.fn("OrchCancel.execute")(function* (
 
 const FOLLOWER_NAMESPACE = "umcode-orch-follower";
 
-/** An upstream cancel of a delegated task has no script cascade of its own; the follower asks for it here. Answers whether every step resolved. */
+/** Persists concrete stop actions before execution and acknowledges each only once it resolves. */
 export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (input: {
   readonly ownerThreadId: string;
   readonly childThreadId: string;
+  readonly persisted?: PersistedCascadePlan | undefined;
+  readonly persist?:
+    | ((plan: PersistedCascadePlan) => Effect.Effect<void, OrchStoreError>)
+    | undefined;
 }) {
   const store = yield* OrchStore;
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const jobs = Option.getOrUndefined(yield* Effect.serviceOption(WorkflowsJobStore));
   const workflows = Option.getOrUndefined(yield* Effect.serviceOption(Workflows.Workflows));
-  if (jobs === undefined || workflows === undefined) return true;
   const services: Services = { store, threads, jobs, workflows };
   const owner = yield* threads.getThreadShell(ThreadId.make(input.ownerThreadId));
   const child = yield* threads.getThreadShell(ThreadId.make(input.childThreadId));
-  if (owner === null || child === null) return true;
-  const collected = yield* collect(services, input.childThreadId);
-  if (collected.overflow) {
-    yield* Effect.logWarning("A cancelled task's subtree is too large to cascade into.", {
-      childThreadId: input.childThreadId,
-    });
-    return true;
+  let freshActions: ReadonlyArray<PlanAction> = [];
+  let freshCeiling: Modes | undefined;
+  if (owner !== null && child !== null) {
+    freshCeiling = ceilingOf([owner, child]);
+    const collected = yield* collect(services, input.childThreadId);
+    if (collected.overflow) {
+      yield* Effect.logWarning("A cancelled task's subtree is too large to cascade into.", {
+        childThreadId: input.childThreadId,
+      });
+    } else {
+      freshActions = planCancellation(collected, freshCeiling).actions;
+    }
   }
-  const planned = planCancellation(collected, ceilingOf([owner, child]));
+  const effectiveCeiling = input.persisted?.effectiveCeiling ?? freshCeiling;
+  const actions = mergePlanActions(input.persisted?.actions ?? [], freshActions);
+  if (effectiveCeiling === undefined || actions.length === 0) return true;
+  if (input.persist !== undefined) {
+    yield* input.persist({ effectiveCeiling, actions });
+  }
   const at = yield* DateTime.now;
   const run = cancelRunner;
   const scope = {
@@ -475,14 +517,14 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
     thread: {
       threadId: ThreadId.make(input.ownerThreadId),
       providerSessionId: FOLLOWER_NAMESPACE,
-      providerInstanceId: owner.providerInstanceId,
+      providerInstanceId: owner?.providerInstanceId ?? "codex",
       subagent: true,
     },
     client: undefined,
     capabilities: new Set(["orchestration"]),
     issuedAt: at.epochMilliseconds,
   } as unknown as McpInvocationContext.McpThreadInvocationScope;
-  if (run === undefined && planned.actions.some((action) => action._tag !== "Script")) {
+  if (run === undefined && actions.some((action) => action._tag !== "Script")) {
     yield* Effect.logWarning(
       "Delegates under a cancelled task were not stopped: no cancel runner yet.",
       {
@@ -490,12 +532,19 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
       },
     );
   }
-  const unresolved = yield* executeCancellationPlan(services, planned, {
-    scope,
-    run,
-    reason: "stopped because its owner task was cancelled",
-    stopped: new Set<string>(),
-  });
+  const unresolved = yield* executeCancellationPlan(
+    services,
+    { effectiveCeiling, actions },
+    {
+      scope,
+      run,
+      reason: "stopped because its owner task was cancelled",
+      stopped: new Set<string>(),
+    },
+  );
+  if (unresolved.length > 0 && input.persist !== undefined) {
+    yield* input.persist({ effectiveCeiling, actions: unresolved });
+  }
   return unresolved.length === 0;
 });
 
@@ -622,9 +671,23 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
           );
         }
         if (unresolved.length > 0) {
+          yield* recordCascadeIntent(services.store, {
+            ownerThreadId: ownerId,
+            childThreadId: target.threadId,
+            taskId: input.taskId,
+            plan: { effectiveCeiling, actions: unresolved },
+          }).pipe(
+            Effect.andThen(wakeCascades),
+            Effect.catch((error) =>
+              Effect.logWarning("Could not persist unresolved cancel actions.", {
+                taskId: input.taskId,
+                message: String(error),
+              }),
+            ),
+          );
           yield* Effect.logWarning(
             "Parts of a cancelled subtree could not be stopped yet; the task's cascade retries them.",
-            { taskId: input.taskId, unresolved },
+            { taskId: input.taskId, unresolved: unresolved.map(actionKey) },
           );
         }
         return outcome;
