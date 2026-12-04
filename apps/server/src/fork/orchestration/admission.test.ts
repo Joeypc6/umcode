@@ -25,7 +25,7 @@ import {
 } from "./admission.ts";
 import * as Bus from "./bus.ts";
 import { putMember } from "./membershipCache.ts";
-import { layerFile, OrchStore } from "./store.ts";
+import { layerFile, OrchStore, OrchStoreError } from "./store.ts";
 import { FakeRouting, FakeWorld, fakeProvider, layerWithRoots } from "./testkit.ts";
 import { resetRolesSnapshotForTests, saveRole } from "./roles/store.ts";
 import { resolveWorkerTerminalState } from "./workerTerminal.ts";
@@ -867,3 +867,22 @@ it.effect("wakes a run held in another tree when a slot under a shared role limi
     Effect.provide(Layer.mergeAll(layerWithRoots(["root-a", "root-b"]), fake.layer)),
   );
 });
+
+it.effect("preserves OrchStoreError with its tag and cause through scriptHooks.releaseStrict", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const cause = new Error("disk locked");
+    const broken: OrchStore["Service"] = {
+      ...store,
+      reservationByKey: () => Effect.fail(new OrchStoreError({ message: "sqlite busy", cause })),
+    };
+    yield* Layer.build(admissionLayer.pipe(Layer.provide(Layer.succeed(OrchStore, broken))));
+    const error = yield* scriptHooks
+      .releaseStrict({ scriptRunId: "run-1", attemptKey: "a" }, "cancelling")
+      .pipe(Effect.flip);
+    expect(error).toBeInstanceOf(OrchStoreError);
+    expect((error as OrchStoreError)._tag).toBe("OrchStoreError");
+    expect((error as OrchStoreError).cause).toBe(cause);
+    installScriptHooks(undefined);
+  }).pipe(Effect.scoped, Effect.provide(env())),
+);

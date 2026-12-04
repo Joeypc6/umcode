@@ -99,7 +99,7 @@ export interface ScriptHooks {
   readonly release: (
     attempt: Pick<ScriptAttempt, "scriptRunId" | "attemptKey">,
     reason: "terminal" | "refused" | "stopped" | "cancelling" | "held",
-  ) => Effect.Effect<void, { readonly message: string }>;
+  ) => Effect.Effect<void, Error>;
   readonly route?: (request: ScriptRouteRequest) => Effect.Effect<ScriptRoute>;
   readonly classify?: (workerThreadId: string) => Effect.Effect<ScriptFailureClass>;
 }

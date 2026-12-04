@@ -304,7 +304,12 @@ type Launched = Result.Result<{ readonly runId: string }, LaunchFailure>;
 
 type Recovered =
   | { readonly child: string }
-  | { readonly closed: string; readonly startRefused: boolean; readonly stopping: boolean }
+  | {
+      readonly closed: string;
+      readonly startRefused: boolean;
+      readonly stopping: boolean;
+      readonly cancelling: boolean;
+    }
   | { readonly held: true };
 
 const refusalOf = (failure: LaunchFailure): AttemptRefusal => ({
@@ -340,12 +345,6 @@ const stoppingClose = (failure: LaunchFailure): UnboundClose => ({
 const cancellingClose = (failure: LaunchFailure): UnboundClose => ({
   status: "stopped",
   refusal: { kind: "refused", reason: failure.message },
-});
-
-// A drain never replays, so it journals the settle itself.
-const drainCancellingClose = (failure: LaunchFailure): UnboundClose => ({
-  ...cancellingClose(failure),
-  settle: { outcome: { ok: false, reason: failure.message } },
 });
 
 const attemptFor = (runId: string, name: string, call: AgentCall, routing?: CallRouting) => {
@@ -647,7 +646,7 @@ export const makeDriver = (env: DriverEnv) => {
     prior: AttemptRow | null,
     launch: Effect.Effect<Launched>,
     close: (failure: LaunchFailure) => UnboundClose,
-    cancelling: (failure: LaunchFailure) => UnboundClose = cancellingClose,
+    strictRelease = false,
   ) {
     const name = event.callName!;
     const key = call.attemptKey ?? name;
@@ -663,7 +662,7 @@ export const makeDriver = (env: DriverEnv) => {
       started.failure.stopping === true
         ? stoppingClose(started.failure)
         : started.failure.cancelling === true
-          ? cancelling(started.failure)
+          ? cancellingClose(started.failure)
           : close(started.failure);
     const raced = yield* db(store.closeUnboundAttempt(runId, name, closing, key));
     if (raced !== null) return yield* adoptChild(runId, event, call, raced);
@@ -671,14 +670,17 @@ export const makeDriver = (env: DriverEnv) => {
       call: key,
       message: started.failure.message,
     });
-    yield* scriptHooks.release(
-      attemptFor(runId, name, call),
-      started.failure.cancelling === true ? "cancelling" : closing.status,
-    );
+    const releaseReason = started.failure.cancelling === true ? "cancelling" : closing.status;
+    if (strictRelease) {
+      yield* db(scriptHooks.releaseStrict(attemptFor(runId, name, call), releaseReason));
+    } else {
+      yield* scriptHooks.release(attemptFor(runId, name, call), releaseReason);
+    }
     return {
       closed: started.failure.message,
       startRefused: started.failure.startRefused === true,
       stopping: started.failure.stopping === true,
+      cancelling: started.failure.cancelling === true,
     } satisfies Recovered;
   });
 
@@ -1481,7 +1483,7 @@ export const makeDriver = (env: DriverEnv) => {
         continue;
       }
       const admitted = latest.status === "admitted";
-      yield* recoverAttempt(
+      const recovered = yield* recoverAttempt(
         runId,
         event,
         call,
@@ -1490,8 +1492,15 @@ export const makeDriver = (env: DriverEnv) => {
           ? fencedStart(runId, name, call, latest.reservationId)
           : Effect.succeed(Result.fail({ message: STOPPING_REASON }) as Launched),
         admitted ? refusedClose : stoppingClose,
-        drainCancellingClose,
+        true,
       );
+      if ("closed" in recovered && recovered.cancelling) {
+        yield* db(
+          store.appendSettle(runId, name, {
+            outcome: { ok: false, reason: recovered.closed },
+          }),
+        );
+      }
     }
     const open = yield* Effect.forEach(openCalls(yield* db(store.events(runId))), (event) =>
       latestOf(runId, event).pipe(Effect.map((found) => ({ event, ...found }))),

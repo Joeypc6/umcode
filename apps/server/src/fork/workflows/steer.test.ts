@@ -732,6 +732,7 @@ it.effect(
           const settledTwo = yield* Deferred.make<void>();
           let failSecondWrite = false;
           let writesOnTwo = 0;
+          const threads = yield* ThreadManagementService.ThreadManagementService;
           const watchedStore: Store.WorkflowsJobStore["Service"] = {
             ...store,
             updateSteer: (runId, seq, patch) => {
@@ -749,12 +750,21 @@ it.effect(
               if (seq === 2) {
                 writesOnTwo += 1;
                 if (writesOnTwo === 1) {
-                  // Promote the queued run right after write 1 commits `queued`, so read 2 sees follow-up.
+                  // Run a concurrent follower reconcile right after `queued` commits, then promote before read 2.
                   return store.updateSteer(runId, seq, patch).pipe(
                     Effect.tap(() =>
-                      Effect.sync(() => {
-                        state.runs.set("queued-2", { id: "queued-2", status: "running" });
-                      }),
+                      reconcileQueuedSteersForThread("worker-auth").pipe(
+                        Effect.provideService(Store.WorkflowsJobStore, store),
+                        Effect.provideService(
+                          ThreadManagementService.ThreadManagementService,
+                          threads,
+                        ),
+                        Effect.andThen(
+                          Effect.sync(() => {
+                            state.runs.set("queued-2", { id: "queued-2", status: "running" });
+                          }),
+                        ),
+                      ),
                     ),
                   );
                 }

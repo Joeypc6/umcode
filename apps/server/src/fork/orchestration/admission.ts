@@ -518,7 +518,6 @@ const makeScriptHooks = Effect.gen(function* () {
       yield* releaseScriptRow(row, row.childRunId ?? recorded, reason);
     },
     Effect.provideService(OrchStore, store),
-    Effect.mapError((error) => ({ message: error.message })),
   );
   const threads = Option.getOrUndefined(
     yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService),

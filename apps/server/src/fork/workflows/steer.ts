@@ -91,6 +91,8 @@ const DROPPED = "the queued steer was dropped before the worker took it";
 const trackedThreads = new Set<string>();
 // Individual accepted pending steers (`runId:seq -> childThreadId`), so receipt-less rows never keep the watcher polling.
 const acceptedPending = new Map<string, string>();
+// Active `reconcileAccepted` ownership count per steer key, so a concurrent follower never drops its retry entry.
+const acceptedOwners = new Map<string, number>();
 const wakeSubscribers = new Set<Queue.Queue<void>>();
 // A fresh, never-reused token per track, so a reconcile that read before it never drops the thread from the index.
 const trackedGen = new Map<string, number>();
@@ -232,7 +234,8 @@ const persist = Effect.fn("forkWorkflows.steerPersist")(function* (
   if (next.state === "pending") {
     trackPending(next, wakeOnPending);
   } else {
-    if (!keepPending) acceptedPending.delete(steerKey(next));
+    const key = steerKey(next);
+    if (!keepPending && (acceptedOwners.get(key) ?? 0) === 0) acceptedPending.delete(key);
     if (!TERMINAL.has(next.state)) track(next.childThreadId);
   }
   return next;
@@ -245,20 +248,28 @@ const reconcileSent = Effect.fn("forkWorkflows.steerReconcileSent")(function* (r
   return yield* persist(first, yield* landing(first), true, true);
 });
 
-/** Keeps an accepted steer in the retry map across reconciliation and wakes the watcher on failure or interruption. */
-const reconcileAccepted = (row: SteerRow) =>
-  Effect.sync(() => trackPending(row, false)).pipe(
+/** Keeps an accepted steer in the retry map under exclusive ownership until reconciliation finishes. */
+const reconcileAccepted = (row: SteerRow) => {
+  const key = steerKey(row);
+  return Effect.sync(() => {
+    acceptedOwners.set(key, (acceptedOwners.get(key) ?? 0) + 1);
+    trackPending(row, false);
+  }).pipe(
     Effect.andThen(reconcileSent(row)),
     Effect.onExit((exit) =>
       Effect.sync(() => {
+        const remaining = (acceptedOwners.get(key) ?? 1) - 1;
+        if (remaining <= 0) acceptedOwners.delete(key);
+        else acceptedOwners.set(key, remaining);
         if (Exit.isFailure(exit)) {
-          signalWake();
-        } else if (exit.value.state !== "pending") {
-          acceptedPending.delete(steerKey(exit.value));
+          trackPending(row, true);
+        } else if (exit.value.state !== "pending" && remaining <= 0) {
+          acceptedPending.delete(key);
         }
       }),
     ),
   );
+};
 
 interface LiveCall {
   readonly callName: string;
@@ -496,6 +507,7 @@ const forgetSettledThreads = Effect.fn("forkWorkflows.steerForgetSettled")(funct
   for (const [key, threadId] of acceptedPending) {
     if (
       !openKeys.has(key) &&
+      (acceptedOwners.get(key) ?? 0) === 0 &&
       ids.has(threadId) &&
       trackedGen.get(threadId) === gens.get(threadId)
     ) {
