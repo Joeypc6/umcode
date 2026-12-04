@@ -28,6 +28,7 @@ import {
   hasQueuedSteer,
   reconcileQueuedSteersForThread,
   reconcileSteersOnBoot,
+  watchUnresolvedSteers,
 } from "../workflows/steer.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import { holdScriptHooks, openScriptHooksAfter } from "../workflows/scriptHooks.ts";
@@ -1280,6 +1281,9 @@ export const membershipDaemon = Effect.fn("OrchMembership.daemon")(function* () 
         yield* reconcileSteersOnBoot((id) =>
           threads.hasReceipt(CommandId.make(id)).pipe(Effect.orElseSucceed(() => false)),
         ).pipe(Effect.provideService(WorkflowsJobStore, workflows.value));
+        yield* Effect.forkScoped(
+          watchUnresolvedSteers().pipe(Effect.provideService(WorkflowsJobStore, workflows.value)),
+        );
       }
       yield* Effect.forkScoped(awaitCancelRunner.pipe(Effect.andThen(pumpCascades())));
       yield* follow(afterSequence);

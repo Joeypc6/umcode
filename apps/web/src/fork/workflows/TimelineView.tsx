@@ -124,20 +124,26 @@ function SteerPopover({
   threadRef,
   steers,
   canSubmit,
+  sending,
+  onSending,
+  sent,
+  onSent,
   onSteer,
 }: {
   readonly bar: TimelineBar;
   readonly threadRef: ScopedThreadRef;
   readonly steers: ReadonlyArray<ScriptTimelineSteer> | undefined;
   readonly canSubmit: boolean;
+  readonly sending: boolean;
+  readonly onSending: (next: boolean) => void;
+  readonly sent: SteerOutcome | null;
+  readonly onSent: (outcome: SteerOutcome) => void;
   readonly onSteer: (request: SteerRequest) => Promise<SteerOutcome>;
 }) {
   const trigger = useSideThreadTrigger();
   const canOpen = use(SideThreadsOpenContext);
   const openWorker = useOpenWorker(threadRef);
   const [text, setText] = useState("");
-  const [sending, setSending] = useState(false);
-  const [sent, setSent] = useState<SteerOutcome | null>(null);
   const latest = steersOf(steers, bar).reduce<ScriptTimelineSteer | null>(
     (best, steer) => (best === null || steer.seq > best.seq ? steer : best),
     null,
@@ -147,15 +153,15 @@ function SteerPopover({
   const send = async () => {
     const trimmed = text.trim();
     if (trimmed === "" || sending || !canSubmit) return;
-    setSending(true);
+    onSending(true);
     const outcome = await onSteer({
       label: bar.label,
       text: trimmed,
       callName: bar.callName,
       attemptIndex: bar.attempt,
     });
-    setSending(false);
-    setSent(outcome);
+    onSending(false);
+    onSent(outcome);
     if (!steerShown(outcome, steers).failed) setText("");
   };
   return (
@@ -240,7 +246,9 @@ function Bar({
   const trigger = useSideThreadTrigger();
   const canOpen = use(SideThreadsOpenContext);
   const openWorker = useOpenWorker(threadRef);
-  const hasPopover = steerable || steersOf(steers, bar).length > 0;
+  const [sending, setSending] = useState(false);
+  const [sent, setSent] = useState<SteerOutcome | null>(null);
+  const hasPopover = steerable || sending || sent !== null || steersOf(steers, bar).length > 0;
   const model = bar.model ?? "unknown model";
   const summary = `${bar.label} · ${model} · ${formatDuration(bar.durationMs)}`;
   const outcome = bar.outcome === null ? "running" : bar.outcome;
@@ -296,6 +304,10 @@ function Bar({
           threadRef={threadRef}
           steers={steers}
           canSubmit={steerable}
+          sending={sending}
+          onSending={setSending}
+          sent={sent}
+          onSent={setSent}
           onSteer={onSteer}
         />
       ) : null}

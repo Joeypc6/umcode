@@ -1450,7 +1450,17 @@ export const makeDriver = (env: DriverEnv) => {
     for (const event of openCalls(yield* db(store.events(runId)))) {
       const name = event.callName!;
       const { latest, call, child } = yield* latestOf(runId, event);
-      if (child !== null || (latest !== null && closedAttempt(latest))) continue;
+      if (child !== null) continue;
+      if (latest !== null && closedAttempt(latest)) {
+        if (latest.refusal !== null) {
+          yield* db(
+            store.appendSettle(runId, name, {
+              outcome: { ok: false, reason: latest.refusal.reason },
+            }),
+          );
+        }
+        continue;
+      }
       // Never admitted: settled ScriptStopping, and no reservation is released for it.
       if (latest === null || latest.status === "held") {
         const key = call.attemptKey ?? name;

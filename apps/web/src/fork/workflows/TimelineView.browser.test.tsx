@@ -366,6 +366,37 @@ describe("TimelineView interaction", () => {
     await expectThreadOpened(screen, "child-followup");
   });
 
+  it("keeps the popover open across staggered refreshes when the bar settles before steers arrive", async () => {
+    const onSteer = vi.fn(async () => steerResponse({ seq: 7, state: "queued" }));
+    await using screen = await mount(liveTimeline(), onSteer);
+    await steerWith("go left");
+    await expect.element(page.getByText(/^Queued to steer/)).toBeVisible();
+    await screen.rerender(
+      <TimelineView timeline={settledTimeline([])} threadRef={ref} onSteer={onSteer} />,
+    );
+    await expect.element(page.getByText(/^Queued to steer/)).toBeVisible();
+    expect(page.getByRole("textbox", { name: "Steer Read files with" }).elements()).toHaveLength(0);
+    await screen.rerender(
+      <TimelineView
+        timeline={settledTimeline([
+          steerRecord({
+            seq: 7,
+            state: "started_followup",
+            landedRunId: "follow-9",
+            childThreadId: "child-followup",
+          }),
+        ])}
+        threadRef={ref}
+        onSteer={onSteer}
+      />,
+    );
+    await expect.element(page.getByText(/^The worker's turn had just ended/)).toBeVisible();
+    const link = page.getByRole("button", { name: "Open worker thread (follow-up follow-9)" });
+    await expect.element(link).toBeVisible();
+    await act(() => (link.element() as HTMLElement).click());
+    await expectThreadOpened(screen, "child-followup");
+  });
+
   it("lets a settled bar's recorded steer be inspected read-only", async () => {
     await using _screen = await mount(settledTimeline([steerRecord({ seq: 3, state: "steered" })]));
     const trigger = page.getByRole("button", { name: "Steer result Read files" });

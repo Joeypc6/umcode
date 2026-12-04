@@ -19,6 +19,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -44,6 +45,7 @@ import {
   reconcileSteersOnBoot,
   steerMessageFor,
   steerScriptWorker,
+  watchUnresolvedSteers,
   type SteerInput,
 } from "./steer.ts";
 import * as Store from "./store.ts";
@@ -567,6 +569,74 @@ it.effect("never reconciles a pending steer whose dispatch has not been accepted
       expect(hasQueuedSteer("worker-auth")).toBe(true);
     }),
   ),
+);
+
+it.effect(
+  "wakes unresolved accepted pending steers independently without further worker events",
+  () =>
+    withUnitWorld((world, store) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { state } = world.threads;
+          yield* seedCall(store, "fix-auth~1", "Fix auth", "child-auth");
+          state.land = () => "followup-run";
+          state.runs.set("followup-run", { id: "followup-run", status: "running" });
+          const reconciled = yield* Deferred.make<void>();
+          const watchedStore: Store.WorkflowsJobStore["Service"] = {
+            ...store,
+            updateSteer: (runId, seq, patch) =>
+              store
+                .updateSteer(runId, seq, patch)
+                .pipe(
+                  Effect.tap((row) =>
+                    row?.state === "started_followup"
+                      ? Deferred.succeed(reconciled, undefined)
+                      : Effect.void,
+                  ),
+                ),
+          };
+          const watcher = yield* watchUnresolvedSteers(Duration.millis(5)).pipe(
+            Effect.provideService(Store.WorkflowsJobStore, watchedStore),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          // Simulate a failed first projection read after the final worker event already fired.
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          let failReads = 1;
+          const flaky: ThreadManagementService.ThreadManagementService["Service"] = {
+            ...threads,
+            getThreadRecords: (threadId, fields, filter) =>
+              failReads > 0
+                ? Effect.sync(() => {
+                    failReads -= 1;
+                  }).pipe(Effect.andThen(Effect.fail({ message: "projection busy" } as never)))
+                : threads.getThreadRecords(threadId, fields, filter),
+          };
+          const outcome = yield* steerScriptWorker(input()).pipe(
+            Effect.provideService(ThreadManagementService.ThreadManagementService, flaky),
+          );
+          expect(outcome.state).toBe("pending");
+          // Insert an unaccepted pending row too: the watcher must preserve the receipt check.
+          yield* store.insertSteer({
+            runId: RUN,
+            callName: "fix-auth~1",
+            attemptIndex: 0,
+            childRunId: "child-auth",
+            childThreadId: "worker-auth",
+            targetRunId: "turn-auth",
+            text: "not dispatched yet",
+            by: "agent",
+            seq: 2,
+          });
+          yield* Deferred.await(reconciled);
+          expect(yield* store.getSteer(RUN, 1)).toMatchObject({
+            state: "started_followup",
+            landedRunId: "followup-run",
+          });
+          expect((yield* store.getSteer(RUN, 2))?.state).toBe("pending");
+          yield* Fiber.interrupt(watcher);
+        }),
+      ),
+    ),
 );
 
 it.effect("a cleanup that read before another cleanup never drops a steer queued after both", () =>
