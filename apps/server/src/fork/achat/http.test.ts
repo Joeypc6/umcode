@@ -840,6 +840,193 @@ describe("channels and history", () => {
   );
 
   it.live(
+    "preserves upstream order and never drops same-millisecond Mentions with reversed ULIDs",
+    () => {
+      const dm = "dm-000000000000000000000001";
+      const sameAt = "2026-12-04T12:00:00.000Z";
+      const msg0: AChatMessage = {
+        ...message("01JZZZZZZZZZZZZZZZZZZZZZZZ", "first in db"),
+        channel: dm,
+        at: sameAt,
+      };
+      const msg1: AChatMessage = {
+        ...message("01JAAAAAAAAAAAAAAAAAAAAAAA", "second in db"),
+        channel: dm,
+        at: sameAt,
+      };
+      const beforeCalls: Array<string | undefined> = [];
+      const customProtocol: AChatProtocol = {
+        channels: async () => [{ name: dm, dm: true, joined: true, members: 2, topic: null }],
+        history: async (_config, input = {}) => {
+          beforeCalls.push(input.before);
+          if (input.before === undefined) {
+            return { messages: [msg0, msg1], hasMore: false };
+          }
+          if (input.before === msg1.id) {
+            return { messages: [msg0], hasMore: false };
+          }
+          return { messages: [], hasMore: false };
+        },
+        poll: async () => ({ messages: [], cursor: "" }),
+        downloadFileStream: async () => {
+          throw new AChatError("unused", "not_found", 404);
+        },
+      };
+      return run(
+        (client) =>
+          Effect.gen(function* () {
+            yield* bind(ROOT);
+            const base = `/api/fork/achat/threads/${ROOT}/history`;
+
+            const full = (yield* (yield* client.get(`${base}?limit=50`, as("standard")))
+              .json) as any;
+            expect(full.messages.map((m: any) => m.id)).toEqual([msg0.id, msg1.id]);
+            expect(full.hasMore).toBe(false);
+            expect(full.nextBefore).toBeNull();
+
+            const page1 = (yield* (yield* client.get(`${base}?limit=1`, as("standard")))
+              .json) as any;
+            expect(page1.messages.map((m: any) => m.id)).toEqual([msg1.id]);
+            expect(page1.hasMore).toBe(true);
+            expect(typeof page1.nextBefore).toBe("string");
+
+            const page2 = (yield* (yield* client.get(
+              `${base}?limit=1&before=${encodeURIComponent(page1.nextBefore)}`,
+              as("standard"),
+            )).json) as any;
+            expect(page2.messages.map((m: any) => m.id)).toEqual([msg0.id]);
+            expect(page2.hasMore).toBe(false);
+            expect(page2.nextBefore).toBeNull();
+            expect(beforeCalls).toContain(msg1.id);
+          }),
+        { protocol: customProtocol },
+      );
+    },
+  );
+
+  it.live(
+    "keeps both same-millisecond reversed-ULID messages in an untouched DM while excluding newer arrivals",
+    () => {
+      const dmA = "dm-000000000000000000000001";
+      const dmB = "dm-000000000000000000000002";
+      const sameAt = "2026-12-04T12:00:00.000Z";
+      const msg0: AChatMessage = {
+        ...message("01JZZZZZZZZZZZZZZZZZZZZZZZ", "first in db"),
+        channel: dmB,
+        at: sameAt,
+      };
+      const msg1: AChatMessage = {
+        ...message("01JAAAAAAAAAAAAAAAAAAAAAAA", "second in db"),
+        channel: dmB,
+        at: sameAt,
+      };
+      const dmAMessages: Array<AChatMessage> = [
+        {
+          ...message("01JA0000000000000000000001", "newer a0"),
+          channel: dmA,
+          at: "2026-12-04T12:01:00.000Z",
+        },
+        {
+          ...message("01JA0000000000000000000002", "newer a1"),
+          channel: dmA,
+          at: "2026-12-04T12:02:00.000Z",
+        },
+      ];
+      const dmBMessages: Array<AChatMessage> = [msg0, msg1];
+      const storeByChannel = new Map<string, Array<AChatMessage>>([
+        [dmA, dmAMessages],
+        [dmB, dmBMessages],
+      ]);
+      const customProtocol: AChatProtocol = {
+        channels: async () =>
+          [dmA, dmB].map((name) => ({
+            name,
+            dm: true,
+            joined: true,
+            members: 2,
+            topic: null,
+          })),
+        history: async (_config, input = {}) => {
+          const list = storeByChannel.get(input.channel ?? "") ?? [];
+          const limit = input.limit ?? 50;
+          const end =
+            input.before === undefined
+              ? list.length
+              : Math.max(
+                  0,
+                  list.findIndex((msg) => msg.id === input.before),
+                );
+          const start = Math.max(0, end - limit);
+          return { messages: list.slice(start, end), hasMore: start > 0 };
+        },
+        poll: async () => ({ messages: [], cursor: "" }),
+        downloadFileStream: async () => {
+          throw new AChatError("unused", "not_found", 404);
+        },
+      };
+      return run(
+        (client) =>
+          Effect.gen(function* () {
+            yield* bind(ROOT);
+            const base = `/api/fork/achat/threads/${ROOT}/history`;
+
+            const page1 = (yield* (yield* client.get(`${base}?limit=2`, as("standard")))
+              .json) as any;
+            expect(page1.messages.map((m: any) => m.id)).toEqual([
+              dmAMessages[0]!.id,
+              dmAMessages[1]!.id,
+            ]);
+            expect(page1.hasMore).toBe(true);
+            expect(typeof page1.nextBefore).toBe("string");
+
+            dmBMessages.push({
+              ...message("01JBBBBBBBBBBBBBBBBBBBBBBB", "arrived after page 1"),
+              channel: dmB,
+              at: "2026-12-04T12:03:00.000Z",
+            });
+
+            const singleShot = (yield* (yield* client.get(
+              `${base}?limit=3&before=${encodeURIComponent(page1.nextBefore)}`,
+              as("standard"),
+            )).json) as any;
+            expect(singleShot.messages.map((m: any) => m.id)).toEqual([msg0.id, msg1.id]);
+            expect(singleShot.hasMore).toBe(false);
+            expect(singleShot.nextBefore).toBeNull();
+
+            dmBMessages.push(
+              {
+                ...message("01JCCCCCCCCCCCCCCCCCCCCCCC", "arrived later 2"),
+                channel: dmB,
+                at: "2026-12-04T12:04:00.000Z",
+              },
+              {
+                ...message("01JDDDDDDDDDDDDDDDDDDDDDDD", "arrived later 3"),
+                channel: dmB,
+                at: "2026-12-04T12:05:00.000Z",
+              },
+            );
+
+            const collected: Array<string> = [];
+            let cursor: string | null = page1.nextBefore;
+            let pages = 0;
+            while (cursor !== null) {
+              const res = (yield* (yield* client.get(
+                `${base}?limit=2&before=${encodeURIComponent(cursor)}`,
+                as("standard"),
+              )).json) as any;
+              collected.push(...res.messages.map((m: any) => m.id));
+              cursor = res.nextBefore;
+              pages += 1;
+              expect(pages).toBeLessThan(6);
+            }
+            expect(collected).toEqual([msg1.id, msg0.id]);
+          }),
+        { protocol: customProtocol },
+      );
+    },
+  );
+
+  it.live(
     "rejects Mentions with 413 too_large above 4096 conversations without fanning out or evicting cursors",
     () => {
       let oversized = false;

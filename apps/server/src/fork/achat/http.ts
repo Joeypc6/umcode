@@ -78,13 +78,15 @@ interface MentionsChannelState {
   readonly name: string;
   readonly dm: boolean;
   readonly before: string | null;
-  readonly ceiling: MentionsOrderKey | null;
+  readonly ceilingId: string | null;
   readonly more: boolean;
 }
 
-interface MentionsOrderKey {
-  readonly at: string;
-  readonly id: string;
+interface MentionsEntry {
+  readonly msg: AChatMessage;
+  readonly channelName: string;
+  readonly order: number;
+  readonly sortAt: string;
 }
 
 interface MentionsContinuation {
@@ -94,8 +96,11 @@ interface MentionsContinuation {
   readonly channels: ReadonlyArray<MentionsChannelState>;
 }
 
-const compareMessages = (a: MentionsOrderKey, b: MentionsOrderKey) =>
-  a.at < b.at ? -1 : a.at > b.at ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+const compareMentionsEntries = (a: MentionsEntry, b: MentionsEntry) => {
+  if (a.sortAt !== b.sortAt) return a.sortAt < b.sortAt ? -1 : 1;
+  if (a.channelName !== b.channelName) return a.channelName < b.channelName ? -1 : 1;
+  return a.order - b.order;
+};
 
 const singleQueryParam = (params: URLSearchParams, name: string) => {
   const values = params.getAll(name);
@@ -106,16 +111,6 @@ const singleQueryParam = (params: URLSearchParams, name: string) => {
   const value = values[0]!;
   if (value === "") return { _tag: "Invalid", message: `${name} must not be empty.` } as const;
   return { _tag: "Ok", value } as const;
-};
-
-const mergeMessages = (
-  existing: ReadonlyArray<AChatMessage>,
-  incoming: ReadonlyArray<AChatMessage>,
-): Array<AChatMessage> => {
-  const byId = new Map<string, AChatMessage>();
-  for (const msg of existing) byId.set(msg.id, msg);
-  for (const msg of incoming) byId.set(msg.id, msg);
-  return [...byId.values()].toSorted(compareMessages);
 };
 
 const isDmConversation = (name: string) => DM_CHANNEL.test(name) || name.startsWith("@");
@@ -703,7 +698,7 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
                       name: entry.name,
                       dm: isDmConversation(entry.name),
                       before: null,
-                      ceiling: null,
+                      ceilingId: null,
                       more: true,
                     }));
             if (states.length > MAX_MENTIONS_CURSOR_ENTRIES) {
@@ -724,43 +719,58 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
                   signal,
                 },
               );
-              const latestFetched = fetched.messages[fetched.messages.length - 1];
-              const entryCeiling =
-                entry.ceiling ??
-                (entry.before === null && latestFetched !== undefined
-                  ? { at: latestFetched.at, id: latestFetched.id }
-                  : null);
-              const kept = fetched.messages.filter((msg) => {
+              let inBounds: ReadonlyArray<AChatMessage>;
+              let nextCeilingId: string | null;
+              let foundCeiling = false;
+              if (entry.ceilingId === null) {
+                inBounds = fetched.messages;
+                nextCeilingId =
+                  entry.before === null
+                    ? (fetched.messages[fetched.messages.length - 1]?.id ?? null)
+                    : null;
+              } else {
+                const idx = fetched.messages.findIndex((msg) => msg.id === entry.ceilingId);
+                foundCeiling = idx >= 0;
+                inBounds = idx >= 0 ? fetched.messages.slice(0, idx + 1) : [];
+                nextCeilingId = entry.ceilingId;
+              }
+              let maxAt = "";
+              const kept: Array<MentionsEntry> = [];
+              for (let order = 0; order < inBounds.length; order++) {
+                const msg = inBounds[order]!;
+                if (msg.at > maxAt) maxAt = msg.at;
                 const matches = entry.dm
                   ? !isReviewFrame(msg) && msg.from !== binding.identity
                   : wakes(msg, binding.identity, "mentions");
-                return (
-                  matches && (entryCeiling === null || compareMessages(msg, entryCeiling) <= 0)
-                );
-              });
-              return { entry, entryCeiling, fetched, kept };
+                if (matches) {
+                  kept.push({ msg, channelName: entry.name, order, sortAt: maxAt });
+                }
+              }
+              return { entry, nextCeilingId, foundCeiling, fetched, kept };
             });
-            const allKept = mergeMessages(
-              [],
-              results.flatMap((result) => result.kept),
-            );
-            const pageMessages = allKept.slice(-limit);
+            const byId = new Map<string, MentionsEntry>();
+            for (const result of results) {
+              for (const item of result.kept) byId.set(item.msg.id, item);
+            }
+            const allKept = [...byId.values()].toSorted(compareMentionsEntries);
+            const pageEntries = allKept.slice(-limit);
+            const pageMessages = pageEntries.map((item) => item.msg);
             const emitted = new Set(pageMessages.map((msg) => msg.id));
             const remaining: Array<MentionsChannelState> = [];
-            for (const { entry, entryCeiling, fetched, kept } of results) {
-              const emittedFromEntry = kept.filter((msg) => emitted.has(msg.id));
+            for (const { entry, nextCeilingId, foundCeiling, fetched, kept } of results) {
+              const emittedFromEntry = kept.filter((item) => emitted.has(item.msg.id));
               if (emittedFromEntry.length > 0) {
-                const oldestEmitted = emittedFromEntry.toSorted(compareMessages)[0]!;
+                const oldestEmitted = emittedFromEntry[0]!;
                 const hasUnemittedOlder = kept.some(
-                  (msg) => !emitted.has(msg.id) && compareMessages(msg, oldestEmitted) < 0,
+                  (item) => item.order < oldestEmitted.order && !emitted.has(item.msg.id),
                 );
                 const oldestFetched = fetched.messages[0]?.id ?? null;
                 if (hasUnemittedOlder || (fetched.hasMore && oldestFetched !== null)) {
                   remaining.push({
                     name: entry.name,
                     dm: entry.dm,
-                    before: oldestEmitted.id,
-                    ceiling: null,
+                    before: oldestEmitted.msg.id,
+                    ceilingId: null,
                     more: true,
                   });
                 }
@@ -769,7 +779,7 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
                   name: entry.name,
                   dm: entry.dm,
                   before: entry.before,
-                  ceiling: entryCeiling,
+                  ceilingId: nextCeilingId,
                   more: true,
                 });
               } else {
@@ -779,7 +789,7 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
                     name: entry.name,
                     dm: entry.dm,
                     before: oldestFetched,
-                    ceiling: entry.ceiling,
+                    ceilingId: foundCeiling ? null : entry.ceilingId,
                     more: true,
                   });
                 }

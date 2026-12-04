@@ -132,9 +132,10 @@ function AChatTabInner({
       nextCursor: string | null,
     ) =>
       newestKnown === undefined ||
-      (messages.length === 0
-        ? !hasMorePage || nextCursor === null
-        : messages.some((msg) => knownIds.has(msg.id) || byTime(msg, newestKnown) <= 0));
+      !hasMorePage ||
+      nextCursor === null ||
+      (target !== MENTIONS &&
+        messages.some((msg) => knownIds.has(msg.id) || byTime(msg, newestKnown) <= 0));
     let bridged = isBridged(collected, cursorHasMore, cursor);
     const seenCursors = new Set<string>();
     let hops = 0;
@@ -159,7 +160,7 @@ function AChatTabInner({
       const existing = current[target];
       const merged = merge(existing?.messages ?? [], baseline, collected);
       const preserveGap = !bridged && cursorHasMore && cursor !== null;
-      if (existing === undefined) {
+      if (existing === undefined || (existing.messages.length === 0 && !existing.hasMore)) {
         return {
           ...current,
           [target]: {

@@ -892,4 +892,101 @@ describe("revoked binding", () => {
     await expect.element(page.getByText("mention page 7 old")).toBeVisible();
     expect(page.getByRole("button", { name: "Load older" }).elements()).toHaveLength(0);
   });
+
+  it("advances past a known DM message on Mentions reconnect ready to reach a newer missed mention on page 2", async () => {
+    const knownDmB = message("m-b", {
+      channel: null,
+      from: "@bob/b",
+      to: ME,
+      at: "2026-12-04T10:00:02.000Z",
+      text: "known from dm b",
+    });
+    const missedDmA = message("m-a-missed", {
+      channel: null,
+      from: "@carol/a",
+      to: ME,
+      at: "2026-12-04T10:00:05.000Z",
+      text: "missed from dm a",
+    });
+    let headCalls = 0;
+    using stub = installStub((url) => {
+      const before = url.searchParams.get("before");
+      if (before === "m1_p2") {
+        return { messages: [missedDmA], hasMore: false, nextBefore: null };
+      }
+      headCalls += 1;
+      if (headCalls === 1) {
+        return { messages: [knownDmB], hasMore: false, nextBefore: null };
+      }
+      return { messages: [knownDmB], hasMore: true, nextBefore: "m1_p2" };
+    });
+    stub.deferReady = true;
+    await using _screen = await mount();
+    await expect.element(page.getByText("known from dm b")).toBeVisible();
+    expect(page.getByRole("button", { name: "Load older" }).elements()).toHaveLength(0);
+
+    await stub.publish({ type: "ready" });
+    await expect.element(page.getByText("missed from dm a")).toBeVisible();
+    await expect.element(page.getByText("known from dm b")).toBeVisible();
+    expect(stub.historyRequests.some((req) => req.searchParams.get("before") === "m1_p2")).toBe(
+      true,
+    );
+    expect(page.getByRole("button", { name: "Load older" }).elements()).toHaveLength(0);
+  });
+
+  it("restores Load older when Mentions reconnect returns known messages beyond the reconcile cap", async () => {
+    const knownDmB = message("m-b", {
+      channel: null,
+      from: "@bob/b",
+      to: ME,
+      at: "2026-12-04T10:00:02.000Z",
+      text: "known from dm b",
+    });
+    const missedBeyondCap = message("m-a-deep", {
+      channel: null,
+      from: "@carol/a",
+      to: ME,
+      at: "2026-12-04T10:00:08.000Z",
+      text: "missed beyond reconcile cap",
+    });
+    let headCalls = 0;
+    using stub = installStub((url) => {
+      const before = url.searchParams.get("before");
+      if (before === "m1_more") {
+        return { messages: [missedBeyondCap], hasMore: false, nextBefore: null };
+      }
+      if (before !== null && before.startsWith("m1_p")) {
+        const index = Number(before.slice("m1_p".length));
+        return {
+          messages: [knownDmB],
+          hasMore: true,
+          nextBefore: index < 6 ? `m1_p${index + 1}` : "m1_more",
+        };
+      }
+      headCalls += 1;
+      if (headCalls <= 2) {
+        return { messages: [knownDmB], hasMore: false, nextBefore: null };
+      }
+      return { messages: [knownDmB], hasMore: true, nextBefore: "m1_p2" };
+    });
+    stub.deferReady = true;
+    await using _screen = await mount();
+    await expect.element(page.getByText("known from dm b")).toBeVisible();
+    await stub.publish({ type: "ready" });
+    await expect.poll(() => headCalls).toBe(2);
+    expect(page.getByRole("button", { name: "Load older" }).elements()).toHaveLength(0);
+
+    await stub.publish({ type: "ready" });
+    await expect.element(page.getByRole("button", { name: "Load older" })).toBeVisible();
+    expect(stub.historyRequests.some((req) => req.searchParams.get("before") === "m1_more")).toBe(
+      false,
+    );
+
+    await act(async () =>
+      (page.getByRole("button", { name: "Load older" }).element() as HTMLElement).click(),
+    );
+    await expect.element(page.getByText("missed beyond reconcile cap")).toBeVisible();
+    expect(stub.historyRequests.at(-1)?.searchParams.get("before")).toBe("m1_more");
+    expect(page.getByRole("button", { name: "Load older" }).elements()).toHaveLength(0);
+  });
 });
