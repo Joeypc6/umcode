@@ -11,7 +11,10 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { SqlError } from "effect/sql/SqlError";
 
 import * as ServerConfig from "../../config.ts";
+import { importFronts, type LegacyFronts, retireImportedFronts } from "./cutover.ts";
+import { publishRevision } from "./revisionFeed.ts";
 import { ROLE_CATALOG } from "./roles/catalog.ts";
+import { makeTodoQueries, TODO_MIGRATION, type TodoQueries } from "./todoStore.ts";
 import {
   type CooldownReason,
   MAX_ACTIVE_DEFAULT,
@@ -197,6 +200,9 @@ export interface OutboxInput {
   readonly dedupeKey: string;
   readonly text: string;
   readonly createdBy: "user" | "agent";
+  readonly subjectId?: string | undefined;
+  readonly fromRevision?: number | undefined;
+  readonly title?: string | undefined;
 }
 
 export type OutboxOutcome =
@@ -268,6 +274,13 @@ export class OrchStore extends Context.Service<
       rootThreadId: string,
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E, R>;
+    /** Serializes one todo's writes against the delivery of its unpark note. */
+    readonly withTodoLock: <A, E, R>(
+      threadId: string,
+      todoId: string,
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
+    readonly todos: TodoQueries;
     readonly threadRevision: (threadId: string) => StoreResult<number>;
     readonly getMode: (threadId: string) => StoreResult<ModeRow | null>;
     readonly listModes: () => StoreResult<ReadonlyArray<ModeRow>>;
@@ -544,6 +557,7 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
       ),
     ],
   ],
+  [3, TODO_MIGRATION],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
@@ -670,7 +684,7 @@ const toReservation = (row: ReservationDb): ReservationRow => ({
   updatedAt: row.updated_at,
 });
 
-interface OutboxDb {
+export interface OutboxDb {
   readonly command_id: string;
   readonly message_id: string;
   readonly thread_id: string;
@@ -771,7 +785,11 @@ const toCooldown = (row: CooldownDb): CooldownRow => ({
   untilAt: row.until_at,
 });
 
-const make = Effect.gen(function* () {
+export interface StoreOptions {
+  readonly legacyFronts?: LegacyFronts | undefined;
+}
+
+const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
   const sql = yield* SqlClient.SqlClient;
   const locks = new Map<string, { readonly semaphore: Semaphore.Semaphore; users: number }>();
   const now = Effect.map(DateTime.now, DateTime.formatIso);
@@ -789,6 +807,7 @@ const make = Effect.gen(function* () {
         for (const [version, statements] of MIGRATIONS) {
           if (version <= current) continue;
           for (const statement of statements) yield* sql.unsafe(statement);
+          if (version === 3) yield* importFronts(sql, options.legacyFronts, yield* now);
           yield* sql.unsafe(`PRAGMA user_version = ${version}`);
         }
       }),
@@ -800,6 +819,7 @@ const make = Effect.gen(function* () {
           : storeError("Could not migrate orchestration.sqlite.")(error),
       ),
     );
+  yield* retireImportedFronts(sql, options.legacyFronts);
 
   const guard = <A, E>(
     message: string,
@@ -835,6 +855,9 @@ const make = Effect.gen(function* () {
   const withRootLock: OrchStore["Service"]["withRootLock"] = (rootThreadId, effect) =>
     withLock(`root\u0000${rootThreadId}`, effect);
 
+  const withTodoLock: OrchStore["Service"]["withTodoLock"] = (threadId, todoId, effect) =>
+    withLock(`todo\u0000${threadId}\u0000${todoId}`, effect);
+
   const transaction: OrchStore["Service"]["transaction"] = (effect) =>
     guard("The orchestration store failed.", sql.withTransaction(effect));
 
@@ -843,7 +866,12 @@ const make = Effect.gen(function* () {
       readonly revision: number;
     }>`INSERT INTO fork_orch_threads (thread_id, revision) VALUES (${threadId}, 1)
       ON CONFLICT (thread_id) DO UPDATE SET revision = revision + 1
-      RETURNING revision`.pipe(Effect.map((rows) => rows[0]!.revision));
+      RETURNING revision`.pipe(
+      Effect.map((rows) => rows[0]!.revision),
+      Effect.tap((revision) =>
+        sql.afterCommit(Effect.sync(() => publishRevision(threadId, revision))),
+      ),
+    );
 
   const readMode = (threadId: string) =>
     sql<ModeDb>`SELECT * FROM fork_orch_modes WHERE thread_id = ${threadId}`.pipe(
@@ -1396,10 +1424,11 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const at = yield* now;
         yield* sql`INSERT INTO fork_orch_outbox (
-            command_id, message_id, thread_id, kind, dedupe_key, text, created_by, state,
-            attempts, next_at, created_at, updated_at
+            command_id, message_id, thread_id, kind, dedupe_key, subject_id, from_revision, title,
+            text, created_by, state, attempts, next_at, created_at, updated_at
           ) VALUES (
             ${input.commandId}, ${input.messageId}, ${input.threadId}, ${input.kind}, ${input.dedupeKey},
+            ${input.subjectId ?? null}, ${input.fromRevision ?? null}, ${input.title ?? null},
             ${input.text}, ${input.createdBy}, 'pending', 0, ${at}, ${at}, ${at}
           ) ON CONFLICT (dedupe_key) DO NOTHING`;
         const rows =
@@ -1423,23 +1452,28 @@ const make = Effect.gen(function* () {
   const markOutbox: OrchStore["Service"]["markOutbox"] = (commandId, outcome) =>
     query(
       "Could not update the note.",
-      Effect.gen(function* () {
-        const at = yield* now;
-        if (outcome._tag === "Sent") {
-          yield* sql`UPDATE fork_orch_outbox SET state = 'sent', delivery = ${outcome.delivery},
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const at = yield* now;
+          const before = yield* readOutbox(commandId);
+          if (before === null || before.state !== "pending") return before;
+          if (outcome._tag === "Sent") {
+            yield* sql`UPDATE fork_orch_outbox SET state = 'sent', delivery = ${outcome.delivery},
               last_error = NULL, attempts = attempts + 1, updated_at = ${at}
             WHERE command_id = ${commandId} AND state = 'pending'`;
-        } else if (outcome._tag === "Failed") {
-          yield* sql`UPDATE fork_orch_outbox SET last_error = ${outcome.error}, attempts = attempts + 1,
+          } else if (outcome._tag === "Failed") {
+            yield* sql`UPDATE fork_orch_outbox SET last_error = ${outcome.error}, attempts = attempts + 1,
               next_at = ${outcome.nextAt}, updated_at = ${at}
             WHERE command_id = ${commandId} AND state = 'pending'`;
-        } else {
-          yield* sql`UPDATE fork_orch_outbox SET state = 'abandoned', last_error = ${outcome.reason},
+          } else {
+            yield* sql`UPDATE fork_orch_outbox SET state = 'abandoned', last_error = ${outcome.reason},
               updated_at = ${at}
             WHERE command_id = ${commandId} AND state = 'pending'`;
-        }
-        return yield* readOutbox(commandId);
-      }),
+          }
+          if (before.kind === "unpark") yield* bump(before.threadId);
+          return yield* readOutbox(commandId);
+        }),
+      ),
     );
 
   const listRoles: OrchStore["Service"]["listRoles"] = () =>
@@ -1611,7 +1645,11 @@ const make = Effect.gen(function* () {
         RETURNING model`.pipe(Effect.map((rows) => rows.length)),
     );
 
+  const todos = makeTodoQueries({ sql, now, bump, query, toOutbox });
+
   return OrchStore.of({
+    todos,
+    withTodoLock,
     getMeta,
     setMeta,
     metaWithPrefix,
@@ -1667,8 +1705,8 @@ const make = Effect.gen(function* () {
   });
 });
 
-export const layerFile = (filename: string) =>
-  Layer.effect(OrchStore, make).pipe(Layer.provide(NodeSqliteClient.layer({ filename })));
+export const layerFile = (filename: string, options: StoreOptions = {}) =>
+  Layer.effect(OrchStore, make(options)).pipe(Layer.provide(NodeSqliteClient.layer({ filename })));
 
 export const layerMemory = layerFile(":memory:");
 
@@ -1682,6 +1720,8 @@ export const storeLayer = Layer.unwrap(
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     yield* fileSystem.makeDirectory(path.join(config.stateDir, "fork"), { recursive: true });
-    return layerFile(orchestrationDbPath(config.stateDir, path));
+    return layerFile(orchestrationDbPath(config.stateDir, path), {
+      legacyFronts: { path: path.join(config.stateDir, "fork", "fronts.sqlite"), fileSystem },
+    });
   }),
 ).pipe(Layer.orDie);

@@ -484,6 +484,7 @@ const GUEST_CALLS = [
   ["t3_orch_tree", {}],
   ["t3_orch_roles", {}],
   ["t3_fronts", { action: "list" }],
+  ["t3_todos", { action: "list" }],
   ["t3_workflow_script", { action: "status", runId: "script-run" }],
 ] as const;
 
@@ -504,6 +505,8 @@ const FORK_ROUTES: ReadonlyArray<
   ["PUT", `${ORCH}/threads/thread-lead/roles/reviewer`, 400],
   ["PUT", `${ORCH}/cooldowns`, 400],
   ["DELETE", `${ORCH}/cooldowns/codex/gpt-5`, 200],
+  ["POST", `${ORCH}/threads/thread-lead/todos/a/actions`, 400],
+  ["POST", `${ORCH}/threads/thread-lead/flags/quiet/1/dismiss`, 200],
   ["GET", "/api/fork/fronts?threadId=thread-lead", 200],
   ["GET", "/api/fork/fronts/events?threadId=thread-lead", 200],
   ["POST", "/api/fork/fronts/retire", 400],

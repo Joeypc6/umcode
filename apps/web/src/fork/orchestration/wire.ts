@@ -17,6 +17,7 @@ export type RoleView = typeof RoleView.Type;
 export const Summary = Schema.Struct({
   active: Schema.Int,
   activeScripts: Schema.Int,
+  holds: Schema.optionalKey(Schema.Int),
 });
 export type Summary = typeof Summary.Type;
 
@@ -85,12 +86,105 @@ export const TreeStatus = Schema.Literals([
 ]);
 export type TreeStatus = typeof TreeStatus.Type;
 
+export const FlagKind = Schema.Literals(["silent_exit", "quiet", "needs_recheck"]);
+export type FlagKind = typeof FlagKind.Type;
+
 export const TreeFlag = Schema.Struct({
-  kind: Schema.Literals(["silent_exit", "quiet"]),
+  kind: FlagKind,
   sinceMs: Schema.optionalKey(Schema.Number),
   bgUnknown: Schema.optionalKey(Schema.Literal(true)),
 });
 export type TreeFlag = typeof TreeFlag.Type;
+
+const TODO_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/;
+const TodoId = Schema.String.check(Schema.isPattern(TODO_ID_PATTERN));
+
+const TodoStatus = Schema.Literals(["pending", "in_progress", "done", "dropped"]);
+
+const TodoActor = Schema.Literals(["agent", "owner", "system"]);
+
+const TodoFront = Schema.Struct({
+  state: Schema.Literals(["parked", "needs_owner"]),
+  why: Schema.String,
+  unparkCondition: Schema.String,
+});
+
+export const TodoItem = Schema.Struct({
+  threadId: ThreadId,
+  id: TodoId,
+  title: Schema.String,
+  status: TodoStatus,
+  front: Schema.NullOr(TodoFront),
+  doneCondition: Schema.NullOr(Schema.String),
+  ref: Schema.NullOr(Schema.String),
+  ownerThreadId: Schema.NullOr(ThreadId),
+  originThreadId: ThreadId,
+  checklist: Schema.Array(
+    Schema.Struct({ id: Schema.String, text: Schema.String, done: Schema.Boolean }),
+  ),
+  journal: Schema.Array(Schema.Struct({ at: Schema.String, by: TodoActor, text: Schema.String })),
+  sortKey: Schema.Int,
+  revision: Schema.Int,
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+  closedAt: Schema.NullOr(Schema.String),
+  closedBy: Schema.NullOr(TodoActor),
+  handedUpFrom: Schema.NullOr(ThreadId),
+  needsRecheck: Schema.optionalKey(Schema.Literal(true)),
+});
+export type TodoItem = typeof TodoItem.Type;
+
+export const FlagView = Schema.Struct({
+  threadId: ThreadId,
+  kind: FlagKind,
+  episode: Schema.String,
+  detail: Schema.Struct({
+    sinceMs: Schema.optionalKey(Schema.Number),
+    bgUnknown: Schema.optionalKey(Schema.Literal(true)),
+    count: Schema.optionalKey(Schema.Int),
+    todoId: Schema.optionalKey(Schema.String),
+    message: Schema.optionalKey(Schema.String),
+  }),
+  raisedAt: Schema.String,
+});
+export type FlagView = typeof FlagView.Type;
+
+const HOLD_KINDS = [
+  "descendant_working",
+  "script_run",
+  "background_task",
+  "remote_delegate",
+  "pending_request",
+  "watched_pr",
+  "todo",
+  "front",
+  "script_paused",
+  "script_held",
+  "flag",
+] as const;
+
+export const HoldItem = Schema.Struct({
+  id: Schema.String,
+  section: Schema.Literals(["running", "waiting"]),
+  kind: Schema.Literals(HOLD_KINDS),
+  title: Schema.String,
+  detail: Schema.NullOr(Schema.String),
+  threadId: Schema.NullOr(ThreadId),
+  scriptRunId: Schema.optionalKey(Schema.String),
+  url: Schema.optionalKey(Schema.String),
+  todoId: Schema.optionalKey(Schema.String),
+  flagKind: Schema.optionalKey(FlagKind),
+  flagEpisode: Schema.optionalKey(Schema.String),
+  needsRecheck: Schema.optionalKey(Schema.Literal(true)),
+});
+export type HoldItem = typeof HoldItem.Type;
+
+export const HoldsView = Schema.Struct({
+  total: Schema.Int,
+  running: Schema.Array(HoldItem),
+  waiting: Schema.Array(HoldItem),
+});
+export type HoldsView = typeof HoldsView.Type;
 
 export const TreeNodeRole = Schema.Struct({
   slug: Schema.String,
@@ -290,6 +384,9 @@ export const OpsResponse = Schema.Struct({
   tree: Schema.Array(TreeNode),
   roles: Schema.optionalKey(RootRoles),
   burn: Schema.optionalKey(TreeBurn),
+  todos: Schema.optionalKey(Schema.Array(TodoItem)),
+  holds: Schema.optionalKey(HoldsView),
+  flags: Schema.optionalKey(Schema.Array(FlagView)),
 });
 export type OpsResponse = typeof OpsResponse.Type;
 
@@ -300,8 +397,37 @@ export const OpsPartialResponse = Schema.Struct({
   tree: Schema.optionalKey(Schema.Array(TreeNode)),
   roles: Schema.optionalKey(RootRoles),
   burn: Schema.optionalKey(TreeBurn),
+  todos: Schema.optionalKey(Schema.Array(TodoItem)),
+  holds: Schema.optionalKey(HoldsView),
+  flags: Schema.optionalKey(Schema.Array(FlagView)),
 });
 export type OpsPartialResponse = typeof OpsPartialResponse.Type;
+
+export const TodoActionRequest = Schema.Struct({
+  action: Schema.Literals(["unpark", "retire", "reopen", "done"]),
+  expectedRevision: Schema.Int,
+  notify: Schema.optionalKey(Schema.Boolean),
+});
+export type TodoActionRequest = typeof TodoActionRequest.Type;
+
+export const TodoActionResponse = Schema.Struct({
+  version: Schema.Literal(ORCHESTRATION_API_VERSION),
+  todo: TodoItem,
+  replayed: Schema.Boolean,
+  notify: Schema.optionalKey(
+    Schema.Struct({
+      state: Schema.Literals(["pending", "sent", "abandoned"]),
+      delivery: Schema.optionalKey(Schema.Literals(["started", "queued", "steered", "restarted"])),
+      error: Schema.optionalKey(Schema.String),
+    }),
+  ),
+});
+export type TodoActionResponse = typeof TodoActionResponse.Type;
+
+export const FlagDismissResponse = Schema.Struct({
+  version: Schema.Literal(ORCHESTRATION_API_VERSION),
+  dismissed: Schema.Boolean,
+});
 
 export const RoleSaveRequest = Schema.Struct({
   label: Schema.optionalKey(Schema.String),

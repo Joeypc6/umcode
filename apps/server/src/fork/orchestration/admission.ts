@@ -27,6 +27,7 @@ import {
   type ScriptHooks,
   type ScriptRoute,
 } from "../workflows/scriptHooks.ts";
+import { requestBubble } from "./bubbleUp.ts";
 import * as Bus from "./bus.ts";
 import { cachedMembership, registerAdmittedWorker, rootModeOf } from "./membershipCache.ts";
 import { putCooldown } from "./roles/cooldowns.ts";
@@ -265,6 +266,7 @@ const endWorkerOf = Effect.fn("OrchAdmission.endWorker")(function* (childRunId: 
   if (yield* store.markEnded(member.threadId, at)) {
     publishSummary(member.rootThreadId);
     Bus.publish({ type: "ops", rootThreadId: member.rootThreadId, sections: ["tree"] });
+    requestBubble(member.parentThreadId);
   }
 });
 

@@ -446,8 +446,11 @@ it.layer(NodeServices.layer)("FrontsStore", (it) => {
         const config = yield* ServerConfig.ServerConfig;
         yield* Layer.build(Store.storeLayer);
         expect(yield* fileSystem.exists(path.join(config.stateDir, "fork", "fronts.sqlite"))).toBe(
-          true,
+          false,
         );
+        expect(
+          yield* fileSystem.exists(path.join(config.stateDir, "fork", "orchestration.sqlite")),
+        ).toBe(true);
         const upstreamTables = yield* Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
           return yield* sql.unsafe<{ name: string }>(

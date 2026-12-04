@@ -15,7 +15,8 @@ import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import { eventStreamResponse } from "../../eventStreamResponse.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
-import { forkParked } from "../../serverActivation.ts";
+import { outboxLayer } from "../orchestration/outbox.ts";
+import { storeLayer as orchStoreLayer } from "../orchestration/store.ts";
 import { FrontsNotifier, notifierLayer, publicNotifyError } from "./notify.ts";
 import { FrontsStore, storeLayer, type NotifyRow } from "./store.ts";
 import {
@@ -264,35 +265,6 @@ const unparkRoute = (fronts: Fronts) =>
     ),
   );
 
-// One pass at build; whatever still fails stays pending and visible in the drawer.
-const startupSweep = Layer.effectDiscard(
-  Effect.gen(function* () {
-    const store = yield* FrontsStore;
-    const notifier = yield* FrontsNotifier;
-    yield* forkParked(
-      store.pendingNotifies().pipe(
-        Effect.flatMap((rows) =>
-          Effect.forEach(
-            rows,
-            (row) =>
-              notifier.deliver(row).pipe(
-                Effect.catchCause(() =>
-                  Effect.logWarning("Fronts startup sweep skipped a note.", {
-                    commandId: row.commandId,
-                  }),
-                ),
-              ),
-            { discard: true },
-          ),
-        ),
-        Effect.catch((error) =>
-          Effect.logWarning("Fronts startup sweep failed.", { message: error.message }),
-        ),
-      ),
-    );
-  }),
-);
-
 export const routesLayer = Layer.unwrap(
   Effect.gen(function* () {
     const fronts = yield* Effect.context<FrontsStore | FrontsNotifier>();
@@ -301,11 +273,12 @@ export const routesLayer = Layer.unwrap(
       eventsRoute(fronts),
       retireRoute(fronts),
       unparkRoute(fronts),
-      startupSweep,
     );
   }),
 );
 
-export const routeLayer = routesLayer.pipe(
+// Pending unpark notes, imported ones included, are delivered by the orchestration outbox daemon.
+export const routeLayer = Layer.merge(routesLayer, outboxLayer).pipe(
   Layer.provide(Layer.provideMerge(notifierLayer, storeLayer)),
+  Layer.provide(orchStoreLayer),
 );

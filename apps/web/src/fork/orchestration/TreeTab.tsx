@@ -13,6 +13,7 @@ import { openSideThread } from "~/lib/sideChatPane";
 import { cn } from "~/lib/utils";
 import { useEnvironmentProviders } from "~/state/environments";
 import { buildThreadRouteParams } from "~/threadRoutes";
+import { flagLabel, findFlag } from "./holds";
 import { statusDotClass, RoleGlyph } from "./roles/RoleGlyph";
 import { routeDetail } from "./roles/rolesLogic";
 import {
@@ -23,7 +24,8 @@ import {
   TREE_FOCUSES,
   type TreeFocus,
 } from "./tree";
-import type { TreeNode } from "./wire";
+import { FlagDismissButton } from "./TodosHoldsTab";
+import type { FlagView, TreeNode } from "./wire";
 
 const FOCUS_LABEL: Record<TreeFocus, string> = { root: "Root", leads: "Leads", all: "All" };
 
@@ -38,9 +40,6 @@ const STATUS_LABEL: Record<TreeNode["status"], string> = {
   cancelled: "stopped",
   interrupted: "interrupted",
 };
-
-const quietMinutes = (sinceMs: number | undefined) =>
-  sinceMs === undefined ? "" : ` ${Math.max(1, Math.round(sinceMs / 60_000))}m`;
 
 function NodeTooltip({
   node,
@@ -96,6 +95,7 @@ function ThreadRow({
   collapsed,
   onToggle,
   onOpenScripts,
+  flags,
 }: {
   readonly entry: Extract<ForestNode, { kind: "thread" }>;
   readonly shown: ScopedThreadRef;
@@ -103,6 +103,7 @@ function ThreadRow({
   readonly collapsed: ReadonlySet<string>;
   readonly onToggle: (threadId: string) => void;
   readonly onOpenScripts?: () => void;
+  readonly flags: ReadonlyArray<FlagView>;
 }) {
   const { node } = entry;
   const trigger = useSideThreadTrigger();
@@ -118,12 +119,6 @@ function ThreadRow({
   const isRoot = node.kind === "root";
   const hasChildren = entry.children.length > 0;
   const isCollapsed = collapsed.has(node.threadId);
-  const flags = node.flags.map((flag) =>
-    flag.kind === "silent_exit"
-      ? { key: "silent", text: "Silent exit", tone: "warning" as const }
-      : { key: "quiet", text: `Quiet${quietMinutes(flag.sinceMs)}`, tone: "warning" as const },
-  );
-  const bgUnknown = node.flags.some((flag) => flag.bgUnknown === true);
   return (
     <li
       role="treeitem"
@@ -198,11 +193,7 @@ function ThreadRow({
           {formatTokens(node.tokens)}
         </span>
       </div>
-      {node.failedOver ||
-      flags.length > 0 ||
-      bgUnknown ||
-      node.pendingQuestion ||
-      node.todo !== null ? (
+      {node.failedOver || node.flags.length > 0 || node.pendingQuestion || node.todo !== null ? (
         <div
           className="flex flex-wrap items-center gap-1 pb-1"
           style={{ paddingLeft: `${Math.min(node.depth, 6) * 12 + 4 + 40}px` }}
@@ -212,16 +203,23 @@ function ThreadRow({
               Failed over
             </Badge>
           ) : null}
-          {flags.map((flag) => (
-            <Badge key={flag.key} size="sm" variant={flag.tone}>
-              {flag.text}
-            </Badge>
-          ))}
-          {bgUnknown ? (
-            <Badge size="sm" variant="outline">
-              bg unknown
-            </Badge>
-          ) : null}
+          {node.flags.map((flag) => {
+            const open = findFlag(flags, { threadId: node.threadId, kind: flag.kind });
+            return (
+              <span key={flag.kind} className="inline-flex items-center gap-0.5">
+                <Badge size="sm" variant="warning">
+                  {flagLabel(flag)}
+                </Badge>
+                {open === undefined ? null : (
+                  <FlagDismissButton
+                    environmentId={shown.environmentId}
+                    flag={open}
+                    label={`Dismiss ${flagLabel(flag)} on ${node.title}`}
+                  />
+                )}
+              </span>
+            );
+          })}
           {node.pendingQuestion ? (
             <Badge size="sm" variant="warning" aria-label="Pending question">
               ?
@@ -241,6 +239,7 @@ function ThreadRow({
           panelRef={panelRef}
           collapsed={collapsed}
           onToggle={onToggle}
+          flags={flags}
           {...(onOpenScripts === undefined ? {} : { onOpenScripts })}
         />
       ) : null}
@@ -255,6 +254,7 @@ function Forest({
   collapsed,
   onToggle,
   onOpenScripts,
+  flags,
 }: {
   readonly entries: ReadonlyArray<ForestNode>;
   readonly shown: ScopedThreadRef;
@@ -262,6 +262,7 @@ function Forest({
   readonly collapsed: ReadonlySet<string>;
   readonly onToggle: (threadId: string) => void;
   readonly onOpenScripts?: () => void;
+  readonly flags: ReadonlyArray<FlagView>;
 }) {
   return (
     <ul role="group" className="flex flex-col">
@@ -274,6 +275,7 @@ function Forest({
             panelRef={panelRef}
             collapsed={collapsed}
             onToggle={onToggle}
+            flags={flags}
             {...(onOpenScripts === undefined ? {} : { onOpenScripts })}
           />
         ) : (
@@ -292,6 +294,7 @@ function Forest({
               panelRef={panelRef}
               collapsed={collapsed}
               onToggle={onToggle}
+              flags={flags}
               {...(onOpenScripts === undefined ? {} : { onOpenScripts })}
             />
           </li>
@@ -311,6 +314,7 @@ export function TreeTab({
   collapsed,
   onToggle,
   onOpenScripts,
+  flags,
 }: {
   readonly forest: ReadonlyArray<ForestNode>;
   readonly shown: ScopedThreadRef;
@@ -322,6 +326,7 @@ export function TreeTab({
   readonly collapsed: ReadonlySet<string>;
   readonly onToggle: (threadId: string) => void;
   readonly onOpenScripts: () => void;
+  readonly flags: ReadonlyArray<FlagView>;
 }) {
   const scoped = focusThreadId === null ? forest : subtreeOf(forest, focusThreadId);
   const visible = filterFocus(scoped, focus);
@@ -355,6 +360,7 @@ export function TreeTab({
           collapsed={collapsed}
           onToggle={onToggle}
           onOpenScripts={onOpenScripts}
+          flags={flags}
         />
       )}
     </div>

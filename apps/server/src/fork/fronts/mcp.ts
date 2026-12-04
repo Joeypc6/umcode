@@ -79,10 +79,12 @@ const handle = Effect.fn("fronts.handle")(function* (input: FrontsToolInput) {
       })
       .pipe(
         Effect.catchTags({
-          FrontsLimitError: () =>
+          FrontsLimitError: (error) =>
             Effect.fail(
               invalid(
-                `This thread already has ${FRONTS_OPEN_LIMIT} open fronts; retire one first.`,
+                error.limit === FRONTS_OPEN_LIMIT
+                  ? `This thread already has ${FRONTS_OPEN_LIMIT} open fronts; retire one first.`
+                  : `This thread already has ${error.limit} open todos; close one first.`,
               ),
             ),
           FrontsStoreError: (error) => Effect.fail(failed(error)),

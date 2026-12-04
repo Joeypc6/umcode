@@ -21,6 +21,7 @@ import { OrchStore } from "./store.ts";
 import { resetLiveRolesForTests } from "./roles/cache.ts";
 import { resetRolesSnapshotForTests } from "./roles/store.ts";
 import { FakeRouting, FakeWorld, fakeProvider, layerWithRoots } from "./testkit.ts";
+import { upsertTodo } from "./todos.ts";
 
 const ROOT = "thread-root";
 
@@ -99,7 +100,7 @@ it.live("lists enabled roots, their members and the role catalog, never cached",
           threadId: ROOT,
           maxDepth: 3,
           maxActive: 24,
-          summary: { active: 1, activeScripts: 0 },
+          summary: { active: 1, activeScripts: 0, holds: expect.any(Number) },
         }),
       ]);
       expect(body.members).toEqual([
@@ -351,9 +352,12 @@ it.live("narrows the ops reply to the requested sections and refuses unknown nam
       const full = (yield* (yield* client.get(url)).json) as any;
       expect(Object.keys(full).sort()).toEqual([
         "burn",
+        "flags",
+        "holds",
         "mode",
         "roles",
         "summary",
+        "todos",
         "tree",
         "version",
       ]);
@@ -570,5 +574,141 @@ it.live("routes a role in the ops roles section, with root overrides and owner c
       }),
     OWNER,
     routing,
+  );
+});
+
+it.live(
+  "todo actions apply once, replay, refuse stale revisions and deliver the unpark note",
+  () => {
+    const fake = world();
+    return run(fake, (client) =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* upsertTodo(store, ROOT, {
+          id: "a",
+          title: "A",
+          front: { state: "parked", why: "w", unparkCondition: "when ready" },
+        });
+        const url = (threadId: string, todoId: string) =>
+          `/api/fork/orchestration/threads/${threadId}/todos/${todoId}/actions`;
+        const post = (target: string, body: unknown) =>
+          client.post(target, { body: json(body) }).pipe(
+            Effect.flatMap((response) =>
+              Effect.map(response.json, (payload) => ({
+                status: response.status,
+                body: payload as any,
+              })),
+            ),
+          );
+        const unpark = yield* post(url(ROOT, "a"), {
+          action: "unpark",
+          expectedRevision: 1,
+          notify: true,
+        });
+        expect(unpark.status).toBe(200);
+        expect(unpark.body).toMatchObject({
+          version: 1,
+          replayed: false,
+          todo: { id: "a", front: null, revision: 2 },
+          notify: { state: "sent", delivery: "queued" },
+        });
+        expect(fake.sent.map((note) => note.commandId)).toEqual([`fork-fronts-unpark:${ROOT}:a:1`]);
+        const again = yield* post(url(ROOT, "a"), {
+          action: "unpark",
+          expectedRevision: 1,
+          notify: true,
+        });
+        expect(again.body).toMatchObject({ replayed: true, notify: { state: "sent" } });
+        expect(fake.sent).toHaveLength(1);
+        const stale = yield* post(url(ROOT, "a"), { action: "done", expectedRevision: 1 });
+        expect(stale).toEqual({
+          status: 409,
+          body: { error: "stale", message: expect.any(String), currentRevision: 2 },
+        });
+        expect(
+          (yield* post(url(ROOT, "a"), { action: "done", expectedRevision: 2 })).body.todo.status,
+        ).toBe("done");
+        expect(
+          (yield* post(url(ROOT, "missing"), { action: "retire", expectedRevision: 1 })).status,
+        ).toBe(404);
+        expect(
+          (yield* post(url(ROOT, "missing"), { action: "retire", expectedRevision: 1 })).body.error,
+        ).toBe("not_found");
+        const outsider = yield* post(url("thread-plain", "a"), {
+          action: "retire",
+          expectedRevision: 1,
+        });
+        expect(outsider).toMatchObject({ status: 404, body: { error: "member_not_found" } });
+        expect(
+          (yield* post(url(ROOT, "Bad%20Id"), { action: "retire", expectedRevision: 1 })).status,
+        ).toBe(400);
+        expect(
+          (yield* post(url(ROOT, "a"), { action: "explode", expectedRevision: 3 })).status,
+        ).toBe(400);
+      }),
+    );
+  },
+);
+
+it.live("todo actions and flag dismissal need the operate scope", () => {
+  const fake = world();
+  return run(
+    fake,
+    (client) =>
+      Effect.gen(function* () {
+        const action = yield* client.post(
+          `/api/fork/orchestration/threads/${ROOT}/todos/a/actions`,
+          {
+            body: json({ action: "retire", expectedRevision: 1 }),
+          },
+        );
+        expect(action.status).toBe(403);
+        const dismiss = yield* client.post(
+          `/api/fork/orchestration/threads/${ROOT}/flags/quiet/1/dismiss`,
+        );
+        expect(dismiss.status).toBe(403);
+      }),
+    [AuthOrchestrationReadScope],
+  );
+});
+
+it.live("dismissing a flag clears it once; ops shows flags and needsRecheck until then", () => {
+  const fake = world();
+  return run(fake, (client) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* upsertTodo(store, ROOT, { id: "a", title: "A" });
+      yield* store.todos.raiseFlag({
+        threadId: ROOT,
+        kind: "needs_recheck",
+        episode: "boot:1:a",
+        detail: { todoId: "a", message: "Recheck A." },
+      });
+      const ops = `/api/fork/orchestration/threads/${ROOT}/ops?sections=todos,flags,holds`;
+      const before = (yield* (yield* client.get(ops)).json) as any;
+      expect(before.todos.find((todo: any) => todo.id === "a")).toMatchObject({
+        needsRecheck: true,
+      });
+      expect(before.flags).toEqual([
+        expect.objectContaining({ threadId: ROOT, kind: "needs_recheck", episode: "boot:1:a" }),
+      ]);
+      expect(before.holds.waiting.some((item: any) => item.needsRecheck === true)).toBe(true);
+      const dismiss = (episode: string, kind = "needs_recheck") =>
+        client
+          .post(
+            `/api/fork/orchestration/threads/${ROOT}/flags/${kind}/${encodeURIComponent(episode)}/dismiss`,
+          )
+          .pipe(
+            Effect.flatMap((response) =>
+              Effect.map(response.json, (body) => [response.status, body] as const),
+            ),
+          );
+      expect(yield* dismiss("boot:1:a")).toEqual([200, { version: 1, dismissed: true }]);
+      expect(yield* dismiss("boot:1:a")).toEqual([200, { version: 1, dismissed: false }]);
+      expect((yield* dismiss("1", "bogus"))[0]).toBe(400);
+      const after = (yield* (yield* client.get(ops)).json) as any;
+      expect(after.flags).toEqual([]);
+      expect(after.todos.find((todo: any) => todo.id === "a").needsRecheck).toBeUndefined();
+    }),
   );
 });

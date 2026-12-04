@@ -25,9 +25,12 @@ import * as ProjectService from "../../project/ProjectService.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as ServerSettingsService from "../../serverSettings.ts";
+import { publicNotifyError } from "../fronts/notify.ts";
 import { WorkflowsJobStore, storeLayer as workflowsStoreLayer } from "../workflows/store.ts";
 import * as Bus from "./bus.ts";
+import { computeHolds } from "./holds.ts";
 import { daemonsLayer } from "./mcp.ts";
+import { deliver } from "./outbox.ts";
 import { applyMode, bootScan, resolveMembership, shellFacts } from "./membership.ts";
 import { cachedMembership, isTopLevel } from "./membershipCache.ts";
 import { clearCooldown, cooldownView, ownerCooldown, putCooldown } from "./roles/cooldowns.ts";
@@ -42,11 +45,14 @@ import {
   saveRole,
   setRootOverride,
 } from "./roles/store.ts";
-import { OrchStale, OrchStore, storeLayer, type ModeRow } from "./store.ts";
+import { OrchStale, OrchStore, storeLayer, type ModeRow, type OutboxRow } from "./store.ts";
+import type { FlagRow } from "./todoStore.ts";
+import { ownerTodoAction, publishTodoChange, recheckSet, todoView } from "./todos.ts";
 import { buildTree } from "./tree.ts";
 import { burnLayer, treeBurn } from "./usage/burn.ts";
 import {
   CooldownRequest,
+  FlagKind,
   MODES_MEMBER_LIMIT,
   ModesEvent,
   OpsEvent,
@@ -56,7 +62,11 @@ import {
   RoleSaveRequest,
   RootOverrideRequest,
   SetModeRequest,
+  TODO_ID_PATTERN,
+  TodoActionRequest,
   type CooldownView,
+  type FlagDismissResponse,
+  type FlagView,
   type MemberResponse,
   type ModeResponse,
   type ModesResponse,
@@ -65,12 +75,16 @@ import {
   type OpsResponse,
   type OrchErrorResponse,
   type RoleConfigView,
+  type NotifyStatus,
   type Summary,
+  type TodoActionResponse,
 } from "./wire.ts";
 
 const BODY_LIMIT_BYTES = 16 * 1024;
 const NO_STORE = { "cache-control": "no-store" };
 const SUMMARY_COALESCE = Duration.seconds(1);
+const OPS_TODO_LIMIT = 500;
+const OPS_CLOSED_WINDOW_MS = 7 * 24 * 60 * 60_000;
 const OPS_COALESCE = Duration.millis(250);
 
 const fail = (
@@ -94,7 +108,9 @@ type Ok =
   | { readonly version: 1; readonly deleted: boolean }
   | { readonly version: 1; readonly ok: true }
   | { readonly version: 1; readonly overridden: boolean; readonly revision: number }
-  | { readonly version: 1; readonly cooldown: CooldownView };
+  | { readonly version: 1; readonly cooldown: CooldownView }
+  | TodoActionResponse
+  | FlagDismissResponse;
 
 const ok = (body: Ok) => HttpServerResponse.jsonUnsafe(body, { headers: NO_STORE });
 
@@ -104,6 +120,7 @@ const encodeModesEvent = Schema.encodeEffect(Schema.fromJsonString(ModesEvent));
 const encodeOpsEvent = Schema.encodeEffect(Schema.fromJsonString(OpsEvent));
 const decodeMode = Schema.decodeUnknownEffect(SetModeRequest);
 const decodeThreadId = Schema.decodeUnknownEffect(ThreadId);
+const decodeFlagKind = Schema.decodeUnknownEffect(FlagKind);
 
 const authorize = Effect.fn("orchestration.http.authorize")(function* (
   scope:
@@ -218,7 +235,11 @@ const summaryOf = Effect.fn("orchestration.http.summary")(function* (rootThreadI
       if (cachedMembership(job.callerThreadId)?.rootThreadId === rootThreadId) activeScripts += 1;
     }
   }
-  return { active, activeScripts } satisfies Summary;
+  const holds = yield* computeHolds(rootThreadId).pipe(
+    Effect.map((view) => view.total),
+    Effect.orElseSucceed(() => undefined),
+  );
+  return { active, activeScripts, ...(holds === undefined ? {} : { holds }) } satisfies Summary;
 });
 
 const modesOf = Effect.fn("orchestration.http.modes")(function* () {
@@ -431,13 +452,47 @@ const modeRoute = (services: Services) =>
     ),
   );
 
-const OPS_SECTIONS: ReadonlyArray<"mode" | "summary" | "tree" | "roles" | "burn"> = [
-  "mode",
-  "summary",
-  "tree",
-  "roles",
-  "burn",
-];
+const OPS_SECTIONS: ReadonlyArray<
+  "mode" | "summary" | "tree" | "roles" | "burn" | "todos" | "holds" | "flags"
+> = ["mode", "summary", "tree", "roles", "burn", "todos", "holds", "flags"];
+
+const flagViewOf = (flag: FlagRow, nowMs: number): FlagView => {
+  const since = flag.kind === "quiet" ? Number(flag.episode) : Date.parse(flag.raisedAt);
+  return {
+    threadId: ThreadId.make(flag.threadId),
+    kind: flag.kind,
+    episode: flag.episode,
+    detail: {
+      ...(Number.isFinite(since) ? { sinceMs: Math.max(0, nowMs - since) } : {}),
+      ...(flag.detail.bgUnknown === true ? { bgUnknown: true as const } : {}),
+      ...(flag.detail.count === undefined ? {} : { count: flag.detail.count }),
+      ...(flag.detail.todoId === undefined ? {} : { todoId: flag.detail.todoId }),
+      ...(flag.detail.message === undefined ? {} : { message: flag.detail.message }),
+    },
+    raisedAt: flag.raisedAt,
+  };
+};
+
+/** Todos of every list in the tree (recently closed ones too, for reopen) and the tree's open flags. */
+const todosAndFlags = Effect.fn("orchestration.http.todosAndFlags")(function* (
+  rootThreadId: string,
+) {
+  const store = yield* OrchStore;
+  const members = yield* store.membersOfRoot(rootThreadId);
+  const listIds = [rootThreadId, ...members.map((row) => row.threadId)];
+  const now = yield* DateTime.now;
+  const nowMs = DateTime.toEpochMillis(now);
+  const closedSince = DateTime.formatIso(
+    DateTime.subtract(now, { milliseconds: OPS_CLOSED_WINDOW_MS }),
+  );
+  const flags = yield* store.todos.openFlags(listIds);
+  const recheck = recheckSet(flags);
+  const rows = yield* store.todos.listForThreads(listIds, closedSince, OPS_TODO_LIMIT);
+  return {
+    todos: rows.map((row) => todoView(row, recheck)),
+    flags: flags.map((flag) => flagViewOf(flag, nowMs)),
+  };
+});
 
 const requestedSections = Effect.fn("orchestration.http.sections")(function* () {
   const request = yield* HttpServerRequest.HttpServerRequest;
@@ -498,6 +553,17 @@ const opsRoute = (services: Services) =>
               Effect.mapError(internal("Could not read the burn.")),
             )
           : undefined;
+        const lists =
+          wants("todos") || wants("flags")
+            ? yield* todosAndFlags(membership.rootThreadId).pipe(
+                Effect.mapError(internal("Could not read the todos.")),
+              )
+            : undefined;
+        const holds = wants("holds")
+          ? yield* computeHolds(membership.rootThreadId).pipe(
+              Effect.mapError(internal("Could not read the holds.")),
+            )
+          : undefined;
         return ok({
           version: ORCH_API_VERSION,
           ...(wants("mode") ? { mode: toModeView(mode) } : {}),
@@ -505,7 +571,104 @@ const opsRoute = (services: Services) =>
           ...(tree === undefined ? {} : { tree: tree.nodes }),
           ...(roles === undefined ? {} : { roles }),
           ...(burn === undefined ? {} : { burn }),
+          ...(lists !== undefined && wants("todos") ? { todos: lists.todos } : {}),
+          ...(holds === undefined ? {} : { holds }),
+          ...(lists !== undefined && wants("flags") ? { flags: lists.flags } : {}),
         } as OpsPartialResponse);
+      }),
+    ),
+  );
+
+const notifyStatusOf = (row: OutboxRow): NotifyStatus => ({
+  state: row.state,
+  ...(row.delivery === null ? {} : { delivery: row.delivery }),
+  ...(row.state !== "sent" && row.lastError !== null
+    ? { error: publicNotifyError(row.lastError)! }
+    : {}),
+});
+
+const todoActionRoute = (services: Services) =>
+  HttpRouter.add(
+    "POST",
+    `${ORCH_ROUTE}/threads/:threadId/todos/:todoId/actions`,
+    guarded(services)(
+      Effect.gen(function* () {
+        yield* authorize(AuthOrchestrationOperateScope);
+        const threadId = yield* pathThreadId();
+        const todoId = yield* pathParam("todoId");
+        if (!TODO_ID_PATTERN.test(todoId)) {
+          return yield* Effect.fail(fail(400, "bad_request", "todoId is not valid."));
+        }
+        const body = yield* decodedBody(TodoActionRequest);
+        yield* rootOf(threadId);
+        const store = yield* OrchStore;
+        const outcome = yield* ownerTodoAction(
+          store,
+          threadId,
+          todoId,
+          body.expectedRevision,
+          body.action,
+          body.notify === true,
+        ).pipe(
+          Effect.catchTags({
+            TodoNotFound: () => Effect.fail(fail(404, "not_found", "That todo does not exist.")),
+            TodoStale: (error) =>
+              Effect.fail(
+                fail(409, "stale", "This todo changed since you opened it.", error.currentRevision),
+              ),
+            TodoLimit: (error) =>
+              Effect.fail(
+                fail(
+                  409,
+                  "stale",
+                  `This list already has ${error.limit} open todos; close one first.`,
+                ),
+              ),
+            OrchStoreError: () => Effect.fail(fail(500, "internal", "Could not update the todo.")),
+          }),
+        );
+        if (!outcome.replayed) yield* publishTodoChange(store, threadId).pipe(Effect.ignore);
+        const notify =
+          outcome.notify !== null && outcome.notify.state === "pending"
+            ? ((yield* deliver(outcome.notify).pipe(Effect.orElseSucceed(() => null))) ??
+              outcome.notify)
+            : outcome.notify;
+        const recheck = yield* store.todos.openFlags([threadId]).pipe(
+          Effect.map(recheckSet),
+          Effect.orElseSucceed(() => new Set<string>()),
+        );
+        return ok({
+          version: ORCH_API_VERSION,
+          todo: todoView(outcome.row, recheck),
+          replayed: outcome.replayed,
+          ...(notify === null ? {} : { notify: notifyStatusOf(notify) }),
+        } satisfies TodoActionResponse);
+      }),
+    ),
+  );
+
+const flagDismissRoute = (services: Services) =>
+  HttpRouter.add(
+    "POST",
+    `${ORCH_ROUTE}/threads/:threadId/flags/:kind/:episode/dismiss`,
+    guarded(services)(
+      Effect.gen(function* () {
+        yield* authorize(AuthOrchestrationOperateScope);
+        const threadId = yield* pathThreadId();
+        const kind = yield* decodeFlagKind((yield* HttpRouter.params).kind).pipe(
+          Effect.mapError(() => fail(400, "bad_request", "kind is not a flag kind.")),
+        );
+        const episode = yield* pathParam("episode");
+        yield* rootOf(threadId);
+        const store = yield* OrchStore;
+        const cleared = yield* store.todos
+          .clearFlags({ threadId, kind, episode })
+          .pipe(Effect.mapError(internal("Could not dismiss the flag.")));
+        if (cleared.length > 0) yield* publishTodoChange(store, threadId).pipe(Effect.ignore);
+        return ok({
+          version: ORCH_API_VERSION,
+          dismissed: cleared.length > 0,
+        } satisfies FlagDismissResponse);
       }),
     ),
   );
@@ -763,6 +926,8 @@ export const routesLayer = Layer.unwrap(
       memberRoute(services),
       modeRoute(services),
       opsRoute(services),
+      todoActionRoute(services),
+      flagDismissRoute(services),
       modesEventsRoute(services),
       opsEventsRoute(services),
       roleOrderRoute(services),

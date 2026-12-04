@@ -303,3 +303,27 @@ it.live("the startup sweep delivers a pending note once and leaves sent notes al
     }).pipe(Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "fronts-http-" }))),
   ).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live("a failed imported pending note, then a Retry POST, re-delivers with the same ids", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { call, sent, list, firstSend } = yield* harness({
+        sendFailures: 1,
+        seed: (store) =>
+          store.ownerAction(THREAD, "a", 1, { _tag: "Unpark", notify: true }).pipe(Effect.asVoid),
+      });
+      yield* call("GET", `?threadId=${THREAD}`);
+      yield* Deferred.await(firstSend);
+      const retry = yield* call("POST", "/unpark", { body: unpark(1) });
+      expect(retry.json).toMatchObject({ replayed: true, notify: { state: "sent" } });
+      expect(sent.map((input) => [input.commandId, input.messageId])).toEqual([
+        [`fork-fronts-unpark:${THREAD}:a:1`, `fork-fronts-unpark-message:${THREAD}:a:1`],
+        [`fork-fronts-unpark:${THREAD}:a:1`, `fork-fronts-unpark-message:${THREAD}:a:1`],
+      ]);
+      expect((yield* list).undelivered).toEqual([]);
+      const again = yield* call("POST", "/unpark", { body: unpark(1) });
+      expect(again.json).toMatchObject({ replayed: true, notify: { state: "sent" } });
+      expect(sent).toHaveLength(2);
+    }).pipe(Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "fronts-http-" }))),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);

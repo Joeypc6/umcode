@@ -70,7 +70,7 @@ const registration = (withFork: boolean) => {
     : upstream;
 };
 
-const delegate = (withFork: boolean, seed: boolean) =>
+const seedLegacy = (seed: boolean) =>
   Effect.gen(function* () {
     if (seed) {
       const { stateDir } = yield* ServerConfig.ServerConfig;
@@ -87,6 +87,13 @@ const delegate = (withFork: boolean, seed: boolean) =>
         });
       }).pipe(Effect.provide(Store.layerFile(`${stateDir}/fork/fronts.sqlite`)));
     }
+  });
+
+const delegate = (withFork: boolean, seed: boolean) =>
+  seedLegacy(seed).pipe(Effect.andThen(callDelegate(withFork)));
+
+const callDelegate = (withFork: boolean) =>
+  Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
     const result = yield* server
       .callTool({ name: "delegate_task", arguments: { task: "Inspect", target: {} } })

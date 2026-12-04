@@ -732,7 +732,7 @@ it.effect("pings the tree of a member thread whose run, turn or question changed
     const events = yield* Fiber.join(feed);
     expect([...events]).toEqual([
       { type: "summary", rootThreadId: "root" },
-      { type: "ops", rootThreadId: "root", sections: ["tree", "summary"] },
+      { type: "ops", rootThreadId: "root", sections: ["tree", "summary", "holds"] },
     ]);
   }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
 });

@@ -67,13 +67,6 @@ const setup = Effect.gen(function* () {
   );
   const pairing = yield* auth.issuePairingCredential();
   const session = yield* auth.createBrowserSession(pairing.credential, metadata);
-  const { handler, dispose } = HttpRouter.toWebHandler(
-    Layer.mergeAll(routeLayer, ServerHttp.layerBrowserApiCors).pipe(
-      Layer.provide(Layer.succeedContext(context)),
-    ),
-    { disableLogger: true },
-  );
-  yield* Effect.addFinalizer(() => Effect.promise(dispose));
   const { stateDir } = yield* Effect.service(ServerConfig.ServerConfig).pipe(
     Effect.provideContext(context),
   );
@@ -89,6 +82,13 @@ const setup = Effect.gen(function* () {
     unparkCondition: "c",
     ref: undefined,
   });
+  const { handler, dispose } = HttpRouter.toWebHandler(
+    Layer.mergeAll(routeLayer, ServerHttp.layerBrowserApiCors).pipe(
+      Layer.provide(Layer.succeedContext(context)),
+    ),
+    { disableLogger: true },
+  );
+  yield* Effect.addFinalizer(() => Effect.promise(dispose));
   const cookie = `${sessions.cookieName}=${session.sessionToken}`;
   const send = (path: string, init: RequestInit & { readonly origin?: string } = {}) =>
     Effect.promise(() =>
@@ -105,7 +105,14 @@ const setup = Effect.gen(function* () {
         context,
       ),
     );
-  return { send, seeded };
+  // The legacy seed store is stale after the cutover, so assertions read through the route.
+  const items = send(`/api/fork/fronts?threadId=${THREAD}`, { origin: APP_ORIGIN }).pipe(
+    Effect.flatMap((response) =>
+      Effect.promise(() => response.json() as Promise<{ readonly items: ReadonlyArray<unknown> }>),
+    ),
+    Effect.map((body) => body.items),
+  );
+  return { send, items };
 });
 
 const retire = (revision = 1) => JSON.stringify({ threadId: THREAD, id: "a", revision });
@@ -120,7 +127,7 @@ const run = <A, E>(body: Effect.Effect<A, E, FileSystem.FileSystem | Scope.Scope
 it.live("rejects a cookie POST from another origin and accepts the app origin", () =>
   run(
     Effect.gen(function* () {
-      const { send, seeded } = yield* setup;
+      const { send, items } = yield* setup;
       const foreign = yield* send("/api/fork/fronts/retire", {
         method: "POST",
         origin: "http://localhost:3000",
@@ -128,7 +135,7 @@ it.live("rejects a cookie POST from another origin and accepts the app origin", 
         body: retire(),
       });
       expect(foreign.status).toBe(401);
-      expect((yield* seeded.list(THREAD)).items).toHaveLength(1);
+      expect(yield* items).toHaveLength(1);
       const own = yield* send("/api/fork/fronts/retire", {
         method: "POST",
         origin: APP_ORIGIN,
@@ -136,7 +143,7 @@ it.live("rejects a cookie POST from another origin and accepts the app origin", 
         body: retire(),
       });
       expect(own.status).toBe(200);
-      expect((yield* seeded.list(THREAD)).items).toHaveLength(0);
+      expect(yield* items).toHaveLength(0);
     }),
   ),
 );
@@ -172,7 +179,7 @@ it.live("answers the credentialed JSON preflight only for the app origin", () =>
 it.live("refuses a non-JSON POST even from the app origin", () =>
   run(
     Effect.gen(function* () {
-      const { send, seeded } = yield* setup;
+      const { send, items } = yield* setup;
       const response = yield* send("/api/fork/fronts/retire", {
         method: "POST",
         origin: APP_ORIGIN,
@@ -180,7 +187,7 @@ it.live("refuses a non-JSON POST even from the app origin", () =>
         body: retire(),
       });
       expect(response.status).toBe(415);
-      expect((yield* seeded.list(THREAD)).items).toHaveLength(1);
+      expect(yield* items).toHaveLength(1);
     }),
   ),
 );
@@ -188,7 +195,7 @@ it.live("refuses a non-JSON POST even from the app origin", () =>
 it.live("caps declared and chunked bodies at 16 KiB", () =>
   run(
     Effect.gen(function* () {
-      const { send, seeded } = yield* setup;
+      const { send, items } = yield* setup;
       const body = JSON.stringify({
         threadId: THREAD,
         id: "a",
@@ -210,7 +217,7 @@ it.live("caps declared and chunked bodies at 16 KiB", () =>
         duplex: "half",
       } as RequestInit & { readonly origin: string });
       expect(chunked.status).toBe(413);
-      expect((yield* seeded.list(THREAD)).items).toHaveLength(1);
+      expect(yield* items).toHaveLength(1);
     }),
   ),
 );

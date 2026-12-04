@@ -11,14 +11,18 @@ import * as OrchestratorMcpService from "../../mcp/OrchestratorMcpService.ts";
 import * as ThreadMetadataMcpService from "../../mcp/ThreadMetadataMcpService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { admissionLayer } from "./admission.ts";
+import { bubbleLayer } from "./bubbleUp.ts";
 import { rememberCancelRunner } from "./cancel.ts";
 import { requireMember } from "./gate.ts";
 import { membershipLayer } from "./membership.ts";
 import { outboxLayer } from "./outbox.ts";
 import { OrchRolesToolkit, rolesHandlersLayer } from "./roles/mcp.ts";
 import { OrchStore, storeLayer } from "./store.ts";
+import { TodosToolkit, todosHandlersLayer } from "./todosTool.ts";
 import { buildTree } from "./tree.ts";
+import { statusLayer } from "./status.ts";
 import { orchestrationMembersOnly } from "./visibility.ts";
+import { watchdogLayer } from "./watchdog.ts";
 import { OrchTreeInput, OrchTreeResult } from "./wire.ts";
 
 const OrchTreeTool = Tool.make("t3_orch_tree", {
@@ -95,7 +99,14 @@ const handlersLayer = McpToolAccess.toLayer(OrchToolkit, {
 });
 
 /** Tools plus the daemons that keep membership, reservations and notes true. */
-export const daemonsLayer = Layer.mergeAll(membershipLayer, admissionLayer, outboxLayer);
+export const daemonsLayer = Layer.mergeAll(
+  membershipLayer,
+  admissionLayer,
+  outboxLayer,
+  bubbleLayer,
+  watchdogLayer,
+  statusLayer,
+);
 
 const cancelRunnerLayer = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -115,6 +126,7 @@ export const withForkTools =
     Layer.mergeAll(
       upstream,
       register(OrchToolkit, handlersLayer),
+      register(TodosToolkit, todosHandlersLayer),
       register(OrchRolesToolkit, rolesHandlersLayer).pipe(
         Layer.provide(OrchestratorMcpService.layer),
         Layer.provide(ThreadMetadataMcpService.layer),

@@ -25,6 +25,7 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import { attemptKeyOf } from "../workflows/names.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import { holdScriptHooks, openScriptHooksAfter } from "../workflows/scriptHooks.ts";
+import { requestBubble } from "./bubbleUp.ts";
 import * as Bus from "./bus.ts";
 import { enqueueFailoverNote, intakeTurnError } from "./roles/intake.ts";
 import {
@@ -66,7 +67,9 @@ import {
   type ModeRow,
   OrchStoreError,
 } from "./store.ts";
+import { dropDeletedThread } from "./todos.ts";
 import { invalidateThreadBurn } from "./usage/burn.ts";
+import { noteActivity } from "./watchdog.ts";
 import { resolveWorkerTerminalState, terminalSourcesFromContext } from "./workerTerminal.ts";
 
 export { membershipOf, type Membership } from "./membershipCache.ts";
@@ -681,6 +684,14 @@ const durableRootOf = Effect.fn("OrchMembership.durableRoot")(function* (threadI
   return (yield* store.getMember(threadId))?.rootThreadId;
 });
 
+const ACTIVITY_EVENTS: ReadonlySet<string> = new Set([
+  "turn-item.updated",
+  "provider-turn.updated",
+  "message.updated",
+  "node.updated",
+  "run.updated",
+]);
+
 const treePings = new Map<string, boolean>();
 
 const pingTree = (rootThreadId: string, withSummary: boolean) => {
@@ -694,7 +705,7 @@ export const flushTreePings = Effect.sync(() => {
     Bus.publish({
       type: "ops",
       rootThreadId,
-      sections: withSummary ? ["tree", "summary"] : ["tree"],
+      sections: withSummary ? ["tree", "summary", "holds"] : ["tree", "holds"],
     });
   }
   treePings.clear();
@@ -805,6 +816,7 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         if (child !== null) yield* enqueueFailoverNote(child, task.id, at);
       }
       if (task.childThreadId !== null) yield* store.markEnded(task.childThreadId, at);
+      if (owner !== undefined) defer(Effect.sync(() => requestBubble(task.threadId)));
       yield* store.releaseByChild(
         {
           taskId: task.id,
@@ -824,6 +836,9 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
     publish({ type: "summary", rootThreadId });
     publish({ type: "ops", rootThreadId, sections: ["tree", "summary"] });
     return true;
+  }
+  if (ACTIVITY_EVENTS.has(event.type) && cachedMembership(event.threadId) !== undefined) {
+    noteActivity(event.threadId, event.occurredAt.epochMilliseconds);
   }
   if (event.type === "turn-item.updated" && event.payload.type === "error") {
     yield* intakeTurnError(
@@ -862,11 +877,17 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
       );
     }
     const row = yield* store.softDeleteMember(id, at);
+    yield* dropDeletedThread(store, id);
     if (row !== null) {
       yield* store.releaseByChild({ threadId: id }, "terminal");
       defer(Effect.sync(() => evictThread(id)));
       publish({ type: "members", rootThreadId: row.rootThreadId, threadIds: [id] });
       publish({ type: "summary", rootThreadId: row.rootThreadId });
+      publish({
+        type: "ops",
+        rootThreadId: row.rootThreadId,
+        sections: ["todos", "holds", "flags"],
+      });
     }
     return member !== undefined || root !== null;
   }
@@ -1066,14 +1087,7 @@ export const grandfather = Effect.fn("OrchMembership.grandfather")(function* (
   const store = yield* OrchStore;
   if ((yield* store.getMeta("grandfathered_at")) !== null) return [] as ReadonlyArray<string>;
   const candidates = new Set<string>([
-    ...distinct(
-      join(forkDirectory, "fronts.sqlite"),
-      "SELECT DISTINCT thread_id FROM fork_fronts WHERE retired_at IS NULL",
-    ),
-    ...distinct(
-      join(forkDirectory, "fronts.sqlite"),
-      "SELECT DISTINCT thread_id FROM fork_fronts_notify WHERE state = 'pending'",
-    ),
+    ...(yield* store.todos.frontThreads()),
     ...distinct(
       join(forkDirectory, "workflows.sqlite"),
       "SELECT DISTINCT caller_thread_id AS thread_id FROM fork_wf_jobs",

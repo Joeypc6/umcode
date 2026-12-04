@@ -148,11 +148,11 @@ it.live(
         const revisions = (yield* Fiber.join(events)).map(
           (chunk) => JSON.parse(chunk.slice("data: ".length)).revision as number,
         );
-        expect(revisions).toEqual([0, 1]);
+        expect(revisions[1]).toBe(revisions[0]! + 1);
         const route = yield* httpClient
           .get("/api/fork/fronts?threadId=thread-direct")
           .pipe(Effect.flatMap((response) => response.json));
-        expect(route).toMatchObject({ revision: 1, items: [{ id: "spec-07" }] });
+        expect(route).toMatchObject({ revision: revisions[1], items: [{ id: "spec-07" }] });
         const listedResult = yield* direct.call("t3_fronts", { action: "list" });
         expect(listedResult.result.structuredContent.open).toMatchObject({
           runningDelegates: 1,
@@ -188,7 +188,7 @@ it.live(
         expect(badArgs.result.content[0].text).toContain("Expected inputSchema:");
 
         const fileSystem = yield* FileSystem.FileSystem;
-        expect(yield* fileSystem.exists(`${config.stateDir}/fork/fronts.sqlite`)).toBe(true);
+        expect(yield* fileSystem.exists(`${config.stateDir}/fork/fronts.sqlite`)).toBe(false);
         expect(yield* fileSystem.exists(`${config.stateDir}/fork/orchestration.sqlite`)).toBe(true);
 
         const memberTools = (yield* direct.tools).map((tool) => tool.name);

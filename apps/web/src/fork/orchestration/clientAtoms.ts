@@ -19,6 +19,8 @@ import {
   type ModeMutation,
   modesStreamAt,
   opsStreamAt,
+  postFlagDismissAt,
+  postTodoActionAt,
   putCooldownAt,
   putModeWithRetry,
   putRoleAt,
@@ -33,12 +35,14 @@ import { frontsAtomFamily } from "../fronts/clientAtoms";
 import type { FrontItem } from "../fronts/wire";
 import type {
   CooldownRequest,
+  FlagKind,
   ModeRequest,
   OpsSection,
   RoleConfigView,
   RoleSaveRequest,
   RoleView,
   RootEntry,
+  TodoActionRequest,
 } from "./wire";
 import { applyRoleEdit, type ChainScope, type RoleEdit } from "./roles/rolesLogic";
 
@@ -284,6 +288,35 @@ export const cooldownSetAtom = orchestrationRuntime.fn<CooldownRequest>()((reque
     () => resolvePrimaryEnvironmentHttpUrl(`${API}/cooldowns`),
     (url) => putCooldownAt(url, request),
   ),
+);
+
+export interface TodoActionInput {
+  readonly threadId: string;
+  readonly todoId: string;
+  readonly request: TodoActionRequest;
+}
+
+/** One revision-checked owner action; a stale one is never replayed. */
+export const todoActionAtom = orchestrationRuntime.fn<TodoActionInput>()(
+  ({ threadId, todoId, request }) =>
+    urlOrOff(
+      () => threadUrl(threadId, `todos/${encodeURIComponent(todoId)}/actions`),
+      (url) => postTodoActionAt(url, request),
+    ),
+);
+
+export interface FlagDismissInput {
+  readonly threadId: string;
+  readonly kind: FlagKind;
+  readonly episode: string;
+}
+
+export const flagDismissAtom = orchestrationRuntime.fn<FlagDismissInput>()(
+  ({ threadId, kind, episode }) =>
+    urlOrOff(
+      () => threadUrl(threadId, `flags/${kind}/${encodeURIComponent(episode)}/dismiss`),
+      postFlagDismissAt,
+    ),
 );
 
 export interface CooldownClearInput {

@@ -14,6 +14,7 @@ import {
   CooldownClearResponse,
   type CooldownRequest,
   CooldownResponse,
+  FlagDismissResponse,
   type ModeRequest,
   ModeResponse,
   ModesEvent,
@@ -34,6 +35,8 @@ import {
   type RoleView,
   type Summary,
   type Mode,
+  type TodoActionRequest,
+  TodoActionResponse,
 } from "./wire";
 
 export type Fetched<A> =
@@ -160,10 +163,7 @@ export function applyModesEvent(state: ReadyModes, event: ModesEvent): ModesStep
     case "summary": {
       const root = state.roots.get(event.threadId);
       if (root === undefined) return { state: null, refetch: false };
-      const same =
-        root.summary.active === event.summary.active &&
-        root.summary.activeScripts === event.summary.activeScripts;
-      if (same) return { state: null, refetch: false };
+      if (sameSummary(root.summary, event.summary)) return { state: null, refetch: false };
       const roots = new Map(state.roots).set(event.threadId, { ...root, summary: event.summary });
       return { state: { ...state, roots }, refetch: false };
     }
@@ -313,8 +313,14 @@ export const SNAPSHOT_SECTIONS: ReadonlyArray<OpsSection> = [
 
 const CORE_SECTIONS: ReadonlyArray<OpsSection> = ["mode", "summary", "tree"];
 
-/** The dock reads roles for cooldown badges and the Roles view. */
-export const DOCK_SECTIONS: ReadonlyArray<OpsSection> = [...CORE_SECTIONS, "roles"];
+/** The dock reads roles for cooldown badges and todos, holds and flags for the Todos tab. */
+export const DOCK_SECTIONS: ReadonlyArray<OpsSection> = [
+  ...CORE_SECTIONS,
+  "roles",
+  "todos",
+  "holds",
+  "flags",
+];
 
 /** Burn is costly, so only the mounted Burn view asks for it. */
 export const BURN_SECTIONS: ReadonlyArray<OpsSection> = [...CORE_SECTIONS, "burn"];
@@ -326,6 +332,9 @@ const sectionsUrl = (url: string, sections: ReadonlyArray<OpsSection>) =>
 export const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): OpsResponse => {
   const roles = partial.roles ?? current.roles;
   const burn = partial.burn ?? current.burn;
+  const todos = partial.todos ?? current.todos;
+  const holds = partial.holds ?? current.holds;
+  const flags = partial.flags ?? current.flags;
   return {
     version: current.version,
     mode: partial.mode ?? current.mode,
@@ -333,6 +342,9 @@ export const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): Ops
     tree: partial.tree ?? current.tree,
     ...(roles === undefined ? {} : { roles }),
     ...(burn === undefined ? {} : { burn }),
+    ...(todos === undefined ? {} : { todos }),
+    ...(holds === undefined ? {} : { holds }),
+    ...(flags === undefined ? {} : { flags }),
   };
 };
 
@@ -482,6 +494,12 @@ export const putCooldownAt = (url: string, body: CooldownRequest) =>
 
 export const deleteCooldownAt = (url: string) => mutateAt(del(url), CooldownClearResponse);
 
+export const postTodoActionAt = (url: string, body: TodoActionRequest) =>
+  mutateAt(withBody(HttpClientRequest.post(url), body), TodoActionResponse);
+
+export const postFlagDismissAt = (url: string) =>
+  mutateAt(HttpClientRequest.post(url), FlagDismissResponse);
+
 /** Fresh roles for rebasing; null when unreadable, so the edit is reported rather than guessed. */
 const fetchRolesAt = (opsUrl: string) =>
   fetchJsonAt(sectionsUrl(opsUrl, ["roles"]), OpsPartialResponse).pipe(
@@ -507,4 +525,8 @@ export const saveRebased = Effect.fn("orchestration.saveRebased")(function* <W, 
 
 const sameSummary = (a: Summary | null, b: Summary | null) =>
   a === b ||
-  (a !== null && b !== null && a.active === b.active && a.activeScripts === b.activeScripts);
+  (a !== null &&
+    b !== null &&
+    a.active === b.active &&
+    a.activeScripts === b.activeScripts &&
+    a.holds === b.holds);

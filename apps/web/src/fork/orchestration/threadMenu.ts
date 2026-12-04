@@ -64,15 +64,23 @@ export function withOrchestrationMenu<T extends string>(
 
 const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
 
-/** What keeps running after a switch-off, or null when nothing does. Names only what this build reports. */
+/** What keeps running or stays open after a switch-off, or null when nothing does. Names only what this build reports. */
 export function switchOffMessage(summary: Summary): string | null {
+  const holds = summary.holds ?? 0;
   const parts = [
     ...(summary.active > 0 ? [plural(summary.active, "agent", "agents")] : []),
     ...(summary.activeScripts > 0 ? [plural(summary.activeScripts, "script", "scripts")] : []),
   ];
-  if (parts.length === 0) return null;
+  if (parts.length === 0 && holds === 0) return null;
   const verb = parts.length === 1 && parts[0]?.startsWith("1 ") ? "keeps" : "keep";
-  return `${parts.join(" and ")} ${verb} running without orchestration tools. Their fronts stay stored and return when you switch back. Switch to standard chat?`;
+  const running =
+    parts.length === 0
+      ? ""
+      : `${parts.join(" and ")} ${verb} running without orchestration tools. `;
+  if (holds === 0) {
+    return `${running}Their fronts stay stored and return when you switch back. Switch to standard chat?`;
+  }
+  return `${running}${plural(holds, "hold", "holds")} ${holds === 1 ? "stays" : "stay"} open. Open todos, fronts, flags and role overrides stay stored and return when you switch back. Switch to standard chat?`;
 }
 
 const reportFailure = (result: ModeMutation) => {

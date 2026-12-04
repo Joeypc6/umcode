@@ -41,6 +41,7 @@ export interface JobRow {
   readonly outcome: JobOutcome | null;
   readonly outcomeDetail: string | null;
   readonly doneToken: string;
+  readonly pausedAt?: string | null;
 }
 
 export interface ThreadJob extends JobRow {
@@ -242,6 +243,8 @@ export class WorkflowsJobStore extends Context.Service<
       callName: string,
     ) => Effect.Effect<ReadonlyArray<AttemptRow>, Failure>;
     readonly appendAttempt: (next: NextAttempt) => Effect.Effect<AttemptRow, Failure>;
+    /** Attempts of a script waiting in `held` (paused or out of capacity). */
+    readonly heldAttempts: (runId: string) => Effect.Effect<ReadonlyArray<AttemptRow>, Failure>;
     /** Records an attempt that found no slot; a later decision admits it. */
     readonly holdAttempt: (input: AttemptInput) => Effect.Effect<AttemptRow, Failure>;
     /** Closes an attempt refused before admission as terminal, so a repair after a crash settles it instead of admitting it again. */
@@ -511,6 +514,7 @@ interface JobDbRow {
   readonly outcome: JobOutcome | null;
   readonly outcome_detail: string | null;
   readonly done_token: string | null;
+  readonly paused_at?: string | null;
 }
 
 interface AttemptDbRow {
@@ -570,6 +574,7 @@ const toJob = (row: JobDbRow): JobRow => ({
   outcome: row.outcome,
   outcomeDetail: row.outcome_detail,
   doneToken: row.done_token ?? "",
+  pausedAt: row.paused_at ?? null,
 });
 
 const toThreadJob = (row: ThreadJobDbRow): ThreadJob => ({
@@ -827,6 +832,13 @@ const make = Effect.gen(function* () {
   const attemptsOf = read("Could not read workflow attempts.", (runId: string, callName: string) =>
     sql<AttemptDbRow>`SELECT * FROM fork_wf_attempts
       WHERE run_id = ${runId} AND call_name = ${callName} ORDER BY attempt_index`.pipe(
+      Effect.map((rows) => rows.map(toAttempt)),
+    ),
+  );
+
+  const heldAttempts = read("Could not read workflow attempts.", (runId: string) =>
+    sql<AttemptDbRow>`SELECT * FROM fork_wf_attempts
+      WHERE run_id = ${runId} AND status = 'held' ORDER BY call_name, attempt_index`.pipe(
       Effect.map((rows) => rows.map(toAttempt)),
     ),
   );
@@ -1424,6 +1436,7 @@ const make = Effect.gen(function* () {
     journalAttempt,
     attempt,
     attemptsOf,
+    heldAttempts,
     appendAttempt,
     holdAttempt,
     refuseAttempt,

@@ -1,5 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
-import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import { useAtomRefresh, useAtomSet, useAtomValue } from "@effect/atom-react";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
 import { Link } from "@tanstack/react-router";
@@ -53,8 +53,10 @@ import {
   PREVIEW_PANEL_WIDTH_STORAGE_KEY,
 } from "./layout";
 import { OrchestrationAccent } from "./OrchestrationAccent";
+import { todosBadgeCount } from "./holds";
 import { SideChatFronts } from "./SideChatFronts";
 import { buildForest, type TreeFocus, TREE_FOCUSES } from "./tree";
+import { TodosHoldsTab } from "./TodosHoldsTab";
 import { TreeTab } from "./TreeTab";
 import type { Mode } from "./wire";
 
@@ -199,10 +201,16 @@ export function OrchestrationDock({ variant, shown, root }: DockProps) {
   const opsValue = Option.getOrUndefined(
     AsyncResult.value(useAtomValue(opsAtomFamily(threadKey(shown)))),
   );
-  const cooldownCount = opsValue?._tag === "Ok" ? (opsValue.data.roles?.cooldowns.length ?? 0) : 0;
+  const ops = opsValue?._tag === "Ok" ? opsValue.data : undefined;
+  const cooldownCount = ops?.roles?.cooldowns.length ?? 0;
+  const flagged =
+    (ops?.flags?.length ?? 0) > 0 || (ops?.tree.some((node) => node.flags.length > 0) ?? false);
   const counts: Record<DockTab, number> = {
     tree: 0,
-    todos: todoCount,
+    todos:
+      ops?.todos === undefined
+        ? todoCount
+        : todosBadgeCount(ops.todos, ops.flags ?? [], shown.threadId),
     scripts: scripts.running,
     usage: cooldownCount,
   };
@@ -214,6 +222,7 @@ export function OrchestrationDock({ variant, shown, root }: DockProps) {
       root={root}
       tab={tab}
       counts={counts}
+      flagged={flagged}
       onTab={selectTab}
       focus={focus}
       onFocus={setFocus}
@@ -266,6 +275,7 @@ export function OrchestrationDock({ variant, shown, root }: DockProps) {
                 key={entry.id}
                 entry={entry}
                 count={counts[entry.id]}
+                alert={entry.id === "tree" && flagged}
                 selected={false}
                 iconOnly
                 asTab={false}
@@ -295,6 +305,7 @@ export function OrchestrationDock({ variant, shown, root }: DockProps) {
 function TabButton({
   entry,
   count,
+  alert,
   selected,
   iconOnly,
   asTab,
@@ -302,6 +313,8 @@ function TabButton({
 }: {
   readonly entry: (typeof TABS)[number];
   readonly count: number;
+  /** An open watchdog flag; a dot, since a count would double the badge's meaning. */
+  readonly alert: boolean;
   readonly selected: boolean;
   readonly iconOnly: boolean;
   readonly asTab: boolean;
@@ -317,6 +330,13 @@ function TabButton({
     <>
       <Icon aria-hidden className="size-3.5 shrink-0" />
       {iconOnly ? null : <span>{entry.label}</span>}
+      {alert ? (
+        <span
+          data-umcode-tab-flag={entry.id}
+          aria-hidden
+          className="absolute -bottom-0.5 -right-0.5 size-2 rounded-full bg-warning"
+        />
+      ) : null}
       {count > 0 ? (
         <span
           data-umcode-tab-badge={entry.id}
@@ -330,7 +350,7 @@ function TabButton({
   const props = {
     type: "button" as const,
     ...(asTab ? { role: "tab", "aria-selected": selected } : {}),
-    "aria-label": count > 0 ? `${entry.label} ${count}` : entry.label,
+    "aria-label": `${count > 0 ? `${entry.label} ${count}` : entry.label}${alert ? ", flagged" : ""}`,
     className,
     onClick: onSelect,
   };
@@ -349,6 +369,7 @@ function DockPanel({
   root,
   tab,
   counts,
+  flagged,
   onTab,
   focus,
   onFocus,
@@ -364,6 +385,7 @@ function DockPanel({
   readonly root: ScopedThreadRef;
   readonly tab: DockTab;
   readonly counts: Record<DockTab, number>;
+  readonly flagged: boolean;
   readonly onTab: (tab: DockTab) => void;
   readonly focus: TreeFocus;
   readonly onFocus: (focus: TreeFocus) => void;
@@ -383,6 +405,7 @@ function DockPanel({
             key={entry.id}
             entry={entry}
             count={counts[entry.id]}
+            alert={entry.id === "tree" && flagged}
             selected={tab === entry.id}
             iconOnly={narrow}
             asTab
@@ -403,10 +426,14 @@ function DockPanel({
             onOpenScripts={() => onTab("scripts")}
           />
         ) : tab === "todos" ? (
-          <div className="flex min-h-0 flex-col gap-4">
-            <FrontsList threadRef={shown} live={live} />
-            <SideChatFronts root={root} {...(onNavigate ? { onNavigate } : {})} />
-          </div>
+          <TodosHost
+            shown={shown}
+            panelRef={variant === "root" ? root : shown}
+            root={root}
+            live={live}
+            onOpenScripts={() => onTab("scripts")}
+            onNavigate={onNavigate}
+          />
         ) : tab === "scripts" ? (
           <ScriptRunsList
             threadRef={shown}
@@ -417,6 +444,47 @@ function DockPanel({
           <UsageTab shown={shown} root={root} />
         )}
       </div>
+    </div>
+  );
+}
+
+function TodosHost({
+  shown,
+  panelRef,
+  root,
+  live,
+  onOpenScripts,
+  onNavigate,
+}: {
+  readonly shown: ScopedThreadRef;
+  readonly panelRef: ScopedThreadRef;
+  readonly root: ScopedThreadRef;
+  readonly live: Parameters<typeof FrontsList>[0]["live"];
+  readonly onOpenScripts: () => void;
+  readonly onNavigate: (() => void) | undefined;
+}) {
+  const atom = opsAtomFamily(threadKey(shown));
+  const ops = Option.getOrUndefined(AsyncResult.value(useAtomValue(atom)));
+  const refresh = useAtomRefresh(atom);
+  if (ops === undefined) return <p className="text-sm text-muted-foreground">Loading…</p>;
+  const data = ops._tag === "Ok" ? ops.data : undefined;
+  return (
+    <div className="flex min-h-0 flex-col gap-4">
+      {data?.todos === undefined ? (
+        <FrontsList threadRef={shown} live={live} />
+      ) : (
+        <TodosHoldsTab
+          shown={shown}
+          panelRef={panelRef}
+          todos={data.todos}
+          holds={data.holds}
+          flags={data.flags ?? []}
+          threadTitles={new Map(data.tree.map((node) => [node.threadId, node.title]))}
+          onOpenScripts={onOpenScripts}
+          onChanged={refresh}
+        />
+      )}
+      <SideChatFronts root={root} {...(onNavigate ? { onNavigate } : {})} />
     </div>
   );
 }
@@ -464,6 +532,7 @@ function TreeHost({
       collapsed={collapsed}
       onToggle={onToggle}
       onOpenScripts={onOpenScripts}
+      flags={ops.data.flags ?? []}
     />
   );
 }

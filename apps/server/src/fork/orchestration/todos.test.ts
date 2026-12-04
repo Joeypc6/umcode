@@ -1,0 +1,274 @@
+import { expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+import type { AiError } from "effect/ai";
+
+import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
+import type * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
+import { member, Phase3World, scopeFor, seedTodos } from "./phase3.testkit.ts";
+import { OrchStore } from "./store.ts";
+import { layerWithRoots } from "./testkit.ts";
+import { dropDeletedThread, ownerTodoAction, upsertTodo } from "./todos.ts";
+import { TodosToolkit, todosHandlersLayer } from "./todosTool.ts";
+
+const ROOT = "thread:todo-root";
+const CHILD = "thread:todo-child";
+const GRANDCHILD = "thread:todo-grandchild";
+
+type Reply = Record<string, any>;
+type Provided =
+  | OrchStore
+  | McpInvocationContext.McpInvocationContext
+  | ThreadManagement.ThreadManagementService;
+
+const run = <E>(
+  world: Phase3World,
+  body: (
+    call: (params: Record<string, unknown>) => Effect.Effect<Reply, AiError.AiError, Provided>,
+  ) => Effect.Effect<void, E, Provided>,
+) =>
+  Effect.gen(function* () {
+    yield* member(CHILD, ROOT, ROOT);
+    yield* member(GRANDCHILD, CHILD, ROOT);
+    const toolkit = yield* TodosToolkit;
+    const call = (params: Record<string, unknown>) =>
+      toolkit.handle("t3_todos", params as never).pipe(
+        Stream.unwrap,
+        Stream.runCollect,
+        Effect.map((parts) => parts.at(-1)?.result as Reply),
+      );
+    yield* body(call);
+  }).pipe(
+    Effect.provide(
+      McpToolAccess.HandlersLayer.layer(todosHandlersLayer).pipe(
+        Layer.provideMerge(Layer.mergeAll(scopeFor(ROOT), world.layer, layerWithRoots([ROOT]))),
+      ),
+    ),
+  );
+
+const freshWorld = () =>
+  new Phase3World()
+    .thread(ROOT)
+    .thread(CHILD)
+    .thread(GRANDCHILD)
+    .task(ROOT, { id: "task-child", childThreadId: CHILD, status: "running" });
+
+it.effect("upserts, edits, checklists, logs and lists with the open count", () =>
+  run(freshWorld(), (call) =>
+    Effect.gen(function* () {
+      const created = yield* call({
+        action: "upsert",
+        title: "Write the spec",
+        doneCondition: "spec merged",
+      });
+      expect(created.changed).toMatchObject({
+        id: "write-the-spec",
+        status: "pending",
+        revision: 1,
+        front: null,
+      });
+      const edited = yield* call({
+        action: "upsert",
+        id: "write-the-spec",
+        checklist: [
+          { text: "outline", done: true },
+          { id: "c1", text: "draft", done: false },
+        ],
+      });
+      expect(edited.changed.checklist.map((item: Reply) => item.id)).toEqual(["c2", "c1"]);
+      expect(edited.changed.title).toBe("Write the spec");
+      for (let n = 1; n <= 7; n++)
+        yield* call({ action: "log", id: "write-the-spec", line: `line ${n}` });
+      const logged = yield* call({ action: "list" });
+      expect(logged.items[0].journal.map((entry: Reply) => entry.text)).toEqual([
+        "line 3",
+        "line 4",
+        "line 5",
+        "line 6",
+        "line 7",
+      ]);
+      yield* call({ action: "status", id: "write-the-spec", status: "in_progress" });
+      yield* call({
+        action: "upsert",
+        title: "Bench",
+      });
+      yield* call({
+        action: "front",
+        id: "bench",
+        front: { state: "parked", why: "needs a build", unparkCondition: "#1 merged" },
+      });
+      const listed = yield* call({ action: "list" });
+      expect(listed.open).toEqual({
+        total: 3,
+        runningDelegates: 1,
+        watchedPullRequests: 0,
+        parked: 1,
+        needsOwner: 0,
+        pending: 0,
+        inProgress: 1,
+      });
+    }),
+  ),
+);
+
+it.effect("status done closes with the front kept in last_front_state, and upsert revives", () =>
+  run(freshWorld(), (call) =>
+    Effect.gen(function* () {
+      yield* call({ action: "upsert", title: "Park me" });
+      yield* call({
+        action: "front",
+        id: "park-me",
+        front: { state: "needs_owner", why: "w", unparkCondition: "u" },
+      });
+      const done = yield* call({ action: "status", id: "park-me", status: "done" });
+      expect(done.changed).toMatchObject({ status: "done", closedBy: "agent", front: null });
+      const store = yield* OrchStore;
+      expect((yield* store.todos.get(ROOT, "park-me"))?.lastFrontState).toBe("needs_owner");
+      const revived = yield* call({ action: "upsert", id: "park-me", title: "Park me again" });
+      expect(revived.changed).toMatchObject({
+        status: "pending",
+        closedAt: null,
+        title: "Park me again",
+      });
+      const closedFront = yield* call({ action: "status", id: "park-me", status: "dropped" });
+      expect(closedFront.changed.status).toBe("dropped");
+      const refused = yield* call({
+        action: "front",
+        id: "park-me",
+        front: { state: "parked", why: "w", unparkCondition: "u" },
+      });
+      expect(JSON.stringify(refused)).toContain("closed");
+    }),
+  ),
+);
+
+it.effect("assign takes a direct child by taskId or threadId and refuses anyone else", () =>
+  run(freshWorld(), (call) =>
+    Effect.gen(function* () {
+      yield* call({ action: "upsert", title: "Review" });
+      const byTask = yield* call({
+        action: "assign",
+        id: "review",
+        owner: { taskId: "task-child" },
+      });
+      expect(byTask.changed.ownerThreadId).toBe(CHILD);
+      const grandchild = yield* call({
+        action: "assign",
+        id: "review",
+        owner: { threadId: GRANDCHILD },
+      });
+      expect(JSON.stringify(grandchild)).toContain("direct child");
+      const unknownTask = yield* call({
+        action: "assign",
+        id: "review",
+        owner: { taskId: "task-nope" },
+      });
+      expect(JSON.stringify(unknownTask)).toContain("No child thread");
+      const cleared = yield* call({ action: "assign", id: "review", owner: null });
+      expect(cleared.changed.ownerThreadId).toBeNull();
+    }),
+  ),
+);
+
+it.effect("list reads a descendant's list; writes stay on the caller's own list", () =>
+  run(freshWorld(), (call) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* upsertTodo(store, GRANDCHILD, { id: "deep", title: "Deep work" });
+      const deep = yield* call({ action: "list", threadId: GRANDCHILD });
+      expect(deep.items.map((item: Reply) => item.id)).toEqual(["deep"]);
+      const elsewhere = yield* call({ action: "list", threadId: "thread:stranger" });
+      expect(JSON.stringify(elsewhere)).toContain("descendants");
+      const write = yield* call({ action: "upsert", title: "x", threadId: CHILD });
+      expect(JSON.stringify(write)).toContain("own list");
+    }),
+  ),
+);
+
+it.effect("caps open todos at 200 and fronts at 50", () =>
+  run(freshWorld(), (call) =>
+    Effect.gen(function* () {
+      yield* seedTodos(ROOT, 200);
+      const over = yield* call({ action: "upsert", title: "One too many" });
+      expect(JSON.stringify(over)).toContain("200 open todos");
+      yield* call({ action: "status", id: "t-1", status: "done" });
+      expect((yield* call({ action: "upsert", title: "Fits now" })).changed.id).toBe("fits-now");
+      for (let n = 2; n <= 52; n++) {
+        const reply = yield* call({
+          action: "front",
+          id: `t-${n}`,
+          front: { state: "parked", why: "w", unparkCondition: "u" },
+        });
+        if (n <= 51) expect(reply.changed?.front?.state).toBe("parked");
+        else expect(JSON.stringify(reply)).toContain("50 open fronts");
+      }
+    }),
+  ),
+);
+
+it.effect("the checklist is capped at 20 items by the contract", () =>
+  run(freshWorld(), (call) =>
+    Effect.gen(function* () {
+      const items = Array.from({ length: 21 }, (_, n) => ({ text: `step ${n}`, done: false }));
+      const reply = yield* call({ action: "upsert", title: "Long", checklist: items }).pipe(
+        Effect.map((value) => JSON.stringify(value)),
+        Effect.catch((error) => Effect.succeed(String(error))),
+      );
+      expect(reply).not.toContain('"changed"');
+    }),
+  ),
+);
+
+it.effect("owner actions apply once, replay the same POST and refuse a stale revision", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* upsertTodo(store, ROOT, {
+      id: "a",
+      title: "A",
+      front: { state: "parked", why: "w", unparkCondition: "when ready" },
+    });
+    const first = yield* ownerTodoAction(store, ROOT, "a", 1, "unpark", true);
+    expect(first).toMatchObject({
+      replayed: false,
+      row: { frontState: null, lastFrontState: "parked", revision: 2 },
+    });
+    expect(first.notify).toMatchObject({
+      commandId: `fork-fronts-unpark:${ROOT}:a:1`,
+      messageId: `fork-fronts-unpark-message:${ROOT}:a:1`,
+      state: "pending",
+    });
+    const again = yield* ownerTodoAction(store, ROOT, "a", 1, "unpark", true);
+    expect(again).toMatchObject({ replayed: true, notify: { commandId: first.notify!.commandId } });
+    const stale = yield* ownerTodoAction(store, ROOT, "a", 1, "done", false).pipe(Effect.flip);
+    expect(stale).toMatchObject({ _tag: "TodoStale", currentRevision: 2 });
+    const done = yield* ownerTodoAction(store, ROOT, "a", 2, "done", false);
+    expect(done.row).toMatchObject({ status: "done", closedBy: "owner" });
+    expect((yield* ownerTodoAction(store, ROOT, "a", 2, "done", false)).replayed).toBe(true);
+    const reopened = yield* ownerTodoAction(store, ROOT, "a", 3, "reopen", false);
+    expect(reopened.row.status).toBe("pending");
+    expect((yield* ownerTodoAction(store, ROOT, "a", 3, "reopen", false)).replayed).toBe(true);
+    const retired = yield* ownerTodoAction(store, ROOT, "a", 4, "retire", false);
+    expect(retired.row).toMatchObject({ status: "dropped", closeReason: "retired" });
+    expect((yield* ownerTodoAction(store, ROOT, "a", 4, "retire", false)).replayed).toBe(true);
+    expect(
+      yield* ownerTodoAction(store, ROOT, "nope", 1, "retire", false).pipe(Effect.flip),
+    ).toMatchObject({
+      _tag: "TodoNotFound",
+    });
+  }).pipe(Effect.provide(layerWithRoots([ROOT]))),
+);
+
+it.effect("a deleted thread drops its open todos with a journal line and clears its flags", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* upsertTodo(store, CHILD, { id: "a", title: "A" });
+    yield* store.todos.raiseFlag({ threadId: CHILD, kind: "quiet", episode: "1", detail: {} });
+    yield* dropDeletedThread(store, CHILD);
+    const row = yield* store.todos.get(CHILD, "a");
+    expect(row).toMatchObject({ status: "dropped", closedBy: "system" });
+    expect(row?.journal.at(-1)?.text).toBe("thread deleted");
+    expect(yield* store.todos.openFlags([CHILD])).toEqual([]);
+  }).pipe(Effect.provide(layerWithRoots([ROOT]))),
+);

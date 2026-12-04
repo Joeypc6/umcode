@@ -42,7 +42,7 @@ const thread = (over: Partial<MenuThread> = {}): MenuThread => ({
   ...over,
 });
 
-const response = (active: number, activeScripts: number): ModesResponse => ({
+const response = (active: number, activeScripts: number, holds?: number): ModesResponse => ({
   version: 1,
   roots: [
     {
@@ -50,7 +50,7 @@ const response = (active: number, activeScripts: number): ModesResponse => ({
       maxDepth: 3,
       maxActive: 24,
       revision: 6,
-      summary: { active, activeScripts },
+      summary: { active, activeScripts, ...(holds === undefined ? {} : { holds }) },
     },
   ],
   members: [],
@@ -139,6 +139,21 @@ describe("switchOffMessage", () => {
     expect(message).not.toMatch(/hold|listener/i);
     expect(switchOffMessage({ active: 1, activeScripts: 0 })).toContain("1 agent keeps running");
     expect(switchOffMessage({ active: 0, activeScripts: 1 })).toContain("1 script keeps running");
+  });
+
+  it("names the holds and says that todos, fronts, flags and role overrides stay stored", () => {
+    const message = switchOffMessage({ active: 2, activeScripts: 0, holds: 3 });
+    expect(message).toContain("2 agents keep running");
+    expect(message).toContain("3 holds stay open");
+    expect(message).toContain("Open todos, fronts, flags and role overrides stay stored");
+    expect(switchOffMessage({ active: 0, activeScripts: 0, holds: 1 })).toMatch(
+      /^1 hold stays open/,
+    );
+  });
+
+  it("treats zero holds as no holds", () => {
+    expect(switchOffMessage({ active: 0, activeScripts: 0, holds: 0 })).toBeNull();
+    expect(switchOffMessage({ active: 1, activeScripts: 0, holds: 0 })).not.toMatch(/hold/i);
   });
 });
 
@@ -246,6 +261,17 @@ describe("orchestrationMenuApi", () => {
     expect(mocks.setMode).not.toHaveBeenCalled();
     confirm.mockResolvedValueOnce(true);
     await orchestrationMenuApi(api, thread()).contextMenu.show(UPSTREAM);
+    expect(mocks.setMode).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks even when only holds remain, naming them and what stays stored", async () => {
+    setModes(readyModes(response(0, 0, 3), null));
+    const { api, confirm } = fakeApi("umcode:orchestration:off");
+    await orchestrationMenuApi(api, thread()).contextMenu.show(UPSTREAM);
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("3 holds stay open"));
+    expect(confirm).toHaveBeenCalledWith(
+      expect.stringContaining("Open todos, fronts, flags and role overrides stay stored"),
+    );
     expect(mocks.setMode).toHaveBeenCalledTimes(1);
   });
 

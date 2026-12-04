@@ -1,4 +1,5 @@
 import { NodeId, ThreadId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
@@ -6,8 +7,9 @@ import { linkOf } from "./context.ts";
 import { routeOf } from "./roles/intake.ts";
 import { liveRoleView } from "./roles/store.ts";
 import { OrchStore, type MemberRow } from "./store.ts";
+import type { FlagRow } from "./todoStore.ts";
 import { threadBurn } from "./usage/burn.ts";
-import { TREE_NODE_LIMIT, type NodeStatus, type TreeNode } from "./wire.ts";
+import { TREE_NODE_LIMIT, type NodeStatus, type TreeFlag, type TreeNode } from "./wire.ts";
 
 const MEMBER_READ_LIMIT = 1_000;
 const TASK_STATUS: Readonly<Record<string, NodeStatus>> = {
@@ -102,14 +104,52 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
         ),
     { concurrency: 8, discard: true },
   );
+  const marks = yield* treeMarks(picked);
   const nodes = yield* Effect.forEach(
     picked,
-    (id) => nodeOf(threads, id, byThread.get(id) ?? null, request.rootThreadId, records),
+    (id) =>
+      nodeOf(threads, id, byThread.get(id) ?? null, request.rootThreadId, records).pipe(
+        Effect.map((node): TreeNode | null =>
+          node === null
+            ? null
+            : { ...node, todo: marks.todos.get(id) ?? null, flags: marks.flags.get(id) ?? [] },
+        ),
+      ),
     { concurrency: 8 },
   );
   const active = yield* store.activeCount(request.rootThreadId);
   return { nodes: nodes.filter((node): node is TreeNode => node !== null), truncated, active };
 });
+
+/** Each member's open assigned todo (in progress first) and its open flags. */
+const treeMarks = Effect.fn("OrchTree.marks")(function* (threadIds: ReadonlyArray<string>) {
+  const store = yield* OrchStore;
+  const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+  const todos = new Map<string, NonNullable<TreeNode["todo"]>>();
+  const owned = yield* store.todos.openOwnedBy(threadIds);
+  for (const row of owned.toSorted(
+    (a, b) => Number(b.status === "in_progress") - Number(a.status === "in_progress"),
+  )) {
+    if (row.ownerThreadId === null || todos.has(row.ownerThreadId)) continue;
+    todos.set(row.ownerThreadId, { id: row.id, title: row.title, status: row.status });
+  }
+  const flags = new Map<string, Array<TreeFlag>>();
+  for (const flag of yield* store.todos.openFlags(threadIds)) {
+    const list = flags.get(flag.threadId) ?? [];
+    list.push(treeFlagOf(flag, nowMs));
+    flags.set(flag.threadId, list);
+  }
+  return { todos, flags };
+});
+
+const treeFlagOf = (flag: FlagRow, nowMs: number): TreeFlag => {
+  const since = flag.kind === "quiet" ? Number(flag.episode) : Date.parse(flag.raisedAt);
+  return {
+    kind: flag.kind,
+    ...(Number.isFinite(since) ? { sinceMs: Math.max(0, nowMs - since) } : {}),
+    ...(flag.detail.bgUnknown === true ? { bgUnknown: true as const } : {}),
+  };
+};
 
 const nodeOf = Effect.fn("OrchTree.node")(function* (
   threads: Threads,

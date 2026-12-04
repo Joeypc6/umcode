@@ -62,12 +62,12 @@ const IMPLEMENTER = {
   tint: "blue",
 };
 
-const root = (threadId: string, active = 0, activeScripts = 0, revision = 5) => ({
+const root = (threadId: string, active = 0, activeScripts = 0, revision = 5, holds?: number) => ({
   threadId,
   maxDepth: 3,
   maxActive: 24,
   revision,
-  summary: { active, activeScripts },
+  summary: { active, activeScripts, ...(holds === undefined ? {} : { holds }) },
 });
 
 interface ModesFixture {
@@ -122,6 +122,12 @@ interface Stub {
   memberFetches: Array<string>;
   puts: Array<{ threadId: string; body: Record<string, unknown> }>;
   fronts: Map<string, ReadonlyArray<object>>;
+  todos: ReadonlyArray<object> | undefined;
+  holds: object | undefined;
+  flags: ReadonlyArray<object> | undefined;
+  todoPosts: Array<{ threadId: string; todoId: string; body: Record<string, unknown> }>;
+  todoResponse: { status: number; body: unknown };
+  dismissals: Array<string>;
   putResponse: { status: number; body: unknown };
   publish: (event: object) => Promise<void>;
   publishOps: (event: object) => Promise<void>;
@@ -151,6 +157,12 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
     memberFetches: [],
     puts: [],
     fronts: new Map(),
+    todos: undefined,
+    holds: undefined,
+    flags: undefined,
+    todoPosts: [],
+    todoResponse: { status: 200, body: null },
+    dismissals: [],
     putResponse: { status: 200, body: null },
     publish: async (event) => {
       modesController?.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
@@ -233,6 +245,20 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
         ? json(404, { error: "member_not_found", message: "Not a member." })
         : json(200, { version: 1, threadId: id, ...found });
     }
+    const todoAction = /^\/threads\/([^/]+)\/todos\/([^/]+)\/actions$/.exec(path);
+    if (todoAction !== null) {
+      active.todoPosts.push({
+        threadId: decodeURIComponent(todoAction[1]!),
+        todoId: decodeURIComponent(todoAction[2]!),
+        body: (await request.json()) as Record<string, unknown>,
+      });
+      return json(active.todoResponse.status, active.todoResponse.body);
+    }
+    const flagDismiss = /^\/threads\/([^/]+)\/flags\/([^/]+)\/([^/]+)\/dismiss$/.exec(path);
+    if (flagDismiss !== null) {
+      active.dismissals.push(path);
+      return json(200, { version: 1, dismissed: true });
+    }
     const thread = /^\/threads\/([^/]+)\/(ops\/events|ops|mode)$/.exec(path);
     if (thread !== null) {
       const id = decodeURIComponent(thread[1]!);
@@ -258,6 +284,9 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
         summary: { active: 0, activeScripts: 0 },
         tree: active.tree,
         ...(active.roles === undefined ? {} : { roles: active.roles }),
+        ...(active.todos === undefined ? {} : { todos: active.todos }),
+        ...(active.holds === undefined ? {} : { holds: active.holds }),
+        ...(active.flags === undefined ? {} : { flags: active.flags }),
       });
     }
     return new Response("not found", { status: 404 });
@@ -1173,5 +1202,309 @@ describe("settings", () => {
       (page.getByRole("button", { name: "Orchestration settings" }).element() as HTMLButtonElement)
         .disabled,
     ).toBe(true);
+  });
+});
+
+const todo = (id: string, over: object = {}) => ({
+  threadId: "thread-origin",
+  id,
+  title: `Todo ${id}`,
+  status: "pending",
+  front: null,
+  doneCondition: null,
+  ref: null,
+  ownerThreadId: null,
+  originThreadId: "thread-origin",
+  checklist: [],
+  journal: [],
+  sortKey: 1,
+  revision: 3,
+  createdAt: "2026-12-04T10:00:00.000Z",
+  updatedAt: "2026-12-04T10:00:00.000Z",
+  closedAt: null,
+  closedBy: null,
+  handedUpFrom: null,
+  ...over,
+});
+
+const holdItem = (id: string, over: object = {}) => ({
+  id,
+  section: "waiting",
+  kind: "todo",
+  title: `Hold ${id}`,
+  detail: null,
+  threadId: null,
+  ...over,
+});
+
+describe("todos and holds in the dock", () => {
+  let seq = 0;
+  const mountTodos = async (
+    setup: (stub: Stub, rootId: string, memberId: string) => void,
+    options: { shownMember?: boolean } = {},
+  ) => {
+    const rootId = `todos-root-${++seq}`;
+    const memberId = `todos-member-${seq}`;
+    const stub = installStub({
+      roots: [root(rootId, 1, 0)],
+      members: [{ threadId: memberId, rootThreadId: rootId, roleSlug: "reviewer" }],
+    });
+    stub.tree = [
+      node(rootId, null, 0, { title: "Coordinator" }),
+      node(memberId, rootId, 1, { title: "Lead A", role: ROLE }),
+    ];
+    setup(stub, rootId, memberId);
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    const screen = await render(harness(options.shownMember === true ? memberId : rootId));
+    await act(() => (tab(/^Todos/).element() as HTMLElement).click());
+    return { stub, rootId, screen };
+  };
+
+  it("renders the shown thread's todos and the root's holds, replacing the fronts list", async () => {
+    const { stub, screen } = await mountTodos((s, rootId, memberId) => {
+      s.todos = [
+        todo("one", { threadId: rootId, originThreadId: rootId, title: "Write the spec" }),
+        todo("member-only", { threadId: memberId, originThreadId: memberId, title: "Member task" }),
+      ];
+      s.holds = {
+        total: 2,
+        running: [
+          holdItem("r1", {
+            section: "running",
+            kind: "descendant_working",
+            title: "Lead A working",
+            threadId: memberId,
+          }),
+        ],
+        waiting: [holdItem("w1", { title: "Write the spec" })],
+      };
+    });
+    using _stub = stub;
+    await using _screen = screen;
+    await expect.element(page.getByText("Write the spec").first()).toBeVisible();
+    expect(page.getByText("Member task").elements()).toHaveLength(0);
+    await expect.element(page.getByRole("region", { name: "Actively running" })).toBeVisible();
+    await expect.element(page.getByRole("region", { name: "Waiting / owes work" })).toBeVisible();
+    expect(page.getByText("Nothing is parked or waiting on you.").elements()).toHaveLength(0);
+  });
+
+  it("shows a member's own todos, not the root's", async () => {
+    const { stub, screen } = await mountTodos(
+      (s, rootId, memberId) => {
+        s.todos = [
+          todo("one", { threadId: rootId, originThreadId: rootId, title: "Root task" }),
+          todo("two", { threadId: memberId, originThreadId: memberId, title: "Member task" }),
+        ];
+      },
+      { shownMember: true },
+    );
+    using _stub = stub;
+    await using _screen = screen;
+    await expect.element(page.getByText("Member task")).toBeVisible();
+    expect(page.getByText("Root task").elements()).toHaveLength(0);
+  });
+
+  it("badges the Todos tab with open todos and open flags", async () => {
+    const { stub, screen } = await mountTodos((s, rootId) => {
+      s.todos = [
+        todo("a", { threadId: rootId }),
+        todo("b", { threadId: rootId, status: "in_progress" }),
+        todo("c", { threadId: rootId, status: "done" }),
+      ];
+      s.flags = [
+        {
+          threadId: rootId,
+          kind: "silent_exit",
+          episode: "e1",
+          detail: {},
+          raisedAt: "2026-12-04T10:00:00.000Z",
+        },
+      ];
+    });
+    using _stub = stub;
+    await using _screen = screen;
+    await expect.element(tab(/^Todos 3/)).toBeVisible();
+    expect(document.querySelector("[data-umcode-tab-badge='todos']")?.textContent).toBe("3");
+  });
+
+  it("goes to the Scripts tab from a script hold and dismisses a flag hold", async () => {
+    const { stub, screen } = await mountTodos((s, rootId) => {
+      s.todos = [];
+      s.holds = {
+        total: 2,
+        running: [
+          holdItem("run", {
+            section: "running",
+            kind: "script_run",
+            title: "Release script",
+            scriptRunId: "run-1",
+          }),
+        ],
+        waiting: [
+          holdItem("flag", {
+            kind: "flag",
+            title: "Silent exit on Lead A",
+            threadId: rootId,
+            flagKind: "silent_exit",
+            flagEpisode: "ep 1",
+          }),
+        ],
+      };
+    });
+    using _stub = stub;
+    await using _screen = screen;
+    await press("Dismiss Silent exit on Lead A");
+    await expect.poll(() => stub.dismissals).toHaveLength(1);
+    expect(stub.dismissals[0]).toMatch(/\/flags\/silent_exit\/ep%201\/dismiss$/);
+    await press(/Release script/);
+    await expect.element(page.getByRole("tab", { name: /^Scripts/, selected: true })).toBeVisible();
+  });
+
+  it("hides every owner action without the operate scope", async () => {
+    const { stub, screen } = await mountTodos((s, rootId) => {
+      state.operate = false;
+      s.todos = [todo("a", { threadId: rootId, title: "Read only" })];
+      s.holds = {
+        total: 1,
+        running: [],
+        waiting: [
+          holdItem("flag", {
+            kind: "flag",
+            title: "A flag",
+            threadId: rootId,
+            flagKind: "quiet",
+            flagEpisode: "e",
+          }),
+        ],
+      };
+    });
+    using _stub = stub;
+    await using _screen = screen;
+    await expect.element(page.getByText("Read only")).toBeVisible();
+    expect(page.getByRole("button", { name: "Done" }).elements()).toHaveLength(0);
+    expect(page.getByRole("button", { name: /Dismiss/ }).elements()).toHaveLength(0);
+    await expect.element(page.getByText(/^Read-only:/)).toBeVisible();
+  });
+
+  it("reloads and says so on a stale action, without sending a second request", async () => {
+    const { stub, screen } = await mountTodos((s, rootId) => {
+      s.todos = [todo("a", { threadId: rootId, title: "Stale one" })];
+      s.todoResponse = {
+        status: 409,
+        body: { error: "stale", message: "Stale.", currentRevision: 9 },
+      };
+    });
+    using _stub = stub;
+    await using _screen = screen;
+    const before = stub.opsFetches;
+    await press("Done");
+    await expect.element(page.getByText("Changed elsewhere; reloaded.")).toBeVisible();
+    expect(stub.todoPosts).toHaveLength(1);
+    expect(stub.todoPosts[0]).toMatchObject({
+      todoId: "a",
+      body: { action: "done", expectedRevision: 3 },
+    });
+    await expect.poll(() => stub.opsFetches).toBeGreaterThan(before);
+  });
+});
+
+describe("row mark holds", () => {
+  const row = (threadId: string) => (
+    <OrchestrationRowMark thread={{ environmentId: ENVIRONMENT, id: threadId as ThreadId }} />
+  );
+
+  it("shows holds between the agent count and the scripts, and follows a live summary", async () => {
+    using stub = installStub({ roots: [root("holds-root", 2, 1, 5, 3)] });
+    await publishModes(stub);
+    await using screen = await render(row("holds-root"), { router: false });
+    const mark = () => screen.container.querySelector("[data-umcode-orch-mark]");
+    await expect
+      .poll(() => mark()?.getAttribute("aria-label"))
+      .toBe("Orchestration mode, 2 agents running, 3 holds, 1 script running");
+    expect(mark()?.textContent).toBe("23 holds1▶");
+    const fetches = stub.modesFetches;
+    await stub.publish({
+      type: "summary",
+      threadId: "holds-root",
+      summary: { active: 2, activeScripts: 1, holds: 0 },
+    });
+    await expect.poll(() => mark()?.textContent).toBe("21▶");
+    expect(stub.modesFetches).toBe(fetches);
+  });
+
+  it("shows no holds badge without holds", async () => {
+    using stub = installStub({ roots: [root("no-holds-root", 1, 0)] });
+    await publishModes(stub);
+    await using screen = await render(row("no-holds-root"), { router: false });
+    await expect
+      .poll(() => screen.container.querySelector("[data-umcode-orch-mark]")?.textContent)
+      .toBe("1");
+  });
+});
+
+describe("tree flags", () => {
+  it("badges silent exit, quiet minutes, background unknown and recheck, and dismisses the dismissable ones", async () => {
+    const rootId = "flags-root";
+    using stub = installStub({ roots: [root(rootId, 3, 0)] });
+    stub.tree = [
+      node(rootId, null, 0, { title: "Coordinator" }),
+      node("w-silent", rootId, 1, {
+        title: "Silent worker",
+        flags: [{ kind: "silent_exit" }],
+        todo: { id: "t1", title: "Fix the build", status: "in_progress" },
+      }),
+      node("w-quiet", rootId, 1, {
+        title: "Quiet worker",
+        flags: [{ kind: "quiet", sinceMs: 720_000 }],
+      }),
+      node("w-bg", rootId, 1, {
+        title: "Antigravity worker",
+        flags: [{ kind: "quiet", sinceMs: 1_920_000, bgUnknown: true }],
+      }),
+      node("w-recheck", rootId, 1, { title: "Rechecked", flags: [{ kind: "needs_recheck" }] }),
+    ];
+    stub.flags = [
+      {
+        threadId: "w-silent",
+        kind: "silent_exit",
+        episode: "ep-1",
+        detail: {},
+        raisedAt: "2026-12-04T10:00:00.000Z",
+      },
+      {
+        threadId: "w-recheck",
+        kind: "needs_recheck",
+        episode: "boot",
+        detail: {},
+        raisedAt: "2026-12-04T10:00:00.000Z",
+      },
+    ];
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    await using _screen = await render(harness(rootId));
+    await act(() => (tab(/^Tree/).element() as HTMLElement).click());
+    await press("All");
+    await expect.element(page.getByText("Silent exit", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("Quiet 12m", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("Quiet 32m · background unknown")).toBeVisible();
+    await expect.element(page.getByText("Needs recheck", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("Fix the build")).toBeVisible();
+    expect(document.querySelector('[data-umcode-tab-flag="tree"]')).not.toBeNull();
+    expect(page.getByRole("button", { name: /Dismiss Quiet/ }).elements()).toHaveLength(0);
+    await press("Dismiss Silent exit on Silent worker");
+    await expect
+      .poll(() => stub.dismissals)
+      .toEqual([`/threads/w-silent/flags/silent_exit/ep-1/dismiss`]);
+  });
+
+  it("shows no alert dot when nothing is flagged", async () => {
+    using stub = installStub({ roots: [root("calm-root", 1, 0)] });
+    stub.tree = [node("calm-root", null, 0, { title: "Coordinator" })];
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    await using _screen = await render(harness("calm-root"));
+    await expect.element(page.getByText("Coordinator")).toBeVisible();
+    expect(document.querySelector("[data-umcode-tab-flag]")).toBeNull();
   });
 });

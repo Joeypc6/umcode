@@ -21,6 +21,15 @@ export interface ContextNote {
   readonly updatedAt: string;
 }
 
+type StatusHook = (threadId: string) => Effect.Effect<ContextNote | null>;
+
+let statusHook: StatusHook | undefined;
+
+/** The orchestration daemon installs the status note's reader; with none, no status note is sent. */
+export const installStatusHook = (hook: StatusHook | undefined): void => {
+  statusHook = hook;
+};
+
 export const linkOf = (threadId: string): string => {
   const environment = environmentIdOf();
   return environment === undefined
@@ -63,11 +72,11 @@ const rolesNoteOf = (roles: RootRoles, enabledAt: string): ContextNote => {
 
 /** Never fails the turn: a non-member, a missing cache or any error yields no notes. */
 export const forkOrchestrationNotes = Effect.fn("OrchContext.notes")(function* (threadId: string) {
-  return yield* Effect.sync((): ReadonlyArray<ContextNote> => {
+  return yield* Effect.gen(function* () {
     const membership = membershipOf(threadId);
-    if (membership === undefined) return [];
+    if (membership === undefined) return [] as ReadonlyArray<ContextNote>;
     const mode = rootModeOf(membership.rootThreadId);
-    if (mode === undefined) return [];
+    if (mode === undefined) return [] as ReadonlyArray<ContextNote>;
     const text =
       membership.kind === "root"
         ? rootNote(mode)
@@ -81,7 +90,9 @@ export const forkOrchestrationNotes = Effect.fn("OrchContext.notes")(function* (
     if (roles !== undefined && membership.depth < mode.maxDepth) {
       notes.push(rolesNoteOf(roles, mode.enabledAt));
     }
-    return notes;
+    const status = statusHook === undefined ? null : yield* statusHook(threadId);
+    if (status !== null) notes.push(status);
+    return notes as ReadonlyArray<ContextNote>;
   }).pipe(
     Effect.catchCause((cause) =>
       Effect.logWarning("Orchestration notes failed; sending none.", { cause }).pipe(

@@ -20,10 +20,11 @@ export function OrchestrationRowMark({
     thread.environmentId === primaryEnvironmentId ? rootEntryAtomFamily(thread.id) : NO_ROOT_ATOM,
   );
   if (root === undefined) return null;
-  const { active, activeScripts } = root.summary;
+  const { active, activeScripts, holds = 0 } = root.summary;
   const label = [
     "Orchestration mode",
     ...(active > 0 ? [plural(active, "agent running", "agents running")] : []),
+    ...(holds > 0 ? [plural(holds, "hold", "holds")] : []),
     ...(activeScripts > 0 ? [plural(activeScripts, "script running", "scripts running")] : []),
   ].join(", ");
   return (
@@ -51,6 +52,7 @@ export function OrchestrationRowMark({
           {active}
         </span>
       ) : null}
+      {holds > 0 ? <span>{holds} holds</span> : null}
       {activeScripts > 0 ? <span>{activeScripts}▶</span> : null}
     </SharedTooltipTrigger>
   );

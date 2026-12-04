@@ -1,0 +1,620 @@
+/* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import { useAtomSet } from "@effect/atom-react";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  AuthOrchestrationOperateScope,
+  type ScopedThreadRef,
+  type ThreadId,
+} from "@t3tools/contracts";
+import { useNavigate } from "@tanstack/react-router";
+import * as Exit from "effect/Exit";
+import {
+  ChevronRightIcon,
+  CircleCheckIcon,
+  CircleDashedIcon,
+  CircleDotIcon,
+  CircleIcon,
+  CircleSlashIcon,
+  SquareCheckIcon,
+  SquareIcon,
+  XIcon,
+} from "lucide-react";
+import { useState } from "react";
+
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import { Checkbox } from "~/components/ui/checkbox";
+import { useSideThreadTrigger } from "~/hooks/useSideThreadTrigger";
+import { openSideThread } from "~/lib/sideChatPane";
+import { useOpenPrLink } from "~/lib/openPullRequestLink";
+import { cn } from "~/lib/utils";
+import { useEnvironmentScope } from "~/state/session";
+import { buildThreadRouteParams } from "~/threadRoutes";
+import type { Mutated } from "./client";
+import { flagDismissAtom, todoActionAtom } from "./clientAtoms";
+import {
+  checklistProgress,
+  dismissibleFlag,
+  findFlag,
+  holdSections,
+  holdTarget,
+  recentJournal,
+  todosForThread,
+} from "./holds";
+import type { FlagView, HoldItem, HoldsView, TodoActionRequest, TodoItem } from "./wire";
+
+const STALE_MESSAGE = "Changed elsewhere; reloaded.";
+
+const STATUS_GLYPH = {
+  pending: { Icon: CircleIcon, label: "Pending" },
+  in_progress: { Icon: CircleDotIcon, label: "In progress" },
+  done: { Icon: CircleCheckIcon, label: "Done" },
+  dropped: { Icon: CircleSlashIcon, label: "Dropped" },
+} as const;
+
+const FRONT_STYLE = {
+  parked: { border: "border-l-amber-500", badge: "Parked", tone: "warning" },
+  needs_owner: { border: "border-l-violet-500", badge: "Needs you", tone: "violet" },
+} as const;
+
+const VIOLET_BADGE = "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300";
+
+function useOpenThread(shown: ScopedThreadRef, panelRef: ScopedThreadRef) {
+  const trigger = useSideThreadTrigger();
+  const navigate = useNavigate();
+  return (threadId: ThreadId) =>
+    trigger((intent) =>
+      openSideThread({
+        threadRef: scopeThreadRef(shown.environmentId, threadId),
+        panelRef,
+        intent,
+        navigate: (target) =>
+          void navigate({
+            to: "/$environmentId/$threadId",
+            params: buildThreadRouteParams(target),
+          }),
+      }),
+    );
+}
+
+type OpenThread = ReturnType<typeof useOpenThread>;
+
+interface Actions {
+  readonly busy: boolean;
+  readonly canOperate: boolean;
+  readonly run: (todo: TodoItem, request: Omit<TodoActionRequest, "expectedRevision">) => void;
+  readonly dismiss: (flag: { kind: FlagView["kind"]; episode: string; threadId: string }) => void;
+}
+
+function Disclosure({
+  expanded,
+  onToggle,
+  label,
+  children,
+}: {
+  readonly expanded: boolean;
+  readonly onToggle: () => void;
+  readonly label: string;
+  readonly children?: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      aria-expanded={expanded}
+      aria-label={label}
+      className="inline-flex items-center gap-0.5 text-xs text-muted-foreground hover:text-foreground"
+      onClick={onToggle}
+    >
+      <ChevronRightIcon
+        aria-hidden
+        className={cn("size-3 transition-transform", expanded && "rotate-90")}
+      />
+      {children}
+    </button>
+  );
+}
+
+function TodoRow({
+  todo,
+  flags,
+  titleOf,
+  openThread,
+  actions,
+}: {
+  readonly todo: TodoItem;
+  readonly flags: ReadonlyArray<FlagView>;
+  readonly titleOf: (threadId: string) => string;
+  readonly openThread: OpenThread;
+  readonly actions: Actions;
+}) {
+  const [checklistOpen, setChecklistOpen] = useState(false);
+  const [journalOpen, setJournalOpen] = useState(false);
+  const [notify, setNotify] = useState(true);
+  const { Icon, label: statusLabel } = STATUS_GLYPH[todo.status];
+  const closed = todo.status === "done" || todo.status === "dropped";
+  const front = todo.front;
+  const frontStyle = front === null ? null : FRONT_STYLE[front.state];
+  const progress = checklistProgress(todo);
+  const journal = recentJournal(todo);
+  const last = journal.at(-1);
+  const recheck = todo.needsRecheck === true;
+  const recheckFlag = recheck
+    ? findFlag(flags, { threadId: todo.threadId, kind: "needs_recheck", todoId: todo.id })
+    : undefined;
+  const { busy, canOperate, run } = actions;
+  return (
+    <li
+      data-umcode-todo={todo.id}
+      {...(front === null ? {} : { "data-umcode-front": front.state })}
+      className={cn(
+        "flex flex-col gap-1 rounded-md border p-2 text-sm",
+        frontStyle !== null && cn("border-l-4", frontStyle.border),
+      )}
+    >
+      <div className="flex items-start gap-1.5">
+        <Icon
+          role="img"
+          aria-label={statusLabel}
+          className={cn("mt-0.5 size-3.5 shrink-0", closed && "text-muted-foreground")}
+        />
+        <span
+          className={cn(
+            "min-w-0 flex-1 font-medium",
+            todo.status === "done" && "line-through",
+            todo.status === "dropped" && "text-muted-foreground",
+          )}
+        >
+          {todo.title}
+        </span>
+        {frontStyle === null ? null : (
+          <Badge
+            size="sm"
+            variant={frontStyle.tone === "warning" ? "warning" : "outline"}
+            {...(frontStyle.tone === "violet" ? { className: VIOLET_BADGE } : {})}
+          >
+            {frontStyle.badge}
+          </Badge>
+        )}
+        {recheck ? (
+          <Badge size="sm" variant="warning">
+            Needs recheck
+          </Badge>
+        ) : null}
+      </div>
+      {front === null ? null : (
+        <>
+          <span className="text-muted-foreground">{front.why}</span>
+          <span className="text-muted-foreground">Unpark when: {front.unparkCondition}</span>
+        </>
+      )}
+      {todo.doneCondition === null ? null : (
+        <span className="text-muted-foreground">Done when: {todo.doneCondition}</span>
+      )}
+      {todo.ref === null ? null : (
+        <span className="break-all text-muted-foreground">{todo.ref}</span>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        {progress === null ? null : (
+          <Disclosure
+            expanded={checklistOpen}
+            onToggle={() => setChecklistOpen(!checklistOpen)}
+            label={`Checklist ${progress}`}
+          >
+            {progress}
+          </Disclosure>
+        )}
+        {todo.ownerThreadId === null ? null : (
+          <button
+            type="button"
+            className="max-w-40 truncate rounded-full border px-2 text-xs hover:bg-accent/50"
+            aria-label={`Open owner ${titleOf(todo.ownerThreadId)}`}
+            {...openThread(todo.ownerThreadId)}
+          >
+            {titleOf(todo.ownerThreadId)}
+          </button>
+        )}
+      </div>
+      {checklistOpen ? (
+        <ul aria-label="Checklist" className="flex flex-col gap-0.5">
+          {todo.checklist.map((item) => (
+            <li key={item.id} className="flex items-start gap-1.5 text-xs">
+              {item.done ? (
+                <SquareCheckIcon role="img" aria-label="Done" className="mt-0.5 size-3" />
+              ) : (
+                <SquareIcon role="img" aria-label="Open" className="mt-0.5 size-3" />
+              )}
+              <span className={cn(item.done && "text-muted-foreground line-through")}>
+                {item.text}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {last === undefined ? null : (
+        <div className="flex items-start gap-1 text-xs text-muted-foreground">
+          {journal.length > 1 ? (
+            <Disclosure
+              expanded={journalOpen}
+              onToggle={() => setJournalOpen(!journalOpen)}
+              label="Journal"
+            />
+          ) : null}
+          {journalOpen ? (
+            <ul aria-label="Journal" className="flex flex-col gap-0.5">
+              {journal.map((entry) => (
+                <li key={`${entry.at}:${entry.text}`}>
+                  {entry.by} · {entry.text}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <span data-umcode-journal-last>{last.text}</span>
+          )}
+        </div>
+      )}
+      {canOperate ? (
+        <div className="flex flex-wrap items-center gap-2">
+          {closed ? (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={busy}
+              onClick={() => run(todo, { action: "reopen" })}
+            >
+              Reopen
+            </Button>
+          ) : front === null ? (
+            <>
+              <Button size="xs" disabled={busy} onClick={() => run(todo, { action: "done" })}>
+                Done
+              </Button>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={busy}
+                onClick={() => run(todo, { action: "retire" })}
+              >
+                Retire
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button
+                size="xs"
+                disabled={busy}
+                onClick={() => run(todo, { action: "unpark", notify })}
+              >
+                Unpark
+              </Button>
+              <label className="flex items-center gap-1.5 text-xs">
+                <Checkbox checked={notify} onCheckedChange={(next) => setNotify(next === true)} />
+                Tell the agent
+              </label>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={busy}
+                onClick={() => run(todo, { action: "retire" })}
+              >
+                Retire
+              </Button>
+            </>
+          )}
+          {recheckFlag === undefined ? null : (
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={busy}
+              onClick={() =>
+                actions.dismiss({
+                  kind: recheckFlag.kind,
+                  episode: recheckFlag.episode,
+                  threadId: recheckFlag.threadId,
+                })
+              }
+            >
+              Dismiss recheck
+            </Button>
+          )}
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
+function TodoList({
+  todos,
+  flags,
+  shown,
+  titleOf,
+  openThread,
+  actions,
+}: {
+  readonly todos: ReadonlyArray<TodoItem>;
+  readonly flags: ReadonlyArray<FlagView>;
+  readonly shown: ScopedThreadRef;
+  readonly titleOf: (threadId: string) => string;
+  readonly openThread: OpenThread;
+  readonly actions: Actions;
+}) {
+  const [closedOpen, setClosedOpen] = useState(false);
+  const { open, closed } = todosForThread(todos, shown.threadId);
+  const row = (todo: TodoItem) => (
+    <TodoRow
+      key={todo.id}
+      todo={todo}
+      flags={flags}
+      titleOf={titleOf}
+      openThread={openThread}
+      actions={actions}
+    />
+  );
+  if (open.length === 0 && closed.length === 0) return null;
+  return (
+    <section className="flex flex-col gap-2" aria-label="Todos">
+      <h3 className="font-medium text-sm">Todos</h3>
+      {open.length === 0 ? null : <ul className="flex flex-col gap-2">{open.map(row)}</ul>}
+      {closed.length === 0 ? null : (
+        <div className="flex flex-col gap-2">
+          <Disclosure
+            expanded={closedOpen}
+            onToggle={() => setClosedOpen(!closedOpen)}
+            label={`Closed ${closed.length}`}
+          >
+            Closed ({closed.length})
+          </Disclosure>
+          {closedOpen ? <ul className="flex flex-col gap-2">{closed.map(row)}</ul> : null}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function HoldRow({
+  item,
+  shown,
+  openThread,
+  onOpenScripts,
+  actions,
+}: {
+  readonly item: HoldItem;
+  readonly shown: ScopedThreadRef;
+  readonly openThread: OpenThread;
+  readonly onOpenScripts: () => void;
+  readonly actions: Actions;
+}) {
+  const openPrLink = useOpenPrLink(shown);
+  const target = holdTarget(item);
+  const flag = dismissibleFlag(item);
+  const text = (
+    <>
+      <span className="min-w-0 truncate font-medium">{item.title}</span>
+      {item.detail === null ? null : (
+        <span className="min-w-0 shrink truncate text-xs text-muted-foreground">{item.detail}</span>
+      )}
+    </>
+  );
+  const className = "flex min-w-0 flex-1 items-baseline gap-1.5 text-left";
+  return (
+    <li
+      data-umcode-hold={item.kind}
+      className="flex items-center gap-2 rounded-md border px-2 py-1 text-sm"
+    >
+      {target._tag === "link" ? (
+        <a
+          className={cn(className, "underline")}
+          href={target.url}
+          onClick={(event) => openPrLink(event, target.url)}
+        >
+          {text}
+        </a>
+      ) : target._tag === "scripts" ? (
+        <button type="button" className={className} onClick={onOpenScripts}>
+          {text}
+        </button>
+      ) : target._tag === "thread" ? (
+        <button type="button" className={className} {...openThread(target.threadId)}>
+          {text}
+        </button>
+      ) : (
+        <span className={className}>{text}</span>
+      )}
+      {item.needsRecheck === true ? (
+        <Badge size="sm" variant="warning">
+          Needs recheck
+        </Badge>
+      ) : null}
+      {flag === null || !actions.canOperate ? null : (
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={actions.busy}
+          aria-label={`Dismiss ${item.title}`}
+          onClick={() =>
+            actions.dismiss({
+              ...flag,
+              threadId: item.threadId ?? shown.threadId,
+            })
+          }
+        >
+          Dismiss
+        </Button>
+      )}
+    </li>
+  );
+}
+
+function HoldsSections({
+  holds,
+  shown,
+  openThread,
+  onOpenScripts,
+  actions,
+}: {
+  readonly holds: HoldsView;
+  readonly shown: ScopedThreadRef;
+  readonly openThread: OpenThread;
+  readonly onOpenScripts: () => void;
+  readonly actions: Actions;
+}) {
+  const sections = holdSections(holds).filter((section) => section.items.length > 0);
+  if (sections.length === 0) return null;
+  return (
+    <section className="flex flex-col gap-3" aria-label="Holds">
+      <h3 className="font-medium text-sm">Holds</h3>
+      {sections.map((section) => (
+        <section key={section.id} className="flex flex-col gap-1.5" aria-label={section.title}>
+          <h4 className="flex items-center gap-1 text-xs font-medium text-muted-foreground">
+            {section.id === "running" ? (
+              <CircleDotIcon aria-hidden className="size-3" />
+            ) : (
+              <CircleDashedIcon aria-hidden className="size-3" />
+            )}
+            {section.title}
+          </h4>
+          <ul className="flex flex-col gap-1.5">
+            {section.items.map((item) => (
+              <HoldRow
+                key={item.id}
+                item={item}
+                shown={shown}
+                openThread={openThread}
+                onOpenScripts={onOpenScripts}
+                actions={actions}
+              />
+            ))}
+          </ul>
+        </section>
+      ))}
+    </section>
+  );
+}
+
+/** A compact owner dismiss for one open flag; nothing without operate access. */
+export function FlagDismissButton({
+  environmentId,
+  flag,
+  label,
+}: {
+  readonly environmentId: ScopedThreadRef["environmentId"];
+  readonly flag: FlagView;
+  readonly label: string;
+}) {
+  const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const dismiss = useAtomSet(flagDismissAtom, { mode: "promiseExit" });
+  if (!canOperate) return null;
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      className="inline-flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent/50"
+      onClick={() =>
+        void dismiss({ threadId: flag.threadId, kind: flag.kind, episode: flag.episode })
+      }
+    >
+      <XIcon aria-hidden className="size-3" />
+    </button>
+  );
+}
+
+/** The shown thread's todos and the root's holds; owner actions are revision-checked and never replayed when stale. */
+export function TodosHoldsTab({
+  shown,
+  panelRef,
+  todos,
+  holds,
+  flags,
+  threadTitles,
+  onOpenScripts,
+  onChanged,
+}: {
+  readonly shown: ScopedThreadRef;
+  readonly panelRef: ScopedThreadRef;
+  readonly todos: ReadonlyArray<TodoItem>;
+  readonly holds: HoldsView | undefined;
+  readonly flags: ReadonlyArray<FlagView>;
+  readonly threadTitles: ReadonlyMap<string, string>;
+  readonly onOpenScripts: () => void;
+  readonly onChanged: () => void;
+}) {
+  const canOperate = useEnvironmentScope(shown.environmentId, AuthOrchestrationOperateScope);
+  const act = useAtomSet(todoActionAtom, { mode: "promiseExit" });
+  const dismiss = useAtomSet(flagDismissAtom, { mode: "promiseExit" });
+  const openThread = useOpenThread(shown, panelRef);
+  const [message, setMessage] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const settle = async <A,>(
+    request: Promise<Exit.Exit<Mutated<A>, never>>,
+    onDone?: (value: A) => void,
+  ) => {
+    setBusy(true);
+    setMessage(null);
+    const exit = await request;
+    setBusy(false);
+    if (Exit.isFailure(exit)) return setMessage("Could not reach the server.");
+    const result = exit.value;
+    if (result._tag === "Stale") {
+      setMessage(STALE_MESSAGE);
+      return onChanged();
+    }
+    if (result._tag === "Failed") return setMessage(result.message);
+    onDone?.(result.value);
+  };
+
+  const actions: Actions = {
+    busy,
+    canOperate,
+    run: (todo, request) =>
+      void settle(
+        act({
+          threadId: todo.threadId,
+          todoId: todo.id,
+          request: { ...request, expectedRevision: todo.revision },
+        }),
+        ({ notify }) => {
+          if (notify?.state === "pending")
+            setMessage(notify.error ?? "The agent was not told yet.");
+        },
+      ),
+    dismiss: (flag) => void settle(dismiss(flag)),
+  };
+
+  const titleOf = (threadId: string) => threadTitles.get(threadId) ?? "Agent";
+  const hasTodos = todos.some((todo) => todo.threadId === shown.threadId);
+  const empty = !hasTodos && (holds === undefined || holds.total === 0);
+  return (
+    <div className="flex min-h-0 flex-col gap-4">
+      {message === null ? null : (
+        <p role="status" className="text-sm">
+          {message}
+        </p>
+      )}
+      {!canOperate ? (
+        <p className="text-xs text-muted-foreground">
+          Read-only: acting on todos and flags needs orchestration operate access.
+        </p>
+      ) : null}
+      {empty ? (
+        <p className="text-sm text-muted-foreground">Nothing is parked or waiting on you.</p>
+      ) : null}
+      <TodoList
+        todos={todos}
+        flags={flags}
+        shown={shown}
+        titleOf={titleOf}
+        openThread={openThread}
+        actions={actions}
+      />
+      {holds === undefined ? null : (
+        <HoldsSections
+          holds={holds}
+          shown={shown}
+          openThread={openThread}
+          onOpenScripts={onOpenScripts}
+          actions={actions}
+        />
+      )}
+    </div>
+  );
+}

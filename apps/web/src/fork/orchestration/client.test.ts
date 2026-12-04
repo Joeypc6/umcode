@@ -18,6 +18,8 @@ import {
   opsStreamAt,
   type OpsState,
   putModeAt,
+  postFlagDismissAt,
+  postTodoActionAt,
   putModeWithRetry,
   putRoleAt,
   putRootOverrideAt,
@@ -35,11 +37,14 @@ import {
 } from "./usage/limits";
 import {
   CooldownView,
+  FlagView,
+  HoldsView,
   OpsPartialResponse,
   OpsResponse,
   RoleConfigView,
   RoleRoute,
   RootRoles,
+  TodoItem,
   TreeBurn,
   TreeNode,
   type ModesResponse,
@@ -823,7 +828,9 @@ describe("opsStreamAt with roles and burn", () => {
         opsStreamAt(OPS_URLS, NO_RETRY, DOCK_SECTIONS),
         served.client,
       );
-      expect(served.snapshotUrls[0]).toBe("http://x/ops?sections=mode,summary,tree,roles");
+      expect(served.snapshotUrls[0]).toBe(
+        "http://x/ops?sections=mode,summary,tree,roles,todos,holds,flags",
+      );
       expect(served.snapshotUrls).toContain("http://x/ops?sections=roles");
       expect(served.snapshotUrls.some((url) => sectionsOf(url)?.includes("burn") === true)).toBe(
         false,
@@ -1118,4 +1125,238 @@ describe("cooldown timing", () => {
     expect(cooldownFor([cooldown("opus", at(-1))], "claude", "opus", NOW)).toBeUndefined();
     expect(cooldownFor(list, "codex", "anything", NOW)).toBeUndefined();
   });
+});
+
+const TODO = {
+  threadId: THREAD,
+  id: "ship-it",
+  title: "Ship it",
+  status: "pending",
+  front: { state: "parked", why: "waiting", unparkCondition: "when green" },
+  doneCondition: null,
+  ref: null,
+  ownerThreadId: null,
+  originThreadId: THREAD,
+  checklist: [{ id: "a", text: "step", done: true }],
+  journal: [{ at: "2026-12-04T10:00:00.000Z", by: "agent", text: "started" }],
+  sortKey: 1,
+  revision: 3,
+  createdAt: "2026-12-04T10:00:00.000Z",
+  updatedAt: "2026-12-04T10:00:00.000Z",
+  closedAt: null,
+  closedBy: null,
+  handedUpFrom: null,
+};
+
+const FLAG = {
+  threadId: THREAD,
+  kind: "needs_recheck",
+  episode: "boot-1",
+  detail: { todoId: "ship-it", message: "watch lost" },
+  raisedAt: "2026-12-04T10:00:00.000Z",
+};
+
+const HOLDS = {
+  total: 2,
+  running: [
+    {
+      id: "h1",
+      section: "running",
+      kind: "script_run",
+      title: "Script",
+      detail: null,
+      threadId: null,
+      scriptRunId: "run-1",
+    },
+  ],
+  waiting: [
+    {
+      id: "h2",
+      section: "waiting",
+      kind: "flag",
+      title: "Recheck",
+      detail: null,
+      threadId: THREAD,
+      flagKind: "needs_recheck",
+      flagEpisode: "boot-1",
+      needsRecheck: true,
+    },
+  ],
+};
+
+describe("phase 3 wire schemas", () => {
+  const decodes = <S extends Schema.Top>(schema: S, value: unknown) =>
+    Schema.decodeUnknownOption(schema as never)(value)._tag === "Some";
+
+  it("decodes todos, flags, holds and a summary with holds", () => {
+    expect(decodes(TodoItem, TODO)).toBe(true);
+    expect(decodes(TodoItem, { ...TODO, needsRecheck: true })).toBe(true);
+    expect(decodes(TodoItem, { ...TODO, needsRecheck: false })).toBe(false);
+    expect(decodes(TodoItem, { ...TODO, id: "Bad Id" })).toBe(false);
+    expect(decodes(TodoItem, { ...TODO, status: "open" })).toBe(false);
+    expect(decodes(FlagView, FLAG)).toBe(true);
+    expect(decodes(FlagView, { ...FLAG, kind: "other" })).toBe(false);
+    expect(decodes(HoldsView, HOLDS)).toBe(true);
+    expect(decodes(TreeNode, { ...NODE, flags: [{ kind: "needs_recheck" }] })).toBe(true);
+    const ops = decodeOps({
+      version: 1,
+      mode: MODE,
+      summary: { active: 0, activeScripts: 0, holds: 4 },
+      tree: [],
+    });
+    expect(ops.summary.holds).toBe(4);
+  });
+});
+
+describe("mergeOps with todos, holds and flags", () => {
+  const current = decodeOps({
+    version: 1,
+    mode: MODE,
+    summary: { active: 1, activeScripts: 0 },
+    tree: [NODE],
+    todos: [TODO],
+    holds: HOLDS,
+    flags: [FLAG],
+  });
+
+  it("keeps held sections a partial does not name and replaces the ones it does", () => {
+    const withTree = mergeOps(current, { version: 1, tree: [] });
+    expect(withTree.todos).toBe(current.todos);
+    expect(withTree.holds).toBe(current.holds);
+    expect(withTree.flags).toBe(current.flags);
+    const next = mergeOps(
+      current,
+      decodeOpsPartial({
+        version: 1,
+        todos: [],
+        holds: { total: 0, running: [], waiting: [] },
+        flags: [],
+      }),
+    );
+    expect(next.todos).toEqual([]);
+    expect(next.holds?.total).toBe(0);
+    expect(next.flags).toEqual([]);
+  });
+
+  it("leaves the sections out until one arrives", () => {
+    const bare = mergeOps(decodeOps({ ...JSON.parse(opsBody(0)) }), { version: 1 });
+    expect("todos" in bare).toBe(false);
+    expect("holds" in bare).toBe(false);
+    expect("flags" in bare).toBe(false);
+  });
+
+  it("asks the dock for todos, holds and flags", () => {
+    expect(DOCK_SECTIONS).toEqual(["mode", "summary", "tree", "roles", "todos", "holds", "flags"]);
+  });
+});
+
+describe("summary holds", () => {
+  const ready = readyOf(modesBody());
+
+  it("applies a summary whose only change is holds, and ignores a repeat", () => {
+    const step = applyModesEvent(ready, {
+      type: "summary",
+      threadId: THREAD as never,
+      summary: { active: 2, activeScripts: 1, holds: 3 },
+    });
+    expect(step.refetch).toBe(false);
+    const next = step.state as ReadyModes;
+    expect(next.roots.get(THREAD)?.summary.holds).toBe(3);
+    const again = applyModesEvent(next, {
+      type: "summary",
+      threadId: THREAD as never,
+      summary: { active: 2, activeScripts: 1, holds: 3 },
+    });
+    expect(again).toEqual({ state: null, refetch: false });
+  });
+
+  it("keeps a root's identity across a snapshot that only repeats holds", () => {
+    const body = (holds: number) =>
+      JSON.parse(
+        modesBody({
+          roots: [{ ...root(THREAD, 2, 1), summary: { active: 2, activeScripts: 1, holds } }],
+        }),
+      ) as ModesResponse;
+    const first = readyModes(body(2), null);
+    expect(readyModes(body(2), first).roots.get(THREAD)).toBe(first.roots.get(THREAD));
+    expect(readyModes(body(5), first).roots.get(THREAD)).not.toBe(first.roots.get(THREAD));
+  });
+});
+
+describe("todo and flag mutations", () => {
+  const request = (status: number, body: unknown) => {
+    const seen: Array<{ method: string; url: string; body: string }> = [];
+    const client = HttpClient.make((req) =>
+      Effect.sync(() => {
+        const text = req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "";
+        seen.push({ method: req.method, url: req.url, body: text });
+        return HttpClientResponse.fromWeb(
+          req,
+          new Response(JSON.stringify(body), {
+            status,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }),
+    );
+    return { seen, client };
+  };
+
+  it.effect("posts a todo action and decodes the todo with its notify state", () =>
+    Effect.gen(function* () {
+      const { seen, client } = request(200, {
+        version: 1,
+        todo: { ...TODO, front: null, revision: 4 },
+        replayed: false,
+        notify: { state: "pending", error: "offline" },
+      });
+      const result = yield* postTodoActionAt("http://x/todos/ship-it/actions", {
+        action: "unpark",
+        expectedRevision: 3,
+        notify: true,
+      }).pipe(Effect.provideService(HttpClient.HttpClient, client));
+      expect(seen[0]?.method).toBe("POST");
+      expect(JSON.parse(seen[0]!.body)).toEqual({
+        action: "unpark",
+        expectedRevision: 3,
+        notify: true,
+      });
+      expect(result._tag === "Done" && result.value.todo.revision).toBe(4);
+      expect(result._tag === "Done" && result.value.notify?.state).toBe("pending");
+    }),
+  );
+
+  it.effect("reads a 409 as Stale with the current revision and sends nothing twice", () =>
+    Effect.gen(function* () {
+      const stale = request(409, { error: "stale", message: "Stale.", currentRevision: 9 });
+      const result = yield* postTodoActionAt("http://x/a", {
+        action: "retire",
+        expectedRevision: 3,
+      }).pipe(Effect.provideService(HttpClient.HttpClient, stale.client));
+      expect(result).toEqual({ _tag: "Stale", currentRevision: 9 });
+      expect(stale.seen).toHaveLength(1);
+    }),
+  );
+
+  it.effect("relays a refusal as Failed", () =>
+    Effect.gen(function* () {
+      const bad = request(422, { error: "bad_request", message: "Not open." });
+      const result = yield* postTodoActionAt("http://x/a", {
+        action: "done",
+        expectedRevision: 3,
+      }).pipe(Effect.provideService(HttpClient.HttpClient, bad.client));
+      expect(result).toEqual({ _tag: "Failed", message: "Not open." });
+    }),
+  );
+
+  it.effect("posts a flag dismiss with no body", () =>
+    Effect.gen(function* () {
+      const { seen, client } = request(200, { version: 1, dismissed: true });
+      const result = yield* postFlagDismissAt("http://x/flags/quiet/e1/dismiss").pipe(
+        Effect.provideService(HttpClient.HttpClient, client),
+      );
+      expect(seen[0]).toMatchObject({ method: "POST", url: "http://x/flags/quiet/e1/dismiss" });
+      expect(result._tag === "Done" && result.value.dismissed).toBe(true);
+    }),
+  );
 });
