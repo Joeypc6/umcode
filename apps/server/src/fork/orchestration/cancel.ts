@@ -34,8 +34,8 @@ import {
 import {
   environmentIdOf,
   MAX_WALK_HOPS,
-  readAcceptedStopReceipt,
   readRunThreadMap,
+  readStopReceipt,
 } from "./membershipCache.ts";
 import { enqueueAncestorCancel } from "./outbox.ts";
 import { OrchStore, type OrchStoreError } from "./store.ts";
@@ -344,6 +344,42 @@ const taskActive = Effect.fn("OrchCancel.taskActive")(function* (
 const cancelCommandId = (namespace: string, requestKey: string): string =>
   `command:mcp:${encodeURIComponent(namespace)}:cancel-task:${encodeURIComponent(requestKey)}`;
 
+const lookupStopReceipt = Effect.fn("OrchCancel.lookupStopReceipt")(function* (
+  services: Services,
+  stopCommandId: string,
+) {
+  if (services.receipts !== undefined) {
+    const receipt = yield* services.receipts.getByCommandId(CommandId.make(stopCommandId));
+    return Option.isSome(receipt)
+      ? {
+          aggregateKind: "thread",
+          threadId: receipt.value.threadId,
+          commandType: receipt.value.commandType,
+          status: receipt.value.status,
+        }
+      : null;
+  }
+  return yield* Effect.try({
+    try: () => readStopReceipt(stopCommandId),
+    catch: unexpected,
+  });
+});
+
+const isAcceptedStopFor = (
+  receipt: {
+    readonly aggregateKind: string;
+    readonly threadId: string;
+    readonly commandType: string;
+    readonly status: string;
+  } | null,
+  childThreadId: string,
+): boolean =>
+  receipt !== null &&
+  receipt.aggregateKind === "thread" &&
+  receipt.status === "accepted" &&
+  receipt.commandType === "thread.stop" &&
+  receipt.threadId === childThreadId;
+
 const taskStopCommitted = Effect.fn("OrchCancel.taskStopCommitted")(function* (
   services: Services,
   ownerId: string,
@@ -352,23 +388,8 @@ const taskStopCommitted = Effect.fn("OrchCancel.taskStopCommitted")(function* (
   stopCommandId?: string,
 ) {
   if (stopCommandId !== undefined) {
-    if (services.receipts !== undefined) {
-      const receipt = yield* services.receipts.getByCommandId(CommandId.make(stopCommandId));
-      if (
-        Option.isSome(receipt) &&
-        receipt.value.status === "accepted" &&
-        receipt.value.commandType === "thread.stop" &&
-        receipt.value.threadId === childThreadId
-      ) {
-        return true;
-      }
-    } else {
-      const accepted = yield* Effect.try({
-        try: () => readAcceptedStopReceipt(stopCommandId, childThreadId),
-        catch: unexpected,
-      });
-      if (accepted) return true;
-    }
+    const receipt = yield* lookupStopReceipt(services, stopCommandId);
+    if (isAcceptedStopFor(receipt, childThreadId)) return true;
   }
   const records = yield* services.threads.getThreadRecords(ThreadId.make(ownerId), ["subagents"], {
     subagentIds: [NodeId.make(taskId)],
@@ -734,6 +755,24 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
   const refused = refusalOf(initial.collected, effectiveCeiling);
   if (refused !== undefined) return yield* refused;
   const token = yield* newId;
+  const cancelKey = input.clientRequestId ?? token;
+  const cancelRequest =
+    input.clientRequestId === undefined ? { ...input, clientRequestId: cancelKey } : input;
+  const stopCommandId = cancelCommandId(caller.requestNamespace, cancelKey);
+  const priorReceipt = yield* lookupStopReceipt(services, stopCommandId).pipe(
+    Effect.mapError(unexpected),
+  );
+  if (
+    priorReceipt !== null &&
+    (priorReceipt.aggregateKind !== "thread" ||
+      priorReceipt.commandType !== "thread.stop" ||
+      priorReceipt.threadId !== target.threadId)
+  ) {
+    return yield* failure(
+      "invalid_request",
+      `Cancel request key ${cancelKey} collides with an existing ${priorReceipt.commandType} receipt. Nothing was stopped.`,
+    );
+  }
   const barrierIds = new Set<string>(initial.collected.threads.keys());
   const reason = input.reason ?? "stopped by ancestor cancel";
   const execution: ExecuteInput = { scope: caller, run, reason, stopped: new Set([input.taskId]) };
@@ -800,10 +839,6 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
                   }).pipe(Effect.as(1)),
                 ),
               );
-        const cancelKey = input.clientRequestId ?? token;
-        const cancelRequest =
-          input.clientRequestId === undefined ? { ...input, clientRequestId: cancelKey } : input;
-        const stopCommandId = cancelCommandId(caller.requestNamespace, cancelKey);
         const recorded = yield* recordCascadeIntent(services.store, {
           ownerThreadId: ownerId,
           childThreadId: target.threadId,
@@ -816,18 +851,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
         journalKey = recorded.key;
         const outcome = yield* run(ownerScope, cancelRequest).pipe(
           Effect.onExit((exit) => {
-            if (Exit.isSuccess(exit)) {
-              handoffPending = true;
-              return activatePreparedCascade(services.store, recorded.key).pipe(
-                Effect.asVoid,
-                Effect.catch((error) =>
-                  Effect.logWarning("Could not activate prepared cancel anchor.", {
-                    taskId: input.taskId,
-                    message: String(error),
-                  }),
-                ),
-              );
-            }
+            if (Exit.isSuccess(exit)) return Effect.void;
             return exitUnlessInterrupted(
               taskStopCommitted(services, ownerId, target.threadId, input.taskId, stopCommandId),
             ).pipe(
@@ -850,6 +874,29 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
               }),
             );
           }),
+        );
+        const afterReceipt = yield* lookupStopReceipt(services, stopCommandId).pipe(
+          Effect.mapError(unexpected),
+        );
+        if (afterReceipt !== null && !isAcceptedStopFor(afterReceipt, target.threadId)) {
+          yield* discardPreparedCascade(services.store, recorded.key).pipe(
+            Effect.asVoid,
+            Effect.catch(() => Effect.sync(() => void (handoffPending = true))),
+          );
+          return yield* failure(
+            "invalid_request",
+            `Cancel request key ${cancelKey} matched a ${afterReceipt.status} ${afterReceipt.commandType} receipt instead of an accepted thread.stop for the target. Nothing was stopped.`,
+          );
+        }
+        handoffPending = true;
+        yield* activatePreparedCascade(services.store, recorded.key).pipe(
+          Effect.asVoid,
+          Effect.catch((error) =>
+            Effect.logWarning("Could not activate prepared cancel anchor.", {
+              taskId: input.taskId,
+              message: String(error),
+            }),
+          ),
         );
         const unresolved: Array<PlanAction> = [];
         const first = yield* executeCancellationPlan(services, initial, execution);

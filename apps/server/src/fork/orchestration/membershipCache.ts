@@ -420,21 +420,41 @@ const fallbackMembership = (threadId: string): Membership | undefined => {
   }
 };
 
-/** True only when statev2.sqlite holds an accepted `thread.stop` receipt for this command and child thread. */
-export const readAcceptedStopReceipt = (commandId: string, childThreadId: string): boolean => {
+export interface StopReceiptInfo {
+  readonly aggregateKind: string;
+  readonly threadId: string;
+  readonly commandType: string;
+  readonly status: string;
+}
+
+/** Reads an orchestration command receipt from statev2.sqlite for Stop validation. */
+export const readStopReceipt = (commandId: string): StopReceiptInfo | null => {
   const db = handles.projection;
-  if (db === undefined) return false;
+  if (db === undefined) return null;
   try {
     const row = db
       .prepare(
-        `SELECT 1 AS hit FROM orchestration_command_receipts
-         WHERE command_id = ? AND aggregate_kind = 'thread' AND aggregate_id = ?
-           AND command_type = 'thread.stop' AND status = 'accepted' LIMIT 1`,
+        `SELECT aggregate_kind, aggregate_id, command_type, status FROM orchestration_command_receipts
+         WHERE command_id = ? LIMIT 1`,
       )
-      .get(commandId, childThreadId) as { readonly hit: number } | undefined;
-    return row?.hit === 1;
+      .get(commandId) as
+      | {
+          readonly aggregate_kind: string;
+          readonly aggregate_id: string;
+          readonly command_type: string;
+          readonly status: string;
+        }
+      | undefined;
+    return row === undefined
+      ? null
+      : {
+          aggregateKind: row.aggregate_kind,
+          threadId: row.aggregate_id,
+          commandType: row.command_type,
+          status: row.status,
+        };
   } catch (cause) {
-    if (cause instanceof Error && cause.message.includes("no such table")) return false;
+    if (cause instanceof Error && cause.message.includes("no such table")) return null;
     throw cause;
   }
 };
