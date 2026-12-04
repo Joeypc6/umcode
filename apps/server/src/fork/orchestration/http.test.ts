@@ -860,10 +860,34 @@ it.live(
           front: { state: "parked", why: "w", unparkCondition: "u" },
         });
         yield* retireFrontByAgent(store, ROOT, "real", "handed_up");
+        yield* store.todos.write({
+          threadId: ROOT,
+          id: "sys-null",
+          title: "System dropped without reason",
+          status: "dropped",
+          frontState: null,
+          why: null,
+          unparkCondition: null,
+          doneCondition: null,
+          ref: null,
+          ownerThreadId: null,
+          originThreadId: ROOT,
+          checklist: [],
+          journal: [],
+          sortKey: 999,
+          revision: 2,
+          createdAt: now,
+          updatedAt: now,
+          closedAt: now,
+          closedBy: "system",
+          closeReason: null,
+          lastFrontState: null,
+          handedUpFrom: null,
+        });
         const ops = (yield* (yield* client.get(
           `/api/fork/orchestration/threads/${ROOT}/ops?sections=todos`,
         )).json) as any;
-        expect(ops.todos.map((item: any) => item.id)).toEqual(["real"]);
+        expect(ops.todos.map((item: any) => item.id).toSorted()).toEqual(["real", "sys-null"]);
         const reopen = yield* post(
           client,
           `/api/fork/orchestration/threads/${ROOT}/todos/real/actions`,

@@ -248,7 +248,7 @@ export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) =>
       "Could not list todos.",
       sql<TodoDb>`SELECT * FROM fork_orch_todos
         WHERE thread_id IN (SELECT value FROM json_each(${ids(threadIds)}))
-          AND NOT (status = 'dropped' AND closed_by = 'system' AND close_reason = 'handed_up')
+          AND NOT (status = 'dropped' AND closed_by IS 'system' AND close_reason IS 'handed_up')
           AND (status IN ('pending','in_progress')
             OR (${closedSince} IS NOT NULL AND closed_at >= ${closedSince}))
         ORDER BY CASE WHEN status IN ('pending','in_progress') THEN 0 ELSE 1 END, thread_id, sort_key, id
