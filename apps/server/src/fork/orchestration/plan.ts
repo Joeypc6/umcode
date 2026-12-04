@@ -1,0 +1,3421 @@
+import { CommandId, ThreadId } from "@t3tools/contracts";
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+
+import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../../project/ProjectService.ts";
+import * as VcsProcess from "../../vcs/VcsProcess.ts";
+import { delegateRequestKey, isDispatching } from "./admission.ts";
+import * as Bus from "./bus.ts";
+import { linkOf } from "./context.ts";
+import { MEMBER_TASK_LIMIT } from "./instructions.ts";
+import type { PlanMetadataUpdate } from "./membership.ts";
+import { deliver } from "./outbox.ts";
+import { renderPlanBrief, renderPlanTree } from "./planBrief.ts";
+import {
+  canonicalizeOwnedPatterns,
+  compareUtf8,
+  computeGateDelta,
+  parseOwnedPattern,
+  readySet,
+  validatePlanGate1,
+  type GateEdgeInput,
+  type GateFindingInput,
+  type GateNodeInput,
+  type GateValidationResult,
+} from "./planGate.ts";
+import { validatePolicyRegex, type PolicyScanOptions } from "./planPolicyWorker.ts";
+import {
+  buildPlanView,
+  type PlanDecisionRow,
+  type PlanEdgeRow,
+  type PlanFindingRow,
+  type PlanNodeRow,
+  type PlanSnapshot,
+} from "./planStore.ts";
+import {
+  resolveExplicitBaseRef,
+  runRawGit,
+  verifyCheckoutDiff,
+  type VerifyCheckoutDiffHooks,
+} from "./planVerify.ts";
+import {
+  emptyPlanView,
+  PLAN_API_VERSION,
+  PLAN_COMMIT_SHA_PATTERN,
+  PLAN_INTERFACE_PATTERN,
+  PLAN_LIMITS,
+  type ArchivePlanResponse,
+  type DecisionAnswerInput,
+  type DecisionOption,
+  type DecisionPrerequisite,
+  type DecisionView,
+  type FindingView,
+  type NodeInput,
+  type PlanBaseSource,
+  type PlanConflictReason,
+  type PlanFindingSeverity,
+  type PlanFindingStatus,
+  type PlanNodeKind,
+  type PlanNodeStatus,
+  type PlanNodeView,
+  type PlanVerifyResult,
+  type Policy,
+  type ReopenDecisionResponse,
+  type ResolveDecisionResponse,
+} from "./planWire.ts";
+import { OrchStore, type OrchStoreError, type OutboxRow } from "./store.ts";
+
+const OWNER_PROOF_BRAND: unique symbol = Symbol("OwnerProof");
+
+export interface OwnerProof {
+  readonly [OWNER_PROOF_BRAND]: "owner_http_session";
+  readonly sessionId: string;
+}
+
+export const mintOwnerProof = (sessionId: string): OwnerProof =>
+  ({ [OWNER_PROOF_BRAND]: "owner_http_session", sessionId }) as OwnerProof;
+
+export class PlanStale extends Schema.TaggedError<PlanStale>()("PlanStale", {
+  message: Schema.String,
+  currentPlanId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  currentRevision: Schema.optionalKey(Schema.Int),
+}) {}
+
+export class PlanNotFound extends Schema.TaggedError<PlanNotFound>()("PlanNotFound", {
+  message: Schema.String,
+}) {}
+
+export class PlanConflictError extends Schema.TaggedError<PlanConflictError>()(
+  "PlanConflictError",
+  {
+    message: Schema.String,
+    reason: Schema.Literals([
+      "already_resolved",
+      "not_resolved",
+      "prerequisites",
+      "downstream_progressed",
+      "running",
+    ]),
+    affected: Schema.optionalKey(Schema.Array(Schema.String)),
+    prerequisites: Schema.optionalKey(
+      Schema.Array(
+        Schema.Struct({
+          nodeId: Schema.String,
+          status: Schema.Literals(["pending", "running", "done", "failed", "blocked"]),
+        }),
+      ),
+    ),
+  },
+) {}
+
+export class PlanInvalid extends Schema.TaggedError<PlanInvalid>()("PlanInvalid", {
+  message: Schema.String,
+}) {}
+
+export class PlanForbidden extends Schema.TaggedError<PlanForbidden>()("PlanForbidden", {
+  message: Schema.String,
+}) {}
+
+export type PlanError =
+  | PlanStale
+  | PlanNotFound
+  | PlanConflictError
+  | PlanInvalid
+  | PlanForbidden
+  | OrchStoreError;
+
+export type ReceiptProbe = "accepted" | "rejected" | "absent" | "store_error";
+
+export type RecoverOutcome =
+  | { readonly outcome: "noop" }
+  | { readonly outcome: "live" }
+  | { readonly outcome: "already_bound"; readonly threadId: string }
+  | { readonly outcome: "bound"; readonly threadId: string; readonly taskId: string }
+  | { readonly outcome: "released" }
+  | { readonly outcome: "unknown"; readonly reason: string };
+
+const DECISION_ONLY_OWNER = "Decision nodes are resolved or reopened by the owner in the Ops dock.";
+const FINDING_ON_DECISION_MSG =
+  "Findings belong to work nodes. Link this finding to the decision with decision_add linkedFindingIds instead.";
+const RUNNING_TO_BLOCKED_MSG =
+  "A running node cannot be blocked. Cancel its thread and mark it failed, then block it.";
+const BASE_UNKNOWN_MSG =
+  "Base commit could not be proven; supply an explicit baseRef via plan_update_node {nodeId, baseRef} or plan_verify_lane {nodeId, baseRef}, or release and relaunch.";
+const STALE_CLAIM_AGE_MS = 60_000;
+const OUTBOX_TEXT_MAX_CHARS = 6_000;
+const POLICY_JSON_MAX_BYTES = 16_000;
+const SMALL_GIT_OUTPUT_BYTES = 64 * 1024;
+
+// Mutated strictly under `store.withPlanLock(rootThreadId)`.
+const inFlightLaunches = new Set<string>();
+const planThreads = new Map<string, string>();
+
+export const resetPlanRuntimeForTests = (): void => {
+  inFlightLaunches.clear();
+  planThreads.clear();
+};
+
+export const planDelegateNamespace = (planId: string, nodeId: string): string =>
+  `fork-plan:${planId}:${nodeId}`;
+
+const publishPlan = (rootThreadId: string): void => {
+  Bus.publish({ type: "ops", rootThreadId, sections: ["plan"] });
+};
+
+const publishPlanAndDecisions = (rootThreadId: string): void => {
+  Bus.publish({ type: "ops", rootThreadId, sections: ["plan"] });
+  Bus.publish({ type: "ops", rootThreadId, sections: ["holds", "summary"] });
+  Bus.publish({ type: "summary", rootThreadId });
+};
+
+const clearPlanThreadsForRoot = (rootThreadId: string): void => {
+  for (const [threadId, root] of planThreads) {
+    if (root === rootThreadId) planThreads.delete(threadId);
+  }
+};
+
+const newPlanId = Effect.sync(() => `plan_${SecureRandom.uuidV4Unsafe().replaceAll("-", "")}`);
+const newAttemptId = Effect.sync(() => `la_${SecureRandom.uuidV4Unsafe().replaceAll("-", "")}`);
+
+const failInvalid = (message: string) => Effect.fail(new PlanInvalid({ message }));
+const failForbidden = (message: string) => Effect.fail(new PlanForbidden({ message }));
+const failNotFound = (message: string) => Effect.fail(new PlanNotFound({ message }));
+const failStale = (
+  message: string,
+  extra?: { readonly currentPlanId?: string | null; readonly currentRevision?: number },
+) =>
+  Effect.fail(
+    new PlanStale({
+      message,
+      ...(extra?.currentPlanId !== undefined ? { currentPlanId: extra.currentPlanId } : {}),
+      ...(extra?.currentRevision !== undefined ? { currentRevision: extra.currentRevision } : {}),
+    }),
+  );
+const failConflict = (
+  reason: PlanConflictReason,
+  message: string,
+  extra?: {
+    readonly affected?: ReadonlyArray<string>;
+    readonly prerequisites?: ReadonlyArray<DecisionPrerequisite>;
+  },
+) =>
+  Effect.fail(
+    new PlanConflictError({
+      reason,
+      message,
+      ...(extra?.affected !== undefined ? { affected: [...extra.affected] } : {}),
+      ...(extra?.prerequisites !== undefined ? { prerequisites: [...extra.prerequisites] } : {}),
+    }),
+  );
+
+const truncateCodeUnits = (text: string, maxChars: number): string => {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 0) return "";
+  let end = maxChars;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return text.slice(0, end);
+};
+
+const toGateNodes = (nodes: ReadonlyArray<PlanNodeRow>): ReadonlyArray<GateNodeInput> =>
+  nodes.map((node) => ({
+    nodeId: node.nodeId,
+    kind: node.kind,
+    status: node.status,
+    ownedFiles: node.ownedFiles,
+    interfacesProduced: node.produces,
+    interfacesConsumed: node.consumes,
+    launchCount: node.launchCount,
+    sortKey: node.sortKey,
+  }));
+
+const toGateEdges = (edges: ReadonlyArray<PlanEdgeRow>): ReadonlyArray<GateEdgeInput> =>
+  edges.map((edge) => ({ nodeId: edge.nodeId, dependsOn: edge.dependsOn }));
+
+const toGateFindings = (findings: ReadonlyArray<PlanFindingRow>): ReadonlyArray<GateFindingInput> =>
+  findings.map((finding) => ({
+    findingId: finding.findingId,
+    nodeId: finding.nodeId,
+    status: finding.status,
+  }));
+
+const canonicalizeInterfaces = (
+  items: ReadonlyArray<string> | undefined,
+  field: string,
+): Effect.Effect<ReadonlyArray<string>, PlanInvalid> => {
+  if (items === undefined || items.length === 0) return Effect.succeed([]);
+  const unique = new Set<string>();
+  for (const item of items) {
+    if (!PLAN_INTERFACE_PATTERN.test(item)) {
+      return failInvalid(`Invalid interface name "${item}" in ${field}.`);
+    }
+    unique.add(item);
+  }
+  if (unique.size > PLAN_LIMITS.maxInterfacesPerList) {
+    return failInvalid(`${field} exceeds ${PLAN_LIMITS.maxInterfacesPerList} interfaces.`);
+  }
+  return Effect.succeed([...unique].toSorted(compareUtf8));
+};
+
+const canonicalizeNodePatterns = (
+  kind: PlanNodeKind,
+  raw: ReadonlyArray<string> | undefined,
+): Effect.Effect<ReadonlyArray<string>, PlanInvalid> => {
+  if (raw === undefined || raw.length === 0) return Effect.succeed([]);
+  if (kind === "review" || kind === "decision") {
+    return failInvalid(`Nodes of kind "${kind}" cannot own files.`);
+  }
+  if (raw.length > PLAN_LIMITS.maxOwnedFilesPerNode) {
+    return failInvalid(`ownedFiles exceeds ${PLAN_LIMITS.maxOwnedFilesPerNode} patterns per node.`);
+  }
+  const canonical = canonicalizeOwnedPatterns(raw);
+  if (!canonical.ok) {
+    return failInvalid(`Invalid ownedFiles[${canonical.index}]: ${canonical.reason}.`);
+  }
+  return Effect.succeed(canonical.patterns);
+};
+
+const validatePolicyInput = (policy: Policy): Effect.Effect<Policy, PlanInvalid> => {
+  if (policy.rules.length > PLAN_LIMITS.maxPolicyRules) {
+    return failInvalid(`Policy allows at most ${PLAN_LIMITS.maxPolicyRules} rules.`);
+  }
+  const seenIds = new Set<string>();
+  const normalizedRules: Array<Policy["rules"][number]> = [];
+  for (const rule of policy.rules) {
+    if (seenIds.has(rule.id)) {
+      return failInvalid(`Duplicate policy rule id "${rule.id}".`);
+    }
+    seenIds.add(rule.id);
+    const regexCheck = validatePolicyRegex(rule.pattern, rule.flags);
+    if (!regexCheck.ok) {
+      return failInvalid(`Policy rule "${rule.id}" pattern invalid: ${regexCheck.message}`);
+    }
+    let pathGlob: string | undefined;
+    if (rule.pathGlob !== undefined) {
+      const parsedGlob = parseOwnedPattern(rule.pathGlob);
+      if (!parsedGlob.ok) {
+        return failInvalid(`Policy rule "${rule.id}" pathGlob invalid: ${parsedGlob.reason}.`);
+      }
+      pathGlob = parsedGlob.pattern.canonical;
+    }
+    normalizedRules.push({
+      id: rule.id,
+      description: rule.description,
+      pattern: rule.pattern,
+      ...(rule.flags === undefined ? {} : { flags: rule.flags }),
+      ...(pathGlob === undefined ? {} : { pathGlob }),
+      scope: rule.scope,
+    });
+  }
+  const builtins = [...new Set(policy.builtins)].toSorted(compareUtf8);
+  const normalized: Policy = { rules: normalizedRules, builtins };
+  if (JSON.stringify(normalized).length > POLICY_JSON_MAX_BYTES) {
+    return failInvalid(`Serialized policy exceeds ${POLICY_JSON_MAX_BYTES} bytes.`);
+  }
+  return Effect.succeed(normalized);
+};
+
+const checkGraphLimits = (
+  nodes: ReadonlyArray<{
+    readonly ownedFiles: ReadonlyArray<string>;
+    readonly produces: ReadonlyArray<string>;
+    readonly consumes: ReadonlyArray<string>;
+  }>,
+  edgeCount: number,
+): Effect.Effect<void, PlanInvalid> => {
+  if (nodes.length > PLAN_LIMITS.maxNodes) {
+    return failInvalid(`Plan cannot exceed ${PLAN_LIMITS.maxNodes} nodes.`);
+  }
+  if (edgeCount > PLAN_LIMITS.maxEdges) {
+    return failInvalid(`Plan cannot exceed ${PLAN_LIMITS.maxEdges} edges.`);
+  }
+  let totalPatterns = 0;
+  let leadingWildcards = 0;
+  let totalInterfaces = 0;
+  for (const node of nodes) {
+    totalPatterns += node.ownedFiles.length;
+    totalInterfaces += node.produces.length + node.consumes.length;
+    for (const raw of node.ownedFiles) {
+      const parsed = parseOwnedPattern(raw);
+      if (!parsed.ok) return failInvalid(`Invalid ownedFiles pattern "${raw}": ${parsed.reason}.`);
+      if (parsed.pattern.hasLeadingWildcard) leadingWildcards += 1;
+    }
+  }
+  if (totalPatterns > PLAN_LIMITS.maxOwnedFilesPerPlan) {
+    return failInvalid(
+      `Plan cannot exceed ${PLAN_LIMITS.maxOwnedFilesPerPlan} owned file patterns total.`,
+    );
+  }
+  if (leadingWildcards > PLAN_LIMITS.maxLeadingWildcardPatterns) {
+    return failInvalid(
+      `Plan cannot exceed ${PLAN_LIMITS.maxLeadingWildcardPatterns} leading-wildcard patterns.`,
+    );
+  }
+  if (totalInterfaces > PLAN_LIMITS.maxInterfaceRefsPerPlan) {
+    return failInvalid(
+      `Plan cannot exceed ${PLAN_LIMITS.maxInterfaceRefsPerPlan} interface references total.`,
+    );
+  }
+  return Effect.void;
+};
+
+const enforceGateWrite = (
+  before: GateValidationResult,
+  after: GateValidationResult,
+): Effect.Effect<void, PlanInvalid> => {
+  const delta = computeGateDelta(before, after);
+  if (delta.budgetExceeded) {
+    return failInvalid(
+      "Gate-1 validation exceeded the deterministic work budget; simplify owned file patterns.",
+    );
+  }
+  if (!delta.allowed) {
+    return failInvalid(`Gate-1 rejected the write (new errors: ${delta.addedKeys.join(", ")}).`);
+  }
+  return Effect.void;
+};
+
+const requireLiveRootAndPlan = Effect.fn("OrchPlan.requireLiveRootAndPlan")(function* (
+  store: OrchStore["Service"],
+  rootThreadId: string,
+  expectedPlanId?: string,
+) {
+  const mode = yield* store.getMode(rootThreadId);
+  if (mode === null || mode.deletedAt !== null) {
+    return yield* failStale("Orchestration root no longer exists.", { currentPlanId: null });
+  }
+  const active = yield* store.plans.getActive(rootThreadId);
+  if (expectedPlanId !== undefined) {
+    if (active === null || active.planId !== expectedPlanId) {
+      return yield* failStale("Plan is no longer active.", {
+        currentPlanId: active?.planId ?? null,
+      });
+    }
+    return { mode, plan: active };
+  }
+  if (active === null) {
+    return yield* failNotFound("No active plan for this orchestration tree.");
+  }
+  return { mode, plan: active };
+});
+
+const transitiveDependents = (
+  nodeId: string,
+  edges: ReadonlyArray<PlanEdgeRow>,
+): ReadonlySet<string> => {
+  const reverse = new Map<string, Array<string>>();
+  for (const edge of edges) {
+    const list = reverse.get(edge.dependsOn) ?? [];
+    list.push(edge.nodeId);
+    reverse.set(edge.dependsOn, list);
+  }
+  const visited = new Set<string>();
+  const stack = [...(reverse.get(nodeId) ?? [])];
+  while (stack.length > 0) {
+    const next = stack.pop()!;
+    if (visited.has(next)) continue;
+    visited.add(next);
+    for (const dep of reverse.get(next) ?? []) {
+      if (!visited.has(dep)) stack.push(dep);
+    }
+  }
+  return visited;
+};
+
+const isChildQuiescent = Effect.fn("OrchPlan.isChildQuiescent")(function* (threadId: string) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const shell = yield* threads
+    .getThreadShell(ThreadId.make(threadId))
+    .pipe(Effect.orElseSucceed(() => null));
+  if (shell === null || shell.deletedAt !== null) {
+    return { quiescent: true, worktreePath: null as string | null };
+  }
+  const quiescent = shell.activeRunId === null && (shell.pendingBackgroundTasks?.length ?? 0) === 0;
+  return { quiescent, worktreePath: shell.worktreePath ?? null };
+});
+
+const resolveRealpathOrSelf = Effect.fn("OrchPlan.resolveRealpathOrSelf")(function* (
+  targetPath: string,
+) {
+  const fsOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
+  if (Option.isNone(fsOpt)) return targetPath;
+  return yield* fsOpt.value.realPath(targetPath).pipe(Effect.orElseSucceed(() => targetPath));
+});
+
+const collectExcludedCheckouts = Effect.fn("OrchPlan.collectExcludedCheckouts")(function* (
+  store: OrchStore["Service"],
+  rootThreadId: string,
+  planId: string,
+  excludeNodeId: string,
+) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const projects = yield* Effect.serviceOption(ProjectService.ProjectService);
+  const excluded: Array<string> = [];
+  const rootShell = yield* threads
+    .getThreadShell(ThreadId.make(rootThreadId))
+    .pipe(Effect.orElseSucceed(() => null));
+  if (rootShell !== null) {
+    if (rootShell.worktreePath !== null) excluded.push(rootShell.worktreePath);
+    if (Option.isSome(projects)) {
+      const project = yield* projects.value.getById(rootShell.projectId).pipe(
+        Effect.map(Option.getOrUndefined),
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (project !== undefined) excluded.push(project.workspaceRoot);
+    }
+  }
+  const runningNodes = yield* store.plans.listRunningNodes(planId);
+  for (const node of runningNodes) {
+    if (node.nodeId === excludeNodeId || node.worktreePath === null) continue;
+    excluded.push(node.worktreePath);
+  }
+  return excluded;
+});
+
+const isCheckoutIsolated = Effect.fn("OrchPlan.isCheckoutIsolated")(function* (
+  candidatePath: string,
+  excludedPaths: ReadonlyArray<string>,
+) {
+  const candidateReal = yield* resolveRealpathOrSelf(candidatePath);
+  for (const excluded of excludedPaths) {
+    const excludedReal = yield* resolveRealpathOrSelf(excluded);
+    if (excludedReal === candidateReal) return { isolated: false, realPath: candidateReal };
+  }
+  return { isolated: true, realPath: candidateReal };
+});
+
+const resolveRootHead = Effect.fn("OrchPlan.resolveRootHead")(function* (rootThreadId: string) {
+  const vcsOpt = yield* Effect.serviceOption(VcsProcess.VcsProcess);
+  if (Option.isNone(vcsOpt)) {
+    return yield* failInvalid("git is unavailable here");
+  }
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const projects = yield* Effect.serviceOption(ProjectService.ProjectService);
+  const rootShell = yield* threads
+    .getThreadShell(ThreadId.make(rootThreadId))
+    .pipe(Effect.orElseSucceed(() => null));
+  if (rootShell === null) {
+    return yield* failInvalid("Root thread checkout could not be resolved.");
+  }
+  let cwd = rootShell.worktreePath;
+  if (cwd === null && Option.isSome(projects)) {
+    const project = yield* projects.value.getById(rootShell.projectId).pipe(
+      Effect.map(Option.getOrUndefined),
+      Effect.orElseSucceed(() => undefined),
+    );
+    cwd = project?.workspaceRoot ?? null;
+  }
+  if (cwd === null) {
+    return yield* failInvalid("File-owning plan nodes require a git repository checkout.");
+  }
+  const headRes = yield* runRawGit({
+    operation: "OrchPlan.resolveRootHead",
+    cwd,
+    args: ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
+    maxOutputBytes: SMALL_GIT_OUTPUT_BYTES,
+  }).pipe(
+    Effect.provideService(VcsProcess.VcsProcess, vcsOpt.value),
+    Effect.orElseSucceed(() => null),
+  );
+  if (headRes === null || headRes.exitCode !== 0) {
+    return yield* failInvalid("File-owning plan nodes require a git repository with a valid HEAD.");
+  }
+  const head = headRes.stdout.toString("ascii").trim();
+  if (!PLAN_COMMIT_SHA_PATTERN.test(head)) {
+    return yield* failInvalid("Resolved root HEAD is not a valid commit OID.");
+  }
+  return head;
+});
+
+const resolveBaseRefWithServices = Effect.fn("OrchPlan.resolveBaseRefWithServices")(function* (
+  worktreePath: string,
+  baseRef: string,
+) {
+  const vcsOpt = yield* Effect.serviceOption(VcsProcess.VcsProcess);
+  const fsOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
+  if (Option.isNone(vcsOpt) || Option.isNone(fsOpt)) {
+    return yield* failInvalid("git is unavailable here");
+  }
+  const resolved = yield* resolveExplicitBaseRef(worktreePath, baseRef).pipe(
+    Effect.provideService(VcsProcess.VcsProcess, vcsOpt.value),
+    Effect.provideService(FileSystem.FileSystem, fsOpt.value),
+  );
+  if (!resolved.ok) return yield* failInvalid(resolved.detail);
+  return resolved;
+});
+
+export const probeReceipt = Effect.fn("OrchPlan.probeReceipt")(function* (
+  commandId: string,
+): Effect.fn.Return<ReceiptProbe> {
+  const receipts = yield* Effect.serviceOption(CommandReceiptStore.CommandReceiptStoreV2);
+  if (Option.isNone(receipts)) return "store_error";
+  const result = yield* receipts.value
+    .getByCommandId(CommandId.make(commandId))
+    .pipe(Effect.result);
+  if (result._tag === "Failure") return "store_error";
+  if (Option.isNone(result.success)) return "absent";
+  return result.success.value.status;
+});
+
+const resolveChildForAcceptedCommand = Effect.fn("OrchPlan.resolveChildForAcceptedCommand")(
+  function* (store: OrchStore["Service"], rootThreadId: string, activeCommandId: string) {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const taskId = derive.delegatedTaskNode({ commandId: CommandId.make(activeCommandId) });
+    const records = yield* threads
+      .getThreadRecords(ThreadId.make(rootThreadId), ["subagents"], { subagentIds: [taskId] })
+      .pipe(Effect.orElseSucceed(() => null));
+    const subagent = records?.subagents?.find(
+      (candidate) => candidate.id === taskId && candidate.origin === "app_owned",
+    );
+    if (subagent?.childThreadId != null) {
+      return { threadId: subagent.childThreadId, taskId };
+    }
+    const member = yield* store.memberByTask(taskId).pipe(Effect.orElseSucceed(() => null));
+    if (member !== null) {
+      return { threadId: member.threadId, taskId };
+    }
+    return null;
+  },
+);
+
+const pinPlanNodeWorktree = Effect.fn("OrchPlan.pinPlanNodeWorktree")(function* (input: {
+  readonly rootThreadId: string;
+  readonly planId: string;
+  readonly nodeId: string;
+  readonly launchAttemptId: string;
+  readonly threadId: string;
+  readonly worktreePathHint?: string | null | undefined;
+}) {
+  const store = yield* OrchStore;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  let worktreePath = input.worktreePathHint ?? null;
+  if (worktreePath === null) {
+    const shell = yield* threads
+      .getThreadShell(ThreadId.make(input.threadId))
+      .pipe(Effect.orElseSucceed(() => null));
+    worktreePath = shell?.worktreePath ?? null;
+  }
+  if (worktreePath === null) return false;
+  const realWorktree = yield* resolveRealpathOrSelf(worktreePath);
+  const updated = yield* store.withPlanLock(
+    input.rootThreadId,
+    store.transaction(
+      Effect.gen(function* () {
+        const mode = yield* store.getMode(input.rootThreadId);
+        if (mode === null || mode.deletedAt !== null) return false;
+        const active = yield* store.plans.getActive(input.rootThreadId);
+        if (active === null || active.planId !== input.planId) return false;
+        const node = yield* store.plans.getNode(input.planId, input.nodeId);
+        if (
+          node === null ||
+          node.status !== "running" ||
+          node.launchAttemptId !== input.launchAttemptId ||
+          node.threadId !== input.threadId
+        ) {
+          return false;
+        }
+        if (node.ownedFiles.length === 0) {
+          if (node.worktreePath !== null) return false;
+          const bound = yield* store.plans.bindNodeExecution(input.planId, input.nodeId, {
+            launchAttemptId: input.launchAttemptId,
+            threadId: input.threadId,
+            taskId: node.taskId,
+            worktreePath: realWorktree,
+          });
+          return bound !== null;
+        }
+        if (node.baseSource !== null) return false;
+        const pinned = yield* store.plans.pinNodeBase(input.planId, input.nodeId, {
+          launchAttemptId: input.launchAttemptId,
+          worktreePath: realWorktree,
+          baseCommitSha: null,
+          baseSource: "unknown",
+        });
+        return pinned !== null;
+      }),
+    ),
+  );
+  if (updated) publishPlan(input.rootThreadId);
+  return updated;
+});
+
+export const handlePlanMetadataUpdate = Effect.fn("OrchPlan.handlePlanMetadataUpdate")(function* (
+  update: PlanMetadataUpdate,
+) {
+  const store = yield* OrchStore;
+  const node = yield* store.plans.getNode(update.planId, update.nodeId);
+  if (
+    node === null ||
+    node.status !== "running" ||
+    node.launchAttemptId === null ||
+    node.threadId !== update.threadId
+  ) {
+    return;
+  }
+  if (node.worktreePath !== null && (node.ownedFiles.length === 0 || node.baseSource !== null)) {
+    return;
+  }
+  yield* pinPlanNodeWorktree({
+    rootThreadId: update.rootThreadId,
+    planId: update.planId,
+    nodeId: update.nodeId,
+    launchAttemptId: node.launchAttemptId,
+    threadId: update.threadId,
+    worktreePathHint: update.worktreePath,
+  });
+});
+
+export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function* (
+  rootThreadId: string,
+  planId: string,
+  nodeId: string,
+  launchAttemptId: string,
+): Effect.fn.Return<
+  RecoverOutcome,
+  OrchStoreError,
+  OrchStore | ThreadManagementService.ThreadManagementService
+> {
+  const store = yield* OrchStore;
+  const snapshot = yield* store.withPlanLock(
+    rootThreadId,
+    Effect.gen(function* () {
+      const mode = yield* store.getMode(rootThreadId);
+      if (mode === null || mode.deletedAt !== null) return { kind: "noop" as const };
+      const active = yield* store.plans.getActive(rootThreadId);
+      if (active === null || active.planId !== planId) return { kind: "noop" as const };
+      const node = yield* store.plans.getNode(planId, nodeId);
+      if (node === null || node.status !== "running" || node.launchAttemptId !== launchAttemptId) {
+        return { kind: "noop" as const };
+      }
+      if (inFlightLaunches.has(launchAttemptId)) return { kind: "live" as const };
+      if (node.threadId !== null) {
+        return {
+          kind: "already_bound" as const,
+          threadId: node.threadId,
+          needsPin:
+            node.ownedFiles.length > 0 && (node.worktreePath === null || node.baseSource === null),
+        };
+      }
+      return {
+        kind: "probe" as const,
+        epoch: node.dispatchEpoch,
+        origin: node.dispatchCommandId,
+        ownedFiles: node.ownedFiles,
+      };
+    }),
+  );
+
+  if (snapshot.kind === "noop") return { outcome: "noop" };
+  if (snapshot.kind === "live") return { outcome: "live" };
+  if (snapshot.kind === "already_bound") {
+    if (snapshot.needsPin) {
+      yield* pinPlanNodeWorktree({
+        rootThreadId,
+        planId,
+        nodeId,
+        launchAttemptId,
+        threadId: snapshot.threadId,
+      }).pipe(Effect.ignore);
+    }
+    return { outcome: "already_bound", threadId: snapshot.threadId };
+  }
+
+  if (snapshot.origin === null) {
+    return { outcome: "unknown", reason: "missing_dispatch_command_id" };
+  }
+
+  const route = yield* store.getRoute(snapshot.origin);
+  const activeCommandId = route?.activeCommandId ?? snapshot.origin;
+  const receipt = yield* probeReceipt(activeCommandId);
+  const reservation = yield* store.reservationByKey("local_delegate", activeCommandId);
+  const dispatchingNow = reservation !== null && isDispatching(reservation.id);
+
+  if (receipt === "accepted") {
+    const resolved = yield* resolveChildForAcceptedCommand(store, rootThreadId, activeCommandId);
+    if (resolved === null) {
+      return { outcome: "unknown", reason: "child_not_projected" };
+    }
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const childShell = yield* threads
+      .getThreadShell(ThreadId.make(resolved.threadId))
+      .pipe(Effect.orElseSucceed(() => null));
+    const rawWorktree = childShell?.worktreePath ?? null;
+    const realWorktree = rawWorktree === null ? null : yield* resolveRealpathOrSelf(rawWorktree);
+
+    const bound = yield* store.withPlanLock(
+      rootThreadId,
+      store.transaction(
+        Effect.gen(function* () {
+          if (inFlightLaunches.has(launchAttemptId)) return false;
+          const mode = yield* store.getMode(rootThreadId);
+          if (mode === null || mode.deletedAt !== null) return false;
+          const active = yield* store.plans.getActive(rootThreadId);
+          if (active === null || active.planId !== planId) return false;
+          const node = yield* store.plans.getNode(planId, nodeId);
+          if (
+            node === null ||
+            node.status !== "running" ||
+            node.launchAttemptId !== launchAttemptId ||
+            node.dispatchEpoch !== snapshot.epoch
+          ) {
+            return false;
+          }
+          const updated = yield* store.plans.bindNodeExecution(planId, nodeId, {
+            launchAttemptId,
+            expectedEpoch: snapshot.epoch,
+            threadId: resolved.threadId,
+            taskId: resolved.taskId,
+            ...(realWorktree !== null
+              ? {
+                  worktreePath: realWorktree,
+                  ...(snapshot.ownedFiles.length > 0
+                    ? { baseCommitSha: null, baseSource: "unknown" as PlanBaseSource }
+                    : {}),
+                }
+              : {}),
+          });
+          if (updated === null) return false;
+          planThreads.set(resolved.threadId, rootThreadId);
+          return true;
+        }),
+      ),
+    );
+    if (bound) {
+      publishPlan(rootThreadId);
+      return { outcome: "bound", threadId: resolved.threadId, taskId: resolved.taskId };
+    }
+    return { outcome: "noop" };
+  }
+
+  if (receipt === "store_error") {
+    return { outcome: "unknown", reason: "store_error" };
+  }
+
+  // Narrow (a) live check: a stranded dispatching route whose reservation was already released falls through to (c).
+  const isLive =
+    dispatchingNow ||
+    reservation?.state === "reserved" ||
+    (route?.state === "dispatching" && reservation?.state !== "released");
+  if (isLive) {
+    return { outcome: "live" };
+  }
+
+  const confirmedPreDispatchFailure =
+    receipt === "rejected" ||
+    reservation?.state === "released" ||
+    route?.state === "refused" ||
+    (route === null && reservation === null);
+
+  if (!confirmedPreDispatchFailure) {
+    return { outcome: "unknown", reason: "unclassified" };
+  }
+
+  const released = yield* store.withPlanLock(
+    rootThreadId,
+    store.transaction(
+      Effect.gen(function* () {
+        if (inFlightLaunches.has(launchAttemptId)) return false;
+        const mode = yield* store.getMode(rootThreadId);
+        if (mode === null || mode.deletedAt !== null) return false;
+        const active = yield* store.plans.getActive(rootThreadId);
+        if (active === null || active.planId !== planId) return false;
+        const node = yield* store.plans.getNode(planId, nodeId);
+        if (
+          node === null ||
+          node.status !== "running" ||
+          node.launchAttemptId !== launchAttemptId ||
+          node.dispatchEpoch !== snapshot.epoch
+        ) {
+          return false;
+        }
+        const reset = yield* store.plans.transitionNodeToPending(planId, nodeId, {
+          expectedAttemptId: launchAttemptId,
+          expectedEpoch: snapshot.epoch,
+        });
+        return reset !== null;
+      }),
+    ),
+  );
+  if (released) {
+    publishPlan(rootThreadId);
+    return { outcome: "released" };
+  }
+  return { outcome: "noop" };
+});
+
+const recoverStalePlanClaimsForRoot = Effect.fn("OrchPlan.recoverStalePlanClaimsForRoot")(
+  function* (rootThreadId: string) {
+    const store = yield* OrchStore;
+    const plan = yield* store.plans.getActive(rootThreadId);
+    if (plan === null) return;
+    const running = yield* store.plans.listRunningNodes(plan.planId);
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    for (const node of running) {
+      if (node.launchAttemptId === null) continue;
+      if (node.threadId === null) {
+        const claimedMs = node.claimedAt === null ? 0 : Date.parse(node.claimedAt);
+        if (nowMs - claimedMs >= STALE_CLAIM_AGE_MS) {
+          yield* recoverPlanClaim(
+            rootThreadId,
+            plan.planId,
+            node.nodeId,
+            node.launchAttemptId,
+          ).pipe(Effect.ignore);
+        }
+      } else if (
+        node.ownedFiles.length > 0 &&
+        (node.worktreePath === null || node.baseSource === null)
+      ) {
+        yield* pinPlanNodeWorktree({
+          rootThreadId,
+          planId: plan.planId,
+          nodeId: node.nodeId,
+          launchAttemptId: node.launchAttemptId,
+          threadId: node.threadId,
+        }).pipe(Effect.ignore);
+      }
+    }
+  },
+);
+
+export const bootPlanRecover = Effect.fn("OrchPlan.bootPlanRecover")(function* () {
+  const store = yield* OrchStore;
+  planThreads.clear();
+  const bound = yield* store.plans.listRunningBoundThreads();
+  for (const row of bound) {
+    planThreads.set(row.threadId, row.rootThreadId);
+  }
+  const running = yield* store.plans.listRunningNodes();
+  const rootByPlan = new Map<string, string>();
+  for (const node of running) {
+    if (node.launchAttemptId === null) continue;
+    let rootThreadId = rootByPlan.get(node.planId);
+    if (rootThreadId === undefined) {
+      const resolvedRoot = yield* store.plans.getPlanRoot(node.planId);
+      if (resolvedRoot === null) continue;
+      rootThreadId = resolvedRoot;
+      rootByPlan.set(node.planId, rootThreadId);
+    }
+    if (node.threadId === null) {
+      yield* recoverPlanClaim(rootThreadId, node.planId, node.nodeId, node.launchAttemptId).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Boot plan claim recovery failed for node.", {
+            planId: node.planId,
+            nodeId: node.nodeId,
+            message: error.message,
+          }),
+        ),
+      );
+    } else if (
+      node.ownedFiles.length > 0 &&
+      (node.worktreePath === null || node.baseSource === null)
+    ) {
+      yield* pinPlanNodeWorktree({
+        rootThreadId,
+        planId: node.planId,
+        nodeId: node.nodeId,
+        launchAttemptId: node.launchAttemptId,
+        threadId: node.threadId,
+      }).pipe(Effect.ignore);
+    }
+  }
+});
+
+const emptyGateResult: GateValidationResult = validatePlanGate1([], [], []);
+
+export interface PlanInitArgs {
+  readonly rootThreadId: string;
+  readonly callerId: string;
+  readonly title: string;
+  readonly replace?: boolean | undefined;
+  readonly expectedRevision?: number | undefined;
+  readonly policy?: Policy | undefined;
+  readonly nodes?: ReadonlyArray<NodeInput> | undefined;
+}
+
+export const initPlan = Effect.fn("OrchPlan.initPlan")(function* (args: PlanInitArgs) {
+  const store = yield* OrchStore;
+  const title = args.title.trim();
+  if (title.length === 0 || title.length > PLAN_LIMITS.maxPlanTitle) {
+    return yield* failInvalid(`Plan title must be 1..${PLAN_LIMITS.maxPlanTitle} characters.`);
+  }
+  const normalizedPolicy =
+    args.policy === undefined
+      ? { rules: [], builtins: [] }
+      : yield* validatePolicyInput(args.policy);
+
+  const rawNodes = args.nodes ?? [];
+  const seenNodeIds = new Set<string>();
+  const normalizedNodes: Array<{
+    readonly nodeId: string;
+    readonly title: string;
+    readonly kind: PlanNodeKind;
+    readonly allowEmpty: boolean;
+    readonly ownedFiles: ReadonlyArray<string>;
+    readonly produces: ReadonlyArray<string>;
+    readonly consumes: ReadonlyArray<string>;
+    readonly artifactPath: string | null;
+    readonly notes: string | null;
+    readonly sortKey: number;
+    readonly dependsOn: ReadonlyArray<string>;
+  }> = [];
+  const edges: Array<{ readonly nodeId: string; readonly dependsOn: string }> = [];
+
+  for (let i = 0; i < rawNodes.length; i++) {
+    const item = rawNodes[i]!;
+    if (item.kind === "decision") {
+      return yield* failInvalid("Use decision_add to create decision nodes.");
+    }
+    if (seenNodeIds.has(item.nodeId)) {
+      return yield* failInvalid(`Duplicate nodeId "${item.nodeId}" in plan_init.`);
+    }
+    seenNodeIds.add(item.nodeId);
+    const ownedFiles = yield* canonicalizeNodePatterns(item.kind, item.ownedFiles);
+    const produces = yield* canonicalizeInterfaces(item.produces, "produces");
+    const consumes = yield* canonicalizeInterfaces(item.consumes, "consumes");
+    const deps = [...new Set(item.dependsOn ?? [])].toSorted(compareUtf8);
+    if (deps.length > PLAN_LIMITS.maxDependsOnPerNode) {
+      return yield* failInvalid(
+        `Node "${item.nodeId}" exceeds ${PLAN_LIMITS.maxDependsOnPerNode} dependencies.`,
+      );
+    }
+    for (const dep of deps) {
+      if (dep === item.nodeId) {
+        return yield* failInvalid(`Node "${item.nodeId}" cannot depend on itself.`);
+      }
+      edges.push({ nodeId: item.nodeId, dependsOn: dep });
+    }
+    normalizedNodes.push({
+      nodeId: item.nodeId,
+      title: item.title,
+      kind: item.kind,
+      allowEmpty: item.allowEmpty === true,
+      ownedFiles,
+      produces,
+      consumes,
+      artifactPath: item.artifactPath ?? null,
+      notes: item.notes ?? null,
+      sortKey: item.sortKey ?? i,
+      dependsOn: deps,
+    });
+  }
+
+  yield* checkGraphLimits(normalizedNodes, edges.length);
+
+  const gateNodes: ReadonlyArray<GateNodeInput> = normalizedNodes.map((n) => ({
+    nodeId: n.nodeId,
+    kind: n.kind,
+    status: "pending",
+    ownedFiles: n.ownedFiles,
+    interfacesProduced: n.produces,
+    interfacesConsumed: n.consumes,
+    dependsOn: n.dependsOn,
+    sortKey: n.sortKey,
+  }));
+  const afterGate = validatePlanGate1(gateNodes, [], []);
+  yield* enforceGateWrite(emptyGateResult, afterGate);
+
+  const planId = yield* newPlanId;
+  const runBody = store.transaction(
+    Effect.gen(function* () {
+      const mode = yield* store.getMode(args.rootThreadId);
+      if (mode === null || mode.deletedAt !== null) {
+        return yield* failStale("Orchestration root no longer exists.", { currentPlanId: null });
+      }
+      const existing = yield* store.plans.getActive(args.rootThreadId);
+      if (existing !== null) {
+        if (args.replace !== true) {
+          return yield* failInvalid(
+            "An active plan already exists; pass replace: true to replace it.",
+          );
+        }
+        if (args.expectedRevision !== undefined && existing.revision !== args.expectedRevision) {
+          return yield* failStale("Plan changed since you read it.", {
+            currentRevision: existing.revision,
+          });
+        }
+        const snap = (yield* store.plans.getSnapshot(existing.planId))!;
+        const running = snap.nodes.filter((n) => n.status === "running");
+        if (running.length > 0) {
+          return yield* failConflict("running", "Cannot replace plan while nodes are running.", {
+            affected: running.map((n) => n.nodeId).toSorted(compareUtf8),
+          });
+        }
+        const pendingDecisions = snap.decisions.filter((d) => d.status === "pending");
+        if (pendingDecisions.length > 0) {
+          return yield* failInvalid(
+            "Cannot replace plan while owner decisions are pending; the owner must resolve or archive it.",
+          );
+        }
+        const openFindings = snap.findings.filter(
+          (f) => f.status === "open" || f.status === "assigned",
+        );
+        if (openFindings.length > 0) {
+          return yield* failInvalid(
+            "Cannot replace plan while findings are open or assigned; close them or ask the owner to archive.",
+          );
+        }
+        yield* store.plans.replace({
+          planId,
+          rootThreadId: args.rootThreadId,
+          title,
+          createdBy: args.callerId,
+          policy: normalizedPolicy,
+          nodes: normalizedNodes,
+          edges,
+          abandonReason: "plan replaced",
+        });
+        clearPlanThreadsForRoot(args.rootThreadId);
+      } else {
+        yield* store.plans.init({
+          planId,
+          rootThreadId: args.rootThreadId,
+          title,
+          createdBy: args.callerId,
+          policy: normalizedPolicy,
+          nodes: normalizedNodes,
+          edges,
+        });
+      }
+      const snapshot = (yield* store.plans.getSnapshot(planId))!;
+      return buildPlanView(snapshot);
+    }),
+  );
+
+  // `replace: true` abandons outbox rows, so take thread lock before plan lock.
+  const view =
+    args.replace === true
+      ? yield* store.withThreadLock(
+          args.rootThreadId,
+          store.withPlanLock(args.rootThreadId, runBody),
+        )
+      : yield* store.withPlanLock(args.rootThreadId, runBody);
+
+  publishPlanAndDecisions(args.rootThreadId);
+  return view;
+});
+
+export interface PlanAddNodeArgs {
+  readonly rootThreadId: string;
+  readonly planId?: string | undefined;
+  readonly expectedRevision?: number | undefined;
+  readonly node: NodeInput;
+}
+
+export const addPlanNode = Effect.fn("OrchPlan.addPlanNode")(function* (args: PlanAddNodeArgs) {
+  const store = yield* OrchStore;
+  if (args.node.kind === "decision") {
+    return yield* failInvalid("Use decision_add to create decision nodes.");
+  }
+  const ownedFiles = yield* canonicalizeNodePatterns(args.node.kind, args.node.ownedFiles);
+  const produces = yield* canonicalizeInterfaces(args.node.produces, "produces");
+  const consumes = yield* canonicalizeInterfaces(args.node.consumes, "consumes");
+  const deps = [...new Set(args.node.dependsOn ?? [])].toSorted(compareUtf8);
+  if (deps.length > PLAN_LIMITS.maxDependsOnPerNode) {
+    return yield* failInvalid(`dependsOn exceeds ${PLAN_LIMITS.maxDependsOnPerNode} items.`);
+  }
+  if (deps.includes(args.node.nodeId)) {
+    return yield* failInvalid(`Node "${args.node.nodeId}" cannot depend on itself.`);
+  }
+
+  const result = yield* store.withPlanLock(
+    args.rootThreadId,
+    store.transaction(
+      Effect.gen(function* () {
+        const { plan } = yield* requireLiveRootAndPlan(store, args.rootThreadId, args.planId);
+        if (args.expectedRevision !== undefined && plan.revision !== args.expectedRevision) {
+          return yield* failStale("Plan changed since you read it.", {
+            currentRevision: plan.revision,
+          });
+        }
+        const snap = (yield* store.plans.getSnapshot(plan.planId))!;
+        if (snap.nodes.some((n) => n.nodeId === args.node.nodeId)) {
+          return yield* failInvalid(`Node "${args.node.nodeId}" already exists in this plan.`);
+        }
+        const existingNodeIds = new Set(snap.nodes.map((n) => n.nodeId));
+        for (const dep of deps) {
+          if (!existingNodeIds.has(dep)) {
+            return yield* failInvalid(`Dependency "${dep}" does not exist in this plan.`);
+          }
+        }
+        const nextNodes = [
+          ...snap.nodes.map((n) => ({
+            ownedFiles: n.ownedFiles,
+            produces: n.produces,
+            consumes: n.consumes,
+          })),
+          { ownedFiles, produces, consumes },
+        ];
+        yield* checkGraphLimits(nextNodes, snap.edges.length + deps.length);
+
+        const beforeGate = validatePlanGate1(
+          toGateNodes(snap.nodes),
+          toGateEdges(snap.edges),
+          toGateFindings(snap.findings),
+        );
+        const addedGateNode: GateNodeInput = {
+          nodeId: args.node.nodeId,
+          kind: args.node.kind,
+          status: "pending",
+          ownedFiles,
+          interfacesProduced: produces,
+          interfacesConsumed: consumes,
+          sortKey: args.node.sortKey ?? snap.nodes.length,
+        };
+        const afterEdges: ReadonlyArray<GateEdgeInput> = [
+          ...toGateEdges(snap.edges),
+          ...deps.map((dependsOn) => ({ nodeId: args.node.nodeId, dependsOn })),
+        ];
+        const afterGate = validatePlanGate1(
+          [...toGateNodes(snap.nodes), addedGateNode],
+          afterEdges,
+          toGateFindings(snap.findings),
+        );
+        yield* enforceGateWrite(beforeGate, afterGate);
+
+        yield* store.plans.addNode(plan.planId, {
+          nodeId: args.node.nodeId,
+          title: args.node.title,
+          kind: args.node.kind,
+          allowEmpty: args.node.allowEmpty,
+          ownedFiles,
+          produces,
+          consumes,
+          artifactPath: args.node.artifactPath,
+          notes: args.node.notes,
+          sortKey: args.node.sortKey,
+        });
+        for (const dep of deps) {
+          yield* store.plans.addEdge(plan.planId, args.node.nodeId, dep);
+        }
+        const updatedSnap = (yield* store.plans.getSnapshot(plan.planId))!;
+        const view = buildPlanView(updatedSnap);
+        const node = view.nodes.find((n) => n.nodeId === args.node.nodeId)!;
+        return { planId: plan.planId, planRevision: updatedSnap.plan.revision, node, view };
+      }),
+    ),
+  );
+
+  publishPlan(args.rootThreadId);
+  return result;
+});
+
+export interface PlanUpdateNodeArgs {
+  readonly rootThreadId: string;
+  readonly planId?: string | undefined;
+  readonly expectedRevision?: number | undefined;
+  readonly nodeId: string;
+  readonly title?: string | undefined;
+  readonly status?: PlanNodeStatus | undefined;
+  readonly dependsOn?: ReadonlyArray<string> | undefined;
+  readonly ownedFiles?: ReadonlyArray<string> | undefined;
+  readonly produces?: ReadonlyArray<string> | undefined;
+  readonly consumes?: ReadonlyArray<string> | undefined;
+  readonly allowEmpty?: boolean | undefined;
+  readonly artifactPath?: string | null | undefined;
+  readonly notes?: string | null | undefined;
+  readonly sortKey?: number | undefined;
+  readonly threadId?: string | undefined;
+  readonly baseRef?: string | undefined;
+}
+
+export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
+  args: PlanUpdateNodeArgs,
+) {
+  const store = yield* OrchStore;
+
+  const prelim = yield* store.withPlanLock(
+    args.rootThreadId,
+    Effect.gen(function* () {
+      const { plan } = yield* requireLiveRootAndPlan(store, args.rootThreadId, args.planId);
+      const node = yield* store.plans.getNode(plan.planId, args.nodeId);
+      if (node === null) return yield* failNotFound(`Node "${args.nodeId}" not found.`);
+      if (args.expectedRevision !== undefined && node.revision !== args.expectedRevision) {
+        return yield* failStale("Node changed since you read it.", {
+          currentRevision: node.revision,
+        });
+      }
+      return { plan, node };
+    }),
+  );
+
+  // External checks (quiescence, recovery, manual bind worktree, explicit baseRef) run outside the plan lock.
+  let manualBindInfo: {
+    readonly threadId: string;
+    readonly taskId: string | null;
+    readonly worktreePath: string | null;
+    readonly baseCommitSha: string | null;
+    readonly baseSource: PlanBaseSource | null;
+  } | null = null;
+  let explicitBasePin: { readonly baseCommitSha: string; readonly launchAttemptId: string } | null =
+    null;
+
+  if (args.status === "running" && prelim.node.status === "pending") {
+    if (prelim.node.kind === "decision") return yield* failForbidden(DECISION_ONLY_OWNER);
+    if (args.threadId === undefined) {
+      return yield* failInvalid('Manual bind to "running" requires threadId.');
+    }
+    const member = yield* store.getMember(args.threadId);
+    if (member === null || member.deletedAt !== null || member.rootThreadId !== args.rootThreadId) {
+      return yield* failInvalid(`Thread ${args.threadId} is not a live member of this tree.`);
+    }
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const shell = yield* threads
+      .getThreadShell(ThreadId.make(args.threadId))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (shell === null || shell.deletedAt !== null) {
+      return yield* failInvalid(`Thread ${args.threadId} is no longer live.`);
+    }
+    if (prelim.node.ownedFiles.length > 0) {
+      if (shell.worktreePath === null) {
+        return yield* failInvalid("File-owning nodes require an isolated worktree checkout.");
+      }
+      const excluded = yield* collectExcludedCheckouts(
+        store,
+        args.rootThreadId,
+        prelim.plan.planId,
+        prelim.node.nodeId,
+      );
+      const iso = yield* isCheckoutIsolated(shell.worktreePath, excluded);
+      if (!iso.isolated) {
+        return yield* failInvalid(
+          "File-owning nodes require an isolated worktree distinct from root, project, and other running lanes.",
+        );
+      }
+      if (args.baseRef === undefined) {
+        return yield* failInvalid(
+          "Manual bind of a file-owning node requires an explicit baseRef ancestor of HEAD.",
+        );
+      }
+      const resolved = yield* resolveBaseRefWithServices(iso.realPath, args.baseRef);
+      manualBindInfo = {
+        threadId: args.threadId,
+        taskId: member.taskId,
+        worktreePath: iso.realPath,
+        baseCommitSha: resolved.baseCommitSha,
+        baseSource: "manual",
+      };
+    } else {
+      const worktreePath =
+        shell.worktreePath === null ? null : yield* resolveRealpathOrSelf(shell.worktreePath);
+      manualBindInfo = {
+        threadId: args.threadId,
+        taskId: member.taskId,
+        worktreePath,
+        baseCommitSha: null,
+        baseSource: null,
+      };
+    }
+  } else if (args.baseRef !== undefined) {
+    if (prelim.node.status !== "running" || prelim.node.ownedFiles.length === 0) {
+      return yield* failInvalid(
+        "baseRef can only be supplied for a running file-owning node or manual bind.",
+      );
+    }
+    if (prelim.node.baseSource === "prepared" || prelim.node.baseSource === "manual") {
+      return yield* failInvalid(
+        `Base commit is already pinned (${prelim.node.baseSource}) and cannot be overwritten.`,
+      );
+    }
+    if (prelim.node.worktreePath === null || prelim.node.launchAttemptId === null) {
+      return yield* failInvalid("The worktree is still being prepared.");
+    }
+    const resolved = yield* resolveBaseRefWithServices(prelim.node.worktreePath, args.baseRef);
+    explicitBasePin = {
+      baseCommitSha: resolved.baseCommitSha,
+      launchAttemptId: prelim.node.launchAttemptId,
+    };
+  }
+
+  const leavingRunning =
+    prelim.node.status === "running" &&
+    args.status !== undefined &&
+    args.status !== "running" &&
+    args.status !== "blocked";
+  const retryingFailed = prelim.node.status === "failed" && args.status === "pending";
+
+  if (leavingRunning) {
+    if (prelim.node.launchAttemptId !== null && inFlightLaunches.has(prelim.node.launchAttemptId)) {
+      return yield* failInvalid(
+        `Launch ${prelim.node.launchAttemptId} is still in flight; wait for it to settle.`,
+      );
+    }
+    if (prelim.node.threadId === null && prelim.node.launchAttemptId !== null) {
+      const recovered = yield* recoverPlanClaim(
+        args.rootThreadId,
+        prelim.plan.planId,
+        prelim.node.nodeId,
+        prelim.node.launchAttemptId,
+      );
+      if (recovered.outcome === "live" || recovered.outcome === "unknown") {
+        return yield* failInvalid(
+          `Launch ${prelim.node.launchAttemptId} has not settled yet (${recovered.outcome}); cannot transition out of running.`,
+        );
+      }
+      if (recovered.outcome === "released" && args.status === "pending") {
+        const snap = (yield* store.plans.getSnapshot(prelim.plan.planId))!;
+        const view = buildPlanView(snap);
+        return {
+          planId: prelim.plan.planId,
+          planRevision: snap.plan.revision,
+          node: view.nodes.find((n) => n.nodeId === args.nodeId)!,
+          view,
+        };
+      }
+      if (recovered.outcome === "bound") {
+        const q = yield* isChildQuiescent(recovered.threadId);
+        if (!q.quiescent) {
+          return yield* failInvalid(
+            `${linkOf(recovered.threadId)} is still running; cancel it with t3_orch_cancel first.`,
+          );
+        }
+      }
+    } else if (prelim.node.threadId !== null) {
+      const q = yield* isChildQuiescent(prelim.node.threadId);
+      if (!q.quiescent) {
+        return yield* failInvalid(
+          `${linkOf(prelim.node.threadId)} is still running; cancel it with t3_orch_cancel first.`,
+        );
+      }
+    }
+  } else if (retryingFailed && prelim.node.threadId !== null) {
+    const q = yield* isChildQuiescent(prelim.node.threadId);
+    if (!q.quiescent) {
+      return yield* failInvalid(
+        `${linkOf(prelim.node.threadId)} is still running; cancel it with t3_orch_cancel first.`,
+      );
+    }
+  }
+
+  const normalizedOwned =
+    args.ownedFiles === undefined
+      ? undefined
+      : yield* canonicalizeNodePatterns(prelim.node.kind, args.ownedFiles);
+  const normalizedProduces =
+    args.produces === undefined
+      ? undefined
+      : yield* canonicalizeInterfaces(args.produces, "produces");
+  const normalizedConsumes =
+    args.consumes === undefined
+      ? undefined
+      : yield* canonicalizeInterfaces(args.consumes, "consumes");
+  const normalizedDeps =
+    args.dependsOn === undefined ? undefined : [...new Set(args.dependsOn)].toSorted(compareUtf8);
+  if (normalizedDeps !== undefined) {
+    if (normalizedDeps.length > PLAN_LIMITS.maxDependsOnPerNode) {
+      return yield* failInvalid(`dependsOn exceeds ${PLAN_LIMITS.maxDependsOnPerNode} items.`);
+    }
+    if (normalizedDeps.includes(args.nodeId)) {
+      return yield* failInvalid(`Node "${args.nodeId}" cannot depend on itself.`);
+    }
+  }
+
+  const manualAttemptId = manualBindInfo !== null ? yield* newAttemptId : null;
+
+  const result = yield* store.withPlanLock(
+    args.rootThreadId,
+    store.transaction(
+      Effect.gen(function* () {
+        const { plan } = yield* requireLiveRootAndPlan(store, args.rootThreadId, args.planId);
+        const snap = (yield* store.plans.getSnapshot(plan.planId))!;
+        const node = snap.nodes.find((n) => n.nodeId === args.nodeId);
+        if (node === null || node === undefined) {
+          return yield* failNotFound(`Node "${args.nodeId}" not found.`);
+        }
+        if (args.expectedRevision !== undefined && node.revision !== args.expectedRevision) {
+          return yield* failStale("Node changed since you read it.", {
+            currentRevision: node.revision,
+          });
+        }
+
+        if (node.kind === "decision") {
+          if (args.status !== undefined && args.status !== node.status) {
+            return yield* failForbidden(DECISION_ONLY_OWNER);
+          }
+          if (normalizedDeps !== undefined) {
+            const decision = snap.decisions.find((d) => d.nodeId === node.nodeId);
+            if (decision !== undefined && decision.status === "pending") {
+              return yield* failForbidden(
+                `${decision.decisionId}'s prerequisites are fixed until the owner answers.`,
+              );
+            }
+            return yield* failInvalid("Decision node dependencies cannot be modified.");
+          }
+          if (
+            args.title !== undefined ||
+            normalizedOwned !== undefined ||
+            normalizedProduces !== undefined ||
+            normalizedConsumes !== undefined ||
+            args.allowEmpty !== undefined
+          ) {
+            return yield* failInvalid("Decision node topology fields cannot be modified.");
+          }
+        }
+
+        const topologyChanged =
+          args.title !== undefined ||
+          normalizedDeps !== undefined ||
+          normalizedOwned !== undefined ||
+          normalizedProduces !== undefined ||
+          normalizedConsumes !== undefined ||
+          args.allowEmpty !== undefined ||
+          args.sortKey !== undefined;
+
+        if (topologyChanged && (node.status === "running" || node.status === "done")) {
+          return yield* failInvalid(
+            `Topology fields cannot be edited while node "${node.nodeId}" is ${node.status}.`,
+          );
+        }
+
+        if (normalizedDeps !== undefined) {
+          const existingNodeIds = new Set(snap.nodes.map((n) => n.nodeId));
+          for (const dep of normalizedDeps) {
+            if (!existingNodeIds.has(dep)) {
+              return yield* failInvalid(`Dependency "${dep}" does not exist in this plan.`);
+            }
+          }
+          const currentDeps = snap.edges
+            .filter((e) => e.nodeId === node.nodeId)
+            .map((e) => e.dependsOn);
+          const nextDepSet = new Set(normalizedDeps);
+          for (const removedDep of currentDeps) {
+            if (nextDepSet.has(removedDep)) continue;
+            const depNode = snap.nodes.find((n) => n.nodeId === removedDep);
+            if (depNode?.kind === "decision") {
+              const dec = snap.decisions.find((d) => d.nodeId === removedDep);
+              if (dec === undefined || dec.status !== "resolved") {
+                return yield* failForbidden(
+                  `Cannot remove gate into unresolved decision ${dec?.decisionId ?? removedDep}.`,
+                );
+              }
+            }
+          }
+        }
+
+        if (topologyChanged) {
+          const nextOwned = normalizedOwned ?? node.ownedFiles;
+          const nextProduces = normalizedProduces ?? node.produces;
+          const nextConsumes = normalizedConsumes ?? node.consumes;
+          const nextEdges =
+            normalizedDeps === undefined
+              ? snap.edges
+              : [
+                  ...snap.edges.filter((e) => e.nodeId !== node.nodeId),
+                  ...normalizedDeps.map((dependsOn) => ({
+                    planId: plan.planId,
+                    nodeId: node.nodeId,
+                    dependsOn,
+                  })),
+                ];
+          const nextNodes = snap.nodes.map((n) =>
+            n.nodeId === node.nodeId
+              ? { ...n, ownedFiles: nextOwned, produces: nextProduces, consumes: nextConsumes }
+              : n,
+          );
+          yield* checkGraphLimits(nextNodes, nextEdges.length);
+          const beforeGate = validatePlanGate1(
+            toGateNodes(snap.nodes),
+            toGateEdges(snap.edges),
+            toGateFindings(snap.findings),
+          );
+          const afterGate = validatePlanGate1(
+            toGateNodes(nextNodes),
+            toGateEdges(nextEdges),
+            toGateFindings(snap.findings),
+          );
+          yield* enforceGateWrite(beforeGate, afterGate);
+        }
+
+        const hasPatch =
+          args.title !== undefined ||
+          normalizedOwned !== undefined ||
+          normalizedProduces !== undefined ||
+          normalizedConsumes !== undefined ||
+          args.allowEmpty !== undefined ||
+          args.artifactPath !== undefined ||
+          (args.notes !== undefined && args.status === undefined) ||
+          args.sortKey !== undefined;
+
+        if (hasPatch) {
+          yield* store.plans.updateNode(plan.planId, node.nodeId, {
+            ...(args.title === undefined ? {} : { title: args.title }),
+            ...(args.allowEmpty === undefined ? {} : { allowEmpty: args.allowEmpty }),
+            ...(normalizedOwned === undefined ? {} : { ownedFiles: normalizedOwned }),
+            ...(normalizedProduces === undefined ? {} : { produces: normalizedProduces }),
+            ...(normalizedConsumes === undefined ? {} : { consumes: normalizedConsumes }),
+            ...(args.artifactPath === undefined ? {} : { artifactPath: args.artifactPath }),
+            ...(args.notes !== undefined && args.status === undefined ? { notes: args.notes } : {}),
+            ...(args.sortKey === undefined ? {} : { sortKey: args.sortKey }),
+          });
+        }
+
+        if (normalizedDeps !== undefined) {
+          yield* store.plans.replaceNodeDependencies(plan.planId, node.nodeId, normalizedDeps);
+        }
+
+        if (explicitBasePin !== null) {
+          if (
+            node.status !== "running" ||
+            node.launchAttemptId !== explicitBasePin.launchAttemptId
+          ) {
+            return yield* failStale("Node launch attempt changed while resolving baseRef.");
+          }
+          if (node.baseSource === "prepared" || node.baseSource === "manual") {
+            return yield* failInvalid(
+              `Base commit is already pinned (${node.baseSource}) and cannot be overwritten.`,
+            );
+          }
+          yield* store.plans.pinNodeBase(plan.planId, node.nodeId, {
+            launchAttemptId: explicitBasePin.launchAttemptId,
+            baseCommitSha: explicitBasePin.baseCommitSha,
+            baseSource: "manual",
+            allowOverwriteUnknown: true,
+          });
+        }
+
+        if (args.status !== undefined && args.status !== node.status) {
+          const from = node.status;
+          const to = args.status;
+
+          if (from === "running" && to === "blocked") {
+            return yield* failInvalid(RUNNING_TO_BLOCKED_MSG);
+          }
+
+          if (from === "pending" && to === "running") {
+            if (manualBindInfo === null || manualAttemptId === null) {
+              return yield* failInvalid("Manual bind metadata missing.");
+            }
+            const currentSnap = (yield* store.plans.getSnapshot(plan.planId))!;
+            const gNodes = toGateNodes(currentSnap.nodes);
+            const gEdges = toGateEdges(currentSnap.edges);
+            const gate = validatePlanGate1(gNodes, gEdges, toGateFindings(currentSnap.findings));
+            if (!gate.valid) {
+              return yield* failInvalid(
+                "Plan failed Gate-1 validation; fix errors before starting.",
+              );
+            }
+            const ready = readySet(gNodes, gEdges, gate);
+            if (!ready.ready.includes(node.nodeId)) {
+              const withheld = ready.withheld.find((w) => w.nodeId === node.nodeId);
+              if (withheld !== undefined) {
+                return yield* failInvalid(
+                  `Node "${node.nodeId}" overlaps with running node "${withheld.runningNodeId}".`,
+                );
+              }
+              return yield* failInvalid(`Node "${node.nodeId}" is not ready to start.`);
+            }
+            yield* store.plans.claimNode(plan.planId, node.nodeId, {
+              launchAttemptId: manualAttemptId,
+              dispatchCommandId: `manual:${plan.planId}:${node.nodeId}:${manualAttemptId}`,
+              clientRequestAlias: null,
+              claimRootHead: null,
+              threadId: manualBindInfo.threadId,
+              taskId: manualBindInfo.taskId,
+              worktreePath: manualBindInfo.worktreePath,
+              baseCommitSha: manualBindInfo.baseCommitSha,
+              baseSource: manualBindInfo.baseSource,
+            });
+            planThreads.set(manualBindInfo.threadId, args.rootThreadId);
+          } else if (from === "running" && to === "done") {
+            if (node.ownedFiles.length > 0) {
+              return yield* failInvalid(
+                "File-owning nodes can only be marked done through plan_verify_lane with markDone: true.",
+              );
+            }
+            const openOnNode = snap.findings.filter(
+              (f) => f.nodeId === node.nodeId && (f.status === "open" || f.status === "assigned"),
+            );
+            if (openOnNode.length > 0) {
+              return yield* failInvalid(
+                `Cannot mark "${node.nodeId}" done while findings are open: ${openOnNode.map((f) => f.findingId).join(", ")}.`,
+              );
+            }
+            yield* store.plans.transitionNodeStatus(plan.planId, node.nodeId, {
+              status: "done",
+              ...(args.notes === undefined ? {} : { notes: args.notes }),
+            });
+            if (node.threadId !== null) planThreads.delete(node.threadId);
+          } else if (from === "running" && to === "failed") {
+            if (args.notes === undefined || args.notes === null || args.notes.trim().length === 0) {
+              return yield* failInvalid('Transitioning a running node to "failed" requires notes.');
+            }
+            yield* store.plans.transitionNodeStatus(plan.planId, node.nodeId, {
+              status: "failed",
+              notes: args.notes,
+            });
+            if (node.threadId !== null) planThreads.delete(node.threadId);
+          } else if (from === "running" && to === "pending") {
+            yield* store.plans.transitionNodeToPending(
+              plan.planId,
+              node.nodeId,
+              args.notes === undefined ? undefined : { notes: args.notes },
+            );
+            if (node.threadId !== null) planThreads.delete(node.threadId);
+          } else if ((from === "pending" || from === "failed") && to === "blocked") {
+            if (args.notes === undefined || args.notes === null || args.notes.trim().length === 0) {
+              return yield* failInvalid('Transitioning a node to "blocked" requires notes.');
+            }
+            yield* store.plans.transitionNodeStatus(plan.planId, node.nodeId, {
+              status: "blocked",
+              notes: args.notes,
+            });
+          } else if (from === "blocked" && to === "pending") {
+            yield* store.plans.transitionNodeToPending(
+              plan.planId,
+              node.nodeId,
+              args.notes === undefined ? undefined : { notes: args.notes },
+            );
+          } else if (from === "blocked" && to === "failed") {
+            yield* store.plans.transitionNodeStatus(plan.planId, node.nodeId, {
+              status: "failed",
+              ...(args.notes === undefined ? {} : { notes: args.notes }),
+            });
+          } else if (from === "failed" && to === "pending") {
+            yield* store.plans.transitionNodeToPending(
+              plan.planId,
+              node.nodeId,
+              args.notes === undefined ? undefined : { notes: args.notes },
+            );
+          } else if (from === "done" && to === "pending") {
+            const dependents = transitiveDependents(node.nodeId, snap.edges);
+            const progressed = snap.nodes
+              .filter(
+                (n) => dependents.has(n.nodeId) && (n.status === "running" || n.status === "done"),
+              )
+              .map((n) => n.nodeId)
+              .toSorted(compareUtf8);
+            if (progressed.length > 0) {
+              return yield* failConflict(
+                "downstream_progressed",
+                `Cannot reopen "${node.nodeId}" because downstream nodes are running or done: ${progressed.join(", ")}.`,
+                { affected: progressed.slice(0, PLAN_LIMITS.maxConflictItems) },
+              );
+            }
+            yield* store.plans.transitionNodeToPending(
+              plan.planId,
+              node.nodeId,
+              args.notes === undefined ? undefined : { notes: args.notes },
+            );
+          } else {
+            return yield* failInvalid(
+              `Transition "${from}" -> "${to}" is not allowed for node "${node.nodeId}".`,
+            );
+          }
+        }
+
+        const updatedSnap = (yield* store.plans.getSnapshot(plan.planId))!;
+        const view = buildPlanView(updatedSnap);
+        const updatedNode = view.nodes.find((n) => n.nodeId === args.nodeId)!;
+        return {
+          planId: plan.planId,
+          planRevision: updatedSnap.plan.revision,
+          node: updatedNode,
+          view,
+        };
+      }),
+    ),
+  );
+
+  publishPlan(args.rootThreadId);
+  return result;
+});
+
+export const removePlanNode = Effect.fn("OrchPlan.removePlanNode")(function* (args: {
+  readonly rootThreadId: string;
+  readonly planId?: string | undefined;
+  readonly expectedRevision?: number | undefined;
+  readonly nodeId: string;
+}) {
+  const store = yield* OrchStore;
+  const result = yield* store.withPlanLock(
+    args.rootThreadId,
+    store.transaction(
+      Effect.gen(function* () {
+        const { plan } = yield* requireLiveRootAndPlan(store, args.rootThreadId, args.planId);
+        if (args.expectedRevision !== undefined && plan.revision !== args.expectedRevision) {
+          return yield* failStale("Plan changed since you read it.", {
+            currentRevision: plan.revision,
+          });
+        }
+        const snap = (yield* store.plans.getSnapshot(plan.planId))!;
+        const node = snap.nodes.find((n) => n.nodeId === args.nodeId);
+        if (node === undefined) return yield* failNotFound(`Node "${args.nodeId}" not found.`);
+        if (node.kind === "decision") return yield* failForbidden(DECISION_ONLY_OWNER);
+        if (node.status === "running" || node.status === "done") {
+          return yield* failInvalid(`Cannot remove ${node.status} node "${node.nodeId}".`);
+        }
+        const dependents = snap.edges.filter((e) => e.dependsOn === node.nodeId);
+        if (dependents.length > 0) {
+          return yield* failInvalid(
+            `Cannot remove "${node.nodeId}"; depended on by: ${dependents.map((e) => e.nodeId).join(", ")}.`,
+          );
+        }
+        const attachedFindings = snap.findings.filter((f) => f.nodeId === node.nodeId);
+        if (attachedFindings.length > 0) {
+          return yield* failInvalid(
+            `Cannot remove "${node.nodeId}" because findings reference it: ${attachedFindings.map((f) => f.findingId).join(", ")}.`,
+          );
+        }
+        const stampCount = yield* store.plans.countStamps(plan.planId, node.nodeId);
+        if (stampCount > 0) {
+          return yield* failInvalid(
+            `Cannot remove "${node.nodeId}" because it has verification stamps.`,
+          );
+        }
+        for (const edge of snap.edges) {
+          if (edge.nodeId !== node.nodeId) continue;
+          const target = snap.nodes.find((n) => n.nodeId === edge.dependsOn);
+          if (target?.kind === "decision") {
+            const dec = snap.decisions.find((d) => d.nodeId === target.nodeId);
+            if (dec === undefined || dec.status !== "resolved") {
+              return yield* failForbidden(
+                `Cannot remove "${node.nodeId}" while it is gated by unresolved decision ${dec?.decisionId ?? target.nodeId}.`,
+              );
+            }
+          }
+        }
+
+        const remainingNodes = snap.nodes.filter((n) => n.nodeId !== node.nodeId);
+        const remainingEdges = snap.edges.filter(
+          (e) => e.nodeId !== node.nodeId && e.dependsOn !== node.nodeId,
+        );
+        const beforeGate = validatePlanGate1(
+          toGateNodes(snap.nodes),
+          toGateEdges(snap.edges),
+          toGateFindings(snap.findings),
+        );
+        const afterGate = validatePlanGate1(
+          toGateNodes(remainingNodes),
+          toGateEdges(remainingEdges),
+          toGateFindings(snap.findings),
+        );
+        yield* enforceGateWrite(beforeGate, afterGate);
+
+        yield* store.plans.removeNode(plan.planId, node.nodeId);
+        const updatedSnap = (yield* store.plans.getSnapshot(plan.planId))!;
+        const view = buildPlanView(updatedSnap);
+        return {
+          planId: plan.planId,
+          planRevision: updatedSnap.plan.revision,
+          removedNodeId: node.nodeId,
+          view,
+        };
+      }),
+    ),
+  );
+  publishPlan(args.rootThreadId);
+  return result;
+});
+
+export const updatePlanPolicy = Effect.fn("OrchPlan.updatePlanPolicy")(function* (args: {
+  readonly rootThreadId: string;
+  readonly planId?: string | undefined;
+  readonly expectedRevision?: number | undefined;
+  readonly policy: Policy;
+}) {
+  const store = yield* OrchStore;
+  const normalized = yield* validatePolicyInput(args.policy);
+  const updated = yield* store.withPlanLock(
+    args.rootThreadId,
+    store.transaction(
+      Effect.gen(function* () {
+        const { plan } = yield* requireLiveRootAndPlan(store, args.rootThreadId, args.planId);
+        if (args.expectedRevision !== undefined && plan.revision !== args.expectedRevision) {
+          return yield* failStale("Plan changed since you read it.", {
+            currentRevision: plan.revision,
+          });
+        }
+        return (yield* store.plans.updatePolicy(plan.planId, normalized))!;
+      }),
+    ),
+  );
+  publishPlan(args.rootThreadId);
+  return {
+    planId: updated.planId,
+    planRevision: updated.revision,
+    policy: updated.policy,
+    policyRevision: updated.policyRevision,
+  };
+});
+
+export const addPlanFinding = Effect.fn("OrchPlan.addPlanFinding")(function* (args: {
+  readonly rootThreadId: string;
+  readonly callerId: string;
+  readonly planId?: string | undefined;
+  readonly source: string;
+  readonly severity: PlanFindingSeverity;
+  readonly summary: string;
+  readonly nodeId?: string | undefined;
+  readonly note?: string | null | undefined;
+}) {
+  const store = yield* OrchStore;
+  if (args.summary.trim().length === 0) {
+    return yield* failInvalid("Finding summary must not be blank.");
+  }
+  const result = yield* store.withPlanLock(
+    args.rootThreadId,
+    store.transaction(
+      Effect.gen(function* () {
+        const { plan } = yield* requireLiveRootAndPlan(store, args.rootThreadId, args.planId);
+        const snap = (yield* store.plans.getSnapshot(plan.planId))!;
+        if (snap.findings.length >= PLAN_LIMITS.maxFindings) {
+          return yield* failInvalid(`Plan already has ${PLAN_LIMITS.maxFindings} findings.`);
+        }
+        if (args.nodeId !== undefined) {
+          const target = snap.nodes.find((n) => n.nodeId === args.nodeId);
+          if (target === undefined) {
+            return yield* failNotFound(`Node "${args.nodeId}" not found.`);
+          }
+          if (target.kind === "decision") {
+            return yield* failInvalid(FINDING_ON_DECISION_MSG);
+          }
+          if (target.status === "done") {
+            return yield* failInvalid(
+              `Cannot attach open finding to done node "${target.nodeId}"; reopen the node first.`,
+            );
+          }
+        }
+        const created = yield* store.plans.addFinding(plan.planId, {
+          source: args.source,
+          severity: args.severity,
+          summary: args.summary,
+          nodeId: args.nodeId ?? null,
+          status: args.nodeId !== undefined ? "assigned" : "open",
+          note: args.note ?? null,
+          createdBy: args.callerId,
+        });
+        const updatedSnap = (yield* store.plans.getSnapshot(plan.planId))!;
+        const view = buildPlanView(updatedSnap);
+        const finding = view.findings.find((f) => f.findingId === created.findingId)!;
+        return { planId: plan.planId, planRevision: updatedSnap.plan.revision, finding, view };
+      }),
+    ),
+  );
+  publishPlan(args.rootThreadId);
+  return result;
+});
+
+export const updatePlanFinding = Effect.fn("OrchPlan.updatePlanFinding")(function* (args: {
+  readonly rootThreadId: string;
+  readonly callerId: string;
+  readonly planId?: string | undefined;
+  readonly expectedRevision?: number | undefined;
+  readonly findingId: string;
+  readonly nodeId?: string | undefined;
+  readonly status?: PlanFindingStatus | undefined;
+  readonly note?: string | null | undefined;
+}) {
+  const store = yield* OrchStore;
+  if (args.status === "owner_deferred") {
+    return yield* failForbidden(
+      "Findings can only be deferred by the owner when resolving a decision in the Ops dock.",
+    );
+  }
+  const result = yield* store.withPlanLock(
+    args.rootThreadId,
+    store.transaction(
+      Effect.gen(function* () {
+        const { plan } = yield* requireLiveRootAndPlan(store, args.rootThreadId, args.planId);
+        const snap = (yield* store.plans.getSnapshot(plan.planId))!;
+        const finding = snap.findings.find((f) => f.findingId === args.findingId);
+        if (finding === undefined) {
+          return yield* failNotFound(`Finding "${args.findingId}" not found.`);
+        }
+        if (args.expectedRevision !== undefined && finding.revision !== args.expectedRevision) {
+          return yield* failStale("Finding changed since you read it.", {
+            currentRevision: finding.revision,
+          });
+        }
+        if (finding.status === "owner_deferred") {
+          return yield* failForbidden(
+            "Owner-deferred findings can only be reopened by the owner in the Ops dock.",
+          );
+        }
+
+        const nextNodeId = args.nodeId !== undefined ? args.nodeId : finding.nodeId;
+        const nextStatus = args.status ?? finding.status;
+
+        if (args.nodeId !== undefined) {
+          const target = snap.nodes.find((n) => n.nodeId === args.nodeId);
+          if (target === undefined) {
+            return yield* failNotFound(`Node "${args.nodeId}" not found.`);
+          }
+          if (target.kind === "decision") {
+            return yield* failInvalid(FINDING_ON_DECISION_MSG);
+          }
+          if ((nextStatus === "open" || nextStatus === "assigned") && target.status === "done") {
+            return yield* failInvalid(
+              `Cannot attach open finding to done node "${target.nodeId}".`,
+            );
+          }
+        }
+
+        if (nextStatus === "assigned" && nextNodeId === null) {
+          return yield* failInvalid('Status "assigned" requires a nodeId.');
+        }
+
+        let closedBy: string | null | undefined;
+        let nextNote = args.note;
+        if (nextStatus === "verified_closed") {
+          if (args.note === undefined || args.note === null || args.note.trim().length === 0) {
+            return yield* failInvalid('Closing a finding as "verified_closed" requires a note.');
+          }
+          closedBy = args.callerId;
+        } else if (finding.status === "verified_closed" && nextStatus === "open") {
+          if (nextNodeId !== null) {
+            const target = snap.nodes.find((n) => n.nodeId === nextNodeId);
+            if (target?.status === "done") {
+              return yield* failInvalid(
+                `Cannot reopen finding on done node "${nextNodeId}"; reopen the node first.`,
+              );
+            }
+          }
+          closedBy = null;
+        } else if (finding.status === "verified_closed" && nextStatus === "assigned") {
+          if (nextNodeId !== null) {
+            const target = snap.nodes.find((n) => n.nodeId === nextNodeId);
+            if (target?.status === "done") {
+              return yield* failInvalid(`Cannot assign finding to done node "${nextNodeId}".`);
+            }
+          }
+          closedBy = null;
+        }
+
+        yield* store.plans.updateFinding(plan.planId, finding.findingId, {
+          ...(args.nodeId === undefined ? {} : { nodeId: args.nodeId }),
+          ...(args.status === undefined ? {} : { status: args.status }),
+          ...(nextNote === undefined ? {} : { note: nextNote }),
+          ...(closedBy === undefined ? {} : { closedBy }),
+        });
+
+        const updatedSnap = (yield* store.plans.getSnapshot(plan.planId))!;
+        const view = buildPlanView(updatedSnap);
+        const updatedFinding = view.findings.find((f) => f.findingId === finding.findingId)!;
+        return {
+          planId: plan.planId,
+          planRevision: updatedSnap.plan.revision,
+          finding: updatedFinding,
+          view,
+        };
+      }),
+    ),
+  );
+  publishPlan(args.rootThreadId);
+  return result;
+});
+
+export const addPlanDecision = Effect.fn("OrchPlan.addPlanDecision")(function* (args: {
+  readonly rootThreadId: string;
+  readonly callerId: string;
+  readonly canGate: boolean;
+  readonly planId?: string | undefined;
+  readonly expectedRevision?: number | undefined;
+  readonly question: string;
+  readonly options?: ReadonlyArray<DecisionOption> | undefined;
+  readonly linkedFindingIds?: ReadonlyArray<string> | undefined;
+  readonly nodeId?: string | undefined;
+  readonly title?: string | undefined;
+  readonly dependsOn?: ReadonlyArray<string> | undefined;
+  readonly gates?: ReadonlyArray<string> | undefined;
+  readonly sortKey?: number | undefined;
+}) {
+  const store = yield* OrchStore;
+  const question = args.question.trim();
+  if (question.length === 0 || question.length > PLAN_LIMITS.maxDecisionQuestion) {
+    return yield* failInvalid(
+      `Decision question must be 1..${PLAN_LIMITS.maxDecisionQuestion} characters.`,
+    );
+  }
+  const gates = [...new Set(args.gates ?? [])].toSorted(compareUtf8);
+  if (gates.length > 0 && !args.canGate) {
+    return yield* failForbidden("Only the orchestration root can attach decision gates to nodes.");
+  }
+  const options = args.options ?? [];
+  const seenOptionIds = new Set<string>();
+  for (const option of options) {
+    if (seenOptionIds.has(option.id)) {
+      return yield* failInvalid(`Duplicate decision option id "${option.id}".`);
+    }
+    seenOptionIds.add(option.id);
+  }
+  const linkedFindingIds = [...new Set(args.linkedFindingIds ?? [])].toSorted(compareUtf8);
+  const deps = [...new Set(args.dependsOn ?? [])].toSorted(compareUtf8);
+  if (deps.length > PLAN_LIMITS.maxDependsOnPerNode) {
+    return yield* failInvalid(`dependsOn exceeds ${PLAN_LIMITS.maxDependsOnPerNode} items.`);
+  }
+
+  const result = yield* store.withPlanLock(
+    args.rootThreadId,
+    store.transaction(
+      Effect.gen(function* () {
+        const { plan } = yield* requireLiveRootAndPlan(store, args.rootThreadId, args.planId);
+        if (args.expectedRevision !== undefined && plan.revision !== args.expectedRevision) {
+          return yield* failStale("Plan changed since you read it.", {
+            currentRevision: plan.revision,
+          });
+        }
+        const snap = (yield* store.plans.getSnapshot(plan.planId))!;
+        if (snap.decisions.length >= PLAN_LIMITS.maxDecisions) {
+          return yield* failInvalid(`Plan already has ${PLAN_LIMITS.maxDecisions} decisions.`);
+        }
+        const pendingCount = snap.decisions.filter((d) => d.status === "pending").length;
+        if (pendingCount >= PLAN_LIMITS.maxPendingDecisionsAgent) {
+          return yield* failInvalid(
+            `${PLAN_LIMITS.maxPendingDecisionsAgent} owner decisions are already pending.`,
+          );
+        }
+
+        const nodeId = args.nodeId ?? `decision-d${plan.nextDecision}`;
+        if (snap.nodes.some((n) => n.nodeId === nodeId)) {
+          return yield* failInvalid(`Node "${nodeId}" already exists in this plan.`);
+        }
+        if (deps.includes(nodeId) || gates.includes(nodeId)) {
+          return yield* failInvalid(`Decision node "${nodeId}" cannot reference itself.`);
+        }
+        const nodeById = new Map(snap.nodes.map((n) => [n.nodeId, n] as const));
+        for (const dep of deps) {
+          if (!nodeById.has(dep)) {
+            return yield* failInvalid(`Prerequisite node "${dep}" does not exist in this plan.`);
+          }
+        }
+        for (const gated of gates) {
+          const target = nodeById.get(gated);
+          if (target === undefined) {
+            return yield* failInvalid(`Gated node "${gated}" does not exist in this plan.`);
+          }
+          if (target.status === "running" || target.status === "done") {
+            return yield* failInvalid(
+              `Cannot gate ${target.status} node "${gated}"; only idle nodes can be gated.`,
+            );
+          }
+          if (target.kind === "decision") {
+            const targetDec = snap.decisions.find((d) => d.nodeId === target.nodeId);
+            if (targetDec !== undefined && targetDec.status === "pending") {
+              return yield* failForbidden(
+                `${targetDec.decisionId}'s prerequisites are fixed until the owner answers.`,
+              );
+            }
+          }
+        }
+        const findingIds = new Set(snap.findings.map((f) => f.findingId));
+        for (const fid of linkedFindingIds) {
+          if (!findingIds.has(fid)) {
+            return yield* failInvalid(`Linked finding "${fid}" does not exist in this plan.`);
+          }
+        }
+
+        const nextEdgeCount = snap.edges.length + deps.length + gates.length;
+        yield* checkGraphLimits(
+          [
+            ...snap.nodes.map((n) => ({
+              ownedFiles: n.ownedFiles,
+              produces: n.produces,
+              consumes: n.consumes,
+            })),
+            { ownedFiles: [], produces: [], consumes: [] },
+          ],
+          nextEdgeCount,
+        );
+
+        const beforeGate = validatePlanGate1(
+          toGateNodes(snap.nodes),
+          toGateEdges(snap.edges),
+          toGateFindings(snap.findings),
+        );
+        const afterGate = validatePlanGate1(
+          [
+            ...toGateNodes(snap.nodes),
+            {
+              nodeId,
+              kind: "decision",
+              status: "pending",
+              ownedFiles: [],
+              interfacesProduced: [],
+              interfacesConsumed: [],
+              sortKey: args.sortKey ?? snap.nodes.length,
+            },
+          ],
+          [
+            ...toGateEdges(snap.edges),
+            ...deps.map((dependsOn) => ({ nodeId, dependsOn })),
+            ...gates.map((gated) => ({ nodeId: gated, dependsOn: nodeId })),
+          ],
+          toGateFindings(snap.findings),
+        );
+        yield* enforceGateWrite(beforeGate, afterGate);
+
+        const title = truncateCodeUnits(
+          (args.title ?? question).trim() || nodeId,
+          PLAN_LIMITS.maxNodeTitle,
+        );
+        const created = yield* store.plans.addDecision(plan.planId, {
+          nodeId,
+          title,
+          question,
+          options,
+          linkedFindingIds,
+          dependsOn: deps,
+          gates,
+          sortKey: args.sortKey,
+          createdBy: args.callerId,
+        });
+        const updatedSnap = (yield* store.plans.getSnapshot(plan.planId))!;
+        const view = buildPlanView(updatedSnap);
+        const decision = view.decisions.find((d) => d.decisionId === created.decision.decisionId)!;
+        const node = view.nodes.find((n) => n.nodeId === created.node.nodeId)!;
+        return {
+          planId: plan.planId,
+          planRevision: updatedSnap.plan.revision,
+          decision,
+          node,
+          view,
+        };
+      }),
+    ),
+  );
+  publishPlanAndDecisions(args.rootThreadId);
+  return result;
+});
+
+const readActiveSnapshotChecked = Effect.fn("OrchPlan.readActiveSnapshotChecked")(function* (
+  rootThreadId: string,
+  expectedPlanId?: string,
+) {
+  const store = yield* OrchStore;
+  const snap = yield* store.plans.getActiveSnapshot(rootThreadId);
+  if (expectedPlanId !== undefined && (snap === null || snap.plan.planId !== expectedPlanId)) {
+    return yield* failStale("Plan is no longer active.", {
+      currentPlanId: snap?.plan.planId ?? null,
+    });
+  }
+  return snap;
+});
+
+export const getPlanTree = Effect.fn("OrchPlan.getPlanTree")(function* (
+  rootThreadId: string,
+  planId?: string,
+) {
+  yield* recoverStalePlanClaimsForRoot(rootThreadId);
+  const snap = yield* readActiveSnapshotChecked(rootThreadId, planId);
+  if (snap === null) {
+    return {
+      planId: null as string | null,
+      tree: "No active plan.",
+      view: emptyPlanView(),
+    };
+  }
+  const view = buildPlanView(snap);
+  const gate = validatePlanGate1(
+    toGateNodes(snap.nodes),
+    toGateEdges(snap.edges),
+    toGateFindings(snap.findings),
+  );
+  const ready = readySet(toGateNodes(snap.nodes), toGateEdges(snap.edges), gate);
+  const tree = renderPlanTree({
+    planId: snap.plan.planId,
+    title: snap.plan.title,
+    revision: snap.plan.revision,
+    nodes: snap.nodes.map((n) => ({
+      nodeId: n.nodeId,
+      title: n.title,
+      kind: n.kind,
+      status: n.status,
+      sortKey: n.sortKey,
+      ownedFiles: n.ownedFiles,
+      threadId: n.threadId,
+      baseCommitSha: n.baseCommitSha,
+      baseSource: n.baseSource,
+      verifiedHeadSha: n.verifiedHeadSha,
+    })),
+    edges: snap.edges.map((e) => ({ nodeId: e.nodeId, dependsOn: e.dependsOn })),
+    counts: view.counts,
+    readyNodeIds: ready.ready,
+    findings: snap.findings.map((f) => ({
+      findingId: f.findingId,
+      severity: f.severity,
+      summary: f.summary,
+      nodeId: f.nodeId,
+      status: f.status,
+    })),
+    decisions: snap.decisions.map((d) => ({
+      decisionId: d.decisionId,
+      nodeId: d.nodeId,
+      status: d.status,
+      question: d.question,
+    })),
+  });
+  return { planId: snap.plan.planId, planRevision: snap.plan.revision, tree, view };
+});
+
+export const getPlanReady = Effect.fn("OrchPlan.getPlanReady")(function* (
+  rootThreadId: string,
+  planId?: string,
+) {
+  yield* recoverStalePlanClaimsForRoot(rootThreadId);
+  const snap = yield* readActiveSnapshotChecked(rootThreadId, planId);
+  if (snap === null) {
+    return {
+      planId: null as string | null,
+      ready: [] as ReadonlyArray<PlanNodeView>,
+      view: emptyPlanView(),
+    };
+  }
+  const view = buildPlanView(snap);
+  const gate = validatePlanGate1(
+    toGateNodes(snap.nodes),
+    toGateEdges(snap.edges),
+    toGateFindings(snap.findings),
+  );
+  const readyRes = readySet(toGateNodes(snap.nodes), toGateEdges(snap.edges), gate);
+  if (readyRes.withheld.length > 0) {
+    yield* Effect.logWarning("Plan readySet withheld overlapping or unmemoized pairs.", {
+      planId: snap.plan.planId,
+      withheld: readyRes.withheld,
+    });
+  }
+  const nodeViewById = new Map(view.nodes.map((n) => [n.nodeId, n] as const));
+  const readyNodes = readyRes.ready
+    .map((id) => nodeViewById.get(id))
+    .filter((n): n is PlanNodeView => n !== undefined);
+  return {
+    planId: snap.plan.planId,
+    planRevision: snap.plan.revision,
+    ready: readyNodes,
+    view,
+  };
+});
+
+export const getPlanValidate = Effect.fn("OrchPlan.getPlanValidate")(function* (
+  rootThreadId: string,
+  planId?: string,
+) {
+  const snap = yield* readActiveSnapshotChecked(rootThreadId, planId);
+  if (snap === null) {
+    const empty = emptyPlanView();
+    return { planId: null as string | null, gate: empty.gate, counts: empty.counts };
+  }
+  const view = buildPlanView(snap);
+  return {
+    planId: snap.plan.planId,
+    planRevision: snap.plan.revision,
+    gate: view.gate,
+    counts: view.counts,
+  };
+});
+
+export const getPlanBrief = Effect.fn("OrchPlan.getPlanBrief")(function* (
+  rootThreadId: string,
+  nodeId: string,
+  planId?: string,
+) {
+  const snap = yield* readActiveSnapshotChecked(rootThreadId, planId);
+  if (snap === null) {
+    return yield* failNotFound("No active plan for this orchestration tree.");
+  }
+  const nodeRow = snap.nodes.find((n) => n.nodeId === nodeId);
+  if (nodeRow === undefined) {
+    return yield* failNotFound(`Node "${nodeId}" not found.`);
+  }
+  const brief = renderBriefFromSnapshot(snap, nodeId);
+  const view = buildPlanView(snap);
+  const node = view.nodes.find((n) => n.nodeId === nodeId)!;
+  return { planId: snap.plan.planId, planRevision: snap.plan.revision, brief, node };
+});
+
+export const getPlanCoverage = Effect.fn("OrchPlan.getPlanCoverage")(function* (
+  rootThreadId: string,
+  planId?: string,
+) {
+  const snap = yield* readActiveSnapshotChecked(rootThreadId, planId);
+  if (snap === null) {
+    const empty = emptyPlanView();
+    return {
+      planId: null as string | null,
+      findings: [] as ReadonlyArray<FindingView>,
+      counts: empty.counts,
+    };
+  }
+  const view = buildPlanView(snap);
+  return {
+    planId: snap.plan.planId,
+    planRevision: snap.plan.revision,
+    findings: view.findings,
+    counts: view.counts,
+  };
+});
+
+export const getPlanDecisions = Effect.fn("OrchPlan.getPlanDecisions")(function* (
+  rootThreadId: string,
+  planId?: string,
+) {
+  const snap = yield* readActiveSnapshotChecked(rootThreadId, planId);
+  if (snap === null) {
+    const empty = emptyPlanView();
+    return {
+      planId: null as string | null,
+      decisions: [] as ReadonlyArray<DecisionView>,
+      counts: empty.counts,
+    };
+  }
+  const view = buildPlanView(snap);
+  return {
+    planId: snap.plan.planId,
+    planRevision: snap.plan.revision,
+    decisions: view.decisions,
+    counts: view.counts,
+  };
+});
+
+const renderBriefFromSnapshot = (snap: PlanSnapshot, nodeId: string): string =>
+  renderPlanBrief({
+    planId: snap.plan.planId,
+    planTitle: snap.plan.title,
+    nodeId,
+    nodes: snap.nodes.map((n) => ({
+      nodeId: n.nodeId,
+      title: n.title,
+      kind: n.kind,
+      status: n.status,
+      ownedFiles: n.ownedFiles,
+      produces: n.produces,
+      consumes: n.consumes,
+      allowEmpty: n.allowEmpty,
+      baseCommitSha: n.baseCommitSha,
+      baseSource: n.baseSource,
+      verifiedHeadSha: n.verifiedHeadSha,
+      artifactPath: n.artifactPath,
+      notes: n.notes,
+      sortKey: n.sortKey,
+    })),
+    edges: snap.edges.map((e) => ({ nodeId: e.nodeId, dependsOn: e.dependsOn })),
+    findings: snap.findings.map((f) => ({
+      findingId: f.findingId,
+      severity: f.severity,
+      summary: f.summary,
+      nodeId: f.nodeId,
+      status: f.status,
+    })),
+    policy: snap.plan.policy,
+  });
+
+const encodeVerifyStats = (stats: PlanVerifyResult["stats"]): string =>
+  truncateCodeUnits(JSON.stringify(stats), 2000);
+
+const emptyVerifyResult = (
+  node: PlanNodeRow,
+  policyError: PlanVerifyResult["policyErrors"][number],
+): PlanVerifyResult => ({
+  ok: false,
+  nodeId: node.nodeId,
+  launchAttemptId: node.launchAttemptId,
+  base: node.baseCommitSha,
+  baseSource: node.baseSource,
+  head: null,
+  diffHash: null,
+  changed: [],
+  changedCount: 0,
+  strays: [],
+  straysCount: 0,
+  dirty: [],
+  dirtyCount: 0,
+  violations: [],
+  violationsCount: 0,
+  policyErrors: [policyError],
+  stats: {
+    changedCount: 0,
+    scannedFiles: 0,
+    totalBytes: 0,
+    unscanned: [],
+    unscannedCount: 0,
+    binary: [],
+    binaryCount: 0,
+  },
+  stamped: false,
+  done: false,
+});
+
+export interface VerifyPlanLaneArgs {
+  readonly rootThreadId: string;
+  readonly callerId: string;
+  readonly nodeId: string;
+  readonly planId?: string | undefined;
+  readonly expectedRevision?: number | undefined;
+  readonly baseRef?: string | undefined;
+  readonly markDone?: boolean | undefined;
+  readonly hooks?: VerifyCheckoutDiffHooks | undefined;
+  readonly policyWorkerOptions?: PolicyScanOptions | undefined;
+}
+
+export const verifyPlanLane = Effect.fn("OrchPlan.verifyPlanLane")(function* (
+  args: VerifyPlanLaneArgs,
+) {
+  const store = yield* OrchStore;
+  yield* recoverStalePlanClaimsForRoot(args.rootThreadId);
+
+  const readVerifySnapshot = () =>
+    store.withPlanLock(
+      args.rootThreadId,
+      Effect.gen(function* () {
+        const { plan } = yield* requireLiveRootAndPlan(store, args.rootThreadId, args.planId);
+        const node = yield* store.plans.getNode(plan.planId, args.nodeId);
+        if (node === null) return yield* failNotFound(`Node "${args.nodeId}" not found.`);
+        if (args.expectedRevision !== undefined && node.revision !== args.expectedRevision) {
+          return yield* failStale("Node changed since you read it.", {
+            currentRevision: node.revision,
+          });
+        }
+        return { plan, node };
+      }),
+    );
+
+  let current = yield* readVerifySnapshot();
+
+  if (current.node.status !== "running") {
+    return yield* failInvalid(
+      `Node "${current.node.nodeId}" must be running to verify (current status: ${current.node.status}).`,
+    );
+  }
+  if (current.node.ownedFiles.length === 0) {
+    return yield* failInvalid(
+      `Node "${current.node.nodeId}" has no owned files to verify; use plan_update_node to mark it done.`,
+    );
+  }
+  if (current.node.threadId === null || current.node.launchAttemptId === null) {
+    return yield* failInvalid(`Node "${current.node.nodeId}" has no bound child thread yet.`);
+  }
+
+  if (current.node.worktreePath === null) {
+    yield* pinPlanNodeWorktree({
+      rootThreadId: args.rootThreadId,
+      planId: current.plan.planId,
+      nodeId: current.node.nodeId,
+      launchAttemptId: current.node.launchAttemptId,
+      threadId: current.node.threadId,
+    });
+    current = yield* readVerifySnapshot();
+    if (current.node.worktreePath === null) {
+      return yield* failInvalid("the worktree is still being prepared");
+    }
+  }
+
+  const vcsOpt = yield* Effect.serviceOption(VcsProcess.VcsProcess);
+  const fsOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
+  if (Option.isNone(vcsOpt) || Option.isNone(fsOpt)) {
+    return yield* failInvalid("git is unavailable here");
+  }
+
+  if (args.baseRef !== undefined) {
+    if (current.node.baseSource === "prepared" || current.node.baseSource === "manual") {
+      return yield* failInvalid(
+        `Base commit is already pinned (${current.node.baseSource}) and cannot be overwritten.`,
+      );
+    }
+    const resolved = yield* resolveExplicitBaseRef(current.node.worktreePath, args.baseRef).pipe(
+      Effect.provideService(VcsProcess.VcsProcess, vcsOpt.value),
+      Effect.provideService(FileSystem.FileSystem, fsOpt.value),
+    );
+    if (!resolved.ok) return yield* failInvalid(resolved.detail);
+    const pinned = yield* store.withPlanLock(
+      args.rootThreadId,
+      store.transaction(
+        Effect.gen(function* () {
+          const { plan } = yield* requireLiveRootAndPlan(
+            store,
+            args.rootThreadId,
+            current.plan.planId,
+          );
+          const live = yield* store.plans.getNode(plan.planId, current.node.nodeId);
+          if (
+            live === null ||
+            live.status !== "running" ||
+            live.launchAttemptId === null ||
+            live.launchAttemptId !== current.node.launchAttemptId ||
+            live.worktreePath !== current.node.worktreePath
+          ) {
+            return yield* failStale("Node state changed while pinning baseRef.");
+          }
+          if (live.baseSource === "prepared" || live.baseSource === "manual") {
+            return yield* failInvalid(
+              `Base commit is already pinned (${live.baseSource}) and cannot be overwritten.`,
+            );
+          }
+          const next = yield* store.plans.pinNodeBase(plan.planId, live.nodeId, {
+            launchAttemptId: live.launchAttemptId,
+            baseCommitSha: resolved.baseCommitSha,
+            baseSource: "manual",
+            allowOverwriteUnknown: true,
+          });
+          if (next === null) {
+            return yield* failStale("Node state changed while pinning baseRef.");
+          }
+          const refreshedPlan = (yield* store.plans.get(plan.planId))!;
+          return { plan: refreshedPlan, node: next };
+        }),
+      ),
+    );
+    publishPlan(args.rootThreadId);
+    current = pinned;
+  }
+
+  if (
+    current.node.baseCommitSha === null ||
+    current.node.baseSource === null ||
+    current.node.baseSource === "unknown"
+  ) {
+    const snap = (yield* store.plans.getSnapshot(current.plan.planId))!;
+    const view = buildPlanView(snap);
+    return {
+      planId: current.plan.planId,
+      planRevision: snap.plan.revision,
+      verify: emptyVerifyResult(current.node, { code: "base_unknown", detail: BASE_UNKNOWN_MSG }),
+      node: view.nodes.find((n) => n.nodeId === current.node.nodeId)!,
+    };
+  }
+
+  const S = {
+    planId: current.plan.planId,
+    nodeId: current.node.nodeId,
+    nodeRevision: current.node.revision,
+    launchAttemptId: current.node.launchAttemptId!,
+    worktreePath: current.node.worktreePath!,
+    baseCommitSha: current.node.baseCommitSha,
+    baseSource: current.node.baseSource,
+    policyRevision: current.plan.policyRevision,
+    policy: current.plan.policy,
+    ownedFiles: current.node.ownedFiles,
+    allowEmpty: current.node.allowEmpty,
+    threadId: current.node.threadId!,
+  };
+
+  const excludedCheckouts = yield* collectExcludedCheckouts(
+    store,
+    args.rootThreadId,
+    S.planId,
+    S.nodeId,
+  );
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+
+  const verifyResult = yield* verifyCheckoutDiff({
+    nodeId: S.nodeId,
+    launchAttemptId: S.launchAttemptId,
+    worktreePath: S.worktreePath,
+    expectedWorktreeRealpath: S.worktreePath,
+    baseCommitSha: S.baseCommitSha,
+    baseSource: S.baseSource,
+    ownedFiles: S.ownedFiles,
+    allowEmpty: S.allowEmpty,
+    policy: S.policy,
+    excludedCheckouts,
+    checkChildState: () =>
+      isChildQuiescent(S.threadId).pipe(
+        Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+        Effect.map((state) => ({
+          quiescent: state.quiescent,
+          worktreePath: state.worktreePath,
+          threadLink: linkOf(S.threadId),
+        })),
+      ),
+    ...(args.hooks === undefined ? {} : { hooks: args.hooks }),
+    ...(args.policyWorkerOptions === undefined
+      ? {}
+      : { policyWorkerOptions: args.policyWorkerOptions }),
+  }).pipe(
+    Effect.provideService(VcsProcess.VcsProcess, vcsOpt.value),
+    Effect.provideService(FileSystem.FileSystem, fsOpt.value),
+  );
+
+  const committed = yield* store.withPlanLock(
+    args.rootThreadId,
+    store.transaction(
+      Effect.gen(function* () {
+        const mode = yield* store.getMode(args.rootThreadId);
+        if (mode === null || mode.deletedAt !== null) {
+          return yield* failStale("Orchestration root no longer exists.", { currentPlanId: null });
+        }
+        const active = yield* store.plans.getActive(args.rootThreadId);
+        if (active === null || active.planId !== S.planId) {
+          return yield* failStale("Plan changed during verification.", {
+            currentPlanId: active?.planId ?? null,
+          });
+        }
+        const live = yield* store.plans.getNode(S.planId, S.nodeId);
+        if (live === null) {
+          return yield* failStale("Node was removed during verification.");
+        }
+        if (live.worktreePath !== S.worktreePath || live.baseCommitSha !== S.baseCommitSha) {
+          const snap = (yield* store.plans.getSnapshot(S.planId))!;
+          const view = buildPlanView(snap);
+          return {
+            planId: S.planId,
+            planRevision: snap.plan.revision,
+            changed: false,
+            verify: {
+              ...verifyResult,
+              ok: false,
+              stamped: false,
+              done: false,
+              policyErrors: [
+                ...verifyResult.policyErrors,
+                {
+                  code: "checkout_changed" as const,
+                  detail: "Node worktree or base commit changed during verification.",
+                },
+              ],
+            } satisfies PlanVerifyResult,
+            node: view.nodes.find((n) => n.nodeId === S.nodeId)!,
+          };
+        }
+        if (
+          live.status !== "running" ||
+          live.launchAttemptId !== S.launchAttemptId ||
+          live.threadId !== S.threadId ||
+          live.revision !== S.nodeRevision ||
+          active.policyRevision !== S.policyRevision
+        ) {
+          return yield* failStale(
+            "Node state or plan policy changed during verification; re-run plan_verify_lane.",
+            { currentRevision: live.revision },
+          );
+        }
+
+        if (verifyResult.ok && verifyResult.head !== null && verifyResult.diffHash !== null) {
+          const existingStamps = yield* store.plans.listStamps(S.planId, S.nodeId);
+          const duplicate = existingStamps.some(
+            (st) =>
+              st.launchAttemptId === S.launchAttemptId &&
+              st.verifiedHeadSha === verifyResult.head &&
+              st.policyRevision === S.policyRevision,
+          );
+          if (!duplicate && existingStamps.length >= PLAN_LIMITS.maxStampsPerNode) {
+            return yield* failInvalid(
+              `Node "${S.nodeId}" reached the maximum of ${PLAN_LIMITS.maxStampsPerNode} verification stamps.`,
+            );
+          }
+          const { stamp } = yield* store.plans.appendStamp(S.planId, S.nodeId, {
+            launchAttemptId: S.launchAttemptId,
+            worktreePath: S.worktreePath,
+            baseCommitSha: S.baseCommitSha,
+            verifiedHeadSha: verifyResult.head,
+            diffHash: verifyResult.diffHash,
+            policyRevision: S.policyRevision,
+            changedCount: verifyResult.changedCount,
+            statsJson: encodeVerifyStats(verifyResult.stats),
+            verifiedBy: args.callerId,
+          });
+          const findings = yield* store.plans.listFindings(S.planId);
+          const openFindings = findings
+            .filter(
+              (f) => f.nodeId === S.nodeId && (f.status === "open" || f.status === "assigned"),
+            )
+            .map((f) => f.findingId);
+          const wantDone = args.markDone === true;
+          const canMarkDone = wantDone && openFindings.length === 0;
+          yield* store.plans.attachStampToNode(
+            S.planId,
+            S.nodeId,
+            stamp.stampId,
+            verifyResult.head,
+            canMarkDone,
+          );
+          if (canMarkDone) planThreads.delete(S.threadId);
+          const updatedSnap = (yield* store.plans.getSnapshot(S.planId))!;
+          const view = buildPlanView(updatedSnap);
+          const finalVerify: PlanVerifyResult = {
+            ...verifyResult,
+            stamped: true,
+            done: canMarkDone,
+            stampId: stamp.stampId,
+            ...(wantDone && openFindings.length > 0
+              ? { blockedBy: { findings: openFindings } }
+              : {}),
+          };
+          return {
+            planId: S.planId,
+            planRevision: updatedSnap.plan.revision,
+            changed: true,
+            verify: finalVerify,
+            node: view.nodes.find((n) => n.nodeId === S.nodeId)!,
+          };
+        }
+
+        // Verification failed while live row still matched S: clear any prior stamp and bump revisions.
+        yield* store.plans.attachStampToNode(S.planId, S.nodeId, null, null, false);
+        const updatedSnap = (yield* store.plans.getSnapshot(S.planId))!;
+        const view = buildPlanView(updatedSnap);
+        return {
+          planId: S.planId,
+          planRevision: updatedSnap.plan.revision,
+          changed: true,
+          verify: { ...verifyResult, stamped: false, done: false } satisfies PlanVerifyResult,
+          node: view.nodes.find((n) => n.nodeId === S.nodeId)!,
+        };
+      }),
+    ),
+  );
+
+  if (committed.changed) publishPlan(args.rootThreadId);
+  return {
+    planId: committed.planId,
+    planRevision: committed.planRevision,
+    verify: committed.verify,
+    node: committed.node,
+  };
+});
+
+export interface LaunchPlanNodeArgs<Res, E = never, R = never> {
+  readonly scope: McpInvocationContext.McpInvocationScope;
+  readonly rootThreadId: string;
+  readonly callerKind: "root" | "subagent" | "script_worker";
+  readonly planNodeId: string;
+  readonly planId?: string | undefined;
+  readonly task: string;
+  readonly isolation?: "shared" | "worktree" | undefined;
+  readonly clientRequestId?: string | undefined;
+  readonly dispatch: (input: {
+    readonly planScope: McpInvocationContext.McpInvocationScope;
+    readonly task: string;
+    readonly isolation?: "shared" | "worktree" | undefined;
+    readonly clientRequestId: string;
+  }) => Effect.Effect<
+    {
+      readonly childThreadId?: string | null | undefined;
+      readonly taskId?: string | null | undefined;
+      readonly raw: Res;
+    },
+    E,
+    R
+  >;
+}
+
+export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
+  Res,
+  E = never,
+  R = never,
+>(args: LaunchPlanNodeArgs<Res, E, R>) {
+  if (args.callerKind !== "root") {
+    return yield* failForbidden("Only the orchestration root can launch plan nodes.");
+  }
+  const store = yield* OrchStore;
+
+  const prelim = yield* store.withPlanLock(
+    args.rootThreadId,
+    Effect.gen(function* () {
+      const { plan } = yield* requireLiveRootAndPlan(store, args.rootThreadId, args.planId);
+      const node = yield* store.plans.getNode(plan.planId, args.planNodeId);
+      if (node === null) return yield* failNotFound(`Node "${args.planNodeId}" not found.`);
+      return { plan, node };
+    }),
+  );
+
+  if (prelim.node.kind === "decision") {
+    return yield* failForbidden(DECISION_ONLY_OWNER);
+  }
+  const isFileOwning = prelim.node.ownedFiles.length > 0;
+  if (isFileOwning && args.isolation === "shared") {
+    return yield* failInvalid('File-owning plan nodes require isolation: "worktree".');
+  }
+  const effectiveIsolation: "shared" | "worktree" | undefined = isFileOwning
+    ? "worktree"
+    : args.isolation;
+
+  const claimRootHead = isFileOwning ? yield* resolveRootHead(args.rootThreadId) : null;
+  const freshAttemptId = yield* newAttemptId;
+
+  const claim = yield* store.withPlanLock(
+    args.rootThreadId,
+    store.transaction(
+      Effect.gen(function* () {
+        const { plan } = yield* requireLiveRootAndPlan(store, args.rootThreadId, args.planId);
+        const snap = (yield* store.plans.getSnapshot(plan.planId))!;
+        const node = snap.nodes.find((n) => n.nodeId === args.planNodeId);
+        if (node === undefined) return yield* failNotFound(`Node "${args.planNodeId}" not found.`);
+        if (node.kind === "decision") return yield* failForbidden(DECISION_ONLY_OWNER);
+
+        if (node.status === "running") {
+          if (
+            args.clientRequestId !== undefined &&
+            node.clientRequestAlias === args.clientRequestId &&
+            node.launchAttemptId !== null &&
+            node.dispatchCommandId !== null
+          ) {
+            if (inFlightLaunches.has(node.launchAttemptId)) {
+              return yield* failInvalid(`launch ${node.launchAttemptId} is still in flight`);
+            }
+            const bumped = yield* store.plans.bumpNodeDispatchEpoch(
+              plan.planId,
+              node.nodeId,
+              node.launchAttemptId,
+            );
+            if (bumped === null) {
+              return yield* failStale("Node launch attempt changed during replay.");
+            }
+            inFlightLaunches.add(node.launchAttemptId);
+            const planNamespace = planDelegateNamespace(plan.planId, node.nodeId);
+            const requestKey = `plan:${plan.planId}:${node.nodeId}:${node.launchAttemptId}`;
+            const brief = renderBriefFromSnapshot(snap, node.nodeId);
+            return {
+              kind: "replay" as const,
+              planId: plan.planId,
+              nodeId: node.nodeId,
+              launchAttemptId: node.launchAttemptId,
+              dispatchEpoch: bumped.dispatchEpoch,
+              planNamespace,
+              requestKey,
+              ownedFiles: node.ownedFiles,
+              brief,
+            };
+          }
+          return yield* failInvalid(
+            `node ${node.nodeId} is running (attempt ${node.launchAttemptId}, thread ${
+              node.threadId === null ? "pending" : linkOf(node.threadId)
+            }).`,
+          );
+        }
+
+        if (node.ownedFiles.length > 0 && claimRootHead === null) {
+          return yield* failInvalid("Node gained ownedFiles; retry launch to resolve git HEAD.");
+        }
+        const gNodes = toGateNodes(snap.nodes);
+        const gEdges = toGateEdges(snap.edges);
+        const gate = validatePlanGate1(gNodes, gEdges, toGateFindings(snap.findings));
+        if (!gate.valid) {
+          return yield* failInvalid("Plan failed Gate-1 validation; fix errors before launching.");
+        }
+        if (node.status !== "pending") {
+          return yield* failInvalid(`Node "${node.nodeId}" is ${node.status}, not ready.`);
+        }
+        if (node.launchCount >= PLAN_LIMITS.maxLaunchesPerNode) {
+          return yield* failInvalid(
+            `Node "${node.nodeId}" reached the limit of ${PLAN_LIMITS.maxLaunchesPerNode} launches.`,
+          );
+        }
+        const ready = readySet(gNodes, gEdges, gate);
+        if (!ready.ready.includes(node.nodeId)) {
+          const withheld = ready.withheld.find((w) => w.nodeId === node.nodeId);
+          if (withheld !== undefined) {
+            return yield* failInvalid(
+              `Node "${node.nodeId}" overlaps with running node "${withheld.runningNodeId}".`,
+            );
+          }
+          const incompleteDeps = snap.edges
+            .filter((e) => e.nodeId === node.nodeId)
+            .map((e) => snap.nodes.find((n) => n.nodeId === e.dependsOn))
+            .filter((n): n is PlanNodeRow => n !== undefined && n.status !== "done")
+            .map((n) => `${n.nodeId} (${n.status})`);
+          return yield* failInvalid(
+            incompleteDeps.length > 0
+              ? `Node "${node.nodeId}" is waiting on dependencies: ${incompleteDeps.join(", ")}.`
+              : `Node "${node.nodeId}" is not ready to launch.`,
+          );
+        }
+
+        const planNamespace = planDelegateNamespace(plan.planId, node.nodeId);
+        const requestKey = `plan:${plan.planId}:${node.nodeId}:${freshAttemptId}`;
+        const dispatchCommandId = delegateRequestKey(planNamespace, requestKey, false);
+        const claimed = yield* store.plans.claimNode(plan.planId, node.nodeId, {
+          launchAttemptId: freshAttemptId,
+          dispatchCommandId,
+          clientRequestAlias: args.clientRequestId ?? null,
+          claimRootHead,
+        });
+        if (claimed === null) {
+          return yield* failStale(`Node "${node.nodeId}" could not be claimed.`);
+        }
+        inFlightLaunches.add(freshAttemptId);
+        const claimedSnap = (yield* store.plans.getSnapshot(plan.planId))!;
+        const brief = renderBriefFromSnapshot(claimedSnap, node.nodeId);
+        return {
+          kind: "claimed" as const,
+          planId: plan.planId,
+          nodeId: node.nodeId,
+          launchAttemptId: freshAttemptId,
+          dispatchEpoch: claimed.dispatchEpoch,
+          planNamespace,
+          requestKey,
+          ownedFiles: node.ownedFiles,
+          brief,
+        };
+      }),
+    ),
+  );
+
+  publishPlan(args.rootThreadId);
+
+  const combinedTask = `${claim.brief}\n\n${args.task}`;
+  if (combinedTask.length > MEMBER_TASK_LIMIT) {
+    yield* store.withPlanLock(
+      args.rootThreadId,
+      store.transaction(
+        Effect.gen(function* () {
+          inFlightLaunches.delete(claim.launchAttemptId);
+          if (claim.kind === "claimed") {
+            yield* store.plans.transitionNodeToPending(claim.planId, claim.nodeId, {
+              expectedAttemptId: claim.launchAttemptId,
+              expectedEpoch: claim.dispatchEpoch,
+            });
+          }
+        }),
+      ),
+    );
+    publishPlan(args.rootThreadId);
+    return yield* failInvalid(
+      `Task plus plan brief exceeds the ${MEMBER_TASK_LIMIT}-character limit (${combinedTask.length} chars).`,
+    );
+  }
+
+  const planScope: McpInvocationContext.McpInvocationScope = {
+    ...args.scope,
+    requestNamespace: claim.planNamespace,
+  };
+
+  return yield* Effect.uninterruptibleMask((restore) =>
+    restore(
+      args.dispatch({
+        planScope,
+        task: combinedTask,
+        ...(effectiveIsolation === undefined ? {} : { isolation: effectiveIsolation }),
+        clientRequestId: claim.requestKey,
+      }),
+    ).pipe(
+      Effect.onExit((exit) =>
+        Effect.gen(function* () {
+          yield* store.withPlanLock(
+            args.rootThreadId,
+            Effect.sync(() => {
+              inFlightLaunches.delete(claim.launchAttemptId);
+            }),
+          );
+          if (Exit.isSuccess(exit) && exit.value.childThreadId != null) {
+            const childThreadId = exit.value.childThreadId;
+            const taskId = exit.value.taskId ?? null;
+            const threads = yield* ThreadManagementService.ThreadManagementService;
+            const shell = yield* threads
+              .getThreadShell(ThreadId.make(childThreadId))
+              .pipe(Effect.orElseSucceed(() => null));
+            const rawWorktree = shell?.worktreePath ?? null;
+            const realWorktree =
+              rawWorktree === null ? null : yield* resolveRealpathOrSelf(rawWorktree);
+            const bound = yield* store.withPlanLock(
+              args.rootThreadId,
+              store.transaction(
+                Effect.gen(function* () {
+                  const updated = yield* store.plans.bindNodeExecution(claim.planId, claim.nodeId, {
+                    launchAttemptId: claim.launchAttemptId,
+                    expectedEpoch: claim.dispatchEpoch,
+                    threadId: childThreadId,
+                    taskId,
+                    ...(realWorktree !== null
+                      ? {
+                          worktreePath: realWorktree,
+                          ...(claim.ownedFiles.length > 0
+                            ? { baseCommitSha: null, baseSource: "unknown" as PlanBaseSource }
+                            : {}),
+                        }
+                      : {}),
+                  });
+                  if (updated === null) return false;
+                  planThreads.set(childThreadId, args.rootThreadId);
+                  return true;
+                }),
+              ),
+            );
+            if (bound) publishPlan(args.rootThreadId);
+            return;
+          }
+          yield* recoverPlanClaim(
+            args.rootThreadId,
+            claim.planId,
+            claim.nodeId,
+            claim.launchAttemptId,
+          ).pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("Plan settle recovery failed.", {
+                planId: claim.planId,
+                nodeId: claim.nodeId,
+                message: error.message,
+              }),
+            ),
+          );
+        }),
+      ),
+      Effect.map((dispatched) => dispatched.raw),
+    ),
+  );
+});
+
+const formatDecisionOutboxText = (input: {
+  readonly planId: string;
+  readonly decision: PlanDecisionRow;
+  readonly answer: string;
+  readonly deferredFindingIds: ReadonlyArray<string>;
+  readonly newlyReady: ReadonlyArray<string>;
+}): string => {
+  const lines: Array<string> = [
+    `[Umcode Plan Decision ${input.decision.decisionId} resolved in ${input.planId}]`,
+    `Question: ${input.decision.question}`,
+    `Owner answer: ${input.answer}`,
+  ];
+  if (input.deferredFindingIds.length > 0) {
+    lines.push(`Owner-deferred findings: ${input.deferredFindingIds.join(", ")}`);
+  }
+  if (input.newlyReady.length > 0) {
+    lines.push(`Newly ready nodes: ${input.newlyReady.join(", ")}`);
+  }
+  return truncateCodeUnits(lines.join("\n"), OUTBOX_TEXT_MAX_CHARS);
+};
+
+const ownerResolveDecision = Effect.fn("OrchPlan.ownerResolveDecision")(function* (
+  proof: OwnerProof,
+  input: {
+    readonly rootThreadId: string;
+    readonly planId: string;
+    readonly decisionId: string;
+    readonly expectedRevision: number;
+    readonly answer: DecisionAnswerInput;
+    readonly deferLinkedFindings: boolean;
+    readonly deliverMode?: "fork" | "skip" | undefined;
+  },
+): Effect.fn.Return<
+  ResolveDecisionResponse & { readonly outboxRows: ReadonlyArray<OutboxRow> },
+  PlanError,
+  OrchStore
+> {
+  const store = yield* OrchStore;
+
+  const committed = yield* store.withThreadLock(
+    input.rootThreadId,
+    store.withPlanLock(
+      input.rootThreadId,
+      store.transaction(
+        Effect.gen(function* () {
+          const { plan } = yield* requireLiveRootAndPlan(store, input.rootThreadId, input.planId);
+          const decision = yield* store.plans.getDecision(plan.planId, input.decisionId);
+          if (decision === null) {
+            return yield* failNotFound(`Decision "${input.decisionId}" not found.`);
+          }
+          if (decision.revision !== input.expectedRevision) {
+            return yield* failStale("Decision changed since you opened it.", {
+              currentRevision: decision.revision,
+            });
+          }
+          if (decision.status !== "pending") {
+            return yield* failConflict("already_resolved", "Decision is already resolved.");
+          }
+
+          const beforeSnap = (yield* store.plans.getSnapshot(plan.planId))!;
+          const nodeStatusById = new Map(
+            beforeSnap.nodes.map((n) => [n.nodeId, n.status] as const),
+          );
+          const incompletePrereqs = beforeSnap.edges
+            .filter((e) => e.nodeId === decision.nodeId)
+            .map((e) => ({
+              nodeId: e.dependsOn,
+              status: nodeStatusById.get(e.dependsOn) ?? ("pending" as PlanNodeStatus),
+            }))
+            .filter((p) => p.status !== "done")
+            .toSorted((a, b) => compareUtf8(a.nodeId, b.nodeId))
+            .slice(0, PLAN_LIMITS.maxConflictItems);
+          if (incompletePrereqs.length > 0) {
+            return yield* failConflict(
+              "prerequisites",
+              "Decision prerequisites are not done yet.",
+              { prerequisites: incompletePrereqs },
+            );
+          }
+
+          let answerText: string;
+          let optionId: string | null = null;
+          if (input.answer.kind === "option") {
+            const selectedOptionId = input.answer.optionId;
+            const matched = decision.options.find((o) => o.id === selectedOptionId);
+            if (matched === undefined) {
+              return yield* failInvalid(`Unknown option "${selectedOptionId}".`);
+            }
+            optionId = matched.id;
+            const noteTrimmed = input.answer.note?.trim() ?? "";
+            answerText = truncateCodeUnits(
+              noteTrimmed.length > 0
+                ? `${matched.label} (${matched.id}): ${noteTrimmed}`
+                : `${matched.label} (${matched.id})`,
+              PLAN_LIMITS.maxDecisionAnswerStored,
+            );
+          } else {
+            if (input.answer.note !== undefined) {
+              return yield* failInvalid("Custom answers cannot include a separate note.");
+            }
+            const trimmed = input.answer.text.trim();
+            if (trimmed.length === 0) {
+              return yield* failInvalid("Custom answer text must not be blank.");
+            }
+            answerText = truncateCodeUnits(trimmed, PLAN_LIMITS.maxDecisionAnswerStored);
+          }
+
+          const beforeGate = validatePlanGate1(
+            toGateNodes(beforeSnap.nodes),
+            toGateEdges(beforeSnap.edges),
+            toGateFindings(beforeSnap.findings),
+          );
+          const beforeReady = new Set(
+            readySet(toGateNodes(beforeSnap.nodes), toGateEdges(beforeSnap.edges), beforeGate)
+              .ready,
+          );
+
+          const openLinked = input.deferLinkedFindings
+            ? decision.linkedFindingIds.filter((fid) => {
+                const f = beforeSnap.findings.find((item) => item.findingId === fid);
+                return f !== undefined && (f.status === "open" || f.status === "assigned");
+              })
+            : [];
+
+          const resolved = (yield* store.plans.resolveDecision(plan.planId, decision.decisionId, {
+            answer: answerText,
+            optionId,
+            deferredFindingIds: openLinked,
+            resolvedBy: proof.sessionId,
+          }))!;
+
+          const afterSnap = (yield* store.plans.getSnapshot(plan.planId))!;
+          const afterGate = validatePlanGate1(
+            toGateNodes(afterSnap.nodes),
+            toGateEdges(afterSnap.edges),
+            toGateFindings(afterSnap.findings),
+          );
+          const afterReady = readySet(
+            toGateNodes(afterSnap.nodes),
+            toGateEdges(afterSnap.edges),
+            afterGate,
+          ).ready;
+          const newlyReady = afterReady.filter((id) => !beforeReady.has(id));
+
+          const rev = resolved.decision.revision;
+          const encPlan = encodeURIComponent(plan.planId);
+          const encDec = encodeURIComponent(decision.decisionId);
+          const subjectId = `${plan.planId}/${decision.decisionId}`;
+          const text = formatDecisionOutboxText({
+            planId: plan.planId,
+            decision: resolved.decision,
+            answer: answerText,
+            deferredFindingIds: resolved.deferredFindingIds,
+            newlyReady,
+          });
+
+          const outboxRows: Array<OutboxRow> = [];
+          const notified: Array<string> = [];
+          const rootRow = yield* store.enqueueOutbox({
+            commandId: `command:umcode-orch:plan-decision:${encPlan}:${encDec}:${rev}:root`,
+            messageId: `message:umcode-orch:plan-decision:${encPlan}:${encDec}:${rev}:root`,
+            threadId: input.rootThreadId,
+            kind: "plan_decision",
+            dedupeKey: `plan_decision:${plan.planId}:${decision.decisionId}:${rev}:root`,
+            subjectId,
+            fromRevision: rev,
+            text,
+            createdBy: "user",
+          });
+          outboxRows.push(rootRow);
+          notified.push(input.rootThreadId);
+
+          if (decision.createdBy !== input.rootThreadId) {
+            const creatorMember = yield* store.getMember(decision.createdBy);
+            if (
+              creatorMember !== null &&
+              creatorMember.deletedAt === null &&
+              creatorMember.rootThreadId === input.rootThreadId
+            ) {
+              const creatorRow = yield* store.enqueueOutbox({
+                commandId: `command:umcode-orch:plan-decision:${encPlan}:${encDec}:${rev}:creator`,
+                messageId: `message:umcode-orch:plan-decision:${encPlan}:${encDec}:${rev}:creator`,
+                threadId: decision.createdBy,
+                kind: "plan_decision",
+                dedupeKey: `plan_decision:${plan.planId}:${decision.decisionId}:${rev}:creator`,
+                subjectId,
+                fromRevision: rev,
+                text,
+                createdBy: "user",
+              });
+              outboxRows.push(creatorRow);
+              notified.push(decision.createdBy);
+            }
+          }
+
+          const view = buildPlanView(afterSnap);
+          const decisionView = view.decisions.find((d) => d.decisionId === decision.decisionId)!;
+          return {
+            version: PLAN_API_VERSION,
+            planRevision: afterSnap.plan.revision,
+            decision: decisionView,
+            newlyReady,
+            notified,
+            outboxRows,
+          } satisfies ResolveDecisionResponse & { readonly outboxRows: ReadonlyArray<OutboxRow> };
+        }),
+      ),
+    ),
+  );
+
+  publishPlanAndDecisions(input.rootThreadId);
+
+  if (input.deliverMode !== "skip") {
+    const threadsOpt = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
+    if (Option.isSome(threadsOpt)) {
+      for (const row of committed.outboxRows) {
+        yield* deliver(row).pipe(
+          Effect.provideService(OrchStore, store),
+          Effect.provideService(ThreadManagementService.ThreadManagementService, threadsOpt.value),
+          Effect.ignore,
+          Effect.forkDetach,
+        );
+      }
+    }
+  }
+
+  return committed;
+});
+
+const ownerReopenDecision = Effect.fn("OrchPlan.ownerReopenDecision")(function* (
+  _proof: OwnerProof,
+  input: {
+    readonly rootThreadId: string;
+    readonly planId: string;
+    readonly decisionId: string;
+    readonly expectedRevision: number;
+  },
+): Effect.fn.Return<ReopenDecisionResponse, PlanError, OrchStore> {
+  const store = yield* OrchStore;
+
+  const committed = yield* store.withThreadLock(
+    input.rootThreadId,
+    store.withPlanLock(
+      input.rootThreadId,
+      store.transaction(
+        Effect.gen(function* () {
+          const { plan } = yield* requireLiveRootAndPlan(store, input.rootThreadId, input.planId);
+          const decision = yield* store.plans.getDecision(plan.planId, input.decisionId);
+          if (decision === null) {
+            return yield* failNotFound(`Decision "${input.decisionId}" not found.`);
+          }
+          if (decision.revision !== input.expectedRevision) {
+            return yield* failStale("Decision changed since you opened it.", {
+              currentRevision: decision.revision,
+            });
+          }
+          if (decision.status !== "resolved") {
+            return yield* failConflict("not_resolved", "Decision is not resolved.");
+          }
+
+          const snap = (yield* store.plans.getSnapshot(plan.planId))!;
+          const affectedCandidates = new Set<string>(
+            transitiveDependents(decision.nodeId, snap.edges),
+          );
+          for (const finding of snap.findings) {
+            if (
+              finding.status === "owner_deferred" &&
+              finding.deferredBy === decision.decisionId &&
+              finding.nodeId !== null
+            ) {
+              affectedCandidates.add(finding.nodeId);
+            }
+          }
+          const progressed = snap.nodes
+            .filter(
+              (n) =>
+                affectedCandidates.has(n.nodeId) &&
+                (n.status === "running" || n.status === "done" || n.status === "failed"),
+            )
+            .map((n) => n.nodeId)
+            .toSorted(compareUtf8)
+            .slice(0, PLAN_LIMITS.maxConflictItems);
+          if (progressed.length > 0) {
+            return yield* failConflict(
+              "downstream_progressed",
+              `Cannot reopen "${decision.decisionId}" because downstream or finding-bearing nodes progressed.`,
+              { affected: progressed },
+            );
+          }
+
+          // Owner reopen is explicitly exempt from the 20-pending agent decision cap.
+          const reopened = (yield* store.plans.reopenDecision(
+            plan.planId,
+            decision.decisionId,
+            "decision reopened",
+          ))!;
+          const afterSnap = (yield* store.plans.getSnapshot(plan.planId))!;
+          const view = buildPlanView(afterSnap);
+          const decisionView = view.decisions.find((d) => d.decisionId === decision.decisionId)!;
+          return {
+            version: PLAN_API_VERSION,
+            planRevision: afterSnap.plan.revision,
+            decision: decisionView,
+            reopenedFindings: [...reopened.reopenedFindingIds],
+          } satisfies ReopenDecisionResponse;
+        }),
+      ),
+    ),
+  );
+
+  publishPlanAndDecisions(input.rootThreadId);
+  return committed;
+});
+
+const ownerArchivePlan = Effect.fn("OrchPlan.ownerArchivePlan")(function* (
+  _proof: OwnerProof,
+  input: {
+    readonly rootThreadId: string;
+    readonly planId: string;
+    readonly expectedRevision: number;
+  },
+): Effect.fn.Return<ArchivePlanResponse, PlanError, OrchStore> {
+  const store = yield* OrchStore;
+
+  const committed = yield* store.withThreadLock(
+    input.rootThreadId,
+    store.withPlanLock(
+      input.rootThreadId,
+      store.transaction(
+        Effect.gen(function* () {
+          const { plan } = yield* requireLiveRootAndPlan(store, input.rootThreadId, input.planId);
+          if (plan.revision !== input.expectedRevision) {
+            return yield* failStale("Plan changed since you opened it.", {
+              currentRevision: plan.revision,
+            });
+          }
+          const running = yield* store.plans.listRunningNodes(plan.planId);
+          if (running.length > 0) {
+            return yield* failConflict("running", "Cannot archive plan while nodes are running.", {
+              affected: running
+                .map((n) => n.nodeId)
+                .toSorted(compareUtf8)
+                .slice(0, PLAN_LIMITS.maxConflictItems),
+            });
+          }
+          const archived = (yield* store.plans.archive(plan.planId, "owner_archive"))!;
+          yield* store.plans.abandonDecisionOutbox(plan.planId, "plan archived");
+          clearPlanThreadsForRoot(input.rootThreadId);
+          return {
+            version: PLAN_API_VERSION,
+            planId: archived.planId,
+            archivedAt: archived.archivedAt!,
+          } satisfies ArchivePlanResponse;
+        }),
+      ),
+    ),
+  );
+
+  publishPlanAndDecisions(input.rootThreadId);
+  return committed;
+});
+
+export const ownerPlanOps = {
+  resolveDecision: ownerResolveDecision,
+  reopenDecision: ownerReopenDecision,
+  archivePlan: ownerArchivePlan,
+} as const;

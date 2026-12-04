@@ -119,6 +119,9 @@ interface Stub {
   roles: object | undefined;
   modeOverride: Partial<ReturnType<typeof mode>>;
   opsFetches: number;
+  planFetches: number;
+  plan: object | undefined;
+  planStatus: number;
   remoteMembers: Map<string, object>;
   modesFetches: number;
   memberFetches: Array<string>;
@@ -156,6 +159,9 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
     roles: undefined,
     modeOverride: {},
     opsFetches: 0,
+    planFetches: 0,
+    plan: undefined,
+    planStatus: 200,
     remoteMembers: new Map(),
     modesFetches: 0,
     memberFetches: [],
@@ -318,6 +324,45 @@ function installStub(modes: Partial<ModesFixture> = {}): Stub & Disposable {
       if (thread[2] === "mode") {
         active.puts.push({ threadId: id, body: (await request.json()) as Record<string, unknown> });
         return json(active.putResponse.status, active.putResponse.body);
+      }
+      if (url.searchParams.get("sections") === "plan") {
+        active.planFetches++;
+        if (active.planStatus !== 200) {
+          return json(active.planStatus, {
+            error: "bad_request",
+            message: "Unknown section: plan",
+          });
+        }
+        return json(200, {
+          version: 1,
+          plan: active.plan ?? {
+            plan: null,
+            nodes: [],
+            edges: [],
+            findings: [],
+            decisions: [],
+            gate: {
+              valid: true,
+              totalErrors: 0,
+              totalWarnings: 0,
+              errors: [],
+              warnings: [],
+              truncated: false,
+            },
+            counts: {
+              running: 0,
+              ready: 0,
+              blocked: 0,
+              pending: 0,
+              done: 0,
+              failed: 0,
+              pendingDecisions: 0,
+              decisionsAwaitingPrerequisites: 0,
+              openFindings: { total: 0, p0: 0, unassigned: 0 },
+              complete: false,
+            },
+          },
+        });
       }
       active.opsFetches++;
       return json(200, {
@@ -565,16 +610,17 @@ describe("dock layout", () => {
     await expect.poll(layoutOf).toBe("rail");
   });
 
-  it("has Tree, Todos, Scripts and Usage tabs and remembers the chosen one", async () => {
+  it("has Tree, Todos, Plan, Scripts and Usage tabs and remembers the chosen one", async () => {
     using stub = installStub({ roots: [root("root-1")] });
     await publishModes(stub);
     await page.viewport(1440, 900);
     await using screen = await render(harness("root-1"));
     await expect.element(tab(/^Tree$/)).toBeVisible();
     await expect.element(tab(/^Todos$/)).toBeVisible();
+    await expect.element(tab(/^Plan$/)).toBeVisible();
     await expect.element(tab(/^Scripts$/)).toBeVisible();
     await expect.element(tab(/^Usage$/)).toBeVisible();
-    expect(page.getByRole("tab").elements()).toHaveLength(4);
+    expect(page.getByRole("tab").elements()).toHaveLength(5);
     await act(() => (tab(/^Scripts$/).element() as HTMLElement).click());
     await expect
       .element(
@@ -1586,7 +1632,7 @@ describe("agent chat in the dock", () => {
       await expect.element(tab(/^Usage$/)).toBeVisible();
       await expect.poll(() => stub.opsFetches).toBeGreaterThan(0);
       expect(page.getByRole("tab", { name: /^Chat/ }).elements()).toHaveLength(0);
-      expect(page.getByRole("tab").elements()).toHaveLength(4);
+      expect(page.getByRole("tab").elements()).toHaveLength(5);
     }
   });
 
@@ -1595,7 +1641,7 @@ describe("agent chat in the dock", () => {
     using _stub = stub;
     await using _screen = screen;
     await expect.element(tab(/^Chat$/)).toBeVisible();
-    expect(page.getByRole("tab").elements()).toHaveLength(5);
+    expect(page.getByRole("tab").elements()).toHaveLength(6);
     await act(() => (tab(/^Chat$/).element() as HTMLElement).click());
     await expect.element(page.getByRole("region", { name: "Agent Chat" })).toBeVisible();
     await expect.element(page.getByText("Listener: off")).toBeVisible();
@@ -1669,5 +1715,99 @@ describe("agent chat in the dock", () => {
         .disabled,
     ).toBe(true);
     expect(page.getByRole("button", { name: "Agent Chat…" }).elements()).toHaveLength(0);
+  });
+});
+
+describe("plan tab in the dock", () => {
+  let seq = 0;
+  const mountPlanDock = async (
+    options: {
+      readonly holds?: object;
+      readonly plan?: object;
+      readonly planStatus?: number;
+    } = {},
+  ) => {
+    const rootId = `plan-dock-root-${++seq}`;
+    const stub = installStub({ roots: [root(rootId, 0, 0)] });
+    stub.tree = [node(rootId, null, 0, { title: "Coordinator" })];
+    stub.todos = [];
+    if (options.holds !== undefined) stub.holds = options.holds;
+    if (options.plan !== undefined) stub.plan = options.plan;
+    if (options.planStatus !== undefined) stub.planStatus = options.planStatus;
+    await publishModes(stub);
+    await page.viewport(1440, 900);
+    return { stub, rootId, screen: await render(harness(rootId)) };
+  };
+
+  it("badges Plan from plan_decision holds with zero ?sections=plan fetch until Plan is opened", async () => {
+    const { stub, screen } = await mountPlanDock({
+      holds: {
+        total: 2,
+        running: [],
+        waiting: [
+          holdItem("pd-1", {
+            kind: "plan_decision",
+            title: "Choose DB engine",
+            planDecisionId: "D1",
+          }),
+          holdItem("pd-2", {
+            kind: "plan_decision",
+            title: "Approve rollout",
+            planDecisionId: "D2",
+          }),
+        ],
+      },
+    });
+    using _stub = stub;
+    await using _screen = screen;
+    await expect.element(tab(/^Plan 2$/)).toBeVisible();
+    expect(document.querySelector("[data-umcode-tab-badge='plan']")?.textContent).toBe("2");
+    expect(stub.planFetches).toBe(0);
+
+    await act(() => (tab(/^Plan 2$/).element() as HTMLElement).click());
+    await expect.poll(() => stub.planFetches).toBeGreaterThanOrEqual(1);
+    await expect.element(page.getByText("No active plan yet.")).toBeVisible();
+  });
+
+  it("jumps from a plan_decision hold in Todos directly to the Plan tab", async () => {
+    const { stub, screen } = await mountPlanDock({
+      holds: {
+        total: 1,
+        running: [],
+        waiting: [
+          holdItem("pd-1", {
+            kind: "plan_decision",
+            title: "Pick storage",
+            planDecisionId: "D1",
+          }),
+        ],
+      },
+    });
+    using _stub = stub;
+    await using _screen = screen;
+    await expect.element(tab(/^Todos/)).toBeVisible();
+    await act(() => (tab(/^Todos/).element() as HTMLElement).click());
+    await expect.element(page.getByText("Pick storage")).toBeVisible();
+    await expect.element(page.getByText("Plan decision")).toBeVisible();
+    expect(stub.planFetches).toBe(0);
+
+    await press("Open Plan");
+    await expect.element(page.getByRole("tab", { name: /^Plan/, selected: true })).toBeVisible();
+    await expect.poll(() => stub.planFetches).toBeGreaterThanOrEqual(1);
+  });
+
+  it("shows Unsupported in Plan tab on HTTP 400 while keeping Tree and other dock tabs Ok", async () => {
+    const { stub, screen } = await mountPlanDock({ planStatus: 400 });
+    using _stub = stub;
+    await using _screen = screen;
+    await expect.element(page.getByText("Coordinator")).toBeVisible();
+    expect(stub.planFetches).toBe(0);
+
+    await act(() => (tab(/^Plan$/).element() as HTMLElement).click());
+    await expect.element(page.getByText("Plan DAG requires a newer server build.")).toBeVisible();
+    expect(stub.planFetches).toBe(1);
+
+    await act(() => (tab(/^Tree$/).element() as HTMLElement).click());
+    await expect.element(page.getByText("Coordinator")).toBeVisible();
   });
 });

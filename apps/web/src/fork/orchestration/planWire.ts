@@ -1,0 +1,790 @@
+import * as Schema from "effect/Schema";
+
+/** @public */
+export const PLAN_API_VERSION = 1;
+/** @public */
+export const PLAN_VIEW_MAX_BYTES = 1_048_576;
+const PLAN_VIEW_JSON_EXPANSION = 6;
+
+/** @public */
+export const PLAN_LIMITS = {
+  maxNodes: 100,
+  maxPlanTitle: 80,
+  maxNodeTitle: 80,
+  maxNodeNotesStored: 1000,
+  maxNodeNotesView: 80,
+  maxArtifactPath: 100,
+  maxDependsOnPerNode: 16,
+  maxEdges: 256,
+  maxOwnedFilesPerNode: 32,
+  maxOwnedFilesPerPlan: 160,
+  maxPatternLength: 120,
+  maxPatternSegments: 16,
+  maxWildcardsPerPattern: 6,
+  maxLeadingWildcardPatterns: 16,
+  maxPathLength: 256,
+  maxInterfacesPerList: 16,
+  maxInterfaceRefsPerPlan: 200,
+  maxInterfaceName: 80,
+  maxFindings: 120,
+  maxFindingSummary: 120,
+  maxFindingNoteStored: 1000,
+  maxFindingNoteView: 80,
+  maxFindingSource: 40,
+  maxDecisions: 24,
+  maxPendingDecisionsAgent: 20,
+  maxDecisionQuestion: 400,
+  maxDecisionOptions: 6,
+  maxDecisionOptionLabel: 60,
+  maxDecisionOptionId: 48,
+  maxDecisionLinkedFindings: 20,
+  maxDecisionAnswerStored: 2000,
+  maxDecisionAnswerView: 200,
+  maxDecisionAnswerNote: 1000,
+  maxPolicyRules: 20,
+  maxPolicyRuleId: 48,
+  maxPolicyRuleDescription: 120,
+  maxPolicyRulePattern: 200,
+  maxPolicyRulePathGlob: 120,
+  maxGateErrors: 40,
+  maxGateWarnings: 20,
+  maxGateIssueNodeIds: 8,
+  maxGateCollisionPatterns: 3,
+  maxGateIssueKey: 240,
+  maxGateIssueDetail: 240,
+  maxStampsPerNode: 100,
+  maxLaunchesPerNode: 20,
+  maxPlanTreeBytes: 8192,
+  maxPlanBriefChars: 8000,
+  maxConflictItems: 50,
+  maxViewIdBytes: 64,
+  maxTimestampLength: 32,
+  maxVerifyListItems: 200,
+  maxVerifyChangedFiles: 400,
+  maxVerifyFileBytes: 524_288,
+  maxVerifyTotalBytes: 4_194_304,
+  maxPolicyViolations: 500,
+  maxPolicyViolationText: 200,
+  maxGateDpCells: 8_000_000,
+} as const;
+
+const PLAN_ID_PATTERN = /^plan_[A-Za-z0-9_-]{1,35}$/;
+const PLAN_NODE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/;
+const PLAN_FINDING_ID_PATTERN = /^F[1-9][0-9]{0,4}$/;
+const PLAN_FINDING_SOURCE_PATTERN = /^[a-z0-9._:-]{1,40}$/;
+const PLAN_DECISION_ID_PATTERN = /^D[1-9][0-9]{0,4}$/;
+/** @public */
+export const PLAN_INTERFACE_PATTERN = /^[A-Za-z][A-Za-z0-9_.:/-]{0,79}$/;
+const PLAN_OPTION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$/;
+const PLAN_POLICY_RULE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$/;
+const PLAN_LAUNCH_ATTEMPT_ID_PATTERN = /^la_[A-Za-z0-9_-]{1,37}$/;
+/** @public */
+export const PLAN_BASE_REF_PATTERN = /^[A-Za-z0-9._/@^~][A-Za-z0-9._/@^~-]{0,199}$/;
+/** @public */
+export const PLAN_COMMIT_SHA_PATTERN = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
+const PLAN_DIFF_HASH_PATTERN = /^[0-9a-f]{64}$/;
+const PLAN_ASCII_ID_PATTERN = /^[\x21-\x7e]{1,64}$/;
+
+export const PlanId = Schema.String.check(Schema.isPattern(PLAN_ID_PATTERN));
+export type PlanId = typeof PlanId.Type;
+
+export const PlanNodeId = Schema.String.check(Schema.isPattern(PLAN_NODE_ID_PATTERN));
+export type PlanNodeId = typeof PlanNodeId.Type;
+
+export const PlanFindingId = Schema.String.check(Schema.isPattern(PLAN_FINDING_ID_PATTERN));
+export type PlanFindingId = typeof PlanFindingId.Type;
+
+export const PlanFindingSource = Schema.String.check(Schema.isPattern(PLAN_FINDING_SOURCE_PATTERN));
+export type PlanFindingSource = typeof PlanFindingSource.Type;
+
+export const PlanDecisionId = Schema.String.check(Schema.isPattern(PLAN_DECISION_ID_PATTERN));
+export type PlanDecisionId = typeof PlanDecisionId.Type;
+
+export const PlanInterfaceName = Schema.String.check(Schema.isPattern(PLAN_INTERFACE_PATTERN));
+export type PlanInterfaceName = typeof PlanInterfaceName.Type;
+
+export const PlanOptionId = Schema.String.check(Schema.isPattern(PLAN_OPTION_ID_PATTERN));
+export type PlanOptionId = typeof PlanOptionId.Type;
+
+export const PlanPolicyRuleId = Schema.String.check(Schema.isPattern(PLAN_POLICY_RULE_ID_PATTERN));
+export type PlanPolicyRuleId = typeof PlanPolicyRuleId.Type;
+
+export const PlanLaunchAttemptId = Schema.String.check(
+  Schema.isPattern(PLAN_LAUNCH_ATTEMPT_ID_PATTERN),
+);
+export type PlanLaunchAttemptId = typeof PlanLaunchAttemptId.Type;
+
+export const PlanBaseRef = Schema.String.check(Schema.isPattern(PLAN_BASE_REF_PATTERN));
+export type PlanBaseRef = typeof PlanBaseRef.Type;
+
+export const PlanCommitSha = Schema.String.check(Schema.isPattern(PLAN_COMMIT_SHA_PATTERN));
+export type PlanCommitSha = typeof PlanCommitSha.Type;
+
+export const PlanDiffHash = Schema.String.check(Schema.isPattern(PLAN_DIFF_HASH_PATTERN));
+export type PlanDiffHash = typeof PlanDiffHash.Type;
+
+export const PlanViewId = Schema.String.check(Schema.isPattern(PLAN_ASCII_ID_PATTERN));
+export type PlanViewId = typeof PlanViewId.Type;
+
+const PlanTimestamp = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(PLAN_LIMITS.maxTimestampLength),
+);
+
+export const PlanState = Schema.Literals(["active", "archived"]);
+export type PlanState = typeof PlanState.Type;
+
+export const PlanArchiveReason = Schema.Literals([
+  "agent_replace",
+  "owner_archive",
+  "root_deleted",
+]);
+export type PlanArchiveReason = typeof PlanArchiveReason.Type;
+
+export const PlanNodeKind = Schema.Literals(["seam", "lane", "build", "review", "decision"]);
+export type PlanNodeKind = typeof PlanNodeKind.Type;
+
+export const PlanNodeStatus = Schema.Literals(["pending", "running", "done", "failed", "blocked"]);
+export type PlanNodeStatus = typeof PlanNodeStatus.Type;
+
+export const PlanBaseSource = Schema.Literals(["prepared", "manual", "unknown"]);
+export type PlanBaseSource = typeof PlanBaseSource.Type;
+
+export const PlanFindingSeverity = Schema.Literals(["P0", "P1", "P2", "info"]);
+export type PlanFindingSeverity = typeof PlanFindingSeverity.Type;
+
+export const PlanFindingStatus = Schema.Literals([
+  "open",
+  "assigned",
+  "verified_closed",
+  "owner_deferred",
+]);
+export type PlanFindingStatus = typeof PlanFindingStatus.Type;
+
+export const PlanDecisionStatus = Schema.Literals(["pending", "resolved"]);
+export type PlanDecisionStatus = typeof PlanDecisionStatus.Type;
+
+export const PlanPolicyScope = Schema.Literals(["added_lines", "all_lines"]);
+export type PlanPolicyScope = typeof PlanPolicyScope.Type;
+
+export const PlanPolicyBuiltin = Schema.Literals(["no_multiline_comments"]);
+export type PlanPolicyBuiltin = typeof PlanPolicyBuiltin.Type;
+
+const PLAN_GATE_ERROR_CODES = [
+  "missing_dependency",
+  "cycle",
+  "unreachable",
+  "file_collision",
+  "interface_no_producer",
+  "interface_multiple_producers",
+  "interface_consumer_not_downstream",
+  "kind_owns_files",
+  "gate_budget_exceeded",
+] as const;
+export const PlanGateErrorCode = Schema.Literals(PLAN_GATE_ERROR_CODES);
+export type PlanGateErrorCode = typeof PlanGateErrorCode.Type;
+
+const PLAN_GATE_WARNING_CODES = [
+  "review_without_target",
+  "decision_gates_nothing",
+  "isolated",
+  "interface_unused",
+] as const;
+export const PlanGateWarningCode = Schema.Literals(PLAN_GATE_WARNING_CODES);
+export type PlanGateWarningCode = typeof PlanGateWarningCode.Type;
+
+export const PlanGateIssueCode = Schema.Literals([
+  ...PLAN_GATE_ERROR_CODES,
+  ...PLAN_GATE_WARNING_CODES,
+]);
+export type PlanGateIssueCode = typeof PlanGateIssueCode.Type;
+
+export const PlanConflictReason = Schema.Literals([
+  "already_resolved",
+  "not_resolved",
+  "prerequisites",
+  "downstream_progressed",
+  "running",
+]);
+export type PlanConflictReason = typeof PlanConflictReason.Type;
+
+export const PlanVerifyFailureCode = Schema.Literals([
+  "shared_checkout",
+  "base_unknown",
+  "lane_active",
+  "checkout_moved",
+  "not_a_repository",
+  "base_not_ancestor",
+  "dirty",
+  "empty_diff",
+  "scan_incomplete",
+  "unsafe_path",
+  "symlink_escape",
+  "checkout_changed",
+  "unparseable_patch",
+  "policy_timeout",
+  "policy_crash",
+]);
+export type PlanVerifyFailureCode = typeof PlanVerifyFailureCode.Type;
+
+export const PlanToolAction = Schema.Literals([
+  "plan_init",
+  "plan_add_node",
+  "plan_update_node",
+  "plan_remove_node",
+  "plan_policy",
+  "plan_tree",
+  "plan_ready",
+  "plan_validate",
+  "plan_brief",
+  "plan_coverage",
+  "plan_decisions",
+  "plan_verify_lane",
+  "finding_add",
+  "finding_update",
+  "decision_add",
+]);
+export type PlanToolAction = typeof PlanToolAction.Type;
+
+export const PolicyRule = Schema.Struct({
+  id: PlanPolicyRuleId,
+  description: Schema.String.check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(PLAN_LIMITS.maxPolicyRuleDescription),
+  ),
+  pattern: Schema.String.check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(PLAN_LIMITS.maxPolicyRulePattern),
+  ),
+  flags: Schema.optionalKey(Schema.Literal("i")),
+  pathGlob: Schema.optionalKey(
+    Schema.String.check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(PLAN_LIMITS.maxPolicyRulePathGlob),
+    ),
+  ),
+  scope: PlanPolicyScope,
+});
+export type PolicyRule = typeof PolicyRule.Type;
+
+export const Policy = Schema.Struct({
+  rules: Schema.Array(PolicyRule).check(Schema.isMaxLength(PLAN_LIMITS.maxPolicyRules)),
+  builtins: Schema.Array(PlanPolicyBuiltin).check(Schema.isMaxLength(8)),
+});
+export type Policy = typeof Policy.Type;
+
+const OwnedPattern = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(PLAN_LIMITS.maxPatternLength),
+);
+
+export const NodeInput = Schema.Struct({
+  nodeId: PlanNodeId,
+  title: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxNodeTitle)),
+  kind: PlanNodeKind,
+  dependsOn: Schema.optionalKey(
+    Schema.Array(PlanNodeId).check(Schema.isMaxLength(PLAN_LIMITS.maxDependsOnPerNode)),
+  ),
+  ownedFiles: Schema.optionalKey(
+    Schema.Array(OwnedPattern).check(Schema.isMaxLength(PLAN_LIMITS.maxOwnedFilesPerNode)),
+  ),
+  produces: Schema.optionalKey(
+    Schema.Array(PlanInterfaceName).check(Schema.isMaxLength(PLAN_LIMITS.maxInterfacesPerList)),
+  ),
+  consumes: Schema.optionalKey(
+    Schema.Array(PlanInterfaceName).check(Schema.isMaxLength(PLAN_LIMITS.maxInterfacesPerList)),
+  ),
+  allowEmpty: Schema.optionalKey(Schema.Boolean),
+  artifactPath: Schema.optionalKey(
+    Schema.NullOr(
+      Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxArtifactPath)),
+    ),
+  ),
+  notes: Schema.optionalKey(
+    Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxNodeNotesStored))),
+  ),
+  sortKey: Schema.optionalKey(Schema.Int),
+});
+export type NodeInput = typeof NodeInput.Type;
+
+export const PatternPair = Schema.Tuple([Schema.Int, Schema.Int]);
+export type PatternPair = typeof PatternPair.Type;
+
+export const ValidationIssue = Schema.Struct({
+  code: PlanGateIssueCode,
+  key: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxGateIssueKey)),
+  nodeIds: Schema.Array(PlanNodeId).check(Schema.isMaxLength(PLAN_LIMITS.maxGateIssueNodeIds)),
+  patterns: Schema.optionalKey(
+    Schema.Array(PatternPair).check(Schema.isMaxLength(PLAN_LIMITS.maxGateCollisionPatterns)),
+  ),
+  interface: Schema.optionalKey(PlanInterfaceName),
+  detail: Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxGateIssueDetail)),
+});
+export type ValidationIssue = typeof ValidationIssue.Type;
+
+export const GateView = Schema.Struct({
+  valid: Schema.Boolean,
+  totalErrors: Schema.Int,
+  totalWarnings: Schema.Int,
+  errors: Schema.Array(ValidationIssue).check(Schema.isMaxLength(PLAN_LIMITS.maxGateErrors)),
+  warnings: Schema.Array(ValidationIssue).check(Schema.isMaxLength(PLAN_LIMITS.maxGateWarnings)),
+  truncated: Schema.Boolean,
+});
+export type GateView = typeof GateView.Type;
+
+export const PlanOpenFindingsCount = Schema.Struct({
+  total: Schema.Int,
+  p0: Schema.Int,
+  unassigned: Schema.Int,
+});
+export type PlanOpenFindingsCount = typeof PlanOpenFindingsCount.Type;
+
+export const PlanCounts = Schema.Struct({
+  running: Schema.Int,
+  ready: Schema.Int,
+  blocked: Schema.Int,
+  pending: Schema.Int,
+  done: Schema.Int,
+  failed: Schema.Int,
+  pendingDecisions: Schema.Int,
+  decisionsAwaitingPrerequisites: Schema.Int,
+  openFindings: PlanOpenFindingsCount,
+  complete: Schema.Boolean,
+});
+export type PlanCounts = typeof PlanCounts.Type;
+
+export const StampView = Schema.Struct({
+  stampId: Schema.Int,
+  launchAttemptId: PlanLaunchAttemptId,
+  baseCommitSha: PlanCommitSha,
+  verifiedHeadSha: PlanCommitSha,
+  diffHash: PlanDiffHash,
+  policyRevision: Schema.Int,
+  changedCount: Schema.Int,
+  verifiedBy: PlanViewId,
+  verifiedAt: PlanTimestamp,
+});
+export type StampView = typeof StampView.Type;
+
+export const PlanNodeView = Schema.Struct({
+  nodeId: PlanNodeId,
+  title: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxNodeTitle)),
+  kind: PlanNodeKind,
+  status: PlanNodeStatus,
+  allowEmpty: Schema.Boolean,
+  ownedFiles: Schema.Array(OwnedPattern).check(
+    Schema.isMaxLength(PLAN_LIMITS.maxOwnedFilesPerNode),
+  ),
+  produces: Schema.Array(PlanInterfaceName).check(
+    Schema.isMaxLength(PLAN_LIMITS.maxInterfacesPerList),
+  ),
+  consumes: Schema.Array(PlanInterfaceName).check(
+    Schema.isMaxLength(PLAN_LIMITS.maxInterfacesPerList),
+  ),
+  launchAttemptId: Schema.NullOr(PlanLaunchAttemptId),
+  launchCount: Schema.Int,
+  threadId: Schema.NullOr(PlanViewId),
+  taskId: Schema.NullOr(PlanViewId),
+  threadEnded: Schema.Boolean,
+  worktreeBound: Schema.Boolean,
+  baseCommitSha: Schema.NullOr(PlanCommitSha),
+  baseSource: Schema.NullOr(PlanBaseSource),
+  verifiedHeadSha: Schema.NullOr(PlanCommitSha),
+  stamp: Schema.NullOr(StampView),
+  artifactPath: Schema.NullOr(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxArtifactPath)),
+  ),
+  notes: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxNodeNotesView))),
+  notesTruncated: Schema.Boolean,
+  sortKey: Schema.Int,
+  revision: Schema.Int,
+  createdAt: PlanTimestamp,
+  updatedAt: PlanTimestamp,
+  startedAt: Schema.NullOr(PlanTimestamp),
+  finishedAt: Schema.NullOr(PlanTimestamp),
+});
+export type PlanNodeView = typeof PlanNodeView.Type;
+
+export const PlanEdgeView = Schema.Struct({
+  nodeId: PlanNodeId,
+  dependsOn: PlanNodeId,
+});
+export type PlanEdgeView = typeof PlanEdgeView.Type;
+
+export const FindingView = Schema.Struct({
+  findingId: PlanFindingId,
+  source: PlanFindingSource,
+  severity: PlanFindingSeverity,
+  summary: Schema.String.check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(PLAN_LIMITS.maxFindingSummary),
+  ),
+  nodeId: Schema.NullOr(PlanNodeId),
+  status: PlanFindingStatus,
+  deferredBy: Schema.NullOr(PlanDecisionId),
+  note: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxFindingNoteView))),
+  noteTruncated: Schema.Boolean,
+  createdBy: PlanViewId,
+  closedBy: Schema.NullOr(PlanViewId),
+  revision: Schema.Int,
+  createdAt: PlanTimestamp,
+  updatedAt: PlanTimestamp,
+});
+export type FindingView = typeof FindingView.Type;
+
+export const DecisionOption = Schema.Struct({
+  id: PlanOptionId,
+  label: Schema.String.check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(PLAN_LIMITS.maxDecisionOptionLabel),
+  ),
+});
+export type DecisionOption = typeof DecisionOption.Type;
+
+export const DecisionPrerequisite = Schema.Struct({
+  nodeId: PlanNodeId,
+  status: PlanNodeStatus,
+});
+export type DecisionPrerequisite = typeof DecisionPrerequisite.Type;
+
+export const DecisionView = Schema.Struct({
+  decisionId: PlanDecisionId,
+  nodeId: PlanNodeId,
+  question: Schema.String.check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(PLAN_LIMITS.maxDecisionQuestion),
+  ),
+  options: Schema.Array(DecisionOption).check(Schema.isMaxLength(PLAN_LIMITS.maxDecisionOptions)),
+  linkedFindingIds: Schema.Array(PlanFindingId).check(
+    Schema.isMaxLength(PLAN_LIMITS.maxDecisionLinkedFindings),
+  ),
+  deferredFindingIds: Schema.Array(PlanFindingId).check(
+    Schema.isMaxLength(PLAN_LIMITS.maxDecisionLinkedFindings),
+  ),
+  prerequisites: Schema.Array(DecisionPrerequisite).check(
+    Schema.isMaxLength(PLAN_LIMITS.maxDependsOnPerNode),
+  ),
+  status: PlanDecisionStatus,
+  answer: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxDecisionAnswerView))),
+  answerTruncated: Schema.Boolean,
+  optionId: Schema.NullOr(PlanOptionId),
+  resolvedBy: Schema.NullOr(PlanViewId),
+  resolvedAt: Schema.NullOr(PlanTimestamp),
+  createdBy: PlanViewId,
+  revision: Schema.Int,
+  createdAt: PlanTimestamp,
+  updatedAt: PlanTimestamp,
+});
+export type DecisionView = typeof DecisionView.Type;
+
+export const PlanHeader = Schema.Struct({
+  planId: PlanId,
+  rootThreadId: PlanViewId,
+  title: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxPlanTitle)),
+  state: PlanState,
+  policy: Policy,
+  policyRevision: Schema.Int,
+  revision: Schema.Int,
+  createdBy: PlanViewId,
+  createdAt: PlanTimestamp,
+  updatedAt: PlanTimestamp,
+});
+export type PlanHeader = typeof PlanHeader.Type;
+
+export const PlanView = Schema.Struct({
+  plan: Schema.NullOr(PlanHeader),
+  nodes: Schema.Array(PlanNodeView).check(Schema.isMaxLength(PLAN_LIMITS.maxNodes)),
+  edges: Schema.Array(PlanEdgeView).check(Schema.isMaxLength(PLAN_LIMITS.maxEdges)),
+  findings: Schema.Array(FindingView).check(Schema.isMaxLength(PLAN_LIMITS.maxFindings)),
+  decisions: Schema.Array(DecisionView).check(Schema.isMaxLength(PLAN_LIMITS.maxDecisions)),
+  gate: GateView,
+  counts: PlanCounts,
+});
+export type PlanView = typeof PlanView.Type;
+
+export const PlanPolicyViolation = Schema.Struct({
+  ruleId: Schema.String,
+  path: Schema.String,
+  line: Schema.Int,
+  text: Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxPolicyViolationText)),
+});
+export type PlanPolicyViolation = typeof PlanPolicyViolation.Type;
+
+export const PlanVerifyError = Schema.Struct({
+  code: PlanVerifyFailureCode,
+  detail: Schema.String,
+  path: Schema.optionalKey(Schema.String),
+  size: Schema.optionalKey(Schema.Int),
+  totalBytes: Schema.optionalKey(Schema.Int),
+  files: Schema.optionalKey(Schema.Int),
+});
+export type PlanVerifyError = typeof PlanVerifyError.Type;
+
+export const PlanVerifyStats = Schema.Struct({
+  changedCount: Schema.Int,
+  scannedFiles: Schema.Int,
+  totalBytes: Schema.Int,
+  unscanned: Schema.Array(Schema.String).check(Schema.isMaxLength(PLAN_LIMITS.maxVerifyListItems)),
+  unscannedCount: Schema.Int,
+  binary: Schema.Array(Schema.String).check(Schema.isMaxLength(PLAN_LIMITS.maxVerifyListItems)),
+  binaryCount: Schema.Int,
+  violationsTruncated: Schema.optionalKey(Schema.Boolean),
+});
+export type PlanVerifyStats = typeof PlanVerifyStats.Type;
+
+export const PlanVerifyResult = Schema.Struct({
+  ok: Schema.Boolean,
+  nodeId: PlanNodeId,
+  launchAttemptId: Schema.NullOr(PlanLaunchAttemptId),
+  base: Schema.NullOr(PlanCommitSha),
+  baseSource: Schema.NullOr(PlanBaseSource),
+  head: Schema.NullOr(PlanCommitSha),
+  diffHash: Schema.NullOr(PlanDiffHash),
+  changed: Schema.Array(Schema.String).check(Schema.isMaxLength(PLAN_LIMITS.maxVerifyListItems)),
+  changedCount: Schema.Int,
+  strays: Schema.Array(Schema.String).check(Schema.isMaxLength(PLAN_LIMITS.maxVerifyListItems)),
+  straysCount: Schema.Int,
+  dirty: Schema.Array(Schema.String).check(Schema.isMaxLength(PLAN_LIMITS.maxVerifyListItems)),
+  dirtyCount: Schema.Int,
+  violations: Schema.Array(PlanPolicyViolation).check(
+    Schema.isMaxLength(PLAN_LIMITS.maxVerifyListItems),
+  ),
+  violationsCount: Schema.Int,
+  policyErrors: Schema.Array(PlanVerifyError),
+  stats: PlanVerifyStats,
+  stamped: Schema.Boolean,
+  done: Schema.Boolean,
+  stampId: Schema.optionalKey(Schema.NullOr(Schema.Int)),
+  blockedBy: Schema.optionalKey(Schema.Struct({ findings: Schema.Array(PlanFindingId) })),
+});
+export type PlanVerifyResult = typeof PlanVerifyResult.Type;
+
+export const PlanToolInput = Schema.Struct({
+  action: PlanToolAction,
+  planId: Schema.optionalKey(PlanId),
+  expectedRevision: Schema.optionalKey(Schema.Int),
+  replace: Schema.optionalKey(Schema.Boolean),
+  title: Schema.optionalKey(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxPlanTitle)),
+  ),
+  nodes: Schema.optionalKey(
+    Schema.Array(NodeInput).check(Schema.isMaxLength(PLAN_LIMITS.maxNodes)),
+  ),
+  nodeId: Schema.optionalKey(PlanNodeId),
+  kind: Schema.optionalKey(PlanNodeKind),
+  status: Schema.optionalKey(Schema.Union([PlanNodeStatus, PlanFindingStatus])),
+  dependsOn: Schema.optionalKey(
+    Schema.Array(PlanNodeId).check(Schema.isMaxLength(PLAN_LIMITS.maxDependsOnPerNode)),
+  ),
+  gates: Schema.optionalKey(
+    Schema.Array(PlanNodeId).check(Schema.isMaxLength(PLAN_LIMITS.maxDependsOnPerNode)),
+  ),
+  ownedFiles: Schema.optionalKey(
+    Schema.Array(OwnedPattern).check(Schema.isMaxLength(PLAN_LIMITS.maxOwnedFilesPerNode)),
+  ),
+  produces: Schema.optionalKey(
+    Schema.Array(PlanInterfaceName).check(Schema.isMaxLength(PLAN_LIMITS.maxInterfacesPerList)),
+  ),
+  consumes: Schema.optionalKey(
+    Schema.Array(PlanInterfaceName).check(Schema.isMaxLength(PLAN_LIMITS.maxInterfacesPerList)),
+  ),
+  allowEmpty: Schema.optionalKey(Schema.Boolean),
+  artifactPath: Schema.optionalKey(
+    Schema.NullOr(
+      Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxArtifactPath)),
+    ),
+  ),
+  notes: Schema.optionalKey(
+    Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxNodeNotesStored))),
+  ),
+  sortKey: Schema.optionalKey(Schema.Int),
+  threadId: Schema.optionalKey(PlanViewId),
+  baseRef: Schema.optionalKey(PlanBaseRef),
+  markDone: Schema.optionalKey(Schema.Boolean),
+  policy: Schema.optionalKey(Policy),
+  findingId: Schema.optionalKey(PlanFindingId),
+  source: Schema.optionalKey(PlanFindingSource),
+  severity: Schema.optionalKey(PlanFindingSeverity),
+  summary: Schema.optionalKey(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxFindingSummary)),
+  ),
+  note: Schema.optionalKey(
+    Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxFindingNoteStored))),
+  ),
+  question: Schema.optionalKey(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxDecisionQuestion)),
+  ),
+  options: Schema.optionalKey(
+    Schema.Array(DecisionOption).check(Schema.isMaxLength(PLAN_LIMITS.maxDecisionOptions)),
+  ),
+  linkedFindingIds: Schema.optionalKey(
+    Schema.Array(PlanFindingId).check(Schema.isMaxLength(PLAN_LIMITS.maxDecisionLinkedFindings)),
+  ),
+});
+export type PlanToolInput = typeof PlanToolInput.Type;
+
+export const PlanToolResult = Schema.Struct({
+  action: PlanToolAction,
+  planId: Schema.NullOr(PlanId),
+  planRevision: Schema.optionalKey(Schema.Int),
+  tree: Schema.optionalKey(Schema.String),
+  brief: Schema.optionalKey(Schema.String),
+  view: Schema.optionalKey(PlanView),
+  ready: Schema.optionalKey(Schema.Array(PlanNodeView)),
+  gate: Schema.optionalKey(GateView),
+  counts: Schema.optionalKey(PlanCounts),
+  node: Schema.optionalKey(PlanNodeView),
+  finding: Schema.optionalKey(FindingView),
+  findings: Schema.optionalKey(Schema.Array(FindingView)),
+  decision: Schema.optionalKey(DecisionView),
+  decisions: Schema.optionalKey(Schema.Array(DecisionView)),
+  policy: Schema.optionalKey(Policy),
+  policyRevision: Schema.optionalKey(Schema.Int),
+  verify: Schema.optionalKey(PlanVerifyResult),
+  removedNodeId: Schema.optionalKey(PlanNodeId),
+});
+export type PlanToolResult = typeof PlanToolResult.Type;
+
+export const DecisionAnswerOption = Schema.Struct({
+  kind: Schema.Literal("option"),
+  optionId: PlanOptionId,
+  note: Schema.optionalKey(
+    Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxDecisionAnswerNote)),
+  ),
+});
+export type DecisionAnswerOption = typeof DecisionAnswerOption.Type;
+
+// Preserve optional `note` through decode so step 12 can reject custom+note with 422 instead of stripping it.
+export const DecisionAnswerCustom = Schema.Struct({
+  kind: Schema.Literal("custom"),
+  text: Schema.String.check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(PLAN_LIMITS.maxDecisionAnswerStored),
+  ),
+  note: Schema.optionalKey(
+    Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxDecisionAnswerNote)),
+  ),
+});
+export type DecisionAnswerCustom = typeof DecisionAnswerCustom.Type;
+
+export const DecisionAnswerInput = Schema.Union([DecisionAnswerOption, DecisionAnswerCustom]);
+export type DecisionAnswerInput = typeof DecisionAnswerInput.Type;
+
+export const ResolveDecisionRequest = Schema.Struct({
+  expectedRevision: Schema.Int,
+  answer: DecisionAnswerInput,
+  deferLinkedFindings: Schema.Boolean,
+});
+export type ResolveDecisionRequest = typeof ResolveDecisionRequest.Type;
+
+export const ResolveDecisionResponse = Schema.Struct({
+  version: Schema.Literal(PLAN_API_VERSION),
+  planRevision: Schema.Int,
+  decision: DecisionView,
+  newlyReady: Schema.Array(PlanNodeId),
+  notified: Schema.Array(PlanViewId),
+});
+export type ResolveDecisionResponse = typeof ResolveDecisionResponse.Type;
+
+export const ReopenDecisionRequest = Schema.Struct({
+  expectedRevision: Schema.Int,
+});
+export type ReopenDecisionRequest = typeof ReopenDecisionRequest.Type;
+
+export const ReopenDecisionResponse = Schema.Struct({
+  version: Schema.Literal(PLAN_API_VERSION),
+  planRevision: Schema.Int,
+  decision: DecisionView,
+  reopenedFindings: Schema.Array(PlanFindingId),
+});
+export type ReopenDecisionResponse = typeof ReopenDecisionResponse.Type;
+
+export const ArchivePlanRequest = Schema.Struct({
+  expectedRevision: Schema.Int,
+});
+export type ArchivePlanRequest = typeof ArchivePlanRequest.Type;
+
+export const ArchivePlanResponse = Schema.Struct({
+  version: Schema.Literal(PLAN_API_VERSION),
+  planId: PlanId,
+  archivedAt: PlanTimestamp,
+});
+export type ArchivePlanResponse = typeof ArchivePlanResponse.Type;
+
+export const PlanConflict = Schema.Struct({
+  reason: PlanConflictReason,
+  affected: Schema.optionalKey(
+    Schema.Array(PlanNodeId).check(Schema.isMaxLength(PLAN_LIMITS.maxConflictItems)),
+  ),
+  prerequisites: Schema.optionalKey(
+    Schema.Array(DecisionPrerequisite).check(Schema.isMaxLength(PLAN_LIMITS.maxConflictItems)),
+  ),
+});
+export type PlanConflict = typeof PlanConflict.Type;
+
+export const emptyPlanView = (): PlanView => ({
+  plan: null,
+  nodes: [],
+  edges: [],
+  findings: [],
+  decisions: [],
+  gate: {
+    valid: true,
+    totalErrors: 0,
+    totalWarnings: 0,
+    errors: [],
+    warnings: [],
+    truncated: false,
+  },
+  counts: {
+    running: 0,
+    ready: 0,
+    blocked: 0,
+    pending: 0,
+    done: 0,
+    failed: 0,
+    pendingDecisions: 0,
+    decisionsAwaitingPrerequisites: 0,
+    openFindings: { total: 0, p0: 0, unassigned: 0 },
+    complete: false,
+  },
+});
+
+/** @public */
+export const computePlanViewMaxBytes = (
+  limits: Readonly<Record<keyof typeof PLAN_LIMITS, number>> = PLAN_LIMITS,
+) => {
+  const freeTextUnits =
+    limits.maxPlanTitle +
+    limits.maxNodes * limits.maxNodeTitle +
+    limits.maxNodes * limits.maxNodeNotesView +
+    limits.maxNodes * limits.maxArtifactPath +
+    limits.maxOwnedFilesPerPlan * limits.maxPatternLength +
+    limits.maxFindings * limits.maxFindingSummary +
+    limits.maxFindings * limits.maxFindingNoteView +
+    limits.maxDecisions * limits.maxDecisionQuestion +
+    limits.maxDecisions * limits.maxDecisionOptions * limits.maxDecisionOptionLabel +
+    limits.maxDecisions * limits.maxDecisionAnswerView +
+    limits.maxPolicyRules *
+      (limits.maxPolicyRuleDescription +
+        limits.maxPolicyRulePattern +
+        limits.maxPolicyRulePathGlob);
+
+  const asciiStructureBytes =
+    2000 +
+    limits.maxNodes * 1300 +
+    limits.maxEdges * 104 +
+    limits.maxOwnedFilesPerPlan * 4 +
+    limits.maxInterfaceRefsPerPlan * 90 +
+    limits.maxFindings * 600 +
+    limits.maxDecisions * 2400 +
+    (limits.maxGateErrors + limits.maxGateWarnings) * 1100 +
+    limits.maxPolicyRules * 160;
+
+  return {
+    freeTextUnits,
+    freeTextBytes: freeTextUnits * PLAN_VIEW_JSON_EXPANSION,
+    asciiStructureBytes,
+    totalBytes: freeTextUnits * PLAN_VIEW_JSON_EXPANSION + asciiStructureBytes,
+  };
+};

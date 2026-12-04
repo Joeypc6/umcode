@@ -301,3 +301,64 @@ it.effect(
     }).pipe(provide(phase3));
   },
 );
+
+it.effect(
+  "includes pending plan_decision holds and emits status note plan line on a quiet tree",
+  () => {
+    const quiet = new Phase3World().idle(ROOT);
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      expect(yield* statusNoteFor(ROOT)).toBeNull();
+
+      const plan = yield* store.plans.init({
+        planId: "plan_hold1",
+        rootThreadId: ROOT,
+        title: "Phase 6 Plan",
+        createdBy: ROOT,
+        nodes: [{ nodeId: "n1", title: "Work", kind: "review" }],
+      });
+      const created = yield* store.plans.addDecision(plan.planId, {
+        nodeId: "decision-d1",
+        title: "Decide",
+        question: "Ship with strict mode?",
+        dependsOn: ["n1"],
+        createdBy: ROOT,
+      });
+
+      const holds = yield* computeHolds(ROOT);
+      const decHold = holds.waiting.find((h) => h.kind === "plan_decision");
+      expect(decHold).toMatchObject({
+        id: `decision:${plan.planId}:${created.decision.decisionId}`,
+        section: "waiting",
+        kind: "plan_decision",
+        title: "Ship with strict mode?",
+        planDecisionId: created.decision.decisionId,
+      });
+      expect(decHold?.detail).toContain("1 prerequisite pending");
+
+      // Quiet tree (0 todos, only active plan + decision hold) emits status note with plan line & updatedAt.
+      const note = yield* statusNoteFor(ROOT);
+      expect(note).not.toBeNull();
+      expect(note!.text).toContain('Plan "Phase 6 Plan":');
+      expect(note!.text).toContain("1 pending decisions");
+      const latestPlan = (yield* store.plans.get(plan.planId))!;
+      expect(note!.updatedAt >= latestPlan.updatedAt).toBe(true);
+
+      // Resolving removes the plan_decision hold, yet quiet tree STILL emits status note because plan is active.
+      yield* store.plans.transitionNodeStatus(plan.planId, "n1", { status: "done" });
+      yield* store.plans.resolveDecision(plan.planId, created.decision.decisionId, {
+        answer: "yes",
+        optionId: null,
+        deferredFindingIds: [],
+        resolvedBy: "owner",
+      });
+      const afterHolds = yield* computeHolds(ROOT);
+      expect(afterHolds.waiting.some((h) => h.kind === "plan_decision")).toBe(false);
+      expect(afterHolds.total).toBe(0);
+
+      const quietWithActivePlan = yield* statusNoteFor(ROOT);
+      expect(quietWithActivePlan).not.toBeNull();
+      expect(quietWithActivePlan!.text).toContain('Plan "Phase 6 Plan":');
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots([ROOT]), quiet.layer)));
+  },
+);

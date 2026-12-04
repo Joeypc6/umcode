@@ -1,0 +1,720 @@
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
+
+import "~/index.css";
+
+import { act, render } from "../../../test/render";
+import { getClientSettings } from "~/hooks/useSettings";
+import { rightPanelHostRef, useRightPanelStore } from "~/rightPanelStore";
+import { PlanTab } from "./PlanTab";
+import {
+  emptyPlanView,
+  type DecisionView,
+  type FindingView,
+  type PlanNodeView,
+  type PlanView,
+} from "./planWire";
+
+const ENVIRONMENT = "environment-plan" as EnvironmentId;
+const API = "/api/fork/orchestration";
+const ref = (threadId: string) => scopeThreadRef(ENVIRONMENT, threadId as ThreadId);
+
+const state = vi.hoisted(() => ({ operate: true }));
+
+vi.mock("~/state/session", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/state/session")>()),
+  useEnvironmentScope: () => state.operate,
+}));
+
+const node = (nodeId: string, over: Partial<PlanNodeView> = {}): PlanNodeView => ({
+  nodeId,
+  title: `Node ${nodeId}`,
+  kind: "lane",
+  status: "pending",
+  allowEmpty: false,
+  ownedFiles: [],
+  produces: [],
+  consumes: [],
+  launchAttemptId: null,
+  launchCount: 0,
+  threadId: null,
+  taskId: null,
+  threadEnded: false,
+  worktreeBound: false,
+  baseCommitSha: null,
+  baseSource: null,
+  verifiedHeadSha: null,
+  stamp: null,
+  artifactPath: null,
+  notes: null,
+  notesTruncated: false,
+  sortKey: 1,
+  revision: 1,
+  createdAt: "2026-12-04T10:00:00.000Z",
+  updatedAt: "2026-12-04T10:00:00.000Z",
+  startedAt: null,
+  finishedAt: null,
+  ...over,
+});
+
+const finding = (findingId: string, over: Partial<FindingView> = {}): FindingView => ({
+  findingId,
+  source: "review",
+  severity: "P1",
+  summary: `Finding ${findingId}`,
+  nodeId: null,
+  status: "open",
+  deferredBy: null,
+  note: null,
+  noteTruncated: false,
+  createdBy: "root",
+  closedBy: null,
+  revision: 1,
+  createdAt: "2026-12-04T10:00:00.000Z",
+  updatedAt: "2026-12-04T10:00:00.000Z",
+  ...over,
+});
+
+const decision = (decisionId: string, over: Partial<DecisionView> = {}): DecisionView => ({
+  decisionId,
+  nodeId: `dec-${decisionId.toLowerCase()}`,
+  question: `Question for ${decisionId}?`,
+  options: [
+    { id: "opt-a", label: "Option A" },
+    { id: "opt-b", label: "Option B" },
+  ],
+  linkedFindingIds: [],
+  deferredFindingIds: [],
+  prerequisites: [],
+  status: "pending",
+  answer: null,
+  answerTruncated: false,
+  optionId: null,
+  resolvedBy: null,
+  resolvedAt: null,
+  createdBy: "root",
+  revision: 1,
+  createdAt: "2026-12-04T10:00:00.000Z",
+  updatedAt: "2026-12-04T10:00:00.000Z",
+  ...over,
+});
+
+const activePlan = (over: Partial<PlanView> = {}, planId = "plan_1", revision = 1): PlanView => ({
+  ...emptyPlanView(),
+  plan: {
+    planId,
+    rootThreadId: "root",
+    title: "Implementation Plan",
+    state: "active",
+    policy: { rules: [], builtins: [] },
+    policyRevision: 1,
+    revision,
+    createdBy: "root",
+    createdAt: "2026-12-04T10:00:00.000Z",
+    updatedAt: "2026-12-04T10:00:00.000Z",
+  },
+  ...over,
+});
+
+interface Posted {
+  readonly path: string;
+  readonly body: Record<string, unknown> | null;
+}
+
+interface Stub {
+  planResponse: { status: number; body: unknown };
+  mutationResponse: { status: number; body: unknown };
+  planFetches: number;
+  opsEventConnections: number;
+  posts: Array<Posted>;
+  publishPlanChanged: () => Promise<void>;
+}
+
+const encoder = new TextEncoder();
+const originalFetch = globalThis.fetch;
+let installed = false;
+let wrapper: typeof fetch = originalFetch;
+let current: Stub | undefined;
+let controllers: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+
+const json = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+function installStub(planView: PlanView = activePlan()): Stub & Disposable {
+  controllers = [];
+  const stub: Stub = {
+    planResponse: { status: 200, body: { version: 1, plan: planView } },
+    mutationResponse: { status: 200, body: null },
+    planFetches: 0,
+    opsEventConnections: 0,
+    posts: [],
+    publishPlanChanged: async () => {
+      const frame = encoder.encode(
+        `data: ${JSON.stringify({ type: "changed", sections: ["plan"] })}\n\n`,
+      );
+      for (const controller of controllers) {
+        try {
+          controller.enqueue(frame);
+        } catch {
+          // Closed controller from an unmounted subscription.
+        }
+      }
+      await act(async () => undefined);
+    },
+  };
+  localStorage.clear();
+  state.operate = true;
+  useRightPanelStore.setState({ byThreadKey: {}, threadPanelVisibilityByThreadKey: {} });
+  current = stub;
+  const disposable = Object.assign(stub, {
+    [Symbol.dispose]: () => {
+      globalThis.fetch = originalFetch;
+      current = undefined;
+      controllers = [];
+    },
+  });
+  if (installed) {
+    globalThis.fetch = wrapper;
+    return disposable;
+  }
+  installed = true;
+  wrapper = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const active = current;
+    if (active === undefined) return originalFetch(input, init);
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    if (!url.pathname.startsWith(API)) return new Response("not found", { status: 404 });
+    const path = url.pathname.slice(API.length);
+
+    if (/^\/threads\/[^/]+\/ops\/events$/.test(path)) {
+      active.opsEventConnections += 1;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(started) {
+            controllers.push(started);
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    }
+
+    if (/^\/threads\/[^/]+\/ops$/.test(path)) {
+      const sections = url.searchParams.get("sections");
+      if (sections === "plan") {
+        active.planFetches += 1;
+        return json(active.planResponse.status, active.planResponse.body);
+      }
+      return json(200, {
+        version: 1,
+        mode: {
+          threadId: "root",
+          enabled: true,
+          revision: 1,
+          source: "owner",
+          maxDepth: 3,
+          maxActive: 16,
+          quietAfterMs: 540_000,
+          scriptsForLeads: true,
+        },
+        summary: { active: 0, activeScripts: 0 },
+        tree: [],
+      });
+    }
+
+    if (request.method === "POST" && /^\/threads\/[^/]+\/plans\//.test(path)) {
+      const text = await request.text();
+      active.posts.push({
+        path,
+        body: text === "" ? null : (JSON.parse(text) as Record<string, unknown>),
+      });
+      return json(active.mutationResponse.status, active.mutationResponse.body);
+    }
+
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+  globalThis.fetch = wrapper;
+  return disposable;
+}
+
+let seq = 0;
+const nextThread = (prefix: string) => `${prefix}-${++seq}`;
+
+const mountPlan = async (threadId: string) => {
+  const rootRef = ref(threadId);
+  await page.viewport(1200, 900);
+  return render(<PlanTab shown={rootRef} panelRef={rootRef} root={rootRef} />);
+};
+
+const press = async (name: string | RegExp) => {
+  const button = page.getByRole("button", { name, exact: typeof name === "string" });
+  await expect.element(button).toBeVisible();
+  await act(() => (button.element() as HTMLElement).click());
+};
+
+const typeInto = async (element: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+  const proto =
+    element instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : HTMLInputElement.prototype;
+  const set = Object.getOwnPropertyDescriptor(proto, "value")!.set!;
+  await act(async () => {
+    set.call(element, value);
+    element.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+};
+
+describe("PlanTab states and lazy fetch", () => {
+  it("renders Unsupported on HTTP 400 in a single request without opening SSE or retrying", async () => {
+    using stub = installStub();
+    stub.planResponse = {
+      status: 400,
+      body: { error: "bad_request", message: "Unknown section: plan" },
+    };
+    const threadId = nextThread("old-server");
+    await using _screen = await mountPlan(threadId);
+    await expect.element(page.getByText("Plan DAG requires a newer server build.")).toBeVisible();
+    expect(stub.planFetches).toBe(1);
+    expect(stub.opsEventConnections).toBe(0);
+  });
+
+  it("renders empty state explaining t3_orch_plan when plan is null", async () => {
+    using stub = installStub(emptyPlanView());
+    const threadId = nextThread("empty-plan");
+    await using _screen = await mountPlan(threadId);
+    await expect.element(page.getByText("No active plan yet.")).toBeVisible();
+    await expect.element(page.getByText(/t3_orch_plan/)).toBeVisible();
+    expect(stub.planFetches).toBe(1);
+  });
+
+  it("does not fetch until mounted and keeps fetches bounded across re-renders and live SSE refreshes", async () => {
+    using stub = installStub(activePlan());
+    const threadId = nextThread("lazy-plan");
+    const rootRef = ref(threadId);
+    await page.viewport(1200, 900);
+    await using screen = await render(<div data-placeholder>Other tab</div>);
+    expect(stub.planFetches).toBe(0);
+
+    await screen.rerender(<PlanTab shown={rootRef} panelRef={rootRef} root={rootRef} />);
+    await expect.element(page.getByText("Implementation Plan")).toBeVisible();
+    expect(stub.planFetches).toBe(1);
+
+    await screen.rerender(<div data-placeholder>Other tab</div>);
+    await screen.rerender(<PlanTab shown={rootRef} panelRef={rootRef} root={rootRef} />);
+    await expect.element(page.getByText("Implementation Plan")).toBeVisible();
+    expect(stub.planFetches).toBe(1);
+
+    await stub.publishPlanChanged();
+    await expect.poll(() => stub.planFetches).toBe(2);
+  });
+});
+
+describe("PlanTab pending and resolved decisions", () => {
+  it("keeps option vs custom answer distinct, supports defer checkbox, and renders missing finding chips", async () => {
+    const plan = activePlan({
+      findings: [finding("F1", { severity: "P0", summary: "Fix auth leak" })],
+      decisions: [
+        decision("D1", {
+          question: "How should we proceed?",
+          linkedFindingIds: ["F1", "F99"],
+        }),
+      ],
+    });
+    using stub = installStub(plan);
+    const threadId = nextThread("dec-distinct");
+    await using _screen = await mountPlan(threadId);
+
+    await expect.element(page.getByText("How should we proceed?")).toBeVisible();
+    expect(
+      document
+        .querySelector('[data-umcode-linked-finding="F99"]')
+        ?.getAttribute("data-umcode-missing-finding"),
+    ).toBe("true");
+    await expect.element(page.getByText("F99 (unavailable)")).toBeVisible();
+
+    const customInput = page
+      .getByLabelText("Custom answer for D1")
+      .element() as HTMLTextAreaElement;
+    await typeInto(customInput, "Ship custom approach");
+    await press("Option A");
+    expect(customInput.value).toBe("");
+
+    const noteInput = page.getByLabelText("Option note for D1").element() as HTMLInputElement;
+    await typeInto(noteInput, "With canary rollout");
+    const deferBox = page.getByRole("checkbox");
+    await act(() => (deferBox.element() as HTMLElement).click());
+
+    stub.mutationResponse = {
+      status: 200,
+      body: {
+        version: 1,
+        planRevision: 2,
+        decision: {
+          ...plan.decisions[0]!,
+          status: "resolved",
+          optionId: "opt-a",
+          answer: "Option A",
+          deferredFindingIds: ["F1", "F99"],
+          resolvedBy: "owner",
+          resolvedAt: "2026-12-04T10:10:00.000Z",
+          revision: 2,
+        },
+        newlyReady: [],
+        notified: [],
+      },
+    };
+    await press("Resolve");
+    await expect.poll(() => stub.posts).toHaveLength(1);
+    expect(stub.posts[0]).toEqual({
+      path: `/threads/${threadId}/plans/plan_1/decisions/D1/resolve`,
+      body: {
+        expectedRevision: 1,
+        answer: { kind: "option", optionId: "opt-a", note: "With canary rollout" },
+        deferLinkedFindings: true,
+      },
+    });
+  });
+
+  it("isolates answer drafts across planId replacement and revision bumps", async () => {
+    const plan1 = activePlan(
+      {
+        decisions: [decision("D1", { question: "Plan 1 question", revision: 1 })],
+      },
+      "plan_first",
+      1,
+    );
+    using stub = installStub(plan1);
+    const threadId = nextThread("draft-isolation");
+    await using _screen = await mountPlan(threadId);
+
+    const firstInput = page.getByLabelText("Custom answer for D1").element() as HTMLTextAreaElement;
+    await typeInto(firstInput, "Draft from plan 1");
+    expect(firstInput.value).toBe("Draft from plan 1");
+
+    const plan2 = activePlan(
+      {
+        decisions: [decision("D1", { question: "Plan 2 question", revision: 1 })],
+      },
+      "plan_second",
+      1,
+    );
+    stub.planResponse = { status: 200, body: { version: 1, plan: plan2 } };
+    await stub.publishPlanChanged();
+    await expect.element(page.getByText("Plan 2 question")).toBeVisible();
+    const secondInput = page
+      .getByLabelText("Custom answer for D1")
+      .element() as HTMLTextAreaElement;
+    expect(secondInput.value).toBe("");
+
+    await typeInto(secondInput, "Draft before reopen");
+    expect(secondInput.value).toBe("Draft before reopen");
+    const reopened = activePlan(
+      {
+        decisions: [decision("D1", { question: "Plan 2 question", revision: 2 })],
+      },
+      "plan_second",
+      2,
+    );
+    stub.planResponse = { status: 200, body: { version: 1, plan: reopened } };
+    await stub.publishPlanChanged();
+    await expect
+      .poll(
+        () => (page.getByLabelText("Custom answer for D1").element() as HTMLTextAreaElement).value,
+      )
+      .toBe("");
+  });
+
+  it("disables Resolve when prerequisites are incomplete, shows 400/422 Invalid and 404 NotFound, and displays Reopen 409 conflict affected nodes", async () => {
+    const plan = activePlan({
+      decisions: [
+        decision("D1", {
+          question: "Blocked decision",
+          prerequisites: [{ nodeId: "seam-1", status: "running" }],
+        }),
+        decision("D2", {
+          question: "Ready decision",
+          options: [],
+        }),
+        decision("D3", {
+          question: "Resolved decision",
+          status: "resolved",
+          answer: "Approved",
+          resolvedBy: "owner",
+          resolvedAt: "2026-12-04T10:15:00.000Z",
+          revision: 3,
+        }),
+      ],
+    });
+    using stub = installStub(plan);
+    const threadId = nextThread("dec-errors");
+    await using _screen = await mountPlan(threadId);
+
+    await expect.element(page.getByText("Waiting on: seam-1")).toBeVisible();
+    const d1Card = document.querySelector('[data-umcode-plan-decision="D1"]')!;
+    await act(() => d1Card.querySelector<HTMLButtonElement>("button")!.click());
+    const d1Resolve = [...d1Card.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "Resolve",
+    )!;
+    expect(d1Resolve.disabled).toBe(true);
+
+    const d2Input = page.getByLabelText("Custom answer for D2").element() as HTMLTextAreaElement;
+    await typeInto(d2Input, "Custom answer");
+    const d2Card = document.querySelector('[data-umcode-plan-decision="D2"]')!;
+    const d2Resolve = [...d2Card.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "Resolve",
+    )!;
+
+    stub.mutationResponse = {
+      status: 422,
+      body: { error: "bad_request", message: "Answer rejected by validator." },
+    };
+    await act(() => d2Resolve.click());
+    await expect.element(page.getByText("Answer rejected by validator.")).toBeVisible();
+
+    stub.mutationResponse = {
+      status: 400,
+      body: { error: "bad_request", message: "Malformed request payload." },
+    };
+    await act(() => d2Resolve.click());
+    await expect.element(page.getByText("Malformed request payload.")).toBeVisible();
+
+    const fetchesBefore = stub.planFetches;
+    stub.mutationResponse = {
+      status: 404,
+      body: { error: "not_found", message: "Missing." },
+    };
+    await act(() => d2Resolve.click());
+    await expect.element(page.getByText("This decision no longer exists.")).toBeVisible();
+    await expect.poll(() => stub.planFetches).toBeGreaterThan(fetchesBefore);
+
+    stub.mutationResponse = {
+      status: 409,
+      body: {
+        error: "conflict",
+        message: "Cannot reopen: downstream progressed.",
+        reason: "downstream_progressed",
+        affected: ["lane-a", "build-1"],
+      },
+    };
+    await press("Reopen D3");
+    await expect.element(page.getByText(/Cannot reopen: downstream progressed/)).toBeVisible();
+    const affectedText = document.querySelector("[data-umcode-reopen-affected]")?.textContent ?? "";
+    expect(affectedText).toContain("lane-a");
+    expect(affectedText).toContain("build-1");
+  });
+
+  it("gates mutations when canOperate is false and supports Archive plan with conflict feedback", async () => {
+    const plan = activePlan({
+      decisions: [
+        decision("D1"),
+        decision("D2", {
+          status: "resolved",
+          answer: "Yes",
+          resolvedBy: "owner",
+          resolvedAt: "2026-12-04T10:15:00.000Z",
+          revision: 2,
+        }),
+      ],
+    });
+    using stub = installStub(plan);
+    state.operate = false;
+    const threadId = nextThread("read-only-plan");
+    await using screen = await mountPlan(threadId);
+    await expect.element(page.getByText(/^Read-only:/)).toBeVisible();
+    expect(page.getByRole("button", { name: "Resolve" }).elements()).toHaveLength(0);
+    expect(page.getByRole("button", { name: /Reopen/ }).elements()).toHaveLength(0);
+    expect(page.getByRole("button", { name: /Archive plan/ }).elements()).toHaveLength(0);
+
+    state.operate = true;
+    const rootRef = ref(threadId);
+    await screen.rerender(<PlanTab shown={rootRef} panelRef={rootRef} root={rootRef} />);
+    await expect.element(page.getByRole("button", { name: /Archive plan/ })).toBeVisible();
+    stub.mutationResponse = {
+      status: 409,
+      body: {
+        error: "conflict",
+        message: "Nodes are still running.",
+        reason: "running",
+        affected: ["lane-run"],
+      },
+    };
+    await press(/Archive plan/);
+    await expect.element(page.getByText(/Nodes are still running.*lane-run/)).toBeVisible();
+  });
+});
+
+describe("PlanTab Gate-1, findings, Tree/DAG, drawer and child threads", () => {
+  it("resolves collision pattern pairs, toggles Tree/DAG with cycles, opens drawer and child thread", async () => {
+    const plan = activePlan({
+      nodes: [
+        node("seam-1", {
+          title: "Shared Seam",
+          kind: "seam",
+          status: "done",
+          ownedFiles: ["src/a.ts", "src/shared/**"],
+          produces: ["AuthContract"],
+          threadId: "child-seam",
+          threadEnded: true,
+          worktreeBound: true,
+          baseCommitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          baseSource: "manual",
+          verifiedHeadSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          stamp: {
+            stampId: 7,
+            launchAttemptId: "la_1",
+            baseCommitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            verifiedHeadSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            diffHash: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            policyRevision: 2,
+            changedCount: 3,
+            verifiedBy: "root",
+            verifiedAt: "2026-12-04T10:30:00.000Z",
+          },
+          sortKey: 1,
+        }),
+        node("lane-1", {
+          title: "Worker Lane",
+          kind: "lane",
+          status: "running",
+          ownedFiles: ["src/shared/auth.ts"],
+          consumes: ["AuthContract"],
+          launchAttemptId: "la_2",
+          worktreeBound: true,
+          baseSource: "unknown",
+          sortKey: 2,
+        }),
+        node("lane-2", {
+          title: "Preparing Lane",
+          kind: "lane",
+          status: "running",
+          launchAttemptId: "la_3",
+          worktreeBound: false,
+          baseSource: null,
+          sortKey: 3,
+        }),
+      ],
+      edges: [
+        { nodeId: "lane-1", dependsOn: "seam-1" },
+        { nodeId: "seam-1", dependsOn: "lane-1" },
+        { nodeId: "lane-2", dependsOn: "lane-1" },
+      ],
+      findings: [
+        finding("F1", { nodeId: "seam-1", severity: "P0", status: "open", summary: "Open issue" }),
+        finding("F2", {
+          nodeId: "lane-1",
+          severity: "P1",
+          status: "assigned",
+          summary: "Assigned issue",
+        }),
+        finding("F3", {
+          status: "verified_closed",
+          summary: "Fixed",
+          closedBy: "root",
+          note: "ok",
+        }),
+        finding("F4", { status: "owner_deferred", summary: "Later", deferredBy: "D1" }),
+      ],
+      gate: {
+        valid: false,
+        totalErrors: 1,
+        totalWarnings: 0,
+        errors: [
+          {
+            code: "file_collision",
+            key: "file_collision:lane-1:seam-1",
+            nodeIds: ["seam-1", "lane-1"],
+            patterns: [[1, 0]],
+            detail: "Concurrent file ownership overlap",
+          },
+        ],
+        warnings: [],
+        truncated: true,
+      },
+      counts: {
+        running: 2,
+        ready: 0,
+        blocked: 0,
+        pending: 0,
+        done: 1,
+        failed: 0,
+        pendingDecisions: 0,
+        decisionsAwaitingPrerequisites: 0,
+        openFindings: { total: 2, p0: 1, unassigned: 0 },
+        complete: false,
+      },
+    });
+    using _stub = installStub(plan);
+    const threadId = nextThread("tree-dag");
+    await using screen = await mountPlan(threadId);
+
+    await expect.element(page.getByText("Gate-1: 1 error")).toBeVisible();
+    await expect.element(page.getByText("Truncated")).toBeVisible();
+    await expect.element(page.getByText("src/shared/** ↔ src/shared/auth.ts")).toBeVisible();
+
+    const findingsBar = document.querySelector("[data-umcode-plan-findings]")?.textContent ?? "";
+    expect(findingsBar).toContain("Open 1");
+    expect(findingsBar).toContain("Assigned 1");
+    expect(findingsBar).toContain("Closed 1");
+    expect(findingsBar).toContain("Deferred 1");
+    expect(findingsBar).toContain("1 P0");
+
+    await expect.element(page.getByText("Cycle detected in plan dependencies.")).toBeVisible();
+    await expect.element(page.getByText("Worker Lane")).toBeVisible();
+    await press("Collapse Shared Seam");
+    expect(page.getByText("Worker Lane").elements()).toHaveLength(0);
+    await press("Expand Shared Seam");
+    await expect.element(page.getByText("Worker Lane")).toBeVisible();
+
+    const clickNodeRow = async (nodeId: string) => {
+      const btn = document.querySelector<HTMLButtonElement>(
+        `[data-umcode-plan-tree-row="${nodeId}"] button[aria-pressed]`,
+      )!;
+      await act(() => btn.click());
+    };
+
+    await clickNodeRow("seam-1");
+    const drawer = document.querySelector('[data-umcode-plan-drawer="seam-1"]')!;
+    expect(drawer.textContent).toContain("AuthContract");
+    expect(drawer.textContent).toContain("base aaaaaaaaaaaa (manual)");
+    expect(drawer.textContent).toContain("Verified stamp #7");
+    expect(drawer.textContent).toContain("cccccccccccc");
+    expect(drawer.textContent).toContain("Open issue");
+    expect(drawer.textContent).toContain("src/shared/** ↔ src/shared/auth.ts");
+
+    await clickNodeRow("lane-1");
+    expect(document.querySelector("[data-umcode-drawer-base]")?.textContent).toBe(
+      "Base unknown: supply an explicit baseRef",
+    );
+
+    await clickNodeRow("lane-2");
+    expect(document.querySelector("[data-umcode-drawer-base]")?.textContent).toBe(
+      "Base pending: worktree still being prepared",
+    );
+
+    const threadBtn = document.querySelector<HTMLButtonElement>(
+      '[data-umcode-plan-tree-row="seam-1"] [data-umcode-node-thread="child-seam"]',
+    )!;
+    await act(() => threadBtn.click());
+    const rootRef = ref(threadId);
+    const panelKey = scopedThreadKey(rightPanelHostRef(rootRef));
+    if (getClientSettings().sideThreadOpenTarget === "panel") {
+      await expect
+        .poll(
+          () =>
+            (useRightPanelStore.getState().byThreadKey[panelKey]?.surfaces ?? []).filter(
+              (surface) => surface.kind === "thread",
+            ).length,
+        )
+        .toBe(1);
+    } else {
+      await expect.poll(() => screen.router?.state.location.pathname).toContain("child-seam");
+    }
+
+    await press("DAG");
+    await expect.element(page.getByRole("img", { name: "Plan dependency graph" })).toBeVisible();
+    await expect.element(page.getByText("Cycle detected; back-edges shown dashed.")).toBeVisible();
+    expect(document.querySelectorAll('[data-umcode-plan-edge="back"]').length).toBeGreaterThan(0);
+    expect(localStorage.getItem("umcode:orch:plan-view")).toContain("dag");
+  });
+});

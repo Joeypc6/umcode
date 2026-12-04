@@ -10,6 +10,7 @@ import { installStatusHook, linkOf, type ContextNote } from "./context.ts";
 import { computeHolds } from "./holds.ts";
 import { STATUS_NOTE_KEY, statusNote } from "./instructions.ts";
 import { membershipOf, rootModeOf } from "./membershipCache.ts";
+import { renderPlanStatusLine } from "./planBrief.ts";
 import { OrchStore } from "./store.ts";
 import { isOpenTodo, type FlagRow, type TodoRow } from "./todoStore.ts";
 import { openCountOf } from "./todos.ts";
@@ -100,6 +101,13 @@ export const statusNoteFor = Effect.fn("OrchStatus.note")(function* (threadId: s
       .filter((job) => (job.pausedAt ?? null) !== null && job.runId !== null)
       .map((job) => job.runId);
     if (paused.length > 0) lines.push(`Paused scripts: ${paused.join(", ")}.`);
+  }
+  const planView = yield* store.plans
+    .getPlanView(membership.rootThreadId)
+    .pipe(Effect.orElseSucceed(() => null));
+  if (planView !== null && planView.plan !== null) {
+    lines.push(renderPlanStatusLine(planView.plan.title, planView.counts));
+    times.push(planView.plan.updatedAt);
   }
   const holds = yield* computeHolds(membership.rootThreadId).pipe(Effect.orElseSucceed(() => null));
   const counts = openCountOf(rows, { runningDelegates: 0, watchedPullRequests: 0 });

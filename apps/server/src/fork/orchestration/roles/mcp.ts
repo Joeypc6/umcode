@@ -19,6 +19,8 @@ import * as ServerSettingsService from "../../../serverSettings.ts";
 import { delegateRouted } from "../delegate.ts";
 import { requireMember } from "../gate.ts";
 import { MEMBER_TASK_LIMIT } from "../instructions.ts";
+import { launchPlanNode, type PlanError } from "../plan.ts";
+import { PlanId, PlanNodeId } from "../planWire.ts";
 import { OrchStore } from "../store.ts";
 import { orchestrationMembersOnly } from "../visibility.ts";
 import {
@@ -92,6 +94,17 @@ const OrchDelegateInput = Schema.Struct({
         "Models this task must not run on, as a model slug or providerInstanceId/model; for a reviewer that must differ from the author.",
     }),
   ),
+  planNodeId: Schema.optional(
+    PlanNodeId.annotate({
+      description:
+        "Launches a ready plan node in its own worktree with its deterministic brief prepended.",
+    }),
+  ),
+  planId: Schema.optional(
+    PlanId.annotate({
+      description: "Optional active plan id guard when launching planNodeId.",
+    }),
+  ),
 });
 type OrchDelegateInput = typeof OrchDelegateInput.Type;
 
@@ -126,7 +139,7 @@ const OrchRolesTool = Tool.make("t3_orch_roles", {
 
 const OrchDelegateTool = Tool.make("t3_orch_delegate", {
   description:
-    "Start one child agent by role: the owner's model chain for that role picks the provider and model, skipping limited ones. Same task rules as delegate_task; keep `taskId` for task_status and task_cancel. No secrets in `task`.",
+    "Start one child agent by role: the owner's model chain for that role picks the provider and model, skipping limited ones. Same task rules as delegate_task; keep `taskId` for task_status and task_cancel. No secrets in `task`. `planNodeId` launches a ready plan node in its own worktree with its brief.",
   parameters: OrchDelegateInput,
   success: OrchDelegateResult,
   failure: OrchestratorMcpFailure,
@@ -142,10 +155,27 @@ export const OrchRolesToolkit = Toolkit.make(OrchRolesTool, OrchDelegateTool);
 
 const isFailure = Schema.is(OrchestratorMcpFailure);
 
-const asFailure = (error: { readonly message: string }) =>
-  isFailure(error)
-    ? error
-    : new OrchestratorMcpFailure({ code: "orchestration_error", message: String(error.message) });
+const asFailure = (error: PlanError | OrchestratorMcpFailure | { readonly message: string }) => {
+  if (isFailure(error)) return error;
+  if ("_tag" in error) {
+    switch (error._tag) {
+      case "PlanStale":
+        return new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `stale: ${error.message}`,
+        });
+      case "PlanNotFound":
+      case "PlanConflictError":
+      case "PlanInvalid":
+      case "PlanForbidden":
+        return new OrchestratorMcpFailure({ code: "invalid_request", message: error.message });
+    }
+  }
+  return new OrchestratorMcpFailure({
+    code: "orchestration_error",
+    message: String(error.message),
+  });
+};
 
 const effortOf = (options: ReadonlyArray<RoleOption> | undefined): string | null => {
   const value = options?.find((option) => /effort|reasoning|thinking/i.test(option.id))?.value;
@@ -200,7 +230,7 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
   input: OrchDelegateInput,
 ) {
   const scope = yield* McpInvocationContext.McpInvocationContext;
-  yield* requireMember(scope, "t3_orch_delegate");
+  const caller = yield* requireMember(scope, "t3_orch_delegate");
   const service = yield* OrchestratorMcpService.OrchestratorMcpService;
   const roles = yield* loadRoles();
   const role = roles.find((candidate) => candidate.slug === input.role);
@@ -210,24 +240,56 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
       message: `Unknown role ${input.role}. Roles: ${roles.map((candidate) => candidate.slug).join(", ")}.`,
     });
   }
-  const { role: _slug, excludeModels, ...rest } = input;
+  const { role: _slug, excludeModels, planNodeId, planId, ...rest } = input;
   const upstreamRole = UPSTREAM_ROLES.find((candidate) => candidate === role.upstreamRole);
+  const formatDelegated = (delegated: Effect.Success<ReturnType<typeof delegateRouted>>) => ({
+    ...delegated.result,
+    route: delegated.route ?? {
+      roleSlug: role.slug,
+      via: "unconfigured" as const,
+      entryIndex: -1,
+      target: null,
+      skipped: [],
+    },
+  });
+  if (planNodeId !== undefined) {
+    return yield* launchPlanNode({
+      scope,
+      rootThreadId: caller.membership.rootThreadId,
+      callerKind: caller.membership.kind,
+      planNodeId,
+      planId,
+      task: rest.task,
+      isolation: rest.isolation,
+      clientRequestId: rest.clientRequestId,
+      dispatch: ({ planScope, task, isolation, clientRequestId }) =>
+        delegateRouted(
+          planScope,
+          {
+            ...rest,
+            task,
+            ...(isolation === undefined ? {} : { isolation }),
+            clientRequestId,
+            ...(upstreamRole === undefined ? {} : { role: upstreamRole }),
+          },
+          (next) => service.delegateTask(planScope, next),
+          { roleSlug: role.slug, excludeModels },
+        ).pipe(
+          Effect.map((delegated) => ({
+            childThreadId: delegated.result.childThreadId,
+            taskId: delegated.result.taskId,
+            raw: formatDelegated(delegated),
+          })),
+        ),
+    });
+  }
   const delegated = yield* delegateRouted(
     scope,
     { ...rest, ...(upstreamRole === undefined ? {} : { role: upstreamRole }) },
     (next) => service.delegateTask(scope, next),
     { roleSlug: role.slug, excludeModels },
   );
-  return {
-    ...delegated.result,
-    route: delegated.route ?? {
-      roleSlug: role.slug,
-      via: "unconfigured",
-      entryIndex: -1,
-      target: null,
-      skipped: [],
-    },
-  };
+  return formatDelegated(delegated);
 }, Effect.mapError(asFailure));
 
 export const rolesHandlersLayer = McpToolAccess.toLayer(OrchRolesToolkit, {

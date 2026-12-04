@@ -7,15 +7,22 @@ import {
   AuthAdministrativeClientScopes,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  CommandId,
   EnvironmentId,
+  NonNegativeInt,
   ThreadId,
 } from "@t3tools/contracts";
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 import { HttpBody, HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
@@ -28,17 +35,21 @@ import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import * as McpSessionRegistry from "../../mcp/McpSessionRegistry.ts";
 import * as McpAppModelContext from "../../mcpApps/McpAppModelContext.ts";
 import * as McpToolAccessTestkit from "../../mcp/McpToolAccess.testkit.ts";
+import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
+import * as RuntimeLayer from "../../orchestration-v2/runtimeLayer.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as MilestoneHub from "../../milestones/MilestoneHub.ts";
+import * as OrchestrationCommandReceipts from "../../persistence/OrchestrationCommandReceipts.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
 import { routeLayer } from "../http.ts";
 import { handlerServices, scopeFor } from "../fronts/testkit.ts";
+import * as Bus from "./bus.ts";
 import { issueGuestShareTokens } from "./guestShare.testkit.ts";
 import { NOTE_KEY } from "./instructions.ts";
-import { reconcile, reserveSlot, resetBarriers } from "./admission.ts";
+import { delegateRequestKey, reconcile, reserveSlot, resetBarriers } from "./admission.ts";
 import { applyMode, refreshCache } from "./membership.ts";
 import {
   cachedMembership,
@@ -47,6 +58,12 @@ import {
   putMember,
   resetForTests,
 } from "./membershipCache.ts";
+import {
+  addPlanDecision,
+  initPlan,
+  planDelegateNamespace,
+  resetPlanRuntimeForTests,
+} from "./plan.ts";
 import { layerFile, OrchStore, storeLayer as orchStoreLayer } from "./store.ts";
 import { resetLiveRolesForTests } from "./roles/cache.ts";
 import { resetRolesSnapshotForTests, saveRole } from "./roles/store.ts";
@@ -86,6 +103,14 @@ const auth = Layer.mock(EnvironmentAuth.EnvironmentAuth)({
 
 const sessions = Layer.mock(McpSessionRegistry.McpSessionRegistry)({
   resolve: (token) => Effect.succeed(TOKENS.includes(token) ? scopeFor(token) : undefined),
+});
+
+const emptyReceipts = Layer.mock(
+  OrchestrationCommandReceipts.OrchestrationCommandReceiptRepository,
+)({
+  insertIfAbsent: () => Effect.succeed(true),
+  upsert: () => Effect.void,
+  getByCommandId: () => Effect.succeedNone,
 });
 
 const jsonLines = (text: string) =>
@@ -178,6 +203,7 @@ it.live(
               auth,
               Layer.succeed(SessionStore.SessionStore, {} as never),
               sessions,
+              emptyReceipts,
             ),
           ),
           Layer.provide(ServerSettings.layerTest()),
@@ -267,6 +293,7 @@ it.live(
               auth,
               Layer.succeed(SessionStore.SessionStore, {} as never),
               sessions,
+              emptyReceipts,
             ),
           ),
           Layer.provide(ServerSettings.layerTest()),
@@ -484,6 +511,7 @@ it.effect("keeps every Phase 1 seam wired into the fork and listed in SEAMS.md",
 const GUEST_CALLS = [
   ["t3_orch_tree", {}],
   ["t3_orch_roles", {}],
+  ["t3_orch_plan", { action: "plan_tree" }],
   ["t3_fronts", { action: "list" }],
   ["t3_todos", { action: "list" }],
   ["t3_workflow_script", { action: "status", runId: "script-run" }],
@@ -508,6 +536,9 @@ const FORK_ROUTES: ReadonlyArray<
   ["DELETE", `${ORCH}/cooldowns/codex/gpt-5`, 200],
   ["POST", `${ORCH}/threads/thread-lead/todos/a/actions`, 400],
   ["POST", `${ORCH}/threads/thread-lead/flags/quiet/1/dismiss`, 200],
+  ["POST", `${ORCH}/threads/thread-lead/plans/plan_1/decisions/D1/resolve`, 400],
+  ["POST", `${ORCH}/threads/thread-lead/plans/plan_1/decisions/D1/reopen`, 400],
+  ["POST", `${ORCH}/threads/thread-lead/plans/plan_1/archive`, 400],
   ["GET", "/api/fork/fronts?threadId=thread-lead", 200],
   ["GET", "/api/fork/fronts/events?threadId=thread-lead", 200],
   ["POST", "/api/fork/fronts/retire", 400],
@@ -530,7 +561,13 @@ const FORK_ROUTES: ReadonlyArray<
 const authEnvironmentId = EnvironmentId.make("environment-orch-prod");
 
 const realAuth = McpOAuth.layerMcpClientAuthenticator.pipe(
-  Layer.provideMerge(Layer.mergeAll(EnvironmentAuth.layer, McpSessionRegistry.layer)),
+  Layer.provideMerge(
+    Layer.mergeAll(
+      EnvironmentAuth.layer,
+      McpSessionRegistry.layer,
+      RuntimeLayer.layerEventInfrastructure,
+    ),
+  ),
   Layer.provideMerge(
     Layer.mock(ServerEnvironment.ServerEnvironment)({
       getEnvironmentId: Effect.succeed(authEnvironmentId),
@@ -849,6 +886,7 @@ it.live(
               Layer.mock(McpSessionRegistry.McpSessionRegistry)({
                 resolve: (token) => Effect.succeed(token === "sw" ? scopeFor("sw") : undefined),
               }),
+              emptyReceipts,
             ),
           ),
           Layer.provide(ServerSettings.layerTest()),
@@ -1016,6 +1054,7 @@ it.live("t3_orch_delegate starts a task that upstream task_status reads through 
             auth,
             Layer.succeed(SessionStore.SessionStore, {} as never),
             sessions,
+            emptyReceipts,
           ),
         ),
         Layer.build,
@@ -1066,4 +1105,388 @@ it.live("t3_orch_delegate starts a task that upstream task_status reads through 
       }).pipe(Effect.provide(orchStoreLayer));
     }).pipe(Effect.provide(environment)),
   ),
+);
+
+it.live(
+  "enforces real EnvironmentAuth, guest-share, MCP token, and scope boundaries on plan HTTP routes and t3_orch_plan visibility",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        resetForTests();
+        resetPlanRuntimeForTests();
+        const seeded = yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* store.putMode("thread-lead", { enabled: true, source: "owner" }, null);
+          yield* store.upsertMember({
+            threadId: "thread-deep",
+            rootThreadId: "thread-lead",
+            parentThreadId: "thread-lead",
+            depth: 1,
+            kind: "subagent",
+            source: "delegate",
+          });
+          yield* refreshCache();
+          const view = yield* initPlan({
+            rootThreadId: "thread-lead",
+            callerId: "thread-lead",
+            title: "Production Plan",
+            nodes: [{ nodeId: "after", title: "After", kind: "review" }],
+          });
+          const planId = view.plan!.planId;
+          const dec = yield* addPlanDecision({
+            rootThreadId: "thread-lead",
+            callerId: "thread-lead",
+            canGate: true,
+            planId,
+            nodeId: "dec-prod",
+            title: "Approve launch",
+            question: "Proceed?",
+            options: [{ id: "go", label: "Go" }],
+            gates: ["after"],
+          });
+          return {
+            planId,
+            decisionId: dec.decision.decisionId,
+            decisionRevision: dec.decision.revision,
+          };
+        }).pipe(Effect.provide(orchStoreLayer));
+
+        const guest = yield* issueGuestShareTokens;
+        yield* HttpRouter.serve(Layer.mergeAll(McpHttpServer.layer, routeLayer), {
+          disableListenLog: true,
+          disableLogger: true,
+        }).pipe(
+          Layer.provide(
+            Layer.mergeAll(handlerServices, MilestoneHub.layer, threads, runningScript),
+          ),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.build,
+        );
+        const httpClient = yield* HttpClient.HttpClient;
+        const envAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const registry = yield* McpSessionRegistry.McpSessionRegistry;
+
+        const readOnly = yield* envAuth.issueSession({
+          label: "read-only",
+          scopes: [AuthOrchestrationReadScope],
+        });
+        const owner = yield* envAuth.issueSession({
+          label: "owner-operate",
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+        });
+        const issueMcp = (threadId: string) =>
+          registry
+            .issue({ threadId: ThreadId.make(threadId), providerInstanceId: "codex" as never })
+            .pipe(Effect.map((issued) => issued.config.authorizationHeader.slice(7)));
+
+        const leadMcpToken = yield* issueMcp("thread-lead");
+        const deepMcpToken = yield* issueMcp("thread-deep");
+        const outsiderMcpToken = yield* issueMcp("thread-outsider");
+
+        const resolvePath = `${ORCH}/threads/thread-lead/plans/${seeded.planId}/decisions/${seeded.decisionId}/resolve`;
+        const reopenPath = `${ORCH}/threads/thread-lead/plans/${seeded.planId}/decisions/${seeded.decisionId}/reopen`;
+        const archivePath = `${ORCH}/threads/thread-lead/plans/${seeded.planId}/archive`;
+
+        const postPlan = (path: string, authorization: string | undefined, body: unknown) =>
+          HttpClient.withScope(httpClient)
+            .execute(
+              HttpClientRequest.post(path).pipe(
+                HttpClientRequest.setHeaders(authorization === undefined ? {} : { authorization }),
+                HttpClientRequest.bodyJsonUnsafe(body),
+              ),
+            )
+            .pipe(
+              Effect.flatMap((response) =>
+                Effect.map(response.json, (payload) => ({
+                  status: response.status,
+                  body: payload as any,
+                })),
+              ),
+              Effect.scoped,
+            );
+
+        // Anonymous, guest invite, guest session, and MCP thread token all get 401 unauthorized.
+        for (const [path, payload] of [
+          [
+            resolvePath,
+            {
+              expectedRevision: seeded.decisionRevision,
+              answer: { kind: "option", optionId: "go" },
+              deferLinkedFindings: false,
+            },
+          ],
+          [reopenPath, { expectedRevision: seeded.decisionRevision }],
+          [archivePath, { expectedRevision: 1 }],
+        ] as const) {
+          for (const [label, authorization] of [
+            ["anonymous", undefined],
+            ["guest invite", `Bearer ${guest.invite}`],
+            ["guest session", `Bearer ${guest.session}`],
+            ["mcp thread token", `Bearer ${leadMcpToken}`],
+          ] as const) {
+            const res = yield* postPlan(path, authorization, payload);
+            expect(res.status, `${label} ${path}`).toBe(401);
+            expect(res.body.error, `${label} ${path}`).toBe("unauthorized");
+          }
+          const readOnlyRes = yield* postPlan(path, `Bearer ${readOnly.token}`, payload);
+          expect(readOnlyRes.status, `read-only ${path}`).toBe(403);
+          expect(readOnlyRes.body.error, `read-only ${path}`).toBe("insufficient_scope");
+        }
+
+        // Read-only session can still read ?sections=plan.
+        expect(
+          yield* sendRoute(
+            httpClient,
+            "GET",
+            `${ORCH}/threads/thread-lead/ops?sections=plan`,
+            `Bearer ${readOnly.token}`,
+          ),
+        ).toBe(200);
+
+        // Real human session with orchestration:operate succeeds across resolve -> reopen -> archive.
+        const resolved = yield* postPlan(resolvePath, `Bearer ${owner.token}`, {
+          expectedRevision: seeded.decisionRevision,
+          answer: { kind: "option", optionId: "go", note: "Approved" },
+          deferLinkedFindings: false,
+        });
+        expect(resolved.status).toBe(200);
+        expect(resolved.body.decision.status).toBe("resolved");
+
+        const reopened = yield* postPlan(reopenPath, `Bearer ${owner.token}`, {
+          expectedRevision: resolved.body.decision.revision,
+        });
+        expect(reopened.status).toBe(200);
+        expect(reopened.body.decision.status).toBe("pending");
+
+        const archived = yield* postPlan(archivePath, `Bearer ${owner.token}`, {
+          expectedRevision: reopened.body.planRevision,
+        });
+        expect(archived.status).toBe(200);
+        expect(archived.body.planId).toBe(seeded.planId);
+
+        // t3_orch_plan MCP visibility matrix: root, member, outsider, and guest.
+        const leadSession = yield* mcpSession(httpClient, leadMcpToken);
+        const deepSession = yield* mcpSession(httpClient, deepMcpToken);
+        const outsiderSession = yield* mcpSession(httpClient, outsiderMcpToken);
+        const leadDeferred = yield* mcpSession(httpClient, leadMcpToken, "deferred");
+        const leadProxy = yield* mcpSession(httpClient, leadMcpToken, "deferred-proxy");
+
+        expect(yield* leadSession.tools).toContain("t3_orch_plan");
+        expect(yield* deepSession.tools).toContain("t3_orch_plan");
+        expect(yield* outsiderSession.tools).not.toContain("t3_orch_plan");
+
+        const searched = yield* leadDeferred.call("tool_search", { query: "orchestration plan" });
+        expect(searched.result.structuredContent.tools.map((t: any) => t.name)).toContain(
+          "t3_orch_plan",
+        );
+        const proxied = yield* leadProxy.call("tool_call", {
+          name: "t3_orch_plan",
+          arguments: { action: "plan_tree" },
+        });
+        expect(proxied.result.structuredContent).toMatchObject({
+          action: "plan_tree",
+          planId: null,
+        });
+
+        const deepRead = yield* deepSession.call("t3_orch_plan", { action: "plan_tree" });
+        expect(deepRead.result.isError).not.toBe(true);
+        const deepInit = yield* deepSession.call("t3_orch_plan", {
+          action: "plan_init",
+          title: "Unauthorized",
+        });
+        expect(deepInit.result.isError).toBe(true);
+        expect(JSON.stringify(deepInit)).toContain("Only the orchestration root");
+
+        const outsiderCall = yield* outsiderSession.call("t3_orch_plan", { action: "plan_tree" });
+        expect(outsiderCall.error !== undefined || outsiderCall.result?.isError === true).toBe(
+          true,
+        );
+
+        const guestPlan = yield* rawMcp(httpClient, guest.session, "tools/call", {
+          name: "t3_orch_plan",
+          arguments: { action: "plan_tree" },
+        });
+        expect(guestPlan.status).toBe(401);
+      }).pipe(Effect.provide(realAuth.pipe(Layer.provideMerge(environment)))),
+    ),
+);
+
+it.live(
+  "wires shared CommandReceiptStore.layerFromApplicationReceipts over RuntimeLayer.layerEventInfrastructure into both MCP tools and routeLayer boot recovery",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        resetForTests();
+        resetPlanRuntimeForTests();
+        const config = yield* ServerConfig.ServerConfig;
+        const path = yield* Path.Path;
+        const orchDbPath = path.join(config.stateDir, "fork", "orchestration.sqlite");
+
+        const bootSeed = yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* store.putMode("thread-lead", { enabled: true, source: "owner" }, null);
+          yield* refreshCache();
+          const view = yield* initPlan({
+            rootThreadId: "thread-lead",
+            callerId: "thread-lead",
+            title: "Receipt Wiring Plan",
+            nodes: [
+              { nodeId: "n-boot", title: "Boot Recover Node", kind: "review" },
+              { nodeId: "n-mcp", title: "MCP Recover Node", kind: "review" },
+            ],
+          });
+          const planId = view.plan!.planId;
+          const bootCmd = delegateRequestKey(
+            planDelegateNamespace(planId, "n-boot"),
+            `plan:${planId}:n-boot:la_boot1`,
+            false,
+          );
+          yield* store.plans.claimNode(planId, "n-boot", {
+            launchAttemptId: "la_boot1",
+            dispatchCommandId: bootCmd,
+            clientRequestAlias: "boot-alias",
+            claimRootHead: null,
+          });
+          return { planId, bootCmd };
+        }).pipe(Effect.provide(orchStoreLayer));
+
+        const bootTaskId = derive.delegatedTaskNode({
+          commandId: CommandId.make(bootSeed.bootCmd),
+        });
+        const bootThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
+          hasReceipt: () => Effect.succeed(false),
+          getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id as never)),
+          getThreadRecords: (id) =>
+            Effect.succeed(
+              (id === "thread-lead"
+                ? {
+                    subagents: [
+                      {
+                        id: bootTaskId,
+                        origin: "app_owned",
+                        childThreadId: ThreadId.make("thread-boot-child"),
+                        status: "running",
+                        completedAt: null,
+                      },
+                    ],
+                  }
+                : { subagents: [] }) as never,
+            ),
+        });
+
+        const sharedEventInfra = RuntimeLayer.layerEventInfrastructure.pipe(
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        );
+        const infraContext = yield* Layer.build(sharedEventInfra);
+        const infraLayer = Layer.succeedContext(infraContext);
+
+        // Write accepted boot receipt via CommandReceiptStore.layerFromApplicationReceipts (same as layerThreadManagementProvided).
+        yield* Effect.gen(function* () {
+          const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+          yield* receipts.insertIfAbsent({
+            commandId: CommandId.make(bootSeed.bootCmd),
+            threadId: ThreadId.make("thread-lead"),
+            commandType: "delegated_task.create",
+            acceptedAt: DateTime.makeUnsafe("2026-12-04T00:00:00.000Z"),
+            resultSequence: NonNegativeInt.make(1),
+            status: "accepted",
+            error: null,
+          });
+        }).pipe(
+          Effect.provide(
+            CommandReceiptStore.layerFromApplicationReceipts.pipe(Layer.provide(infraLayer)),
+          ),
+        );
+
+        const bootBound = yield* Deferred.make<void>();
+        const feed = yield* Bus.subscribe;
+        const watcher = yield* Stream.runForEach(feed, (event) =>
+          event.type === "ops" &&
+          event.rootThreadId === "thread-lead" &&
+          event.sections.includes("plan")
+            ? Deferred.succeed(bootBound, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+        ).pipe(Effect.forkChild({ startImmediately: true }));
+
+        yield* HttpRouter.serve(Layer.mergeAll(McpHttpServer.layer, routeLayer), {
+          disableListenLog: true,
+          disableLogger: true,
+        }).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              handlerServices,
+              MilestoneHub.layer,
+              bootThreads,
+              auth,
+              Layer.succeed(SessionStore.SessionStore, {} as never),
+              sessions,
+              infraLayer,
+            ),
+          ),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.build,
+        );
+
+        // 1) routeLayer boot recovery read the real accepted receipt and bound n-boot.
+        yield* Deferred.await(bootBound);
+        yield* Fiber.interrupt(watcher);
+        const afterBoot = yield* OrchStore.use((store) =>
+          store.plans.getNode(bootSeed.planId, "n-boot"),
+        ).pipe(Effect.provide(orchStoreLayer));
+        expect(afterBoot).toMatchObject({
+          status: "running",
+          threadId: "thread-boot-child",
+          taskId: bootTaskId,
+        });
+
+        // 2) Claim n-mcp, backdate claimed_at > 60s, write a real rejected receipt, and verify t3_orch_plan releases it (not store_error).
+        const mcpCmd = delegateRequestKey(
+          planDelegateNamespace(bootSeed.planId, "n-mcp"),
+          `plan:${bootSeed.planId}:n-mcp:la_mcp1`,
+          false,
+        );
+        yield* OrchStore.use((store) =>
+          store.plans.claimNode(bootSeed.planId, "n-mcp", {
+            launchAttemptId: "la_mcp1",
+            dispatchCommandId: mcpCmd,
+            clientRequestAlias: "mcp-alias",
+            claimRootHead: null,
+          }),
+        ).pipe(Effect.provide(orchStoreLayer));
+        const rawDb = new NodeSqlite.DatabaseSync(orchDbPath);
+        rawDb
+          .prepare(
+            "UPDATE fork_orch_plan_nodes SET claimed_at = ? WHERE plan_id = ? AND node_id = ?",
+          )
+          .run("2020-01-01T00:00:00.000Z", bootSeed.planId, "n-mcp");
+        rawDb.close();
+
+        yield* Effect.gen(function* () {
+          const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+          yield* receipts.insertIfAbsent({
+            commandId: CommandId.make(mcpCmd),
+            threadId: ThreadId.make("thread-lead"),
+            commandType: "delegated_task.create",
+            acceptedAt: DateTime.makeUnsafe("2026-12-04T00:00:00.000Z"),
+            resultSequence: NonNegativeInt.make(2),
+            status: "rejected",
+            error: "rejected by test",
+          });
+        }).pipe(
+          Effect.provide(
+            CommandReceiptStore.layerFromApplicationReceipts.pipe(Layer.provide(infraLayer)),
+          ),
+        );
+
+        const httpClient = yield* HttpClient.HttpClient;
+        const lead = yield* mcpSession(httpClient, "lead");
+        const ready = yield* lead.call("t3_orch_plan", { action: "plan_ready" });
+        expect(ready.result.isError).not.toBe(true);
+        expect(ready.result.structuredContent.ready.map((n: any) => n.nodeId)).toContain("n-mcp");
+        const afterMcp = yield* OrchStore.use((store) =>
+          store.plans.getNode(bootSeed.planId, "n-mcp"),
+        ).pipe(Effect.provide(orchStoreLayer));
+        expect(afterMcp).toMatchObject({ status: "pending", launchAttemptId: null });
+      }).pipe(Effect.provide(environment)),
+    ),
 );

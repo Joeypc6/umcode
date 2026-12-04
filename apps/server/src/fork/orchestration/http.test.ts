@@ -15,6 +15,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 
@@ -22,6 +23,7 @@ import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
 import * as Bus from "./bus.ts";
 import { putMember } from "./membershipCache.ts";
+import { addPlanDecision, initPlan, resetPlanRuntimeForTests } from "./plan.ts";
 import { seedTodos } from "./phase3.testkit.ts";
 import { routesLayer } from "./http.ts";
 import { OrchStore } from "./store.ts";
@@ -1017,3 +1019,182 @@ it.live(
     ).pipe(Effect.ensuring(Effect.sync(cleanup)));
   },
 );
+
+it.live(
+  "keeps ops.plan strictly opt-in and returns empty PlanView when no active plan exists",
+  () => {
+    const fake = world();
+    return run(fake, (client) =>
+      Effect.gen(function* () {
+        resetPlanRuntimeForTests();
+        const store = yield* OrchStore;
+        yield* store.upsertMember({
+          threadId: "thread-kid",
+          rootThreadId: ROOT,
+          parentThreadId: ROOT,
+          depth: 1,
+          kind: "subagent",
+          taskId: "task-kid",
+          source: "delegate",
+        });
+        putMember("thread-kid", {
+          rootThreadId: ROOT,
+          depth: 1,
+          kind: "subagent",
+          parentThreadId: ROOT,
+        });
+
+        const empty = (yield* (yield* client.get(
+          `/api/fork/orchestration/threads/${ROOT}/ops?sections=plan`,
+        )).json) as any;
+        expect(Object.keys(empty).sort()).toEqual(["plan", "version"]);
+        expect(empty.plan).toMatchObject({
+          plan: null,
+          nodes: [],
+          edges: [],
+          findings: [],
+          decisions: [],
+          gate: { valid: true, totalErrors: 0, totalWarnings: 0 },
+          counts: { pending: 0, running: 0, done: 0, pendingDecisions: 0, complete: false },
+        });
+
+        const created = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Opt-in Plan",
+          nodes: [{ nodeId: "n1", title: "Node 1", kind: "review" }],
+        });
+        const planId = created.plan!.planId;
+        yield* addPlanDecision({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          canGate: true,
+          planId,
+          nodeId: "d1",
+          title: "Owner check",
+          question: "Ship?",
+          options: [{ id: "yes", label: "Yes" }],
+        });
+
+        // Default ops (no ?sections=) still omits plan even with an active plan.
+        const defaultOps = (yield* (yield* client.get(
+          `/api/fork/orchestration/threads/${ROOT}/ops`,
+        )).json) as any;
+        expect(defaultOps.plan).toBeUndefined();
+        expect(defaultOps.holds.waiting.some((item: any) => item.kind === "plan_decision")).toBe(
+          true,
+        );
+
+        // Explicit ?sections=plan returns the active PlanView for both root and members.
+        const fromRoot = (yield* (yield* client.get(
+          `/api/fork/orchestration/threads/${ROOT}/ops?sections=plan`,
+        )).json) as any;
+        expect(fromRoot.plan.plan).toMatchObject({ planId, title: "Opt-in Plan", state: "active" });
+        expect(fromRoot.plan.nodes).toHaveLength(2);
+        expect(fromRoot.plan.decisions).toHaveLength(1);
+
+        const fromKid = (yield* (yield* client.get(
+          "/api/fork/orchestration/threads/thread-kid/ops?sections=summary,plan",
+        )).json) as any;
+        expect(Object.keys(fromKid).sort()).toEqual(["plan", "summary", "version"]);
+        expect(fromKid.plan.plan.planId).toBe(planId);
+      }),
+    );
+  },
+);
+
+it.live(
+  "splits plan into its own ops/events SSE frame so legacy decoders keep non-plan frames",
+  () => {
+    const fake = world();
+    const LegacyOpsEvent = Schema.Union([
+      Schema.Struct({ type: Schema.Literal("ready") }),
+      Schema.Struct({
+        type: Schema.Literal("changed"),
+        sections: Schema.Array(
+          Schema.Literals([
+            "mode",
+            "summary",
+            "tree",
+            "roles",
+            "burn",
+            "todos",
+            "holds",
+            "flags",
+            "achat",
+          ]),
+        ),
+      }),
+    ]);
+    const decodeLegacy = Schema.decodeUnknownOption(LegacyOpsEvent);
+    return run(fake, (client, revoked) =>
+      Effect.gen(function* () {
+        const first = yield* Deferred.make<void>();
+        const gotBoth = yield* Deferred.make<void>();
+        let changedCount = 0;
+        const response = yield* client.get(`/api/fork/orchestration/threads/${ROOT}/ops/events`);
+        const collected = yield* events(response).pipe(
+          Stream.tap((event) =>
+            Effect.gen(function* () {
+              if (event.type === "ready") {
+                yield* Deferred.succeed(first, undefined);
+                return;
+              }
+              if (event.type === "changed") {
+                changedCount += 1;
+                if (changedCount >= 2) yield* Deferred.succeed(gotBoth, undefined);
+              }
+            }),
+          ),
+          Stream.runCollect,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* Deferred.await(first);
+        Bus.publish({ type: "ops", rootThreadId: ROOT, sections: ["plan"] });
+        Bus.publish({ type: "ops", rootThreadId: ROOT, sections: ["holds", "summary"] });
+        yield* Deferred.await(gotBoth);
+        yield* Deferred.succeed(revoked, undefined);
+        const seen = yield* Fiber.join(collected);
+        const changed = seen.filter((event: any) => event.type === "changed") as Array<{
+          readonly type: "changed";
+          readonly sections: ReadonlyArray<string>;
+        }>;
+        expect(changed).toHaveLength(2);
+        const nonPlanFrame = changed.find((f) => !f.sections.includes("plan"));
+        const planFrame = changed.find((f) => f.sections.includes("plan"));
+        expect(nonPlanFrame?.sections).toEqual(["holds", "summary"]);
+        expect(planFrame?.sections).toEqual(["plan"]);
+        // Legacy decoder succeeds on the non-plan frame and drops only the isolated plan frame.
+        expect(decodeLegacy(nonPlanFrame)._tag).toBe("Some");
+        expect(decodeLegacy(planFrame)._tag).toBe("None");
+      }),
+    );
+  },
+);
+
+it.live("emits a single plan-only ops/events SSE frame when only plan changes", () => {
+  const fake = world();
+  return run(fake, (client, revoked) =>
+    Effect.gen(function* () {
+      const first = yield* Deferred.make<void>();
+      const gotChanged = yield* Deferred.make<void>();
+      const response = yield* client.get(`/api/fork/orchestration/threads/${ROOT}/ops/events`);
+      const collected = yield* events(response).pipe(
+        Stream.tap((event) =>
+          event.type === "changed"
+            ? Deferred.succeed(gotChanged, undefined)
+            : Deferred.succeed(first, undefined),
+        ),
+        Stream.runCollect,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.await(first);
+      Bus.publish({ type: "ops", rootThreadId: ROOT, sections: ["plan"] });
+      yield* Deferred.await(gotChanged);
+      yield* Deferred.succeed(revoked, undefined);
+      const seen = yield* Fiber.join(collected);
+      const changed = seen.filter((event: any) => event.type === "changed") as Array<any>;
+      expect(changed).toEqual([{ type: "changed", sections: ["plan"] }]);
+    }),
+  );
+});

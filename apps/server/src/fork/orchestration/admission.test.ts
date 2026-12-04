@@ -3,6 +3,7 @@ import { expect, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -13,6 +14,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import {
   checkFence,
   delegateRequestKey,
+  isDispatching,
   lowerBarrier,
   barrierOver,
   raiseBarrier,
@@ -21,6 +23,7 @@ import {
   reserveSlot,
   scriptRequestKey,
   sweep,
+  whileDispatching,
   admissionLayer,
 } from "./admission.ts";
 import * as Bus from "./bus.ts";
@@ -883,6 +886,81 @@ it.effect("preserves OrchStoreError with its tag and cause through scriptHooks.r
     expect(error).toBeInstanceOf(OrchStoreError);
     expect((error as OrchStoreError)._tag).toBe("OrchStoreError");
     expect((error as OrchStoreError).cause).toBe(cause);
+    installScriptHooks(undefined);
+  }).pipe(Effect.scoped, Effect.provide(env())),
+);
+
+it.effect("endWorkerOf publishes ops ['plan'] only when the root has an active plan", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* Layer.build(admissionLayer);
+    const events: Array<Bus.BusEvent> = [];
+    const stream = yield* Bus.subscribe;
+    const collector = yield* Stream.runForEach(stream, (event) =>
+      Effect.sync(() => void events.push(event)),
+    ).pipe(Effect.forkScoped);
+
+    // Script worker 1 finishes with NO active plan -> no ops ['plan'].
+    yield* store.upsertMember({
+      threadId: "worker-1",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "script_worker",
+      childRunId: "run-w1",
+      scriptRunId: "s1",
+      callName: "k1",
+      attempt: 0,
+      source: "follower",
+    });
+    const a1 = { callerThreadId: "root", scriptRunId: "s1", attemptKey: "k1" };
+    yield* scriptHooks.admit(a1);
+    yield* scriptHooks.bind(a1, "run-w1");
+    events.length = 0;
+    yield* scriptHooks.release(a1, "terminal");
+    yield* Effect.yieldNow;
+    expect(events.some((e) => e.type === "ops" && e.sections.includes("plan"))).toBe(false);
+
+    // Create an active plan; script worker 2 finishes -> publishes ops ['plan']!
+    yield* store.plans.init({
+      planId: "plan_adm1",
+      rootThreadId: "root",
+      title: "Active Plan",
+      createdBy: "root",
+    });
+    yield* store.upsertMember({
+      threadId: "worker-2",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "script_worker",
+      childRunId: "run-w2",
+      scriptRunId: "s1",
+      callName: "k2",
+      attempt: 0,
+      source: "follower",
+    });
+    const a2 = { callerThreadId: "root", scriptRunId: "s1", attemptKey: "k2" };
+    yield* scriptHooks.admit(a2);
+    yield* scriptHooks.bind(a2, "run-w2");
+    events.length = 0;
+    yield* scriptHooks.release(a2, "terminal");
+    yield* Effect.yieldNow;
+    expect(events.some((e) => e.type === "ops" && e.sections.includes("plan"))).toBe(true);
+
+    // isDispatching tracks whileDispatching accurately.
+    const slot = yield* reserveSlot(request("dispatch-check"));
+    if (slot._tag !== "Reserved") throw new Error("expected slot");
+    expect(isDispatching(slot.row.id)).toBe(false);
+    yield* whileDispatching(
+      slot.row,
+      Effect.sync(() => {
+        expect(isDispatching(slot.row.id)).toBe(true);
+      }),
+    );
+    expect(isDispatching(slot.row.id)).toBe(false);
+
+    yield* Fiber.interrupt(collector);
     installScriptHooks(undefined);
   }).pipe(Effect.scoped, Effect.provide(env())),
 );

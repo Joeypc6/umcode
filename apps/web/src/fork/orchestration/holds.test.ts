@@ -5,8 +5,10 @@ import {
   dismissibleFlag,
   findFlag,
   flagLabel,
+  holdBadgeLabel,
   holdSections,
   holdTarget,
+  planBadgeCount,
   recentJournal,
   todosBadgeCount,
   todosForThread,
@@ -153,6 +155,38 @@ describe("holdSections", () => {
       ["w"],
     ]);
   });
+
+  it("puts plan_decision holds first in waiting while keeping relative order", () => {
+    const holds: HoldsView = {
+      total: 4,
+      running: [],
+      waiting: [
+        hold({ id: "t1", kind: "todo" }),
+        hold({ id: "d1", kind: "plan_decision", planDecisionId: "D1" }),
+        hold({ id: "t2", kind: "front" }),
+        hold({ id: "d2", kind: "plan_decision", planDecisionId: "D2" }),
+      ],
+    };
+    expect(holdSections(holds)[1]!.items.map((item) => item.id)).toEqual(["d1", "d2", "t1", "t2"]);
+  });
+});
+
+describe("plan decision holds", () => {
+  it("counts plan_decision holds for the Plan tab badge and labels them", () => {
+    expect(planBadgeCount(undefined)).toBe(0);
+    const holds: HoldsView = {
+      total: 3,
+      running: [hold({ id: "r", section: "running", kind: "descendant_working" })],
+      waiting: [
+        hold({ id: "t", kind: "todo" }),
+        hold({ id: "d1", kind: "plan_decision", planDecisionId: "D1" }),
+        hold({ id: "d2", kind: "plan_decision", planDecisionId: "D2" }),
+      ],
+    };
+    expect(planBadgeCount(holds)).toBe(2);
+    expect(holdBadgeLabel(hold({ kind: "plan_decision" }))).toBe("Plan decision");
+    expect(holdBadgeLabel(hold({ kind: "todo" }))).toBeNull();
+  });
 });
 
 describe("holdTarget", () => {
@@ -166,6 +200,18 @@ describe("holdTarget", () => {
     for (const kind of ["script_run", "script_paused", "script_held"] as const) {
       expect(holdTarget(hold({ kind, scriptRunId: "run-1" }))).toEqual({ _tag: "scripts" });
     }
+  });
+
+  it("goes to the Plan tab for a plan_decision hold even when threadId is set", () => {
+    expect(
+      holdTarget(
+        hold({
+          kind: "plan_decision",
+          planDecisionId: "D1",
+          threadId: "root" as never,
+        }),
+      ),
+    ).toEqual({ _tag: "plan" });
   });
 
   it("opens the thread of anything else, and nothing for a row without one", () => {

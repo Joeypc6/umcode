@@ -9,6 +9,7 @@ import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
 import * as OrchestratorMcpService from "../../mcp/OrchestratorMcpService.ts";
 import * as ThreadMetadataMcpService from "../../mcp/ThreadMetadataMcpService.ts";
+import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { admissionLayer } from "./admission.ts";
 import { bubbleLayer } from "./bubbleUp.ts";
@@ -16,6 +17,7 @@ import { rememberCancelRunner } from "./cancel.ts";
 import { requireMember } from "./gate.ts";
 import { membershipLayer } from "./membership.ts";
 import { outboxLayer } from "./outbox.ts";
+import { PlanToolkit, planHandlersLayer } from "./planTool.ts";
 import { OrchRolesToolkit, rolesHandlersLayer } from "./roles/mcp.ts";
 import { OrchStore, storeLayer } from "./store.ts";
 import { TodosToolkit, todosHandlersLayer } from "./todosTool.ts";
@@ -127,7 +129,11 @@ export const withForkTools =
       upstream,
       register(OrchToolkit, handlersLayer),
       register(TodosToolkit, todosHandlersLayer),
+      register(PlanToolkit, planHandlersLayer).pipe(
+        Layer.provide(CommandReceiptStore.layerFromApplicationReceipts),
+      ),
       register(OrchRolesToolkit, rolesHandlersLayer).pipe(
+        Layer.provide(CommandReceiptStore.layerFromApplicationReceipts),
         Layer.provide(OrchestratorMcpService.layer),
         Layer.provide(ThreadMetadataMcpService.layer),
       ),

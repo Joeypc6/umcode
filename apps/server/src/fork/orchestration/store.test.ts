@@ -44,7 +44,7 @@ const tempFile = Effect.gen(function* () {
   return path.join(directory, "orchestration.sqlite");
 });
 
-it.effect("migrates a fresh file to version 4 and reopens it", () =>
+it.effect("migrates a fresh file to version 5 and reopens it", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
@@ -60,7 +60,7 @@ it.effect("migrates a fresh file to version 4 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(4);
+    expect(KNOWN_VERSION).toBe(5);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -320,13 +320,20 @@ const achatNote = (key: string, over: Partial<OutboxInput> = {}): OutboxInput =>
   ...over,
 });
 
-it.effect("migrates a version 3 file to version 4 and keeps its notes", () =>
+it.effect("migrates a version 3 file to version 5 and keeps its notes", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       for (const statement of [
+        "DROP TABLE fork_orch_plan_findings",
+        "DROP TABLE fork_orch_plan_decisions",
+        "DROP TABLE fork_orch_plan_edges",
+        "DROP TABLE fork_orch_plan_nodes",
+        "DROP TABLE fork_orch_plan_stamps",
+        "DROP TABLE fork_orch_plans",
+        "DROP INDEX fork_orch_outbox_plan_pending",
         "DROP INDEX fork_orch_outbox_achat_pending",
         "ALTER TABLE fork_orch_outbox DROP COLUMN binding_revision",
         "DROP TABLE fork_orch_achat_bindings",
@@ -352,7 +359,7 @@ it.effect("migrates a version 3 file to version 4 and keeps its notes", () =>
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(4);
+    expect(seen.version).toBe(5);
     expect(seen.old).toMatchObject({ kind: "quiet", bindingRevision: null });
     expect(seen.bindings).toEqual([]);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
@@ -642,6 +649,73 @@ it.effect(
           .putAChatBinding(binding({ rootThreadId: "root", requireEnabledMode: true }))
           .pipe(Effect.flip);
         expect(disabledErr._tag).toBe("OrchModeDisabled");
+      }),
+    ),
+);
+
+it.effect(
+  "deleteRoot archives the active plan and abandons its pending plan_decision outbox notes atomically",
+  () =>
+    inMemory(
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+        yield* store.putMode("other", { enabled: true, source: "owner" }, null);
+        yield* store.plans.init({
+          planId: "plan_root_del",
+          rootThreadId: "root",
+          title: "Root Plan",
+          createdBy: "root",
+        });
+        yield* store.plans.init({
+          planId: "plan_other_live",
+          rootThreadId: "other",
+          title: "Other Plan",
+          createdBy: "other",
+        });
+        const rootNote = yield* store.enqueueOutbox({
+          commandId: "cmd-plan-root",
+          messageId: "msg-plan-root",
+          threadId: "root",
+          kind: "plan_decision",
+          dedupeKey: "plan_decision:plan_root_del:D1:2:root",
+          subjectId: "plan_root_del/D1",
+          fromRevision: 2,
+          text: "Decision resolved",
+          createdBy: "user",
+        });
+        const otherNote = yield* store.enqueueOutbox({
+          commandId: "cmd-plan-other",
+          messageId: "msg-plan-other",
+          threadId: "other",
+          kind: "plan_decision",
+          dedupeKey: "plan_decision:plan_other_live:D1:2:root",
+          subjectId: "plan_other_live/D1",
+          fromRevision: 2,
+          text: "Other resolved",
+          createdBy: "user",
+        });
+
+        const deleted = yield* store.withThreadLock(
+          "root",
+          store.withPlanLock(
+            "root",
+            store.transaction(store.deleteRoot("root", "2026-12-05T00:00:00.000Z")),
+          ),
+        );
+        expect(deleted).toBe(true);
+        expect(yield* store.plans.getActive("root")).toBeNull();
+        expect(yield* store.plans.get("plan_root_del")).toMatchObject({
+          state: "archived",
+          archiveReason: "root_deleted",
+          archivedAt: "2026-12-05T00:00:00.000Z",
+        });
+        expect(yield* store.getOutbox(rootNote.commandId)).toMatchObject({
+          state: "abandoned",
+          lastError: "root deleted",
+        });
+        expect((yield* store.plans.getActive("other"))?.planId).toBe("plan_other_live");
+        expect((yield* store.getOutbox(otherNote.commandId))?.state).toBe("pending");
       }),
     ),
 );

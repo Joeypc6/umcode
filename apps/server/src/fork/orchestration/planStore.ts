@@ -1,0 +1,2543 @@
+import * as Effect from "effect/Effect";
+import type * as SqlClient from "effect/sql/SqlClient";
+import type { SqlError } from "effect/sql/SqlError";
+
+import {
+  compareUtf8,
+  readySet,
+  toGateView,
+  validatePlanGate1,
+  type GateEdgeInput,
+  type GateFindingInput,
+  type GateNodeInput,
+} from "./planGate.ts";
+import {
+  emptyPlanView,
+  PLAN_LIMITS,
+  type DecisionOption,
+  type DecisionPrerequisite,
+  type DecisionView,
+  type FindingView,
+  type PlanArchiveReason,
+  type PlanBaseSource,
+  type PlanCounts,
+  type PlanDecisionStatus,
+  type PlanEdgeView,
+  type PlanFindingSeverity,
+  type PlanFindingStatus,
+  type PlanNodeKind,
+  type PlanNodeStatus,
+  type PlanNodeView,
+  type PlanState,
+  type PlanView,
+  type Policy,
+  type StampView,
+} from "./planWire.ts";
+import type { OrchStoreError } from "./store.ts";
+
+export const PLAN_MIGRATION: ReadonlyArray<string> = [
+  `CREATE TABLE fork_orch_outbox_v5 (
+    command_id       TEXT PRIMARY KEY,
+    message_id       TEXT NOT NULL,
+    thread_id        TEXT NOT NULL,
+    kind             TEXT NOT NULL CHECK (kind IN ('unpark','bubble_up','quiet','silent_exit','ancestor_cancel','failover','achat','plan_decision')),
+    dedupe_key       TEXT NOT NULL UNIQUE,
+    subject_id       TEXT,
+    from_revision    INTEGER,
+    title            TEXT,
+    text             TEXT NOT NULL,
+    created_by       TEXT NOT NULL CHECK (created_by IN ('user','agent')),
+    state            TEXT NOT NULL CHECK (state IN ('pending','sent','abandoned')),
+    delivery         TEXT CHECK (delivery IN ('started','queued','steered','restarted')),
+    last_error       TEXT,
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    next_at          TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    binding_revision INTEGER,
+    CHECK (kind <> 'unpark' OR (subject_id IS NOT NULL AND from_revision IS NOT NULL AND title IS NOT NULL)),
+    CHECK (kind <> 'plan_decision' OR (subject_id IS NOT NULL AND from_revision IS NOT NULL))
+  )`,
+  `INSERT INTO fork_orch_outbox_v5 (
+    command_id, message_id, thread_id, kind, dedupe_key, subject_id, from_revision, title, text,
+    created_by, state, delivery, last_error, attempts, next_at, created_at, updated_at, binding_revision
+  ) SELECT
+    command_id, message_id, thread_id, kind, dedupe_key, subject_id, from_revision, title, text,
+    created_by, state, delivery, last_error, attempts, next_at, created_at, updated_at, binding_revision
+  FROM fork_orch_outbox`,
+  `DROP TABLE fork_orch_outbox`,
+  `ALTER TABLE fork_orch_outbox_v5 RENAME TO fork_orch_outbox`,
+  `CREATE INDEX fork_orch_outbox_pending ON fork_orch_outbox (next_at) WHERE state = 'pending'`,
+  `CREATE UNIQUE INDEX fork_orch_outbox_unpark ON fork_orch_outbox (thread_id, subject_id, from_revision) WHERE kind = 'unpark'`,
+  `CREATE INDEX fork_orch_outbox_achat_pending ON fork_orch_outbox (thread_id) WHERE kind = 'achat' AND state = 'pending'`,
+  `CREATE INDEX fork_orch_outbox_plan_pending ON fork_orch_outbox (subject_id) WHERE kind = 'plan_decision' AND state = 'pending'`,
+  `CREATE TABLE fork_orch_plans (
+    plan_id         TEXT PRIMARY KEY CHECK (plan_id GLOB 'plan_*' AND length(plan_id) <= 40),
+    root_thread_id  TEXT NOT NULL,
+    title           TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 80),
+    state           TEXT NOT NULL CHECK (state IN ('active','archived')),
+    archive_reason  TEXT CHECK (archive_reason IN ('agent_replace','owner_archive','root_deleted')),
+    policy_json     TEXT NOT NULL DEFAULT '{"rules":[],"builtins":[]}' CHECK (length(policy_json) <= 16000),
+    policy_revision INTEGER NOT NULL DEFAULT 1,
+    next_finding    INTEGER NOT NULL DEFAULT 1,
+    next_decision   INTEGER NOT NULL DEFAULT 1,
+    revision        INTEGER NOT NULL,
+    created_by      TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    archived_at     TEXT,
+    CHECK ((state = 'archived') = (archived_at IS NOT NULL)),
+    CHECK ((state = 'archived') = (archive_reason IS NOT NULL))
+  )`,
+  `CREATE UNIQUE INDEX fork_orch_plans_active ON fork_orch_plans (root_thread_id) WHERE state = 'active'`,
+  `CREATE TABLE fork_orch_plan_stamps (
+    plan_id           TEXT NOT NULL,
+    node_id           TEXT NOT NULL,
+    stamp_id          INTEGER NOT NULL,
+    launch_attempt_id TEXT NOT NULL,
+    worktree_path     TEXT NOT NULL,
+    base_commit_sha   TEXT NOT NULL,
+    verified_head_sha TEXT NOT NULL,
+    diff_hash         TEXT NOT NULL CHECK (length(diff_hash) = 64 AND diff_hash NOT GLOB '*[^0-9a-f]*'),
+    policy_revision   INTEGER NOT NULL,
+    changed_count     INTEGER NOT NULL,
+    stats_json        TEXT NOT NULL CHECK (length(stats_json) <= 2000),
+    verified_by       TEXT NOT NULL,
+    verified_at       TEXT NOT NULL,
+    PRIMARY KEY (plan_id, node_id, stamp_id),
+    UNIQUE (plan_id, node_id, launch_attempt_id, verified_head_sha, policy_revision),
+    FOREIGN KEY (plan_id, node_id) REFERENCES fork_orch_plan_nodes (plan_id, node_id)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE fork_orch_plan_nodes (
+    plan_id              TEXT NOT NULL REFERENCES fork_orch_plans (plan_id),
+    node_id              TEXT NOT NULL CHECK (node_id GLOB '[a-z0-9]*' AND node_id NOT GLOB '*[^a-z0-9-]*' AND length(node_id) <= 48),
+    title                TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 80),
+    kind                 TEXT NOT NULL CHECK (kind IN ('seam','lane','build','review','decision')),
+    status               TEXT NOT NULL CHECK (status IN ('pending','running','done','failed','blocked')),
+    allow_empty          INTEGER NOT NULL DEFAULT 0 CHECK (allow_empty IN (0,1)),
+    owned_json           TEXT NOT NULL DEFAULT '[]' CHECK (length(owned_json) <= 4000),
+    produces_json        TEXT NOT NULL DEFAULT '[]' CHECK (length(produces_json) <= 1400),
+    consumes_json        TEXT NOT NULL DEFAULT '[]' CHECK (length(consumes_json) <= 1400),
+    launch_attempt_id    TEXT CHECK (launch_attempt_id IS NULL OR (launch_attempt_id GLOB 'la_*' AND length(launch_attempt_id) <= 40)),
+    launch_count         INTEGER NOT NULL DEFAULT 0 CHECK (launch_count BETWEEN 0 AND 20),
+    dispatch_command_id  TEXT CHECK (dispatch_command_id IS NULL OR length(dispatch_command_id) <= 400),
+    client_request_alias TEXT CHECK (client_request_alias IS NULL OR length(client_request_alias) <= 200),
+    dispatch_epoch       INTEGER NOT NULL DEFAULT 0,
+    claimed_at           TEXT,
+    claim_root_head      TEXT CHECK (claim_root_head IS NULL OR (length(claim_root_head) IN (40,64) AND claim_root_head NOT GLOB '*[^0-9a-f]*')),
+    thread_id            TEXT,
+    task_id              TEXT,
+    worktree_path        TEXT CHECK (worktree_path IS NULL OR length(worktree_path) <= 1024),
+    base_commit_sha      TEXT CHECK (base_commit_sha IS NULL OR (length(base_commit_sha) IN (40,64) AND base_commit_sha NOT GLOB '*[^0-9a-f]*')),
+    base_source          TEXT CHECK (base_source IN ('prepared','manual','unknown')),
+    stamp_id             INTEGER,
+    verified_head_sha    TEXT CHECK (verified_head_sha IS NULL OR (length(verified_head_sha) IN (40,64) AND verified_head_sha NOT GLOB '*[^0-9a-f]*')),
+    artifact_path        TEXT CHECK (artifact_path IS NULL OR length(artifact_path) <= 100),
+    notes                TEXT CHECK (notes IS NULL OR length(notes) <= 1000),
+    sort_key             INTEGER NOT NULL,
+    revision             INTEGER NOT NULL,
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL,
+    started_at           TEXT,
+    finished_at          TEXT,
+    PRIMARY KEY (plan_id, node_id),
+    FOREIGN KEY (plan_id, node_id, stamp_id) REFERENCES fork_orch_plan_stamps (plan_id, node_id, stamp_id),
+    CHECK (kind NOT IN ('review','decision') OR owned_json = '[]'),
+    CHECK (kind <> 'decision' OR (status IN ('pending','done') AND launch_attempt_id IS NULL AND thread_id IS NULL)),
+    CHECK (status <> 'running' OR launch_attempt_id IS NOT NULL),
+    CHECK ((launch_attempt_id IS NULL) = (claimed_at IS NULL)),
+    CHECK (launch_attempt_id IS NULL OR status IN ('running','done','failed','blocked')),
+    CHECK (
+      (base_source IS NULL AND base_commit_sha IS NULL)
+      OR (base_source = 'unknown' AND base_commit_sha IS NULL)
+      OR (base_source IN ('prepared','manual') AND base_commit_sha IS NOT NULL)
+    ),
+    CHECK ((stamp_id IS NULL) = (verified_head_sha IS NULL))
+  )`,
+  `CREATE INDEX fork_orch_plan_nodes_running ON fork_orch_plan_nodes (plan_id) WHERE status = 'running'`,
+  `CREATE INDEX fork_orch_plan_nodes_thread ON fork_orch_plan_nodes (thread_id) WHERE thread_id IS NOT NULL`,
+  `CREATE TABLE fork_orch_plan_edges (
+    plan_id    TEXT NOT NULL,
+    node_id    TEXT NOT NULL,
+    depends_on TEXT NOT NULL,
+    PRIMARY KEY (plan_id, node_id, depends_on),
+    FOREIGN KEY (plan_id, node_id) REFERENCES fork_orch_plan_nodes (plan_id, node_id),
+    FOREIGN KEY (plan_id, depends_on) REFERENCES fork_orch_plan_nodes (plan_id, node_id),
+    CHECK (node_id <> depends_on)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX fork_orch_plan_edges_target ON fork_orch_plan_edges (plan_id, depends_on)`,
+  `CREATE TABLE fork_orch_plan_decisions (
+    plan_id       TEXT NOT NULL REFERENCES fork_orch_plans (plan_id),
+    decision_id   TEXT NOT NULL CHECK (decision_id GLOB 'D[1-9]*' AND decision_id NOT GLOB 'D*[^0-9]*' AND length(decision_id) <= 6),
+    node_id       TEXT NOT NULL,
+    question      TEXT NOT NULL CHECK (length(question) BETWEEN 1 AND 400),
+    options_json  TEXT NOT NULL DEFAULT '[]' CHECK (length(options_json) <= 800),
+    linked_json   TEXT NOT NULL DEFAULT '[]' CHECK (length(linked_json) <= 200),
+    status        TEXT NOT NULL CHECK (status IN ('pending','resolved')),
+    answer        TEXT CHECK (answer IS NULL OR length(answer) BETWEEN 1 AND 2000),
+    option_id     TEXT,
+    deferred_json TEXT NOT NULL DEFAULT '[]',
+    resolved_by   TEXT,
+    resolved_at   TEXT,
+    created_by    TEXT NOT NULL,
+    revision      INTEGER NOT NULL,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY (plan_id, decision_id),
+    UNIQUE (plan_id, node_id),
+    FOREIGN KEY (plan_id, node_id) REFERENCES fork_orch_plan_nodes (plan_id, node_id),
+    CHECK ((status = 'resolved') = (answer IS NOT NULL AND resolved_by IS NOT NULL AND resolved_at IS NOT NULL)),
+    CHECK (status = 'resolved' OR (option_id IS NULL AND deferred_json = '[]'))
+  )`,
+  `CREATE INDEX fork_orch_plan_decisions_pending ON fork_orch_plan_decisions (plan_id) WHERE status = 'pending'`,
+  `CREATE TABLE fork_orch_plan_findings (
+    plan_id      TEXT NOT NULL REFERENCES fork_orch_plans (plan_id),
+    finding_id   TEXT NOT NULL CHECK (finding_id GLOB 'F[1-9]*' AND finding_id NOT GLOB 'F*[^0-9]*' AND length(finding_id) <= 6),
+    source       TEXT NOT NULL CHECK (length(source) BETWEEN 1 AND 40 AND source NOT GLOB '*[^a-z0-9._:-]*'),
+    severity     TEXT NOT NULL CHECK (severity IN ('P0','P1','P2','info')),
+    summary      TEXT NOT NULL CHECK (length(summary) BETWEEN 1 AND 120),
+    node_id      TEXT,
+    status       TEXT NOT NULL CHECK (status IN ('open','assigned','verified_closed','owner_deferred')),
+    deferred_by  TEXT,
+    note         TEXT CHECK (note IS NULL OR length(note) <= 1000),
+    created_by   TEXT NOT NULL,
+    closed_by    TEXT,
+    revision     INTEGER NOT NULL,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    PRIMARY KEY (plan_id, finding_id),
+    FOREIGN KEY (plan_id, node_id) REFERENCES fork_orch_plan_nodes (plan_id, node_id),
+    FOREIGN KEY (plan_id, deferred_by) REFERENCES fork_orch_plan_decisions (plan_id, decision_id),
+    CHECK (status <> 'assigned' OR node_id IS NOT NULL),
+    CHECK ((status = 'owner_deferred') = (deferred_by IS NOT NULL)),
+    CHECK (status <> 'verified_closed' OR (note IS NOT NULL AND closed_by IS NOT NULL))
+  )`,
+  `CREATE INDEX fork_orch_plan_findings_open ON fork_orch_plan_findings (plan_id, node_id) WHERE status IN ('open','assigned')`,
+  `CREATE INDEX fork_orch_plan_findings_deferred ON fork_orch_plan_findings (plan_id, deferred_by) WHERE deferred_by IS NOT NULL`,
+  `CREATE TRIGGER fork_orch_plans_tp1 BEFORE INSERT ON fork_orch_plans
+  WHEN EXISTS (
+    SELECT 1 FROM fork_orch_modes
+    WHERE thread_id = NEW.root_thread_id AND deleted_at IS NOT NULL
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-P1 cannot create plan on deleted root');
+  END`,
+  `CREATE TRIGGER fork_orch_plans_tp2 BEFORE DELETE ON fork_orch_plans
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-P2 plans cannot be deleted');
+  END`,
+  `CREATE TRIGGER fork_orch_plans_tp3 BEFORE UPDATE OF plan_id, root_thread_id, created_by, created_at ON fork_orch_plans
+  WHEN NEW.plan_id IS NOT OLD.plan_id
+    OR NEW.root_thread_id IS NOT OLD.root_thread_id
+    OR NEW.created_by IS NOT OLD.created_by
+    OR NEW.created_at IS NOT OLD.created_at
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-P3 plan identity fields are immutable');
+  END`,
+  `CREATE TRIGGER fork_orch_plans_tp4 BEFORE UPDATE OF state ON fork_orch_plans
+  WHEN OLD.state = 'active' AND NEW.state = 'archived'
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-P4 archive requires a reason')
+    WHERE NEW.archive_reason IS NULL;
+    SELECT RAISE(ABORT, 'plan invariant: T-P4 agent_replace refused while running nodes, pending decisions, or open findings exist')
+    WHERE NEW.archive_reason = 'agent_replace' AND (
+      EXISTS (SELECT 1 FROM fork_orch_plan_nodes WHERE plan_id = OLD.plan_id AND status = 'running')
+      OR EXISTS (SELECT 1 FROM fork_orch_plan_decisions WHERE plan_id = OLD.plan_id AND status = 'pending')
+      OR EXISTS (SELECT 1 FROM fork_orch_plan_findings WHERE plan_id = OLD.plan_id AND status IN ('open', 'assigned'))
+    );
+    SELECT RAISE(ABORT, 'plan invariant: T-P4 root_deleted requires deleted root mode row')
+    WHERE NEW.archive_reason = 'root_deleted' AND NOT EXISTS (
+      SELECT 1 FROM fork_orch_modes WHERE thread_id = OLD.root_thread_id AND deleted_at IS NOT NULL
+    );
+    SELECT RAISE(ABORT, 'plan invariant: T-P4 owner_archive refused while nodes are running')
+    WHERE NEW.archive_reason = 'owner_archive' AND EXISTS (
+      SELECT 1 FROM fork_orch_plan_nodes WHERE plan_id = OLD.plan_id AND status = 'running'
+    );
+  END`,
+  `CREATE TRIGGER fork_orch_plans_tp5 BEFORE UPDATE ON fork_orch_plans
+  WHEN OLD.state = 'archived'
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-P5 archived plans are immutable');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn1 BEFORE UPDATE OF plan_id, node_id, kind ON fork_orch_plan_nodes
+  WHEN NEW.plan_id IS NOT OLD.plan_id
+    OR NEW.node_id IS NOT OLD.node_id
+    OR NEW.kind IS NOT OLD.kind
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N1 node identity and kind are immutable');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn2 BEFORE INSERT ON fork_orch_plan_nodes
+  WHEN NEW.status <> 'pending'
+    OR NEW.launch_attempt_id IS NOT NULL
+    OR NEW.launch_count <> 0
+    OR NEW.dispatch_command_id IS NOT NULL
+    OR NEW.client_request_alias IS NOT NULL
+    OR NEW.dispatch_epoch <> 0
+    OR NEW.claimed_at IS NOT NULL
+    OR NEW.claim_root_head IS NOT NULL
+    OR NEW.thread_id IS NOT NULL
+    OR NEW.task_id IS NOT NULL
+    OR NEW.worktree_path IS NOT NULL
+    OR NEW.base_commit_sha IS NOT NULL
+    OR NEW.base_source IS NOT NULL
+    OR NEW.stamp_id IS NOT NULL
+    OR NEW.verified_head_sha IS NOT NULL
+    OR NEW.started_at IS NOT NULL
+    OR NEW.finished_at IS NOT NULL
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N2 inserted nodes must start pending with clean claim and binding fields');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn3 BEFORE UPDATE OF status ON fork_orch_plan_nodes
+  WHEN NEW.kind <> 'decision' AND NEW.status = 'done'
+    AND EXISTS (
+      SELECT 1 FROM fork_orch_plan_findings
+      WHERE plan_id = NEW.plan_id AND node_id = NEW.node_id AND status IN ('open', 'assigned')
+    )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N3 cannot mark node done while findings are open or assigned');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn4 BEFORE UPDATE OF status ON fork_orch_plan_nodes
+  WHEN NEW.kind = 'decision' AND NEW.status = 'done'
+    AND NOT EXISTS (
+      SELECT 1 FROM fork_orch_plan_decisions
+      WHERE plan_id = NEW.plan_id AND node_id = NEW.node_id AND status = 'resolved'
+    )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N4 decision node cannot be marked done until decision is resolved');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn5 BEFORE DELETE ON fork_orch_plan_nodes
+  WHEN OLD.kind = 'decision'
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N5 decision nodes cannot be deleted');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn6 BEFORE DELETE ON fork_orch_plan_nodes
+  WHEN OLD.status NOT IN ('pending', 'blocked', 'failed')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N6 running or done nodes cannot be deleted');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn7 BEFORE UPDATE OF status ON fork_orch_plan_nodes
+  WHEN NEW.owned_json <> '[]' AND NEW.status = 'done'
+    AND (
+      NEW.stamp_id IS NULL
+      OR NOT EXISTS (
+        SELECT 1
+        FROM fork_orch_plan_stamps s
+        JOIN fork_orch_plans p ON p.plan_id = s.plan_id
+        WHERE s.plan_id = NEW.plan_id
+          AND s.node_id = NEW.node_id
+          AND s.stamp_id = NEW.stamp_id
+          AND s.launch_attempt_id = NEW.launch_attempt_id
+          AND s.worktree_path = NEW.worktree_path
+          AND s.base_commit_sha = NEW.base_commit_sha
+          AND s.verified_head_sha = NEW.verified_head_sha
+          AND s.policy_revision = p.policy_revision
+      )
+    )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N7 file-owning node requires matching verification stamp');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn8 BEFORE UPDATE ON fork_orch_plan_nodes
+  WHEN OLD.status = 'done' AND NEW.status = 'done' AND (
+    NEW.stamp_id IS NOT OLD.stamp_id
+    OR NEW.verified_head_sha IS NOT OLD.verified_head_sha
+    OR NEW.base_commit_sha IS NOT OLD.base_commit_sha
+    OR NEW.base_source IS NOT OLD.base_source
+    OR NEW.launch_attempt_id IS NOT OLD.launch_attempt_id
+    OR NEW.thread_id IS NOT OLD.thread_id
+    OR NEW.worktree_path IS NOT OLD.worktree_path
+    OR NEW.owned_json IS NOT OLD.owned_json
+    OR NEW.produces_json IS NOT OLD.produces_json
+    OR NEW.consumes_json IS NOT OLD.consumes_json
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N8 done node evidence and contract fields are immutable');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn9 BEFORE UPDATE OF status ON fork_orch_plan_nodes
+  WHEN OLD.status = 'running' AND NEW.status = 'blocked'
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N9 running node cannot transition directly to blocked');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn10 BEFORE DELETE ON fork_orch_plan_nodes
+  WHEN EXISTS (
+    SELECT 1 FROM fork_orch_plan_findings
+    WHERE plan_id = OLD.plan_id AND node_id = OLD.node_id
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N10 cannot delete node referenced by findings');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn11 BEFORE INSERT ON fork_orch_plan_nodes
+  WHEN NEW.kind = 'decision' AND EXISTS (
+    SELECT 1 FROM fork_orch_plan_findings
+    WHERE plan_id = NEW.plan_id AND node_id = NEW.node_id
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N11 cannot insert decision node where findings exist');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_edges_te1 BEFORE DELETE ON fork_orch_plan_edges
+  WHEN EXISTS (
+    SELECT 1 FROM fork_orch_plan_nodes n
+    WHERE n.plan_id = OLD.plan_id AND n.node_id = OLD.depends_on AND n.kind = 'decision'
+  ) AND NOT EXISTS (
+    SELECT 1 FROM fork_orch_plan_decisions d
+    WHERE d.plan_id = OLD.plan_id AND d.node_id = OLD.depends_on AND d.status = 'resolved'
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-E1 cannot remove gate into unresolved decision');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_edges_te2 BEFORE UPDATE ON fork_orch_plan_edges
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-E2 edges cannot be updated');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_edges_te3_ins BEFORE INSERT ON fork_orch_plan_edges
+  WHEN EXISTS (
+    SELECT 1 FROM fork_orch_plan_nodes
+    WHERE plan_id = NEW.plan_id AND node_id = NEW.node_id AND status IN ('running', 'done')
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-E3 cannot add edge on running or done node');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_edges_te3_del BEFORE DELETE ON fork_orch_plan_edges
+  WHEN EXISTS (
+    SELECT 1 FROM fork_orch_plan_nodes
+    WHERE plan_id = OLD.plan_id AND node_id = OLD.node_id AND status IN ('running', 'done')
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-E3 cannot delete edge on running or done node');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_edges_te4_ins BEFORE INSERT ON fork_orch_plan_edges
+  WHEN EXISTS (
+    SELECT 1 FROM fork_orch_plan_nodes n
+    JOIN fork_orch_plan_decisions d ON d.plan_id = n.plan_id AND d.node_id = n.node_id
+    WHERE n.plan_id = NEW.plan_id AND n.node_id = NEW.node_id AND n.kind = 'decision' AND d.status = 'pending'
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-E4 cannot add prerequisite to pending decision');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_edges_te4_del BEFORE DELETE ON fork_orch_plan_edges
+  WHEN EXISTS (
+    SELECT 1 FROM fork_orch_plan_nodes n
+    JOIN fork_orch_plan_decisions d ON d.plan_id = n.plan_id AND d.node_id = n.node_id
+    WHERE n.plan_id = OLD.plan_id AND n.node_id = OLD.node_id AND n.kind = 'decision' AND d.status = 'pending'
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-E4 cannot remove prerequisite from pending decision');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_findings_tf1 BEFORE UPDATE OF plan_id, finding_id, created_by, created_at ON fork_orch_plan_findings
+  WHEN NEW.plan_id IS NOT OLD.plan_id
+    OR NEW.finding_id IS NOT OLD.finding_id
+    OR NEW.created_by IS NOT OLD.created_by
+    OR NEW.created_at IS NOT OLD.created_at
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-F1 finding identity fields are immutable');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_findings_tf2 BEFORE INSERT ON fork_orch_plan_findings
+  WHEN NOT (NEW.status = 'open' OR (NEW.status = 'assigned' AND NEW.node_id IS NOT NULL))
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-F2 findings must be inserted as open or assigned');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_findings_tf3_ins BEFORE INSERT ON fork_orch_plan_findings
+  WHEN NEW.status IN ('open', 'assigned') AND NEW.node_id IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM fork_orch_plan_nodes
+      WHERE plan_id = NEW.plan_id AND node_id = NEW.node_id AND status = 'done'
+    )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-F3 cannot attach open finding to done node');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_findings_tf3_upd BEFORE UPDATE OF node_id, status ON fork_orch_plan_findings
+  WHEN NEW.status IN ('open', 'assigned') AND NEW.node_id IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM fork_orch_plan_nodes
+      WHERE plan_id = NEW.plan_id AND node_id = NEW.node_id AND status = 'done'
+    )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-F3 cannot attach open finding to done node');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_findings_tf4 BEFORE UPDATE OF node_id ON fork_orch_plan_findings
+  WHEN OLD.node_id IS NOT NULL AND NEW.node_id IS NULL
+    AND (OLD.status IN ('open', 'assigned') OR NEW.status IN ('open', 'assigned'))
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-F4 cannot clear node_id on open or assigned finding');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_findings_tf5 BEFORE UPDATE OF status, deferred_by ON fork_orch_plan_findings
+  WHEN NEW.status = 'owner_deferred'
+    AND NOT EXISTS (
+      SELECT 1 FROM fork_orch_plan_decisions d, json_each(d.deferred_json) j
+      WHERE d.plan_id = NEW.plan_id
+        AND d.decision_id = NEW.deferred_by
+        AND d.status = 'resolved'
+        AND j.type = 'text'
+        AND j.value = NEW.finding_id
+    )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-F5 owner_deferred requires resolved decision listing finding');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_findings_tf6 BEFORE UPDATE ON fork_orch_plan_findings
+  WHEN OLD.status = 'owner_deferred' AND NEW.status = 'owner_deferred' AND (
+    NEW.deferred_by IS NOT OLD.deferred_by
+    OR NEW.node_id IS NOT OLD.node_id
+    OR NEW.summary IS NOT OLD.summary
+    OR NEW.severity IS NOT OLD.severity
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-F6 owner_deferred finding core fields are immutable');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_findings_tf7 BEFORE DELETE ON fork_orch_plan_findings
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-F7 findings cannot be deleted');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_findings_tf8_ins BEFORE INSERT ON fork_orch_plan_findings
+  WHEN NEW.node_id IS NOT NULL AND EXISTS (
+    SELECT 1 FROM fork_orch_plan_nodes
+    WHERE plan_id = NEW.plan_id AND node_id = NEW.node_id AND kind = 'decision'
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-F8 findings cannot be attached to decision nodes');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_findings_tf8_upd BEFORE UPDATE OF node_id ON fork_orch_plan_findings
+  WHEN NEW.node_id IS NOT NULL AND EXISTS (
+    SELECT 1 FROM fork_orch_plan_nodes
+    WHERE plan_id = NEW.plan_id AND node_id = NEW.node_id AND kind = 'decision'
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-F8 findings cannot be attached to decision nodes');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_decisions_td1 BEFORE UPDATE OF plan_id, decision_id, node_id, question, options_json, linked_json, created_by, created_at ON fork_orch_plan_decisions
+  WHEN NEW.plan_id IS NOT OLD.plan_id
+    OR NEW.decision_id IS NOT OLD.decision_id
+    OR NEW.node_id IS NOT OLD.node_id
+    OR NEW.question IS NOT OLD.question
+    OR NEW.options_json IS NOT OLD.options_json
+    OR NEW.linked_json IS NOT OLD.linked_json
+    OR NEW.created_by IS NOT OLD.created_by
+    OR NEW.created_at IS NOT OLD.created_at
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-D1 decision definition fields are immutable');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_decisions_td2 BEFORE UPDATE ON fork_orch_plan_decisions
+  WHEN OLD.status = 'resolved' AND NEW.status = 'resolved' AND (
+    NEW.answer IS NOT OLD.answer
+    OR NEW.option_id IS NOT OLD.option_id
+    OR NEW.deferred_json IS NOT OLD.deferred_json
+    OR NEW.resolved_by IS NOT OLD.resolved_by
+    OR NEW.resolved_at IS NOT OLD.resolved_at
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-D2 resolved decision evidence is immutable');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_decisions_td3 BEFORE UPDATE OF status ON fork_orch_plan_decisions
+  WHEN OLD.status = 'resolved' AND NEW.status = 'pending' AND (
+    EXISTS (
+      SELECT 1 FROM fork_orch_plan_nodes
+      WHERE plan_id = OLD.plan_id AND node_id = OLD.node_id AND status = 'done'
+    )
+    OR EXISTS (
+      SELECT 1 FROM fork_orch_plan_findings
+      WHERE plan_id = OLD.plan_id AND deferred_by = OLD.decision_id AND status = 'owner_deferred'
+    )
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-D3 cannot reopen decision while node is done or findings remain deferred');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_decisions_td4 BEFORE INSERT ON fork_orch_plan_decisions
+  WHEN NEW.status <> 'pending' OR NOT EXISTS (
+    SELECT 1 FROM fork_orch_plan_nodes
+    WHERE plan_id = NEW.plan_id AND node_id = NEW.node_id AND kind = 'decision' AND status = 'pending'
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-D4 decisions must be inserted pending for a pending decision node');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_decisions_td5 BEFORE DELETE ON fork_orch_plan_decisions
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-D5 decisions cannot be deleted');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_decisions_td6 BEFORE UPDATE OF status ON fork_orch_plan_decisions
+  WHEN OLD.status = 'pending' AND NEW.status = 'resolved' AND EXISTS (
+    SELECT 1
+    FROM fork_orch_plan_edges e
+    JOIN fork_orch_plan_nodes n ON n.plan_id = e.plan_id AND n.node_id = e.depends_on
+    WHERE e.plan_id = OLD.plan_id AND e.node_id = OLD.node_id AND n.status <> 'done'
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-D6 cannot resolve decision while prerequisites are not done');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_stamps_ts1_upd BEFORE UPDATE ON fork_orch_plan_stamps
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-S1 stamps are append-only');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_stamps_ts1_del BEFORE DELETE ON fork_orch_plan_stamps
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-S1 stamps cannot be deleted');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_stamps_ts2 BEFORE INSERT ON fork_orch_plan_stamps
+  WHEN NOT EXISTS (
+    SELECT 1
+    FROM fork_orch_plans p
+    JOIN fork_orch_plan_nodes n ON n.plan_id = p.plan_id
+    WHERE p.plan_id = NEW.plan_id
+      AND p.state = 'active'
+      AND n.node_id = NEW.node_id
+      AND n.status = 'running'
+      AND n.launch_attempt_id IS NOT NULL
+      AND n.worktree_path IS NOT NULL
+      AND n.base_commit_sha IS NOT NULL
+      AND n.launch_attempt_id = NEW.launch_attempt_id
+      AND n.worktree_path = NEW.worktree_path
+      AND n.base_commit_sha = NEW.base_commit_sha
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-S2 stamp requires active plan and matching running node');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tc1_ins BEFORE INSERT ON fork_orch_plan_nodes
+  WHEN EXISTS (SELECT 1 FROM fork_orch_plans WHERE plan_id = NEW.plan_id AND state = 'archived')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-C1 cannot modify nodes of an archived plan');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tc1_upd BEFORE UPDATE ON fork_orch_plan_nodes
+  WHEN EXISTS (SELECT 1 FROM fork_orch_plans WHERE plan_id = OLD.plan_id AND state = 'archived')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-C1 cannot modify nodes of an archived plan');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tc1_del BEFORE DELETE ON fork_orch_plan_nodes
+  WHEN EXISTS (SELECT 1 FROM fork_orch_plans WHERE plan_id = OLD.plan_id AND state = 'archived')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-C1 cannot modify nodes of an archived plan');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_edges_tc2_ins BEFORE INSERT ON fork_orch_plan_edges
+  WHEN EXISTS (SELECT 1 FROM fork_orch_plans WHERE plan_id = NEW.plan_id AND state = 'archived')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-C2 cannot modify edges of an archived plan');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_edges_tc2_upd BEFORE UPDATE ON fork_orch_plan_edges
+  WHEN EXISTS (SELECT 1 FROM fork_orch_plans WHERE plan_id = OLD.plan_id AND state = 'archived')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-C2 cannot modify edges of an archived plan');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_edges_tc2_del BEFORE DELETE ON fork_orch_plan_edges
+  WHEN EXISTS (SELECT 1 FROM fork_orch_plans WHERE plan_id = OLD.plan_id AND state = 'archived')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-C2 cannot modify edges of an archived plan');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_findings_tc3_ins BEFORE INSERT ON fork_orch_plan_findings
+  WHEN EXISTS (SELECT 1 FROM fork_orch_plans WHERE plan_id = NEW.plan_id AND state = 'archived')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-C3 cannot modify findings of an archived plan');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_findings_tc3_upd BEFORE UPDATE ON fork_orch_plan_findings
+  WHEN EXISTS (SELECT 1 FROM fork_orch_plans WHERE plan_id = OLD.plan_id AND state = 'archived')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-C3 cannot modify findings of an archived plan');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_findings_tc3_del BEFORE DELETE ON fork_orch_plan_findings
+  WHEN EXISTS (SELECT 1 FROM fork_orch_plans WHERE plan_id = OLD.plan_id AND state = 'archived')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-C3 cannot modify findings of an archived plan');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_decisions_tc4_ins BEFORE INSERT ON fork_orch_plan_decisions
+  WHEN EXISTS (SELECT 1 FROM fork_orch_plans WHERE plan_id = NEW.plan_id AND state = 'archived')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-C4 cannot modify decisions of an archived plan');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_decisions_tc4_upd BEFORE UPDATE ON fork_orch_plan_decisions
+  WHEN EXISTS (SELECT 1 FROM fork_orch_plans WHERE plan_id = OLD.plan_id AND state = 'archived')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-C4 cannot modify decisions of an archived plan');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_decisions_tc4_del BEFORE DELETE ON fork_orch_plan_decisions
+  WHEN EXISTS (SELECT 1 FROM fork_orch_plans WHERE plan_id = OLD.plan_id AND state = 'archived')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-C4 cannot modify decisions of an archived plan');
+  END`,
+];
+
+export interface PlanRow {
+  readonly planId: string;
+  readonly rootThreadId: string;
+  readonly title: string;
+  readonly state: PlanState;
+  readonly archiveReason: PlanArchiveReason | null;
+  readonly policy: Policy;
+  readonly policyRevision: number;
+  readonly nextFinding: number;
+  readonly nextDecision: number;
+  readonly revision: number;
+  readonly createdBy: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly archivedAt: string | null;
+}
+
+export interface PlanNodeRow {
+  readonly planId: string;
+  readonly nodeId: string;
+  readonly title: string;
+  readonly kind: PlanNodeKind;
+  readonly status: PlanNodeStatus;
+  readonly allowEmpty: boolean;
+  readonly ownedFiles: ReadonlyArray<string>;
+  readonly produces: ReadonlyArray<string>;
+  readonly consumes: ReadonlyArray<string>;
+  readonly launchAttemptId: string | null;
+  readonly launchCount: number;
+  readonly dispatchCommandId: string | null;
+  readonly clientRequestAlias: string | null;
+  readonly dispatchEpoch: number;
+  readonly claimedAt: string | null;
+  readonly claimRootHead: string | null;
+  readonly threadId: string | null;
+  readonly taskId: string | null;
+  readonly worktreePath: string | null;
+  readonly baseCommitSha: string | null;
+  readonly baseSource: PlanBaseSource | null;
+  readonly stampId: number | null;
+  readonly verifiedHeadSha: string | null;
+  readonly artifactPath: string | null;
+  readonly notes: string | null;
+  readonly sortKey: number;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly startedAt: string | null;
+  readonly finishedAt: string | null;
+}
+
+export interface PlanEdgeRow {
+  readonly planId: string;
+  readonly nodeId: string;
+  readonly dependsOn: string;
+}
+
+export interface PlanFindingRow {
+  readonly planId: string;
+  readonly findingId: string;
+  readonly source: string;
+  readonly severity: PlanFindingSeverity;
+  readonly summary: string;
+  readonly nodeId: string | null;
+  readonly status: PlanFindingStatus;
+  readonly deferredBy: string | null;
+  readonly note: string | null;
+  readonly createdBy: string;
+  readonly closedBy: string | null;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface PlanDecisionRow {
+  readonly planId: string;
+  readonly decisionId: string;
+  readonly nodeId: string;
+  readonly question: string;
+  readonly options: ReadonlyArray<DecisionOption>;
+  readonly linkedFindingIds: ReadonlyArray<string>;
+  readonly status: PlanDecisionStatus;
+  readonly answer: string | null;
+  readonly optionId: string | null;
+  readonly deferredFindingIds: ReadonlyArray<string>;
+  readonly resolvedBy: string | null;
+  readonly resolvedAt: string | null;
+  readonly createdBy: string;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface PlanStampRow {
+  readonly planId: string;
+  readonly nodeId: string;
+  readonly stampId: number;
+  readonly launchAttemptId: string;
+  readonly worktreePath: string;
+  readonly baseCommitSha: string;
+  readonly verifiedHeadSha: string;
+  readonly diffHash: string;
+  readonly policyRevision: number;
+  readonly changedCount: number;
+  readonly statsJson: string;
+  readonly verifiedBy: string;
+  readonly verifiedAt: string;
+}
+
+export interface PendingDecisionHold {
+  readonly planId: string;
+  readonly decisionId: string;
+  readonly nodeId: string;
+  readonly rootThreadId: string;
+  readonly question: string;
+  readonly createdAt: string;
+  readonly prerequisitesPending: number;
+}
+
+export interface PlanBoundThread {
+  readonly planId: string;
+  readonly nodeId: string;
+  readonly rootThreadId: string;
+  readonly threadId: string;
+}
+
+export interface PlanSnapshot {
+  readonly plan: PlanRow;
+  readonly nodes: ReadonlyArray<PlanNodeRow>;
+  readonly edges: ReadonlyArray<PlanEdgeRow>;
+  readonly findings: ReadonlyArray<PlanFindingRow>;
+  readonly decisions: ReadonlyArray<PlanDecisionRow>;
+  readonly stamps: ReadonlyArray<PlanStampRow>;
+  readonly endedThreadIds: ReadonlySet<string>;
+}
+
+export interface PlanNodeCreateInput {
+  readonly nodeId: string;
+  readonly title: string;
+  readonly kind: PlanNodeKind;
+  readonly allowEmpty?: boolean | undefined;
+  readonly ownedFiles?: ReadonlyArray<string> | undefined;
+  readonly produces?: ReadonlyArray<string> | undefined;
+  readonly consumes?: ReadonlyArray<string> | undefined;
+  readonly artifactPath?: string | null | undefined;
+  readonly notes?: string | null | undefined;
+  readonly sortKey?: number | undefined;
+}
+
+export interface PlanInitInput {
+  readonly planId: string;
+  readonly rootThreadId: string;
+  readonly title: string;
+  readonly createdBy: string;
+  readonly policy?: Policy | undefined;
+  readonly nodes?: ReadonlyArray<PlanNodeCreateInput> | undefined;
+  readonly edges?:
+    | ReadonlyArray<{ readonly nodeId: string; readonly dependsOn: string }>
+    | undefined;
+}
+
+export interface PlanReplaceInput extends PlanInitInput {
+  readonly abandonReason?: string | undefined;
+}
+
+export interface PlanNodePatchInput {
+  readonly title?: string | undefined;
+  readonly allowEmpty?: boolean | undefined;
+  readonly ownedFiles?: ReadonlyArray<string> | undefined;
+  readonly produces?: ReadonlyArray<string> | undefined;
+  readonly consumes?: ReadonlyArray<string> | undefined;
+  readonly artifactPath?: string | null | undefined;
+  readonly notes?: string | null | undefined;
+  readonly sortKey?: number | undefined;
+}
+
+export interface PlanNodeClaimInput {
+  readonly launchAttemptId: string;
+  readonly dispatchCommandId: string;
+  readonly clientRequestAlias: string | null;
+  readonly claimRootHead: string | null;
+  readonly threadId?: string | null | undefined;
+  readonly taskId?: string | null | undefined;
+  readonly worktreePath?: string | null | undefined;
+  readonly baseCommitSha?: string | null | undefined;
+  readonly baseSource?: PlanBaseSource | null | undefined;
+}
+
+export interface PlanNodeBindInput {
+  readonly launchAttemptId: string;
+  readonly expectedEpoch?: number | undefined;
+  readonly threadId: string;
+  readonly taskId: string | null;
+  readonly worktreePath?: string | null | undefined;
+  readonly baseCommitSha?: string | null | undefined;
+  readonly baseSource?: PlanBaseSource | null | undefined;
+}
+
+export interface PlanNodePinBaseInput {
+  readonly launchAttemptId: string;
+  readonly worktreePath?: string | null | undefined;
+  readonly baseCommitSha: string | null;
+  readonly baseSource: PlanBaseSource;
+  readonly allowOverwriteUnknown?: boolean | undefined;
+}
+
+export interface PlanNodeTransitionInput {
+  readonly status: Exclude<PlanNodeStatus, "running">;
+  readonly notes?: string | null | undefined;
+  readonly stampId?: number | null | undefined;
+  readonly verifiedHeadSha?: string | null | undefined;
+  readonly expectedAttemptId?: string | undefined;
+  readonly expectedEpoch?: number | undefined;
+}
+
+export interface PlanFindingCreateInput {
+  readonly source: string;
+  readonly severity: PlanFindingSeverity;
+  readonly summary: string;
+  readonly nodeId: string | null;
+  readonly status?: "open" | "assigned" | undefined;
+  readonly note?: string | null | undefined;
+  readonly createdBy: string;
+}
+
+export interface PlanFindingUpdateInput {
+  readonly nodeId?: string | null | undefined;
+  readonly status?: PlanFindingStatus | undefined;
+  readonly deferredBy?: string | null | undefined;
+  readonly note?: string | null | undefined;
+  readonly closedBy?: string | null | undefined;
+}
+
+export interface PlanDecisionCreateInput {
+  readonly nodeId: string;
+  readonly title: string;
+  readonly question: string;
+  readonly options?: ReadonlyArray<DecisionOption> | undefined;
+  readonly linkedFindingIds?: ReadonlyArray<string> | undefined;
+  readonly dependsOn?: ReadonlyArray<string> | undefined;
+  readonly gates?: ReadonlyArray<string> | undefined;
+  readonly sortKey?: number | undefined;
+  readonly createdBy: string;
+}
+
+export interface PlanDecisionResolveInput {
+  readonly answer: string;
+  readonly optionId: string | null;
+  readonly deferredFindingIds: ReadonlyArray<string>;
+  readonly resolvedBy: string;
+}
+
+export interface PlanStampAppendInput {
+  readonly launchAttemptId: string;
+  readonly worktreePath: string;
+  readonly baseCommitSha: string;
+  readonly verifiedHeadSha: string;
+  readonly diffHash: string;
+  readonly policyRevision: number;
+  readonly changedCount: number;
+  readonly statsJson: string;
+  readonly verifiedBy: string;
+}
+
+interface PlanDb {
+  readonly plan_id: string;
+  readonly root_thread_id: string;
+  readonly title: string;
+  readonly state: PlanState;
+  readonly archive_reason: PlanArchiveReason | null;
+  readonly policy_json: string;
+  readonly policy_revision: number;
+  readonly next_finding: number;
+  readonly next_decision: number;
+  readonly revision: number;
+  readonly created_by: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly archived_at: string | null;
+}
+
+interface PlanNodeDb {
+  readonly plan_id: string;
+  readonly node_id: string;
+  readonly title: string;
+  readonly kind: PlanNodeKind;
+  readonly status: PlanNodeStatus;
+  readonly allow_empty: number;
+  readonly owned_json: string;
+  readonly produces_json: string;
+  readonly consumes_json: string;
+  readonly launch_attempt_id: string | null;
+  readonly launch_count: number;
+  readonly dispatch_command_id: string | null;
+  readonly client_request_alias: string | null;
+  readonly dispatch_epoch: number;
+  readonly claimed_at: string | null;
+  readonly claim_root_head: string | null;
+  readonly thread_id: string | null;
+  readonly task_id: string | null;
+  readonly worktree_path: string | null;
+  readonly base_commit_sha: string | null;
+  readonly base_source: PlanBaseSource | null;
+  readonly stamp_id: number | null;
+  readonly verified_head_sha: string | null;
+  readonly artifact_path: string | null;
+  readonly notes: string | null;
+  readonly sort_key: number;
+  readonly revision: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly started_at: string | null;
+  readonly finished_at: string | null;
+}
+
+interface PlanEdgeDb {
+  readonly plan_id: string;
+  readonly node_id: string;
+  readonly depends_on: string;
+}
+
+interface PlanFindingDb {
+  readonly plan_id: string;
+  readonly finding_id: string;
+  readonly source: string;
+  readonly severity: PlanFindingSeverity;
+  readonly summary: string;
+  readonly node_id: string | null;
+  readonly status: PlanFindingStatus;
+  readonly deferred_by: string | null;
+  readonly note: string | null;
+  readonly created_by: string;
+  readonly closed_by: string | null;
+  readonly revision: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface PlanDecisionDb {
+  readonly plan_id: string;
+  readonly decision_id: string;
+  readonly node_id: string;
+  readonly question: string;
+  readonly options_json: string;
+  readonly linked_json: string;
+  readonly status: PlanDecisionStatus;
+  readonly answer: string | null;
+  readonly option_id: string | null;
+  readonly deferred_json: string;
+  readonly resolved_by: string | null;
+  readonly resolved_at: string | null;
+  readonly created_by: string;
+  readonly revision: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface PlanStampDb {
+  readonly plan_id: string;
+  readonly node_id: string;
+  readonly stamp_id: number;
+  readonly launch_attempt_id: string;
+  readonly worktree_path: string;
+  readonly base_commit_sha: string;
+  readonly verified_head_sha: string;
+  readonly diff_hash: string;
+  readonly policy_revision: number;
+  readonly changed_count: number;
+  readonly stats_json: string;
+  readonly verified_by: string;
+  readonly verified_at: string;
+}
+
+interface PendingDecisionHoldDb {
+  readonly plan_id: string;
+  readonly decision_id: string;
+  readonly node_id: string;
+  readonly root_thread_id: string;
+  readonly question: string;
+  readonly created_at: string;
+  readonly prerequisites_pending: number;
+}
+
+const DEFAULT_POLICY: Policy = { rules: [], builtins: [] };
+
+const encodeJson = (value: unknown): string => JSON.stringify(value);
+
+const parseJson = (text: string): unknown => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+};
+
+const parseStringArray = (text: string): ReadonlyArray<string> => {
+  const parsed = parseJson(text);
+  return Array.isArray(parsed)
+    ? parsed.filter((item): item is string => typeof item === "string")
+    : [];
+};
+
+const parsePolicy = (text: string): Policy => {
+  const parsed = parseJson(text);
+  if (typeof parsed !== "object" || parsed === null) return DEFAULT_POLICY;
+  const record = parsed as { readonly rules?: unknown; readonly builtins?: unknown };
+  return {
+    rules: Array.isArray(record.rules) ? (record.rules as Policy["rules"]) : [],
+    builtins: Array.isArray(record.builtins) ? (record.builtins as Policy["builtins"]) : [],
+  };
+};
+
+const parseOptions = (text: string): ReadonlyArray<DecisionOption> => {
+  const parsed = parseJson(text);
+  return Array.isArray(parsed) ? (parsed as ReadonlyArray<DecisionOption>) : [];
+};
+
+const toPlan = (row: PlanDb): PlanRow => ({
+  planId: row.plan_id,
+  rootThreadId: row.root_thread_id,
+  title: row.title,
+  state: row.state,
+  archiveReason: row.archive_reason,
+  policy: parsePolicy(row.policy_json),
+  policyRevision: row.policy_revision,
+  nextFinding: row.next_finding,
+  nextDecision: row.next_decision,
+  revision: row.revision,
+  createdBy: row.created_by,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+  archivedAt: row.archived_at,
+});
+
+const toNode = (row: PlanNodeDb): PlanNodeRow => ({
+  planId: row.plan_id,
+  nodeId: row.node_id,
+  title: row.title,
+  kind: row.kind,
+  status: row.status,
+  allowEmpty: row.allow_empty === 1,
+  ownedFiles: parseStringArray(row.owned_json),
+  produces: parseStringArray(row.produces_json),
+  consumes: parseStringArray(row.consumes_json),
+  launchAttemptId: row.launch_attempt_id,
+  launchCount: row.launch_count,
+  dispatchCommandId: row.dispatch_command_id,
+  clientRequestAlias: row.client_request_alias,
+  dispatchEpoch: row.dispatch_epoch,
+  claimedAt: row.claimed_at,
+  claimRootHead: row.claim_root_head,
+  threadId: row.thread_id,
+  taskId: row.task_id,
+  worktreePath: row.worktree_path,
+  baseCommitSha: row.base_commit_sha,
+  baseSource: row.base_source,
+  stampId: row.stamp_id,
+  verifiedHeadSha: row.verified_head_sha,
+  artifactPath: row.artifact_path,
+  notes: row.notes,
+  sortKey: row.sort_key,
+  revision: row.revision,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+  startedAt: row.started_at,
+  finishedAt: row.finished_at,
+});
+
+const toEdge = (row: PlanEdgeDb): PlanEdgeRow => ({
+  planId: row.plan_id,
+  nodeId: row.node_id,
+  dependsOn: row.depends_on,
+});
+
+const toFinding = (row: PlanFindingDb): PlanFindingRow => ({
+  planId: row.plan_id,
+  findingId: row.finding_id,
+  source: row.source,
+  severity: row.severity,
+  summary: row.summary,
+  nodeId: row.node_id,
+  status: row.status,
+  deferredBy: row.deferred_by,
+  note: row.note,
+  createdBy: row.created_by,
+  closedBy: row.closed_by,
+  revision: row.revision,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+const toDecision = (row: PlanDecisionDb): PlanDecisionRow => ({
+  planId: row.plan_id,
+  decisionId: row.decision_id,
+  nodeId: row.node_id,
+  question: row.question,
+  options: parseOptions(row.options_json),
+  linkedFindingIds: parseStringArray(row.linked_json),
+  status: row.status,
+  answer: row.answer,
+  optionId: row.option_id,
+  deferredFindingIds: parseStringArray(row.deferred_json),
+  resolvedBy: row.resolved_by,
+  resolvedAt: row.resolved_at,
+  createdBy: row.created_by,
+  revision: row.revision,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+const toStamp = (row: PlanStampDb): PlanStampRow => ({
+  planId: row.plan_id,
+  nodeId: row.node_id,
+  stampId: row.stamp_id,
+  launchAttemptId: row.launch_attempt_id,
+  worktreePath: row.worktree_path,
+  baseCommitSha: row.base_commit_sha,
+  verifiedHeadSha: row.verified_head_sha,
+  diffHash: row.diff_hash,
+  policyRevision: row.policy_revision,
+  changedCount: row.changed_count,
+  statsJson: row.stats_json,
+  verifiedBy: row.verified_by,
+  verifiedAt: row.verified_at,
+});
+
+const truncateCodeUnits = (
+  text: string | null,
+  limit: number,
+): { readonly value: string | null; readonly truncated: boolean } => {
+  if (text === null) return { value: null, truncated: false };
+  if (text.length <= limit) return { value: text, truncated: false };
+  let cut = limit;
+  if (cut > 0) {
+    const code = text.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+  }
+  return { value: text.slice(0, cut), truncated: true };
+};
+
+const numericSuffix = (id: string): number => Number(id.slice(1));
+
+export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
+  if (snapshot === null) return emptyPlanView();
+  const { plan, nodes, edges, findings, decisions, stamps, endedThreadIds } = snapshot;
+
+  const sortedNodes = [...nodes].toSorted((a, b) =>
+    a.sortKey !== b.sortKey ? a.sortKey - b.sortKey : compareUtf8(a.nodeId, b.nodeId),
+  );
+  const sortedEdges = [...edges].toSorted((a, b) => {
+    const first = compareUtf8(a.nodeId, b.nodeId);
+    return first !== 0 ? first : compareUtf8(a.dependsOn, b.dependsOn);
+  });
+  const sortedFindings = [...findings].toSorted(
+    (a, b) => numericSuffix(a.findingId) - numericSuffix(b.findingId),
+  );
+  const sortedDecisions = [...decisions].toSorted(
+    (a, b) => numericSuffix(a.decisionId) - numericSuffix(b.decisionId),
+  );
+
+  const gateNodes: ReadonlyArray<GateNodeInput> = sortedNodes.map((node) => ({
+    nodeId: node.nodeId,
+    kind: node.kind,
+    status: node.status,
+    ownedFiles: node.ownedFiles,
+    interfacesProduced: node.produces,
+    interfacesConsumed: node.consumes,
+    launchCount: node.launchCount,
+    sortKey: node.sortKey,
+  }));
+  const gateEdges: ReadonlyArray<GateEdgeInput> = sortedEdges.map((edge) => ({
+    nodeId: edge.nodeId,
+    dependsOn: edge.dependsOn,
+  }));
+  const gateFindings: ReadonlyArray<GateFindingInput> = sortedFindings.map((finding) => ({
+    findingId: finding.findingId,
+    nodeId: finding.nodeId,
+    status: finding.status,
+  }));
+
+  const gateResult = validatePlanGate1(gateNodes, gateEdges, gateFindings);
+  const ready = readySet(gateNodes, gateEdges, gateResult);
+
+  const stampMap = new Map<string, StampView>();
+  for (const stamp of stamps) {
+    stampMap.set(`${stamp.nodeId}\u0000${stamp.stampId}`, {
+      stampId: stamp.stampId,
+      launchAttemptId: stamp.launchAttemptId,
+      baseCommitSha: stamp.baseCommitSha,
+      verifiedHeadSha: stamp.verifiedHeadSha,
+      diffHash: stamp.diffHash,
+      policyRevision: stamp.policyRevision,
+      changedCount: stamp.changedCount,
+      verifiedBy: stamp.verifiedBy,
+      verifiedAt: stamp.verifiedAt,
+    });
+  }
+
+  const nodeStatusById = new Map<string, PlanNodeStatus>();
+  for (const node of sortedNodes) nodeStatusById.set(node.nodeId, node.status);
+
+  const depsByNode = new Map<string, Array<string>>();
+  for (const edge of sortedEdges) {
+    const list = depsByNode.get(edge.nodeId) ?? [];
+    list.push(edge.dependsOn);
+    depsByNode.set(edge.nodeId, list);
+  }
+
+  const nodeViews: Array<PlanNodeView> = sortedNodes.map((node) => {
+    const notes = truncateCodeUnits(node.notes, PLAN_LIMITS.maxNodeNotesView);
+    const stamp =
+      node.stampId === null ? null : (stampMap.get(`${node.nodeId}\u0000${node.stampId}`) ?? null);
+    return {
+      nodeId: node.nodeId,
+      title: node.title,
+      kind: node.kind,
+      status: node.status,
+      allowEmpty: node.allowEmpty,
+      ownedFiles: [...node.ownedFiles],
+      produces: [...node.produces],
+      consumes: [...node.consumes],
+      launchAttemptId: node.launchAttemptId,
+      launchCount: node.launchCount,
+      threadId: node.threadId,
+      taskId: node.taskId,
+      threadEnded: node.threadId !== null && endedThreadIds.has(node.threadId),
+      worktreeBound: node.worktreePath !== null,
+      baseCommitSha: node.baseCommitSha,
+      baseSource: node.baseSource,
+      verifiedHeadSha: node.verifiedHeadSha,
+      stamp,
+      artifactPath: node.artifactPath,
+      notes: notes.value,
+      notesTruncated: notes.truncated,
+      sortKey: node.sortKey,
+      revision: node.revision,
+      createdAt: node.createdAt,
+      updatedAt: node.updatedAt,
+      startedAt: node.startedAt,
+      finishedAt: node.finishedAt,
+    };
+  });
+
+  const edgeViews: Array<PlanEdgeView> = sortedEdges.map((edge) => ({
+    nodeId: edge.nodeId,
+    dependsOn: edge.dependsOn,
+  }));
+
+  const findingViews: Array<FindingView> = sortedFindings.map((finding) => {
+    const note = truncateCodeUnits(finding.note, PLAN_LIMITS.maxFindingNoteView);
+    return {
+      findingId: finding.findingId,
+      source: finding.source,
+      severity: finding.severity,
+      summary: finding.summary,
+      nodeId: finding.nodeId,
+      status: finding.status,
+      deferredBy: finding.deferredBy,
+      note: note.value,
+      noteTruncated: note.truncated,
+      createdBy: finding.createdBy,
+      closedBy: finding.closedBy,
+      revision: finding.revision,
+      createdAt: finding.createdAt,
+      updatedAt: finding.updatedAt,
+    };
+  });
+
+  let decisionsAwaitingPrerequisites = 0;
+  const decisionViews: Array<DecisionView> = sortedDecisions.map((decision) => {
+    const answer = truncateCodeUnits(decision.answer, PLAN_LIMITS.maxDecisionAnswerView);
+    const prerequisites: Array<DecisionPrerequisite> = (depsByNode.get(decision.nodeId) ?? []).map(
+      (depId) => ({
+        nodeId: depId,
+        status: nodeStatusById.get(depId) ?? "pending",
+      }),
+    );
+    if (
+      decision.status === "pending" &&
+      prerequisites.some((prerequisite) => prerequisite.status !== "done")
+    ) {
+      decisionsAwaitingPrerequisites += 1;
+    }
+    return {
+      decisionId: decision.decisionId,
+      nodeId: decision.nodeId,
+      question: decision.question,
+      options: [...decision.options],
+      linkedFindingIds: [...decision.linkedFindingIds],
+      deferredFindingIds: [...decision.deferredFindingIds],
+      prerequisites,
+      status: decision.status,
+      answer: answer.value,
+      answerTruncated: answer.truncated,
+      optionId: decision.optionId,
+      resolvedBy: decision.resolvedBy,
+      resolvedAt: decision.resolvedAt,
+      createdBy: decision.createdBy,
+      revision: decision.revision,
+      createdAt: decision.createdAt,
+      updatedAt: decision.updatedAt,
+    };
+  });
+
+  let running = 0;
+  let blocked = 0;
+  let pending = 0;
+  let done = 0;
+  let failed = 0;
+  for (const node of sortedNodes) {
+    if (node.status === "running") running += 1;
+    else if (node.status === "blocked") blocked += 1;
+    else if (node.status === "pending") pending += 1;
+    else if (node.status === "done") done += 1;
+    else if (node.status === "failed") failed += 1;
+  }
+
+  let openTotal = 0;
+  let openP0 = 0;
+  let openUnassigned = 0;
+  for (const finding of sortedFindings) {
+    if (finding.status === "open" || finding.status === "assigned") {
+      openTotal += 1;
+      if (finding.severity === "P0") openP0 += 1;
+      if (finding.nodeId === null) openUnassigned += 1;
+    }
+  }
+
+  const pendingDecisions = sortedDecisions.filter((d) => d.status === "pending").length;
+  const counts: PlanCounts = {
+    running,
+    ready: ready.ready.length,
+    blocked,
+    pending,
+    done,
+    failed,
+    pendingDecisions,
+    decisionsAwaitingPrerequisites,
+    openFindings: { total: openTotal, p0: openP0, unassigned: openUnassigned },
+    complete:
+      sortedNodes.length > 0 &&
+      done === sortedNodes.length &&
+      openTotal === 0 &&
+      pendingDecisions === 0,
+  };
+
+  return {
+    plan: {
+      planId: plan.planId,
+      rootThreadId: plan.rootThreadId,
+      title: plan.title,
+      state: plan.state,
+      policy: plan.policy,
+      policyRevision: plan.policyRevision,
+      revision: plan.revision,
+      createdBy: plan.createdBy,
+      createdAt: plan.createdAt,
+      updatedAt: plan.updatedAt,
+    },
+    nodes: nodeViews,
+    edges: edgeViews,
+    findings: findingViews,
+    decisions: decisionViews,
+    gate: toGateView(gateResult),
+    counts,
+  };
+};
+
+type StoreResult<A> = Effect.Effect<A, OrchStoreError>;
+
+interface PlanStoreDeps {
+  readonly sql: SqlClient.SqlClient;
+  readonly now: Effect.Effect<string>;
+  readonly query: <A>(message: string, effect: Effect.Effect<A, SqlError>) => StoreResult<A>;
+}
+
+export const planOutboxPrefixRange = (planId: string) => ({
+  low: `${planId}/`,
+  high: `${planId}0`,
+});
+
+export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
+  const readPlan = (planId: string) =>
+    sql<PlanDb>`SELECT * FROM fork_orch_plans WHERE plan_id = ${planId}`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toPlan(rows[0]))),
+    );
+
+  const readActivePlan = (rootThreadId: string) =>
+    sql<PlanDb>`SELECT * FROM fork_orch_plans WHERE root_thread_id = ${rootThreadId} AND state = 'active'`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toPlan(rows[0]))),
+    );
+
+  const readNode = (planId: string, nodeId: string) =>
+    sql<PlanNodeDb>`SELECT * FROM fork_orch_plan_nodes WHERE plan_id = ${planId} AND node_id = ${nodeId}`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toNode(rows[0]))),
+    );
+
+  const readFinding = (planId: string, findingId: string) =>
+    sql<PlanFindingDb>`SELECT * FROM fork_orch_plan_findings WHERE plan_id = ${planId} AND finding_id = ${findingId}`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toFinding(rows[0]))),
+    );
+
+  const readDecision = (planId: string, decisionId: string) =>
+    sql<PlanDecisionDb>`SELECT * FROM fork_orch_plan_decisions WHERE plan_id = ${planId} AND decision_id = ${decisionId}`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toDecision(rows[0]))),
+    );
+
+  const readStamp = (planId: string, nodeId: string, stampId: number) =>
+    sql<PlanStampDb>`SELECT * FROM fork_orch_plan_stamps
+      WHERE plan_id = ${planId} AND node_id = ${nodeId} AND stamp_id = ${stampId}`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toStamp(rows[0]))),
+    );
+
+  const bumpPlanSql = (planId: string, at: string) =>
+    sql<{ readonly revision: number }>`UPDATE fork_orch_plans
+      SET revision = revision + 1, updated_at = ${at}
+      WHERE plan_id = ${planId} AND state = 'active'
+      RETURNING revision`.pipe(Effect.map((rows) => rows[0]?.revision ?? null));
+
+  const abandonDecisionOutboxSql = (
+    planId: string,
+    reason: string,
+    at: string,
+    decisionId?: string,
+  ) => {
+    if (decisionId !== undefined) {
+      const subjectId = `${planId}/${decisionId}`;
+      return sql<{ readonly command_id: string }>`UPDATE fork_orch_outbox
+        SET state = 'abandoned', last_error = ${reason}, updated_at = ${at}
+        WHERE kind = 'plan_decision' AND state = 'pending' AND subject_id = ${subjectId}
+        RETURNING command_id`.pipe(Effect.map((rows) => rows.length));
+    }
+    const range = planOutboxPrefixRange(planId);
+    return sql<{ readonly command_id: string }>`UPDATE fork_orch_outbox
+      SET state = 'abandoned', last_error = ${reason}, updated_at = ${at}
+      WHERE kind = 'plan_decision' AND state = 'pending'
+        AND subject_id >= ${range.low} AND subject_id < ${range.high}
+      RETURNING command_id`.pipe(Effect.map((rows) => rows.length));
+  };
+
+  const insertNodeSql = (planId: string, input: PlanNodeCreateInput, sortKey: number, at: string) =>
+    sql`INSERT INTO fork_orch_plan_nodes (
+      plan_id, node_id, title, kind, status, allow_empty, owned_json, produces_json, consumes_json,
+      artifact_path, notes, sort_key, revision, created_at, updated_at
+    ) VALUES (
+      ${planId}, ${input.nodeId}, ${input.title}, ${input.kind}, 'pending',
+      ${input.allowEmpty === true ? 1 : 0},
+      ${encodeJson(input.ownedFiles ?? [])},
+      ${encodeJson(input.produces ?? [])},
+      ${encodeJson(input.consumes ?? [])},
+      ${input.artifactPath ?? null}, ${input.notes ?? null},
+      ${sortKey}, 1, ${at}, ${at}
+    )`;
+
+  const nextNodeSortKeySql = (planId: string) =>
+    sql<{ readonly next: number }>`SELECT coalesce(max(sort_key), -1) + 1 AS next
+      FROM fork_orch_plan_nodes WHERE plan_id = ${planId}`.pipe(
+      Effect.map((rows) => rows[0]?.next ?? 0),
+    );
+
+  const insertPlanGraphSql = Effect.fn("PlanStore.insertPlanGraph")(function* (
+    input: PlanInitInput,
+    at: string,
+  ) {
+    const policy = input.policy ?? DEFAULT_POLICY;
+    yield* sql`INSERT INTO fork_orch_plans (
+      plan_id, root_thread_id, title, state, archive_reason, policy_json, policy_revision,
+      next_finding, next_decision, revision, created_by, created_at, updated_at, archived_at
+    ) VALUES (
+      ${input.planId}, ${input.rootThreadId}, ${input.title}, 'active', NULL,
+      ${encodeJson(policy)}, 1, 1, 1, 1, ${input.createdBy}, ${at}, ${at}, NULL
+    )`;
+    const nodes = input.nodes ?? [];
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i]!;
+      yield* insertNodeSql(input.planId, node, node.sortKey ?? i, at);
+    }
+    for (const edge of input.edges ?? []) {
+      yield* sql`INSERT INTO fork_orch_plan_edges (plan_id, node_id, depends_on)
+        VALUES (${input.planId}, ${edge.nodeId}, ${edge.dependsOn})`;
+    }
+    return (yield* readPlan(input.planId))!;
+  });
+
+  const resetNodeToPendingSql = Effect.fn("PlanStore.resetNodeToPendingSql")(function* (
+    planId: string,
+    nodeId: string,
+    at: string,
+    options?: {
+      readonly notes?: string | null | undefined;
+      readonly expectedAttemptId?: string | undefined;
+      readonly expectedEpoch?: number | undefined;
+    },
+  ) {
+    const setNotes = options !== undefined && options.notes !== undefined;
+    const expectedAttempt = options?.expectedAttemptId ?? null;
+    const expectedEpoch = options?.expectedEpoch ?? null;
+    const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
+        status = 'pending',
+        launch_attempt_id = NULL,
+        claimed_at = NULL,
+        dispatch_command_id = NULL,
+        client_request_alias = NULL,
+        claim_root_head = NULL,
+        thread_id = NULL,
+        task_id = NULL,
+        worktree_path = NULL,
+        base_commit_sha = NULL,
+        base_source = NULL,
+        stamp_id = NULL,
+        verified_head_sha = NULL,
+        started_at = NULL,
+        finished_at = NULL,
+        notes = CASE WHEN ${setNotes ? 1 : 0} = 1 THEN ${options?.notes ?? null} ELSE notes END,
+        revision = revision + 1,
+        updated_at = ${at}
+      WHERE plan_id = ${planId}
+        AND node_id = ${nodeId}
+        AND (${expectedAttempt} IS NULL OR launch_attempt_id = ${expectedAttempt})
+        AND (${expectedEpoch} IS NULL OR dispatch_epoch = ${expectedEpoch})
+      RETURNING *`;
+    return rows[0] === undefined ? null : toNode(rows[0]);
+  });
+
+  const get = (planId: string): StoreResult<PlanRow | null> =>
+    query("Could not read the plan.", readPlan(planId));
+
+  const getActive = (rootThreadId: string): StoreResult<PlanRow | null> =>
+    query("Could not read the active plan.", readActivePlan(rootThreadId));
+
+  const hasActivePlan = (rootThreadId: string): StoreResult<boolean> =>
+    query(
+      "Could not check the active plan.",
+      sql<{ readonly ok: number }>`SELECT 1 AS ok FROM fork_orch_plans
+        WHERE root_thread_id = ${rootThreadId} AND state = 'active' LIMIT 1`.pipe(
+        Effect.map((rows) => rows.length > 0),
+      ),
+    );
+
+  const getPlanRoot = (planId: string): StoreResult<string | null> =>
+    query(
+      "Could not resolve the plan root.",
+      sql<{ readonly root_thread_id: string }>`SELECT root_thread_id FROM fork_orch_plans
+        WHERE plan_id = ${planId}`.pipe(Effect.map((rows) => rows[0]?.root_thread_id ?? null)),
+    );
+
+  const init = (input: PlanInitInput): StoreResult<PlanRow> =>
+    query(
+      "Could not initialize the plan.",
+      Effect.flatMap(now, (at) => insertPlanGraphSql(input, at)),
+    );
+
+  const archive = (
+    planId: string,
+    reason: PlanArchiveReason,
+    atOverride?: string,
+  ): StoreResult<PlanRow | null> =>
+    query(
+      "Could not archive the plan.",
+      Effect.gen(function* () {
+        const at = atOverride ?? (yield* now);
+        const rows = yield* sql<PlanDb>`UPDATE fork_orch_plans
+          SET state = 'archived', archive_reason = ${reason}, archived_at = ${at},
+            revision = revision + 1, updated_at = ${at}
+          WHERE plan_id = ${planId} AND state = 'active'
+          RETURNING *`;
+        return rows[0] === undefined ? null : toPlan(rows[0]);
+      }),
+    );
+
+  const replace = (
+    input: PlanReplaceInput,
+  ): StoreResult<{
+    readonly archivedPlanId: string | null;
+    readonly plan: PlanRow;
+    readonly abandonedOutbox: number;
+  }> =>
+    query(
+      "Could not replace the plan.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const existing = yield* readActivePlan(input.rootThreadId);
+        let archivedPlanId: string | null = null;
+        let abandonedOutbox = 0;
+        if (existing !== null) {
+          yield* sql`UPDATE fork_orch_plans
+            SET state = 'archived', archive_reason = 'agent_replace', archived_at = ${at},
+              revision = revision + 1, updated_at = ${at}
+            WHERE plan_id = ${existing.planId} AND state = 'active'`;
+          abandonedOutbox = yield* abandonDecisionOutboxSql(
+            existing.planId,
+            input.abandonReason ?? "plan replaced",
+            at,
+          );
+          archivedPlanId = existing.planId;
+        }
+        const plan = yield* insertPlanGraphSql(input, at);
+        return { archivedPlanId, plan, abandonedOutbox };
+      }),
+    );
+
+  const updatePolicy = (planId: string, policy: Policy): StoreResult<PlanRow | null> =>
+    query(
+      "Could not update the plan policy.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const rows = yield* sql<PlanDb>`UPDATE fork_orch_plans
+          SET policy_json = ${encodeJson(policy)},
+            policy_revision = policy_revision + 1,
+            revision = revision + 1,
+            updated_at = ${at}
+          WHERE plan_id = ${planId} AND state = 'active'
+          RETURNING *`;
+        return rows[0] === undefined ? null : toPlan(rows[0]);
+      }),
+    );
+
+  const bumpPlan = (planId: string, atOverride?: string): StoreResult<number | null> =>
+    query(
+      "Could not bump the plan revision.",
+      Effect.flatMap(atOverride === undefined ? now : Effect.succeed(atOverride), (at) =>
+        bumpPlanSql(planId, at),
+      ),
+    );
+
+  const getNode = (planId: string, nodeId: string): StoreResult<PlanNodeRow | null> =>
+    query("Could not read the plan node.", readNode(planId, nodeId));
+
+  const listNodes = (planId: string): StoreResult<ReadonlyArray<PlanNodeRow>> =>
+    query(
+      "Could not list plan nodes.",
+      sql<PlanNodeDb>`SELECT * FROM fork_orch_plan_nodes WHERE plan_id = ${planId}
+        ORDER BY sort_key, node_id`.pipe(Effect.map((rows) => rows.map(toNode))),
+    );
+
+  const listRunningNodes = (planId?: string): StoreResult<ReadonlyArray<PlanNodeRow>> =>
+    query(
+      "Could not list running plan nodes.",
+      planId === undefined
+        ? sql<PlanNodeDb>`SELECT n.* FROM fork_orch_plan_nodes n
+            JOIN fork_orch_plans p ON p.plan_id = n.plan_id
+            WHERE p.state = 'active' AND n.status = 'running'
+            ORDER BY n.plan_id, n.sort_key, n.node_id`.pipe(Effect.map((rows) => rows.map(toNode)))
+        : sql<PlanNodeDb>`SELECT * FROM fork_orch_plan_nodes
+            WHERE plan_id = ${planId} AND status = 'running'
+            ORDER BY sort_key, node_id`.pipe(Effect.map((rows) => rows.map(toNode))),
+    );
+
+  const listRunningBoundThreads = (): StoreResult<ReadonlyArray<PlanBoundThread>> =>
+    query(
+      "Could not list bound plan threads.",
+      sql<{
+        readonly plan_id: string;
+        readonly node_id: string;
+        readonly root_thread_id: string;
+        readonly thread_id: string;
+      }>`SELECT n.plan_id, n.node_id, p.root_thread_id, n.thread_id
+        FROM fork_orch_plan_nodes n
+        JOIN fork_orch_plans p ON p.plan_id = n.plan_id
+        WHERE n.thread_id IS NOT NULL AND n.status = 'running' AND p.state = 'active'`.pipe(
+        Effect.map((rows) =>
+          rows.map((row) => ({
+            planId: row.plan_id,
+            nodeId: row.node_id,
+            rootThreadId: row.root_thread_id,
+            threadId: row.thread_id,
+          })),
+        ),
+      ),
+    );
+
+  const findRunningNodeByThread = (threadId: string): StoreResult<PlanBoundThread | null> =>
+    query(
+      "Could not look up the plan node by thread.",
+      sql<{
+        readonly plan_id: string;
+        readonly node_id: string;
+        readonly root_thread_id: string;
+        readonly thread_id: string;
+      }>`SELECT n.plan_id, n.node_id, p.root_thread_id, n.thread_id
+        FROM fork_orch_plan_nodes n
+        JOIN fork_orch_plans p ON p.plan_id = n.plan_id
+        WHERE n.thread_id = ${threadId} AND n.status = 'running' AND p.state = 'active'
+        LIMIT 1`.pipe(
+        Effect.map((rows) =>
+          rows[0] === undefined
+            ? null
+            : {
+                planId: rows[0].plan_id,
+                nodeId: rows[0].node_id,
+                rootThreadId: rows[0].root_thread_id,
+                threadId: rows[0].thread_id,
+              },
+        ),
+      ),
+    );
+
+  const addNode = (planId: string, input: PlanNodeCreateInput): StoreResult<PlanNodeRow> =>
+    query(
+      "Could not add the plan node.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const sortKey = input.sortKey ?? (yield* nextNodeSortKeySql(planId));
+        yield* insertNodeSql(planId, input, sortKey, at);
+        yield* bumpPlanSql(planId, at);
+        return (yield* readNode(planId, input.nodeId))!;
+      }),
+    );
+
+  const updateNode = (
+    planId: string,
+    nodeId: string,
+    patch: PlanNodePatchInput,
+  ): StoreResult<PlanNodeRow | null> =>
+    query(
+      "Could not update the plan node.",
+      Effect.gen(function* () {
+        const current = yield* readNode(planId, nodeId);
+        if (current === null) return null;
+        const at = yield* now;
+        const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
+            title = ${patch.title ?? current.title},
+            allow_empty = ${(patch.allowEmpty ?? current.allowEmpty) ? 1 : 0},
+            owned_json = ${encodeJson(patch.ownedFiles ?? current.ownedFiles)},
+            produces_json = ${encodeJson(patch.produces ?? current.produces)},
+            consumes_json = ${encodeJson(patch.consumes ?? current.consumes)},
+            artifact_path = ${patch.artifactPath !== undefined ? patch.artifactPath : current.artifactPath},
+            notes = ${patch.notes !== undefined ? patch.notes : current.notes},
+            sort_key = ${patch.sortKey ?? current.sortKey},
+            revision = revision + 1,
+            updated_at = ${at}
+          WHERE plan_id = ${planId} AND node_id = ${nodeId}
+          RETURNING *`;
+        if (rows[0] === undefined) return null;
+        yield* bumpPlanSql(planId, at);
+        return toNode(rows[0]);
+      }),
+    );
+
+  const removeNode = (planId: string, nodeId: string): StoreResult<boolean> =>
+    query(
+      "Could not remove the plan node.",
+      Effect.gen(function* () {
+        const existing = yield* readNode(planId, nodeId);
+        if (existing === null) return false;
+        yield* sql`DELETE FROM fork_orch_plan_edges WHERE plan_id = ${planId} AND node_id = ${nodeId}`;
+        const rows = yield* sql<{ readonly node_id: string }>`DELETE FROM fork_orch_plan_nodes
+          WHERE plan_id = ${planId} AND node_id = ${nodeId} RETURNING node_id`;
+        if (rows.length === 0) return false;
+        yield* bumpPlanSql(planId, yield* now);
+        return true;
+      }),
+    );
+
+  const transitionNodeToPending = (
+    planId: string,
+    nodeId: string,
+    options?: {
+      readonly notes?: string | null | undefined;
+      readonly expectedAttemptId?: string | undefined;
+      readonly expectedEpoch?: number | undefined;
+    },
+  ): StoreResult<PlanNodeRow | null> =>
+    query(
+      "Could not reset the plan node to pending.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const updated = yield* resetNodeToPendingSql(planId, nodeId, at, options);
+        if (updated !== null) yield* bumpPlanSql(planId, at);
+        return updated;
+      }),
+    );
+
+  const transitionNodeStatus = (
+    planId: string,
+    nodeId: string,
+    input: PlanNodeTransitionInput,
+  ): StoreResult<PlanNodeRow | null> =>
+    input.status === "pending"
+      ? transitionNodeToPending(planId, nodeId, {
+          notes: input.notes,
+          expectedAttemptId: input.expectedAttemptId,
+          expectedEpoch: input.expectedEpoch,
+        })
+      : query(
+          "Could not update the plan node status.",
+          Effect.gen(function* () {
+            const at = yield* now;
+            const setNotes = input.notes !== undefined;
+            const setStamp = input.stampId !== undefined;
+            const setHead = input.verifiedHeadSha !== undefined;
+            const setFinished = input.status === "done" || input.status === "failed";
+            const expectedAttempt = input.expectedAttemptId ?? null;
+            const expectedEpoch = input.expectedEpoch ?? null;
+            const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
+                status = ${input.status},
+                notes = CASE WHEN ${setNotes ? 1 : 0} = 1 THEN ${input.notes ?? null} ELSE notes END,
+                stamp_id = CASE WHEN ${setStamp ? 1 : 0} = 1 THEN ${input.stampId ?? null} ELSE stamp_id END,
+                verified_head_sha = CASE WHEN ${setHead ? 1 : 0} = 1 THEN ${input.verifiedHeadSha ?? null} ELSE verified_head_sha END,
+                finished_at = CASE WHEN ${setFinished ? 1 : 0} = 1 THEN ${at} ELSE finished_at END,
+                revision = revision + 1,
+                updated_at = ${at}
+              WHERE plan_id = ${planId}
+                AND node_id = ${nodeId}
+                AND (${expectedAttempt} IS NULL OR launch_attempt_id = ${expectedAttempt})
+                AND (${expectedEpoch} IS NULL OR dispatch_epoch = ${expectedEpoch})
+              RETURNING *`;
+            if (rows[0] === undefined) return null;
+            yield* bumpPlanSql(planId, at);
+            return toNode(rows[0]);
+          }),
+        );
+
+  const claimNode = (
+    planId: string,
+    nodeId: string,
+    input: PlanNodeClaimInput,
+  ): StoreResult<PlanNodeRow | null> =>
+    query(
+      "Could not claim the plan node.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
+            status = 'running',
+            launch_attempt_id = ${input.launchAttemptId},
+            launch_count = launch_count + 1,
+            dispatch_command_id = ${input.dispatchCommandId},
+            client_request_alias = ${input.clientRequestAlias},
+            dispatch_epoch = dispatch_epoch + 1,
+            claimed_at = ${at},
+            claim_root_head = ${input.claimRootHead},
+            thread_id = ${input.threadId ?? null},
+            task_id = ${input.taskId ?? null},
+            worktree_path = ${input.worktreePath ?? null},
+            base_commit_sha = ${input.baseCommitSha ?? null},
+            base_source = ${input.baseSource ?? null},
+            stamp_id = NULL,
+            verified_head_sha = NULL,
+            started_at = ${at},
+            finished_at = NULL,
+            revision = revision + 1,
+            updated_at = ${at}
+          WHERE plan_id = ${planId} AND node_id = ${nodeId} AND status = 'pending'
+          RETURNING *`;
+        if (rows[0] === undefined) return null;
+        yield* bumpPlanSql(planId, at);
+        return toNode(rows[0]);
+      }),
+    );
+
+  const bumpNodeDispatchEpoch = (
+    planId: string,
+    nodeId: string,
+    launchAttemptId: string,
+  ): StoreResult<PlanNodeRow | null> =>
+    query(
+      "Could not bump the dispatch epoch.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
+            dispatch_epoch = dispatch_epoch + 1,
+            updated_at = ${at}
+          WHERE plan_id = ${planId} AND node_id = ${nodeId}
+            AND status = 'running' AND launch_attempt_id = ${launchAttemptId}
+          RETURNING *`;
+        return rows[0] === undefined ? null : toNode(rows[0]);
+      }),
+    );
+
+  const bindNodeExecution = (
+    planId: string,
+    nodeId: string,
+    input: PlanNodeBindInput,
+  ): StoreResult<PlanNodeRow | null> =>
+    query(
+      "Could not bind execution to the plan node.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const expectedEpoch = input.expectedEpoch ?? null;
+        const hasWorktree = input.worktreePath !== undefined;
+        const hasBase = input.baseCommitSha !== undefined || input.baseSource !== undefined;
+        const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
+            thread_id = ${input.threadId},
+            task_id = ${input.taskId},
+            worktree_path = CASE WHEN ${hasWorktree ? 1 : 0} = 1 THEN ${input.worktreePath ?? null} ELSE worktree_path END,
+            base_commit_sha = CASE WHEN ${hasBase ? 1 : 0} = 1 THEN ${input.baseCommitSha ?? null} ELSE base_commit_sha END,
+            base_source = CASE WHEN ${hasBase ? 1 : 0} = 1 THEN ${input.baseSource ?? null} ELSE base_source END,
+            revision = revision + 1,
+            updated_at = ${at}
+          WHERE plan_id = ${planId}
+            AND node_id = ${nodeId}
+            AND status = 'running'
+            AND launch_attempt_id = ${input.launchAttemptId}
+            AND (${expectedEpoch} IS NULL OR dispatch_epoch = ${expectedEpoch})
+          RETURNING *`;
+        if (rows[0] === undefined) return null;
+        yield* bumpPlanSql(planId, at);
+        return toNode(rows[0]);
+      }),
+    );
+
+  const pinNodeBase = (
+    planId: string,
+    nodeId: string,
+    input: PlanNodePinBaseInput,
+  ): StoreResult<PlanNodeRow | null> =>
+    query(
+      "Could not pin the plan node base commit.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const allowUnknown = input.allowOverwriteUnknown === true ? 1 : 0;
+        const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
+            worktree_path = COALESCE(worktree_path, ${input.worktreePath ?? null}),
+            base_commit_sha = ${input.baseCommitSha},
+            base_source = ${input.baseSource},
+            revision = revision + 1,
+            updated_at = ${at}
+          WHERE plan_id = ${planId}
+            AND node_id = ${nodeId}
+            AND status = 'running'
+            AND launch_attempt_id = ${input.launchAttemptId}
+            AND (base_source IS NULL OR (${allowUnknown} = 1 AND base_source = 'unknown'))
+          RETURNING *`;
+        if (rows[0] === undefined) return null;
+        yield* bumpPlanSql(planId, at);
+        return toNode(rows[0]);
+      }),
+    );
+
+  const listEdges = (planId: string): StoreResult<ReadonlyArray<PlanEdgeRow>> =>
+    query(
+      "Could not list plan edges.",
+      sql<PlanEdgeDb>`SELECT * FROM fork_orch_plan_edges WHERE plan_id = ${planId}
+        ORDER BY node_id, depends_on`.pipe(Effect.map((rows) => rows.map(toEdge))),
+    );
+
+  const addEdge = (planId: string, nodeId: string, dependsOn: string): StoreResult<boolean> =>
+    query(
+      "Could not add the plan edge.",
+      Effect.gen(function* () {
+        const rows = yield* sql<{ readonly node_id: string }>`INSERT INTO fork_orch_plan_edges
+          (plan_id, node_id, depends_on) VALUES (${planId}, ${nodeId}, ${dependsOn})
+          ON CONFLICT (plan_id, node_id, depends_on) DO NOTHING
+          RETURNING node_id`;
+        if (rows.length === 0) return false;
+        yield* bumpPlanSql(planId, yield* now);
+        return true;
+      }),
+    );
+
+  const removeEdge = (planId: string, nodeId: string, dependsOn: string): StoreResult<boolean> =>
+    query(
+      "Could not remove the plan edge.",
+      Effect.gen(function* () {
+        const rows = yield* sql<{ readonly node_id: string }>`DELETE FROM fork_orch_plan_edges
+          WHERE plan_id = ${planId} AND node_id = ${nodeId} AND depends_on = ${dependsOn}
+          RETURNING node_id`;
+        if (rows.length === 0) return false;
+        yield* bumpPlanSql(planId, yield* now);
+        return true;
+      }),
+    );
+
+  const replaceNodeDependencies = (
+    planId: string,
+    nodeId: string,
+    dependsOn: ReadonlyArray<string>,
+  ): StoreResult<void> =>
+    query(
+      "Could not update node dependencies.",
+      Effect.gen(function* () {
+        const existingRows = yield* sql<{ readonly depends_on: string }>`SELECT depends_on
+          FROM fork_orch_plan_edges WHERE plan_id = ${planId} AND node_id = ${nodeId}`;
+        const existing = new Set(existingRows.map((row) => row.depends_on));
+        const desired = new Set(dependsOn);
+        let changed = false;
+        for (const dep of existing) {
+          if (!desired.has(dep)) {
+            yield* sql`DELETE FROM fork_orch_plan_edges
+              WHERE plan_id = ${planId} AND node_id = ${nodeId} AND depends_on = ${dep}`;
+            changed = true;
+          }
+        }
+        for (const dep of desired) {
+          if (!existing.has(dep)) {
+            yield* sql`INSERT INTO fork_orch_plan_edges (plan_id, node_id, depends_on)
+              VALUES (${planId}, ${nodeId}, ${dep})`;
+            changed = true;
+          }
+        }
+        if (changed) yield* bumpPlanSql(planId, yield* now);
+      }),
+    );
+
+  const getFinding = (planId: string, findingId: string): StoreResult<PlanFindingRow | null> =>
+    query("Could not read the plan finding.", readFinding(planId, findingId));
+
+  const listFindings = (planId: string): StoreResult<ReadonlyArray<PlanFindingRow>> =>
+    query(
+      "Could not list plan findings.",
+      sql<PlanFindingDb>`SELECT * FROM fork_orch_plan_findings WHERE plan_id = ${planId}`.pipe(
+        Effect.map((rows) =>
+          rows
+            .map(toFinding)
+            .toSorted((a, b) => numericSuffix(a.findingId) - numericSuffix(b.findingId)),
+        ),
+      ),
+    );
+
+  const addFinding = (planId: string, input: PlanFindingCreateInput): StoreResult<PlanFindingRow> =>
+    query(
+      "Could not add the plan finding.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const [allocated] = yield* sql<{ readonly allocated: number }>`UPDATE fork_orch_plans
+          SET next_finding = next_finding + 1, revision = revision + 1, updated_at = ${at}
+          WHERE plan_id = ${planId} AND state = 'active'
+          RETURNING next_finding - 1 AS allocated`;
+        const findingId = `F${allocated?.allocated ?? 1}`;
+        const status = input.status ?? (input.nodeId !== null ? "assigned" : "open");
+        yield* sql`INSERT INTO fork_orch_plan_findings (
+          plan_id, finding_id, source, severity, summary, node_id, status, deferred_by,
+          note, created_by, closed_by, revision, created_at, updated_at
+        ) VALUES (
+          ${planId}, ${findingId}, ${input.source}, ${input.severity}, ${input.summary},
+          ${input.nodeId}, ${status}, NULL, ${input.note ?? null}, ${input.createdBy},
+          NULL, 1, ${at}, ${at}
+        )`;
+        return (yield* readFinding(planId, findingId))!;
+      }),
+    );
+
+  const updateFinding = (
+    planId: string,
+    findingId: string,
+    patch: PlanFindingUpdateInput,
+  ): StoreResult<PlanFindingRow | null> =>
+    query(
+      "Could not update the plan finding.",
+      Effect.gen(function* () {
+        const current = yield* readFinding(planId, findingId);
+        if (current === null) return null;
+        const at = yield* now;
+        const nextNodeId = patch.nodeId !== undefined ? patch.nodeId : current.nodeId;
+        const nextStatus = patch.status ?? current.status;
+        const nextDeferredBy =
+          patch.deferredBy !== undefined ? patch.deferredBy : current.deferredBy;
+        const nextNote = patch.note !== undefined ? patch.note : current.note;
+        const nextClosedBy = patch.closedBy !== undefined ? patch.closedBy : current.closedBy;
+        const rows = yield* sql<PlanFindingDb>`UPDATE fork_orch_plan_findings SET
+            node_id = ${nextNodeId},
+            status = ${nextStatus},
+            deferred_by = ${nextDeferredBy},
+            note = ${nextNote},
+            closed_by = ${nextClosedBy},
+            revision = revision + 1,
+            updated_at = ${at}
+          WHERE plan_id = ${planId} AND finding_id = ${findingId}
+          RETURNING *`;
+        if (rows[0] === undefined) return null;
+        yield* bumpPlanSql(planId, at);
+        return toFinding(rows[0]);
+      }),
+    );
+
+  const getDecision = (planId: string, decisionId: string): StoreResult<PlanDecisionRow | null> =>
+    query("Could not read the plan decision.", readDecision(planId, decisionId));
+
+  const getDecisionByNode = (planId: string, nodeId: string): StoreResult<PlanDecisionRow | null> =>
+    query(
+      "Could not read the plan decision by node.",
+      sql<PlanDecisionDb>`SELECT * FROM fork_orch_plan_decisions
+        WHERE plan_id = ${planId} AND node_id = ${nodeId}`.pipe(
+        Effect.map((rows) => (rows[0] === undefined ? null : toDecision(rows[0]))),
+      ),
+    );
+
+  const listDecisions = (planId: string): StoreResult<ReadonlyArray<PlanDecisionRow>> =>
+    query(
+      "Could not list plan decisions.",
+      sql<PlanDecisionDb>`SELECT * FROM fork_orch_plan_decisions WHERE plan_id = ${planId}`.pipe(
+        Effect.map((rows) =>
+          rows
+            .map(toDecision)
+            .toSorted((a, b) => numericSuffix(a.decisionId) - numericSuffix(b.decisionId)),
+        ),
+      ),
+    );
+
+  const addDecision = (
+    planId: string,
+    input: PlanDecisionCreateInput,
+  ): StoreResult<{ readonly decision: PlanDecisionRow; readonly node: PlanNodeRow }> =>
+    query(
+      "Could not add the plan decision.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const [allocated] = yield* sql<{ readonly allocated: number }>`UPDATE fork_orch_plans
+          SET next_decision = next_decision + 1, revision = revision + 1, updated_at = ${at}
+          WHERE plan_id = ${planId} AND state = 'active'
+          RETURNING next_decision - 1 AS allocated`;
+        const decisionId = `D${allocated?.allocated ?? 1}`;
+        const sortKey = input.sortKey ?? (yield* nextNodeSortKeySql(planId));
+        yield* insertNodeSql(
+          planId,
+          { nodeId: input.nodeId, title: input.title, kind: "decision" },
+          sortKey,
+          at,
+        );
+        // Prerequisite edges must be inserted before the pending decision row so T-E4 permits creation.
+        for (const dep of input.dependsOn ?? []) {
+          yield* sql`INSERT INTO fork_orch_plan_edges (plan_id, node_id, depends_on)
+            VALUES (${planId}, ${input.nodeId}, ${dep})`;
+        }
+        yield* sql`INSERT INTO fork_orch_plan_decisions (
+          plan_id, decision_id, node_id, question, options_json, linked_json, status,
+          answer, option_id, deferred_json, resolved_by, resolved_at,
+          created_by, revision, created_at, updated_at
+        ) VALUES (
+          ${planId}, ${decisionId}, ${input.nodeId}, ${input.question},
+          ${encodeJson(input.options ?? [])},
+          ${encodeJson(input.linkedFindingIds ?? [])},
+          'pending', NULL, NULL, '[]', NULL, NULL,
+          ${input.createdBy}, 1, ${at}, ${at}
+        )`;
+        for (const gated of input.gates ?? []) {
+          yield* sql`INSERT INTO fork_orch_plan_edges (plan_id, node_id, depends_on)
+            VALUES (${planId}, ${gated}, ${input.nodeId})
+            ON CONFLICT (plan_id, node_id, depends_on) DO NOTHING`;
+        }
+        return {
+          decision: (yield* readDecision(planId, decisionId))!,
+          node: (yield* readNode(planId, input.nodeId))!,
+        };
+      }),
+    );
+
+  const resolveDecision = (
+    planId: string,
+    decisionId: string,
+    input: PlanDecisionResolveInput,
+  ): StoreResult<{
+    readonly decision: PlanDecisionRow;
+    readonly node: PlanNodeRow;
+    readonly deferredFindingIds: ReadonlyArray<string>;
+  } | null> =>
+    query(
+      "Could not resolve the plan decision.",
+      Effect.gen(function* () {
+        const current = yield* readDecision(planId, decisionId);
+        if (current === null) return null;
+        const at = yield* now;
+        const deferred = [...new Set(input.deferredFindingIds)];
+        yield* sql`UPDATE fork_orch_plan_decisions SET
+            status = 'resolved',
+            answer = ${input.answer},
+            option_id = ${input.optionId},
+            deferred_json = ${encodeJson(deferred)},
+            resolved_by = ${input.resolvedBy},
+            resolved_at = ${at},
+            revision = revision + 1,
+            updated_at = ${at}
+          WHERE plan_id = ${planId} AND decision_id = ${decisionId}`;
+        const deferredActual: Array<string> = [];
+        for (const findingId of deferred) {
+          const rows = yield* sql<{ readonly finding_id: string }>`UPDATE fork_orch_plan_findings
+            SET status = 'owner_deferred', deferred_by = ${decisionId},
+              revision = revision + 1, updated_at = ${at}
+            WHERE plan_id = ${planId} AND finding_id = ${findingId}
+              AND status IN ('open', 'assigned')
+            RETURNING finding_id`;
+          if (rows.length > 0) deferredActual.push(findingId);
+        }
+        yield* sql`UPDATE fork_orch_plan_nodes SET
+            status = 'done', finished_at = ${at}, revision = revision + 1, updated_at = ${at}
+          WHERE plan_id = ${planId} AND node_id = ${current.nodeId}`;
+        yield* bumpPlanSql(planId, at);
+        return {
+          decision: (yield* readDecision(planId, decisionId))!,
+          node: (yield* readNode(planId, current.nodeId))!,
+          deferredFindingIds: deferredActual,
+        };
+      }),
+    );
+
+  const reopenDecision = (
+    planId: string,
+    decisionId: string,
+    outboxReason = "decision reopened",
+  ): StoreResult<{
+    readonly decision: PlanDecisionRow;
+    readonly node: PlanNodeRow;
+    readonly reopenedFindingIds: ReadonlyArray<string>;
+    readonly abandonedOutbox: number;
+  } | null> =>
+    query(
+      "Could not reopen the plan decision.",
+      Effect.gen(function* () {
+        const current = yield* readDecision(planId, decisionId);
+        if (current === null) return null;
+        const at = yield* now;
+        const reopenedRows = yield* sql<{
+          readonly finding_id: string;
+        }>`UPDATE fork_orch_plan_findings
+          SET status = 'open', deferred_by = NULL, revision = revision + 1, updated_at = ${at}
+          WHERE plan_id = ${planId} AND deferred_by = ${decisionId} AND status = 'owner_deferred'
+          RETURNING finding_id`;
+        yield* resetNodeToPendingSql(planId, current.nodeId, at);
+        yield* sql`UPDATE fork_orch_plan_decisions SET
+            status = 'pending',
+            answer = NULL,
+            option_id = NULL,
+            deferred_json = '[]',
+            resolved_by = NULL,
+            resolved_at = NULL,
+            revision = revision + 1,
+            updated_at = ${at}
+          WHERE plan_id = ${planId} AND decision_id = ${decisionId}`;
+        const abandonedOutbox = yield* abandonDecisionOutboxSql(
+          planId,
+          outboxReason,
+          at,
+          decisionId,
+        );
+        yield* bumpPlanSql(planId, at);
+        return {
+          decision: (yield* readDecision(planId, decisionId))!,
+          node: (yield* readNode(planId, current.nodeId))!,
+          reopenedFindingIds: reopenedRows
+            .map((row) => row.finding_id)
+            .toSorted((a, b) => numericSuffix(a) - numericSuffix(b)),
+          abandonedOutbox,
+        };
+      }),
+    );
+
+  const listPendingDecisionHolds = (
+    rootThreadId?: string,
+  ): StoreResult<ReadonlyArray<PendingDecisionHold>> =>
+    query(
+      "Could not list pending plan decisions.",
+      sql<PendingDecisionHoldDb>`SELECT
+          d.plan_id,
+          d.decision_id,
+          d.node_id,
+          p.root_thread_id,
+          d.question,
+          d.created_at,
+          (SELECT count(*)
+            FROM fork_orch_plan_edges e
+            JOIN fork_orch_plan_nodes n ON n.plan_id = e.plan_id AND n.node_id = e.depends_on
+            WHERE e.plan_id = d.plan_id AND e.node_id = d.node_id AND n.status <> 'done'
+          ) AS prerequisites_pending
+        FROM fork_orch_plan_decisions d
+        JOIN fork_orch_plans p ON p.plan_id = d.plan_id
+        WHERE p.state = 'active'
+          AND d.status = 'pending'
+          AND (${rootThreadId ?? null} IS NULL OR p.root_thread_id = ${rootThreadId ?? null})
+        ORDER BY d.created_at, d.decision_id`.pipe(
+        Effect.map((rows) =>
+          rows.map((row) => ({
+            planId: row.plan_id,
+            decisionId: row.decision_id,
+            nodeId: row.node_id,
+            rootThreadId: row.root_thread_id,
+            question: row.question,
+            createdAt: row.created_at,
+            prerequisitesPending: row.prerequisites_pending,
+          })),
+        ),
+      ),
+    );
+
+  const appendStamp = (
+    planId: string,
+    nodeId: string,
+    input: PlanStampAppendInput,
+  ): StoreResult<{ readonly stamp: PlanStampRow; readonly inserted: boolean }> =>
+    query(
+      "Could not append the verification stamp.",
+      Effect.gen(function* () {
+        const [existing] = yield* sql<PlanStampDb>`SELECT * FROM fork_orch_plan_stamps
+          WHERE plan_id = ${planId}
+            AND node_id = ${nodeId}
+            AND launch_attempt_id = ${input.launchAttemptId}
+            AND verified_head_sha = ${input.verifiedHeadSha}
+            AND policy_revision = ${input.policyRevision}`;
+        if (existing !== undefined) {
+          return { stamp: toStamp(existing), inserted: false };
+        }
+        const at = yield* now;
+        const [nextRow] = yield* sql<{
+          readonly next: number;
+        }>`SELECT coalesce(max(stamp_id), 0) + 1 AS next
+          FROM fork_orch_plan_stamps WHERE plan_id = ${planId} AND node_id = ${nodeId}`;
+        const stampId = nextRow?.next ?? 1;
+        const inserted = yield* sql<{
+          readonly stamp_id: number;
+        }>`INSERT OR IGNORE INTO fork_orch_plan_stamps (
+          plan_id, node_id, stamp_id, launch_attempt_id, worktree_path, base_commit_sha,
+          verified_head_sha, diff_hash, policy_revision, changed_count, stats_json,
+          verified_by, verified_at
+        ) VALUES (
+          ${planId}, ${nodeId}, ${stampId}, ${input.launchAttemptId}, ${input.worktreePath},
+          ${input.baseCommitSha}, ${input.verifiedHeadSha}, ${input.diffHash},
+          ${input.policyRevision}, ${input.changedCount}, ${input.statsJson},
+          ${input.verifiedBy}, ${at}
+        ) RETURNING stamp_id`;
+        const [resolved] = yield* sql<PlanStampDb>`SELECT * FROM fork_orch_plan_stamps
+          WHERE plan_id = ${planId}
+            AND node_id = ${nodeId}
+            AND launch_attempt_id = ${input.launchAttemptId}
+            AND verified_head_sha = ${input.verifiedHeadSha}
+            AND policy_revision = ${input.policyRevision}`;
+        return { stamp: toStamp(resolved!), inserted: inserted.length > 0 };
+      }),
+    );
+
+  const getStamp = (
+    planId: string,
+    nodeId: string,
+    stampId: number,
+  ): StoreResult<PlanStampRow | null> =>
+    query("Could not read the verification stamp.", readStamp(planId, nodeId, stampId));
+
+  const listStamps = (planId: string, nodeId?: string): StoreResult<ReadonlyArray<PlanStampRow>> =>
+    query(
+      "Could not list verification stamps.",
+      nodeId === undefined
+        ? sql<PlanStampDb>`SELECT * FROM fork_orch_plan_stamps WHERE plan_id = ${planId}
+            ORDER BY node_id, stamp_id`.pipe(Effect.map((rows) => rows.map(toStamp)))
+        : sql<PlanStampDb>`SELECT * FROM fork_orch_plan_stamps
+            WHERE plan_id = ${planId} AND node_id = ${nodeId}
+            ORDER BY stamp_id`.pipe(Effect.map((rows) => rows.map(toStamp))),
+    );
+
+  const countStamps = (planId: string, nodeId: string): StoreResult<number> =>
+    query(
+      "Could not count verification stamps.",
+      sql<{ readonly n: number }>`SELECT count(*) AS n FROM fork_orch_plan_stamps
+        WHERE plan_id = ${planId} AND node_id = ${nodeId}`.pipe(
+        Effect.map((rows) => rows[0]?.n ?? 0),
+      ),
+    );
+
+  const attachStampToNode = (
+    planId: string,
+    nodeId: string,
+    stampId: number | null,
+    verifiedHeadSha: string | null,
+    markDone: boolean,
+  ): StoreResult<PlanNodeRow | null> =>
+    query(
+      "Could not attach the verification stamp to the node.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const rows = markDone
+          ? yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
+              stamp_id = ${stampId},
+              verified_head_sha = ${verifiedHeadSha},
+              status = 'done',
+              finished_at = ${at},
+              revision = revision + 1,
+              updated_at = ${at}
+            WHERE plan_id = ${planId} AND node_id = ${nodeId}
+            RETURNING *`
+          : yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
+              stamp_id = ${stampId},
+              verified_head_sha = ${verifiedHeadSha},
+              revision = revision + 1,
+              updated_at = ${at}
+            WHERE plan_id = ${planId} AND node_id = ${nodeId}
+            RETURNING *`;
+        if (rows[0] === undefined) return null;
+        yield* bumpPlanSql(planId, at);
+        return toNode(rows[0]);
+      }),
+    );
+
+  const abandonDecisionOutbox = (
+    planId: string,
+    reason: string,
+    decisionId?: string,
+  ): StoreResult<number> =>
+    query(
+      "Could not abandon plan decision notes.",
+      Effect.flatMap(now, (at) => abandonDecisionOutboxSql(planId, reason, at, decisionId)),
+    );
+
+  const loadSnapshotSql = Effect.fn("PlanStore.loadSnapshot")(function* (plan: PlanRow) {
+    const [nodeRows, edgeRows, findingRows, decisionRows, stampRows, endedRows] = yield* Effect.all(
+      [
+        sql<PlanNodeDb>`SELECT * FROM fork_orch_plan_nodes WHERE plan_id = ${plan.planId}
+        ORDER BY sort_key, node_id`,
+        sql<PlanEdgeDb>`SELECT * FROM fork_orch_plan_edges WHERE plan_id = ${plan.planId}
+        ORDER BY node_id, depends_on`,
+        sql<PlanFindingDb>`SELECT * FROM fork_orch_plan_findings WHERE plan_id = ${plan.planId}`,
+        sql<PlanDecisionDb>`SELECT * FROM fork_orch_plan_decisions WHERE plan_id = ${plan.planId}`,
+        sql<PlanStampDb>`SELECT s.* FROM fork_orch_plan_stamps s
+        JOIN fork_orch_plan_nodes n
+          ON n.plan_id = s.plan_id AND n.node_id = s.node_id AND n.stamp_id = s.stamp_id
+        WHERE s.plan_id = ${plan.planId}`,
+        sql<{ readonly thread_id: string }>`SELECT m.thread_id FROM fork_orch_members m
+        JOIN fork_orch_plan_nodes n ON n.thread_id = m.thread_id
+        WHERE n.plan_id = ${plan.planId} AND m.ended_at IS NOT NULL`,
+      ],
+    );
+    return {
+      plan,
+      nodes: nodeRows.map(toNode),
+      edges: edgeRows.map(toEdge),
+      findings: findingRows.map(toFinding),
+      decisions: decisionRows.map(toDecision),
+      stamps: stampRows.map(toStamp),
+      endedThreadIds: new Set(endedRows.map((row) => row.thread_id)),
+    } satisfies PlanSnapshot;
+  });
+
+  const getSnapshot = (planId: string): StoreResult<PlanSnapshot | null> =>
+    query(
+      "Could not read the plan snapshot.",
+      Effect.gen(function* () {
+        const plan = yield* readPlan(planId);
+        return plan === null ? null : yield* loadSnapshotSql(plan);
+      }),
+    );
+
+  const getActiveSnapshot = (rootThreadId: string): StoreResult<PlanSnapshot | null> =>
+    query(
+      "Could not read the active plan snapshot.",
+      Effect.gen(function* () {
+        const plan = yield* readActivePlan(rootThreadId);
+        return plan === null ? null : yield* loadSnapshotSql(plan);
+      }),
+    );
+
+  const getPlanView = (rootThreadId: string): StoreResult<PlanView> =>
+    getActiveSnapshot(rootThreadId).pipe(Effect.map(buildPlanView));
+
+  return {
+    get,
+    getActive,
+    hasActivePlan,
+    getPlanRoot,
+    init,
+    archive,
+    replace,
+    updatePolicy,
+    bumpPlan,
+    getNode,
+    listNodes,
+    listRunningNodes,
+    listRunningBoundThreads,
+    findRunningNodeByThread,
+    addNode,
+    updateNode,
+    removeNode,
+    transitionNodeToPending,
+    transitionNodeStatus,
+    claimNode,
+    bumpNodeDispatchEpoch,
+    bindNodeExecution,
+    pinNodeBase,
+    listEdges,
+    addEdge,
+    removeEdge,
+    replaceNodeDependencies,
+    getFinding,
+    listFindings,
+    addFinding,
+    updateFinding,
+    getDecision,
+    getDecisionByNode,
+    listDecisions,
+    addDecision,
+    resolveDecision,
+    reopenDecision,
+    listPendingDecisionHolds,
+    appendStamp,
+    getStamp,
+    listStamps,
+    countStamps,
+    attachStampToNode,
+    abandonDecisionOutbox,
+    getSnapshot,
+    getActiveSnapshot,
+    getPlanView,
+  };
+};
+
+export type PlanQueries = ReturnType<typeof makePlanQueries>;

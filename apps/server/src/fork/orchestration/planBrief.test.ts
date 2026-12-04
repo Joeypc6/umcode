@@ -1,0 +1,352 @@
+import { describe, expect, it } from "@effect/vitest";
+
+import {
+  BRIEF_LIST_MAX_LINES,
+  PLAN_STATUS_LINE_MAX_CHARS,
+  renderPlanBrief,
+  renderPlanStatusLine,
+  renderPlanTree,
+  type PlanBriefInput,
+  type PlanBriefNode,
+  type PlanTreeInput,
+} from "./planBrief.ts";
+import { PLAN_LIMITS, type PlanCounts } from "./planWire.ts";
+
+const makeCounts = (overrides: Partial<PlanCounts> = {}): PlanCounts => ({
+  running: 1,
+  ready: 2,
+  blocked: 1,
+  pending: 3,
+  done: 2,
+  failed: 0,
+  pendingDecisions: 1,
+  decisionsAwaitingPrerequisites: 0,
+  openFindings: { total: 3, p0: 1, unassigned: 1 },
+  complete: false,
+  ...overrides,
+});
+
+const makeNode = (nodeId: string, overrides: Partial<PlanBriefNode> = {}): PlanBriefNode => ({
+  nodeId,
+  title: `Title ${nodeId}`,
+  kind: "lane",
+  status: "pending",
+  ownedFiles: [],
+  produces: [],
+  consumes: [],
+  ...overrides,
+});
+
+describe("renderPlanBrief", () => {
+  it("renders deterministic scope block with owned_files, interfaces, findings, do-not-touch, and policy", () => {
+    const shaA = "a".repeat(40);
+    const shaB = "b".repeat(40);
+    const baseInput: PlanBriefInput = {
+      planId: "plan_alpha",
+      planTitle: "Phase 6 Plan",
+      nodeId: "lane-b",
+      nodes: [
+        makeNode("seam-a", {
+          kind: "seam",
+          status: "done",
+          ownedFiles: ["src/contracts.ts"],
+          produces: ["WireSchema"],
+          artifactPath: "docs/wire.md",
+          verifiedHeadSha: shaA,
+        }),
+        makeNode("lane-b", {
+          title: "Implement Verifier",
+          status: "running",
+          ownedFiles: ["src/verify.ts", "src/brief.ts"],
+          produces: ["VerifyEngine"],
+          consumes: ["WireSchema"],
+          baseCommitSha: shaB,
+          baseSource: "manual",
+          notes: "Keep git runner raw-byte safe.",
+        }),
+        makeNode("lane-c", {
+          status: "pending",
+          ownedFiles: ["src/store.ts", "src/http.ts"],
+        }),
+        makeNode("lane-done", {
+          status: "done",
+          ownedFiles: ["src/finished.ts"],
+        }),
+      ],
+      edges: [{ nodeId: "lane-b", dependsOn: "seam-a" }],
+      findings: [
+        {
+          findingId: "F2",
+          severity: "P1",
+          summary: "Check symlink escape",
+          nodeId: "lane-b",
+          status: "assigned",
+        },
+        {
+          findingId: "F1",
+          severity: "P0",
+          summary: "Enforce 400-file cap early",
+          nodeId: "lane-b",
+          status: "open",
+        },
+        {
+          findingId: "F3",
+          severity: "P0",
+          summary: "Already closed finding",
+          nodeId: "lane-b",
+          status: "verified_closed",
+        },
+        {
+          findingId: "F4",
+          severity: "P0",
+          summary: "Other node finding",
+          nodeId: "lane-c",
+          status: "assigned",
+        },
+      ],
+      policy: {
+        builtins: ["no_multiline_comments"],
+        rules: [
+          {
+            id: "no-todo",
+            description: "Disallow TODO markers",
+            pattern: "TODO",
+            scope: "added_lines",
+            pathGlob: "src/**",
+          },
+        ],
+      },
+    };
+
+    const rendered = renderPlanBrief(baseInput);
+    expect(rendered).toContain("## Plan Scope: lane-b (Implement Verifier)");
+    expect(rendered).toContain("base bbbbbbbbbbbb (manual)");
+    expect(rendered).toContain("### owned_files\n- `src/brief.ts`\n- `src/verify.ts`");
+    expect(rendered).toContain("### interfaces_produced\n- `VerifyEngine`");
+    expect(rendered).toContain(
+      "### interfaces_consumed\n- `WireSchema`: producer: seam-a (done), artifact: `docs/wire.md`, commit: aaaaaaaaaaaa",
+    );
+    expect(rendered).toContain(
+      "### findings\n- [F1] (P0) Enforce 400-file cap early\n- [F2] (P1) Check symlink escape",
+    );
+    expect(rendered).not.toContain("F3");
+    expect(rendered).not.toContain("F4");
+    expect(rendered).toContain(
+      "### do-not-touch\n- `src/http.ts` (owned by lane-c)\n- `src/store.ts` (owned by lane-c)",
+    );
+    expect(rendered).not.toContain("src/contracts.ts");
+    expect(rendered).not.toContain("src/finished.ts");
+    expect(rendered).toContain("- builtin `no_multiline_comments`");
+    expect(rendered).toContain(
+      "- `no-todo` [added_lines, path: src/**]: Disallow TODO markers (/TODO/)",
+    );
+    expect(rendered).toContain("### notes\nKeep git runner raw-byte safe.");
+
+    const shuffled = renderPlanBrief({
+      ...baseInput,
+      nodes: [...baseInput.nodes].toReversed(),
+      findings: [...baseInput.findings].toReversed(),
+    });
+    expect(shuffled).toBe(rendered);
+  });
+
+  it("renders base pending, base unknown, and base prepared header variants", () => {
+    const pending = renderPlanBrief({
+      planId: "plan_1",
+      planTitle: "P",
+      nodeId: "n1",
+      nodes: [makeNode("n1", { baseCommitSha: null, baseSource: null })],
+      edges: [],
+      findings: [],
+      policy: { rules: [], builtins: [] },
+    });
+    expect(pending).toContain("base pending");
+
+    const unknown = renderPlanBrief({
+      planId: "plan_1",
+      planTitle: "P",
+      nodeId: "n1",
+      nodes: [makeNode("n1", { baseCommitSha: null, baseSource: "unknown" })],
+      edges: [],
+      findings: [],
+      policy: { rules: [], builtins: [] },
+    });
+    expect(unknown).toContain("base unknown (supply baseRef)");
+
+    const prepared = renderPlanBrief({
+      planId: "plan_1",
+      planTitle: "P",
+      nodeId: "n1",
+      nodes: [
+        makeNode("n1", {
+          baseCommitSha: "1234567890abcdef".padEnd(40, "0"),
+          baseSource: "prepared",
+        }),
+      ],
+      edges: [],
+      findings: [],
+      policy: { rules: [], builtins: [] },
+    });
+    expect(prepared).toContain("base 1234567890ab (prepared)");
+  });
+
+  it("caps each list at 40 lines and total output at 8000 characters", () => {
+    const manyOwned = Array.from(
+      { length: 50 },
+      (_, i) => `src/file-${String(i).padStart(2, "0")}.ts`,
+    );
+    const listCapped = renderPlanBrief({
+      planId: "plan_cap",
+      planTitle: "Cap Test",
+      nodeId: "n1",
+      nodes: [makeNode("n1", { ownedFiles: manyOwned })],
+      edges: [],
+      findings: [],
+      policy: { rules: [], builtins: [] },
+    });
+    const ownedBlock = listCapped.split("### owned_files\n")[1]!.split("\n\n")[0]!;
+    expect(ownedBlock.split("\n")).toHaveLength(BRIEF_LIST_MAX_LINES);
+    expect(ownedBlock).toContain("(+11 more)");
+
+    const longFindings = Array.from({ length: 40 }, (_, i) => ({
+      findingId: `F${i + 1}`,
+      severity: "P1" as const,
+      summary: "x".repeat(120),
+      nodeId: "n1",
+      status: "assigned" as const,
+    }));
+    const otherNodes = Array.from({ length: 30 }, (_, i) =>
+      makeNode(`other-${i}`, {
+        status: "running",
+        ownedFiles: [`src/very-long-module-name-${i}/${"k".repeat(80)}.ts`],
+      }),
+    );
+    const truncated = renderPlanBrief({
+      planId: "plan_huge",
+      planTitle: "Huge Brief",
+      nodeId: "n1",
+      nodes: [
+        makeNode("n1", {
+          ownedFiles: Array.from({ length: 32 }, (_, i) => `src/owned-${i}/${"a".repeat(90)}.ts`),
+          notes: "N".repeat(1000),
+        }),
+        ...otherNodes,
+      ],
+      edges: [],
+      findings: longFindings,
+      policy: { rules: [], builtins: [] },
+    });
+    expect(truncated.length).toBeLessThanOrEqual(PLAN_LIMITS.maxPlanBriefChars);
+    expect(truncated).toContain("[truncated to 8000 chars]");
+  });
+});
+
+describe("renderPlanTree and renderPlanStatusLine", () => {
+  it("renders smallest-sort_key tree with exact open-front counts and secondary parents", () => {
+    const input: PlanTreeInput = {
+      planId: "plan_tree",
+      title: "Rollout",
+      revision: 4,
+      nodes: [
+        { nodeId: "seam-1", title: "Contracts", kind: "seam", status: "done", sortKey: 1 },
+        {
+          nodeId: "lane-a",
+          title: "Alpha",
+          kind: "lane",
+          status: "running",
+          sortKey: 2,
+          baseSource: "unknown",
+        },
+        { nodeId: "lane-b", title: "Beta", kind: "lane", status: "pending", sortKey: 3 },
+        { nodeId: "build-1", title: "Verify", kind: "build", status: "pending", sortKey: 4 },
+        { nodeId: "dec-1", title: "Approve", kind: "decision", status: "pending", sortKey: 5 },
+      ],
+      edges: [
+        { nodeId: "lane-a", dependsOn: "seam-1" },
+        { nodeId: "lane-b", dependsOn: "seam-1" },
+        { nodeId: "build-1", dependsOn: "lane-a" },
+        { nodeId: "build-1", dependsOn: "lane-b" },
+        { nodeId: "dec-1", dependsOn: "build-1" },
+      ],
+      counts: makeCounts(),
+      readyNodeIds: ["lane-b"],
+      decisions: [{ decisionId: "D1", nodeId: "dec-1", status: "pending" }],
+      findings: [
+        { findingId: "F1", severity: "P0", summary: "Bug", nodeId: "lane-a", status: "assigned" },
+      ],
+    };
+
+    const tree = renderPlanTree(input);
+    expect(tree).toContain("Plan: Rollout (plan_tree rev 4)");
+    expect(tree).toContain(
+      "Fronts: running=1 ready=2 blocked=1 pending=3 done=2 failed=0 | pendingDecisions=1 | openFindings=3 (P0=1, unassigned=1)",
+    );
+    expect(tree).toContain("seam-1 (seam) [done] Contracts");
+    expect(tree).toContain("├── lane-a (lane) [running] Alpha {findings:1, base:unknown}");
+    expect(tree).toContain("│   └── build-1 (build) [pending] Verify {also:lane-b}");
+    expect(tree).toContain("│       └── dec-1 (decision) [pending] Approve {D1:pending}");
+    expect(tree).toContain("└── lane-b (lane) [ready] Beta");
+  });
+
+  it("renders cycle leaves and Unplaced (in a cycle) group cleanly", () => {
+    const tree = renderPlanTree({
+      planId: "plan_cyc",
+      title: "Cycle Plan",
+      nodes: [
+        { nodeId: "root", title: "Root", kind: "seam", status: "done", sortKey: 1 },
+        { nodeId: "a", title: "Node A", kind: "lane", status: "pending", sortKey: 2 },
+        { nodeId: "b", title: "Node B", kind: "lane", status: "pending", sortKey: 3 },
+        { nodeId: "x", title: "Pure Cycle X", kind: "lane", status: "pending", sortKey: 10 },
+        { nodeId: "y", title: "Pure Cycle Y", kind: "lane", status: "pending", sortKey: 11 },
+      ],
+      edges: [
+        { nodeId: "a", dependsOn: "root" },
+        { nodeId: "a", dependsOn: "b" },
+        { nodeId: "b", dependsOn: "a" },
+        { nodeId: "x", dependsOn: "y" },
+        { nodeId: "y", dependsOn: "x" },
+      ],
+      counts: makeCounts({ running: 0, ready: 0, blocked: 0, pending: 4, done: 1 }),
+    });
+
+    expect(tree).toContain("↻ a (cycle)");
+    expect(tree).toContain("Unplaced (in a cycle):");
+    expect(tree).toContain("x (lane) [pending] Pure Cycle X");
+    expect(tree).toContain("y (lane) [pending] Pure Cycle Y");
+    expect(tree).toContain("↻ y (cycle)");
+    expect(tree).toContain("↻ x (cycle)");
+  });
+
+  it("enforces the 8 KB UTF-8 byte cap on renderPlanTree even with multibyte titles", () => {
+    const nodes = Array.from({ length: 100 }, (_, i) => ({
+      nodeId: `node-${String(i).padStart(3, "0")}`,
+      title: "🚀".repeat(30),
+      kind: "lane" as const,
+      status: "pending" as const,
+      sortKey: i,
+    }));
+    const tree = renderPlanTree({
+      planId: "plan_big",
+      title: "Big Tree",
+      nodes,
+      edges: [],
+      counts: makeCounts({ pending: 100 }),
+    });
+    expect(Buffer.byteLength(tree, "utf8")).toBeLessThanOrEqual(PLAN_LIMITS.maxPlanTreeBytes);
+    expect(tree).toContain("8 KB cap");
+    expect(tree).toContain("Fronts:");
+  });
+
+  it("caps renderPlanStatusLine at 220 characters", () => {
+    const shortLine = renderPlanStatusLine("Phase 6", makeCounts());
+    expect(shortLine.length).toBeLessThanOrEqual(PLAN_STATUS_LINE_MAX_CHARS);
+    expect(shortLine).toContain("1 running");
+    expect(shortLine).toContain("2 ready");
+    expect(shortLine).toContain("1 pending decisions");
+    expect(shortLine).toContain("3 open findings");
+
+    const longLine = renderPlanStatusLine("A".repeat(250), makeCounts());
+    expect(longLine.length).toBeLessThanOrEqual(PLAN_STATUS_LINE_MAX_CHARS);
+    expect(longLine).toContain("...");
+  });
+});

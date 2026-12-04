@@ -1,0 +1,685 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { describe, expect, it } from "@effect/vitest";
+import {
+  EnvironmentId,
+  NodeId,
+  OrchestratorMcpFailure,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
+
+import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
+import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
+import * as OrchestratorMcpService from "../../mcp/OrchestratorMcpService.ts";
+import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../../project/ProjectService.ts";
+import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../../serverSettings.ts";
+import * as VcsProcess from "../../vcs/VcsProcess.ts";
+import { MEMBER_TASK_LIMIT } from "./instructions.ts";
+import { applyMode } from "./membership.ts";
+import { putMember } from "./membershipCache.ts";
+import { resetPlanRuntimeForTests } from "./plan.ts";
+import { PlanToolkit, planHandlersLayer } from "./planTool.ts";
+import { runRawGit } from "./planVerify.ts";
+import type { PlanToolInput, PlanToolResult } from "./planWire.ts";
+import { Phase3World, member } from "./phase3.testkit.ts";
+import { OrchRolesToolkit, rolesHandlersLayer } from "./roles/mcp.ts";
+import { resetLiveRolesForTests } from "./roles/cache.ts";
+import { resetRolesSnapshotForTests, saveRole } from "./roles/store.ts";
+import { OrchStore } from "./store.ts";
+import { layerWithRoots } from "./testkit.ts";
+
+const ROOT = "thread:pt-root";
+const LEAD = "thread:pt-lead";
+const WORKER = "thread:pt-worker";
+const SCRIPT_WORKER = "thread:pt-script";
+const STRANGER = "thread:pt-stranger";
+const CHILD = "thread:pt-child";
+const PROJECT_ID = ProjectId.make("project:pt");
+
+const scopeFor = (threadId: string, namespace = `ns:${threadId}`) =>
+  Layer.succeed(McpInvocationContext.McpInvocationContext, {
+    environmentId: EnvironmentId.make("environment:pt"),
+    requestNamespace: namespace,
+    thread: {
+      threadId: ThreadId.make(threadId),
+      providerSessionId: namespace,
+      providerInstanceId: ProviderInstanceId.make("codex"),
+    },
+    client: undefined,
+    capabilities: new Set(["orchestration"] as const),
+    issuedAt: 1,
+  });
+
+const invokePlan = (threadId: string, params: PlanToolInput) =>
+  Effect.gen(function* () {
+    const toolkit = yield* PlanToolkit;
+    const parts = yield* toolkit
+      .handle("t3_orch_plan", params)
+      .pipe(Stream.unwrap, Stream.runCollect);
+    const last = parts.at(-1)!;
+    return {
+      isFailure: last.isFailure,
+      result: last.result as PlanToolResult | OrchestratorMcpFailure,
+    };
+  }).pipe(Effect.provide(scopeFor(threadId)));
+
+const setupTree = Effect.gen(function* () {
+  const store = yield* OrchStore;
+  const mode = yield* store.putMode(ROOT, { enabled: true, maxDepth: 2, source: "owner" }, 1);
+  applyMode(mode);
+  yield* member(LEAD, ROOT, ROOT, { depth: 1, kind: "subagent", taskId: "task-lead" });
+  yield* member(WORKER, LEAD, ROOT, { depth: 2, kind: "subagent", taskId: "task-worker" });
+  yield* store.upsertMember({
+    threadId: SCRIPT_WORKER,
+    rootThreadId: ROOT,
+    parentThreadId: ROOT,
+    depth: 1,
+    kind: "script_worker",
+    childRunId: "run-pt-script",
+    scriptRunId: "s-pt",
+    callName: "worker",
+    attempt: 0,
+    source: "follower",
+  });
+  putMember(LEAD, { rootThreadId: ROOT, depth: 1, kind: "subagent", parentThreadId: ROOT });
+  putMember(WORKER, { rootThreadId: ROOT, depth: 2, kind: "subagent", parentThreadId: LEAD });
+  putMember(SCRIPT_WORKER, {
+    rootThreadId: ROOT,
+    depth: 1,
+    kind: "script_worker",
+    parentThreadId: ROOT,
+  });
+});
+
+const vcsLayer = VcsProcess.layer.pipe(Layer.provide(NodeServices.layer));
+
+const baseLayer = (world: Phase3World) =>
+  McpToolAccess.HandlersLayer.layer(planHandlersLayer).pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(world.layer, layerWithRoots([ROOT]), NodeServices.layer, vcsLayer),
+    ),
+  );
+
+describe("t3_orch_plan MCP tool", () => {
+  it.effect(
+    "enforces the §3.6 access matrix across root, lead, worker, script_worker, and non-member",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World()
+        .thread(ROOT)
+        .thread(LEAD, {
+          lineage: {
+            rootThreadId: ThreadId.make(ROOT),
+            parentThreadId: ThreadId.make(ROOT),
+            relationshipToParent: "subagent",
+          },
+        } as never)
+        .thread(WORKER, {
+          lineage: {
+            rootThreadId: ThreadId.make(ROOT),
+            parentThreadId: ThreadId.make(LEAD),
+            relationshipToParent: "subagent",
+          },
+        } as never)
+        .thread(SCRIPT_WORKER, {
+          workflowRun: { runId: "run-pt-script" },
+          lineage: {
+            rootThreadId: ThreadId.make(ROOT),
+            parentThreadId: ThreadId.make(ROOT),
+            relationshipToParent: null,
+            workflowStep: true,
+          },
+        } as never)
+        .thread(STRANGER);
+      return Effect.gen(function* () {
+        yield* setupTree;
+
+        // Non-member refused on every read and write.
+        const strangerRead = yield* invokePlan(STRANGER, { action: "plan_tree" });
+        expect(strangerRead.isFailure).toBe(true);
+
+        // Lead & worker cannot init plan.
+        expect((yield* invokePlan(LEAD, { action: "plan_init", title: "X" })).isFailure).toBe(true);
+        expect((yield* invokePlan(WORKER, { action: "plan_init", title: "X" })).isFailure).toBe(
+          true,
+        );
+
+        // Root initializes plan.
+        const init = yield* invokePlan(ROOT, {
+          action: "plan_init",
+          title: "Access Plan",
+          nodes: [{ nodeId: "a", title: "Node A", kind: "review" }],
+        });
+        expect(init.isFailure).toBe(false);
+        const planId = (init.result as PlanToolResult).planId!;
+
+        // All members can read every read action.
+        for (const actor of [ROOT, LEAD, WORKER, SCRIPT_WORKER]) {
+          for (const action of [
+            "plan_tree",
+            "plan_ready",
+            "plan_validate",
+            "plan_coverage",
+            "plan_decisions",
+          ] as const) {
+            const res = yield* invokePlan(actor, { action, planId });
+            expect(res.isFailure, `${actor} ${action}: ${JSON.stringify(res.result)}`).toBe(false);
+          }
+          const brief = yield* invokePlan(actor, { action: "plan_brief", planId, nodeId: "a" });
+          expect(brief.isFailure).toBe(false);
+        }
+
+        // All members can add findings on work nodes.
+        for (const actor of [ROOT, LEAD, WORKER, SCRIPT_WORKER]) {
+          const res = yield* invokePlan(actor, {
+            action: "finding_add",
+            planId,
+            source: "review",
+            severity: "P2",
+            summary: `from ${actor}`,
+            nodeId: "a",
+          });
+          expect(res.isFailure).toBe(false);
+        }
+
+        // Root-only mutations refused for lead and worker.
+        const rootOnlyCalls: ReadonlyArray<PlanToolInput> = [
+          { action: "plan_add_node", planId, nodeId: "b", title: "B", kind: "review" },
+          { action: "plan_update_node", planId, nodeId: "a", title: "A2" },
+          { action: "plan_remove_node", planId, nodeId: "a" },
+          { action: "plan_policy", planId, policy: { rules: [], builtins: [] } },
+          { action: "plan_verify_lane", planId, nodeId: "a" },
+          {
+            action: "finding_update",
+            planId,
+            findingId: "F1",
+            status: "verified_closed",
+            note: "done",
+          },
+        ];
+        for (const actor of [LEAD, WORKER, SCRIPT_WORKER]) {
+          for (const call of rootOnlyCalls) {
+            expect((yield* invokePlan(actor, call)).isFailure).toBe(true);
+          }
+        }
+
+        // decision_add: worker & script_worker refused; lead allowed without gates, refused with gates; root allowed with gates.
+        expect(
+          (yield* invokePlan(WORKER, { action: "decision_add", planId, question: "Worker asks?" }))
+            .isFailure,
+        ).toBe(true);
+        expect(
+          (yield* invokePlan(SCRIPT_WORKER, {
+            action: "decision_add",
+            planId,
+            question: "Script asks?",
+          })).isFailure,
+        ).toBe(true);
+        expect(
+          (yield* invokePlan(LEAD, {
+            action: "decision_add",
+            planId,
+            question: "Lead with gate?",
+            gates: ["a"],
+          })).isFailure,
+        ).toBe(true);
+        expect(
+          (yield* invokePlan(LEAD, { action: "decision_add", planId, question: "Lead asks?" }))
+            .isFailure,
+        ).toBe(false);
+        expect(
+          (yield* invokePlan(ROOT, {
+            action: "decision_add",
+            planId,
+            question: "Root gates a?",
+            gates: ["a"],
+          })).isFailure,
+        ).toBe(false);
+      }).pipe(Effect.provide(baseLayer(world)));
+    },
+  );
+
+  it.effect(
+    "blocks every adversarial agent attempt to bypass anti-silent-deferral invariants",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().thread(ROOT).idle(CHILD);
+      return Effect.gen(function* () {
+        yield* setupTree;
+        yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+        const init = yield* invokePlan(ROOT, {
+          action: "plan_init",
+          title: "Adversarial Plan",
+          nodes: [
+            { nodeId: "prep", title: "Prep", kind: "review" },
+            { nodeId: "work", title: "Work", kind: "review", dependsOn: ["prep"] },
+          ],
+        });
+        const planId = (init.result as PlanToolResult).planId!;
+
+        const f1 = yield* invokePlan(ROOT, {
+          action: "finding_add",
+          planId,
+          source: "audit",
+          severity: "P0",
+          summary: "critical",
+          nodeId: "work",
+        });
+        const findingId = (f1.result as PlanToolResult).finding!.findingId;
+
+        const dec = yield* invokePlan(ROOT, {
+          action: "decision_add",
+          planId,
+          question: "Approve deferral?",
+          linkedFindingIds: [findingId],
+          dependsOn: ["prep"],
+          gates: ["work"],
+        });
+        const decNodeId = (dec.result as PlanToolResult).node!.nodeId;
+
+        // 1. Mark decision node done.
+        expect(
+          (yield* invokePlan(ROOT, {
+            action: "plan_update_node",
+            planId,
+            nodeId: decNodeId,
+            status: "done",
+          })).isFailure,
+        ).toBe(true);
+
+        // 2. Modify pending decision prerequisites.
+        expect(
+          (yield* invokePlan(ROOT, {
+            action: "plan_update_node",
+            planId,
+            nodeId: decNodeId,
+            dependsOn: [],
+          })).isFailure,
+        ).toBe(true);
+
+        // 3. Remove gate into unresolved decision.
+        expect(
+          (yield* invokePlan(ROOT, {
+            action: "plan_update_node",
+            planId,
+            nodeId: "work",
+            dependsOn: ["prep"],
+          })).isFailure,
+        ).toBe(true);
+
+        // 4. Delete decision node or gated work node.
+        expect(
+          (yield* invokePlan(ROOT, { action: "plan_remove_node", planId, nodeId: decNodeId }))
+            .isFailure,
+        ).toBe(true);
+        expect(
+          (yield* invokePlan(ROOT, { action: "plan_remove_node", planId, nodeId: "work" }))
+            .isFailure,
+        ).toBe(true);
+
+        // 5. Attach or move finding onto decision node.
+        expect(
+          (yield* invokePlan(ROOT, {
+            action: "finding_add",
+            planId,
+            source: "audit",
+            severity: "P1",
+            summary: "bad",
+            nodeId: decNodeId,
+          })).isFailure,
+        ).toBe(true);
+        expect(
+          (yield* invokePlan(ROOT, {
+            action: "finding_update",
+            planId,
+            findingId,
+            nodeId: decNodeId,
+          })).isFailure,
+        ).toBe(true);
+
+        // 6. Set finding to owner_deferred via MCP.
+        expect(
+          (yield* invokePlan(ROOT, {
+            action: "finding_update",
+            planId,
+            findingId,
+            status: "owner_deferred",
+          })).isFailure,
+        ).toBe(true);
+
+        // 7. Re-add existing finding-bearing node via plan_add_node (REPLACE-shaped).
+        expect(
+          (yield* invokePlan(ROOT, {
+            action: "plan_add_node",
+            planId,
+            nodeId: "work",
+            title: "Replaced",
+            kind: "review",
+          })).isFailure,
+        ).toBe(true);
+
+        // 8. running -> blocked refused.
+        yield* invokePlan(ROOT, {
+          action: "plan_update_node",
+          planId,
+          nodeId: "prep",
+          status: "running",
+          threadId: CHILD,
+        });
+        expect(
+          (yield* invokePlan(ROOT, {
+            action: "plan_update_node",
+            planId,
+            nodeId: "prep",
+            status: "blocked",
+            notes: "nope",
+          })).isFailure,
+        ).toBe(true);
+
+        // 9. Replace plan while holds exist refused.
+        expect(
+          (yield* invokePlan(ROOT, { action: "plan_init", title: "Wipe", replace: true }))
+            .isFailure,
+        ).toBe(true);
+
+        // Verify state remained completely intact.
+        const decisions = yield* invokePlan(ROOT, { action: "plan_decisions", planId });
+        const decList = (decisions.result as PlanToolResult).decisions!;
+        expect(decList).toHaveLength(1);
+        expect(decList[0]!.status).toBe("pending");
+        expect(decList[0]!.prerequisites.map((p) => p.nodeId)).toEqual(["prep"]);
+
+        const coverage = yield* invokePlan(ROOT, { action: "plan_coverage", planId });
+        const findList = (coverage.result as PlanToolResult).findings!;
+        expect(findList.every((f) => f.status !== "owner_deferred")).toBe(true);
+      }).pipe(Effect.provide(baseLayer(world)));
+    },
+  );
+
+  it.effect("verifies planTool.ts and roles/mcp.ts never import OwnerProof or ownerPlanOps", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = path.dirname(new URL(import.meta.url).pathname);
+      const planToolSrc = yield* fs.readFileString(path.join(dir, "planTool.ts"));
+      const rolesMcpSrc = yield* fs.readFileString(path.join(dir, "roles", "mcp.ts"));
+      for (const forbidden of ["OwnerProof", "mintOwnerProof", "ownerPlanOps"]) {
+        expect(planToolSrc).not.toContain(forbidden);
+        expect(rolesMcpSrc).not.toContain(forbidden);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "integrates t3_orch_delegate planNodeId with server-owned key, brief prepend, replay, isolation, and rollback",
+    () => {
+      resetPlanRuntimeForTests();
+      resetRolesSnapshotForTests();
+      resetLiveRolesForTests();
+      const world = new Phase3World()
+        .thread(ROOT)
+        .thread(LEAD, {
+          lineage: {
+            rootThreadId: ThreadId.make(ROOT),
+            parentThreadId: ThreadId.make(ROOT),
+            relationshipToParent: "subagent",
+          },
+        } as never)
+        .idle(CHILD);
+
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "fork-pt-git-" });
+        yield* runRawGit({
+          operation: "init",
+          cwd: dir,
+          args: ["init", "-b", "main"],
+          maxOutputBytes: 65536,
+        });
+        yield* runRawGit({
+          operation: "email",
+          cwd: dir,
+          args: ["config", "user.email", "t@e.com"],
+          maxOutputBytes: 65536,
+        });
+        yield* runRawGit({
+          operation: "name",
+          cwd: dir,
+          args: ["config", "user.name", "T"],
+          maxOutputBytes: 65536,
+        });
+        yield* fs.writeFileString(path.join(dir, "a.ts"), "export const a = 1;\n");
+        yield* runRawGit({
+          operation: "add",
+          cwd: dir,
+          args: ["add", "a.ts"],
+          maxOutputBytes: 65536,
+        });
+        yield* runRawGit({
+          operation: "commit",
+          cwd: dir,
+          args: ["commit", "-m", "init"],
+          maxOutputBytes: 65536,
+        });
+        world.thread(ROOT, { projectId: PROJECT_ID, worktreePath: dir } as never);
+
+        const delegatedCalls: Array<{
+          readonly namespace: string;
+          readonly clientRequestId: string | undefined;
+          readonly isolation: string | undefined;
+          readonly task: string;
+        }> = [];
+        let blockNext: Deferred.Deferred<void> | null = null;
+        let startedNext: Deferred.Deferred<void> | null = null;
+
+        const fakeMcp = Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({
+          delegateTask: (scope, input) =>
+            Effect.gen(function* () {
+              delegatedCalls.push({
+                namespace: scope.requestNamespace,
+                clientRequestId: input.clientRequestId,
+                isolation: input.isolation,
+                task: input.task,
+              });
+              if (startedNext !== null) yield* Deferred.succeed(startedNext, undefined);
+              if (blockNext !== null) yield* Deferred.await(blockNext);
+              return {
+                taskId: NodeId.make("node:delegated-1"),
+                childThreadId: ThreadId.make(CHILD),
+                childRunId: null,
+                childNodeId: NodeId.make("node:child-root-1"),
+                status: "running",
+                workState: "working",
+                hasPendingChildRuns: false,
+                latestTerminalRunId: null,
+                latestTerminalStatus: null,
+                latestTerminalSummary: null,
+                latestTerminalResultContextTransferId: null,
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                model: "gpt-5",
+                summary: null,
+                resultContextTransferId: null,
+                hasPendingQuestion: false,
+                pendingApproval: null,
+                waitTimedOut: false,
+              } as never;
+            }),
+        });
+
+        const threadsWithReceipt = Layer.mock(ThreadManagementService.ThreadManagementService)({
+          hasReceipt: () => Effect.succeed(false),
+          getThreadShell: (id) =>
+            Effect.sync(() => {
+              const base = world.shells.get(id);
+              return base === undefined
+                ? null
+                : ({
+                    ...liveThreadShell(id),
+                    projectId: PROJECT_ID,
+                    modelSelection: { instanceId: "codex", model: "gpt-5" },
+                    runtimeMode: "full-access",
+                    ...base,
+                  } as never);
+            }),
+          getThreadRecords: () => Effect.succeed({ thread: {}, subagents: [], runs: [] } as never),
+          listAppOwnedChildThreadIds: () => Effect.succeed([]),
+        });
+
+        const fullLayer = Layer.mergeAll(
+          McpToolAccess.HandlersLayer.layer(planHandlersLayer),
+          McpToolAccess.HandlersLayer.layer(rolesHandlersLayer),
+        ).pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              threadsWithReceipt,
+              layerWithRoots([ROOT]),
+              NodeServices.layer,
+              vcsLayer,
+              fakeMcp,
+              ServerSettings.layerTest({ providerInstances: {} } as never),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([]),
+                refreshInstance: () => Effect.succeed([]),
+                refreshWorkspaceSnapshot: () => Effect.succeed([]),
+              }),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([]),
+              } as never),
+              Layer.mock(ProjectService.ProjectService)({
+                getById: () => Effect.succeedSome({ id: PROJECT_ID, workspaceRoot: dir } as never),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          yield* setupTree;
+          yield* saveRole("reviewer", { chain: [], expectedRevision: 1 });
+          const init = yield* invokePlan(ROOT, {
+            action: "plan_init",
+            title: "Delegate Plan",
+            nodes: [
+              { nodeId: "lane-a", title: "Lane A", kind: "lane", ownedFiles: ["a.ts"] },
+              {
+                nodeId: "lane-b",
+                title: "Lane B",
+                kind: "lane",
+                dependsOn: ["lane-a"],
+                ownedFiles: ["b.ts"],
+              },
+              { nodeId: "rev-1", title: "Review 1", kind: "review" },
+            ],
+          });
+          const planId = (init.result as PlanToolResult).planId!;
+
+          const callDelegate = (threadId: string, params: Record<string, unknown>, ns?: string) =>
+            Effect.gen(function* () {
+              const toolkit = yield* OrchRolesToolkit;
+              const parts = yield* toolkit
+                .handle("t3_orch_delegate", params as never)
+                .pipe(Stream.unwrap, Stream.runCollect);
+              return parts.at(-1)!;
+            }).pipe(Effect.provide(scopeFor(threadId, ns)));
+
+          // Explicit isolation: "shared" refused on file-owning node.
+          const shared = yield* callDelegate(ROOT, {
+            role: "reviewer",
+            planNodeId: "lane-a",
+            isolation: "shared",
+            task: "Implement A",
+          });
+          expect(shared.isFailure).toBe(true);
+
+          // Lead refused for planNodeId.
+          const byLead = yield* callDelegate(LEAD, {
+            role: "reviewer",
+            planNodeId: "lane-a",
+            task: "Implement A",
+          });
+          expect(byLead.isFailure).toBe(true);
+
+          // Not-ready node refused.
+          const notReady = yield* callDelegate(ROOT, {
+            role: "reviewer",
+            planNodeId: "lane-b",
+            task: "Implement B",
+          });
+          expect(notReady.isFailure).toBe(true);
+
+          // Task + brief over MEMBER_TASK_LIMIT rolls back claim to pending!
+          const store = yield* OrchStore;
+          const oversize = yield* callDelegate(ROOT, {
+            role: "reviewer",
+            planNodeId: "rev-1",
+            task: "x".repeat(MEMBER_TASK_LIMIT - 10),
+          });
+          expect(oversize.isFailure).toBe(true);
+          expect((yield* store.plans.getNode(planId, "rev-1"))?.status).toBe("pending");
+
+          // Concurrent replay while in flight -> "still in flight".
+          startedNext = yield* Deferred.make<void>();
+          blockNext = yield* Deferred.make<void>();
+          const firstFiber = yield* callDelegate(
+            ROOT,
+            {
+              role: "reviewer",
+              planNodeId: "lane-a",
+              task: "Implement A",
+              clientRequestId: "caller-alias-1",
+            },
+            "ephemeral-session-1",
+          ).pipe(Effect.forkChild({ startImmediately: true }));
+          const race = yield* Effect.raceFirst(
+            Deferred.await(startedNext).pipe(Effect.as({ kind: "started" as const })),
+            Fiber.join(firstFiber).pipe(Effect.map((part) => ({ kind: "ended" as const, part }))),
+          );
+          expect(race, JSON.stringify(race)).toEqual({ kind: "started" });
+
+          const concurrentReplay = yield* callDelegate(
+            ROOT,
+            {
+              role: "reviewer",
+              planNodeId: "lane-a",
+              task: "Implement A",
+              clientRequestId: "caller-alias-1",
+            },
+            "ephemeral-session-2",
+          );
+          expect(concurrentReplay.isFailure).toBe(true);
+          expect(String((concurrentReplay.result as OrchestratorMcpFailure).message)).toContain(
+            "still in flight",
+          );
+
+          yield* Deferred.succeed(blockNext, undefined);
+          const firstDone = yield* Fiber.join(firstFiber);
+          expect(firstDone.isFailure).toBe(false);
+          expect(delegatedCalls).toHaveLength(1);
+          expect(delegatedCalls[0]!.namespace).toBe(`fork-plan:${planId}:lane-a`);
+          expect(delegatedCalls[0]!.isolation).toBe("worktree");
+          expect(delegatedCalls[0]!.clientRequestId).toMatch(
+            new RegExp(`^plan:${planId}:lane-a:la_`),
+          );
+          expect(delegatedCalls[0]!.task).toContain("## Plan Scope: lane-a (Lane A)");
+          expect(delegatedCalls[0]!.task).toContain("Implement A");
+
+          const nodeRow = (yield* store.plans.getNode(planId, "lane-a"))!;
+          expect(nodeRow.clientRequestAlias).toBe("caller-alias-1");
+          expect(nodeRow.threadId).toBe(CHILD);
+        }).pipe(Effect.provide(fullLayer));
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, vcsLayer)));
+    },
+  );
+});

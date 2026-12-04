@@ -40,6 +40,8 @@ import {
   refreshCache,
   resolveMembership,
   revokeDeletedRootAChat,
+  setPlanMetadataListener,
+  type PlanMetadataUpdate,
 } from "./membership.ts";
 import {
   activeBindingOf,
@@ -1508,3 +1510,240 @@ it.effect("root deletion acquires the thread lock and boot sweep skips live bind
     expect(yield* store.getAChatBinding("root")).toBeNull();
   }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
 });
+
+it.effect(
+  "root deletion takes thread lock before plan lock, archives active plan, abandons decision outbox, and does not deadlock with plan writes",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.plans.init({
+        planId: "plan_mem_del",
+        rootThreadId: "root",
+        title: "Plan",
+        createdBy: "root",
+      });
+      yield* store.enqueueOutbox({
+        commandId: "cmd-plan-mem",
+        messageId: "msg-plan-mem",
+        threadId: "root",
+        kind: "plan_decision",
+        dedupeKey: "plan_decision:plan_mem_del:D1:2:root",
+        subjectId: "plan_mem_del/D1",
+        fromRevision: 2,
+        text: "Owner answered",
+        createdBy: "user",
+      });
+
+      const enteredPlan = yield* Deferred.make<void>();
+      const releasePlan = yield* Deferred.make<void>();
+      const planWriter = yield* store
+        .withPlanLock(
+          "root",
+          Deferred.succeed(enteredPlan, undefined).pipe(
+            Effect.andThen(Deferred.await(releasePlan)),
+            Effect.andThen(
+              store.transaction(
+                store.plans.addNode("plan_mem_del", {
+                  nodeId: "lane-a",
+                  title: "Lane A",
+                  kind: "lane",
+                }),
+              ),
+            ),
+          ),
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(enteredPlan);
+
+      const deletion = yield* handleStoredEvent({
+        sequence: 2,
+        commandId: null,
+        event: {
+          type: "thread.deleted",
+          threadId: "root",
+          occurredAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+        },
+      } as never).pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+      expect((yield* store.plans.getActive("root"))?.planId).toBe("plan_mem_del");
+
+      yield* Deferred.succeed(releasePlan, undefined);
+      yield* Fiber.join(planWriter);
+      yield* Fiber.join(deletion);
+
+      expect(yield* store.plans.getActive("root")).toBeNull();
+      expect(yield* store.plans.get("plan_mem_del")).toMatchObject({
+        state: "archived",
+        archiveReason: "root_deleted",
+      });
+      expect(yield* store.plans.getNode("plan_mem_del", "lane-a")).not.toBeNull();
+      expect(yield* store.getOutbox("cmd-plan-mem")).toMatchObject({
+        state: "abandoned",
+        lastError: "root deleted",
+      });
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+  },
+);
+
+it.effect("bootScan rootIsLive archives active plan under thread then plan lock", () => {
+  const fake = new FakeWorld();
+  fake.add("root", { deleted: true });
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.plans.init({
+      planId: "plan_boot_del",
+      rootThreadId: "root",
+      title: "Boot Plan",
+      createdBy: "root",
+    });
+    yield* store.enqueueOutbox({
+      commandId: "cmd-boot-plan",
+      messageId: "msg-boot-plan",
+      threadId: "root",
+      kind: "plan_decision",
+      dedupeKey: "plan_decision:plan_boot_del:D1:2:root",
+      subjectId: "plan_boot_del/D1",
+      fromRevision: 2,
+      text: "Answered",
+      createdBy: "user",
+    });
+    yield* bootScan("boot");
+    expect(yield* store.plans.getActive("root")).toBeNull();
+    expect(yield* store.plans.get("plan_boot_del")).toMatchObject({
+      state: "archived",
+      archiveReason: "root_deleted",
+    });
+    expect(yield* store.getOutbox("cmd-boot-plan")).toMatchObject({
+      state: "abandoned",
+      lastError: "root deleted",
+    });
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), fake.layer)));
+});
+
+it.effect(
+  "publishes ops plan on durable child thread end and member deletion, never on run.updated",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* handleStoredEvent(created("c1", "root"));
+      yield* handleStoredEvent(created("c2", "root"));
+      yield* store.plans.init({
+        planId: "plan_ops_pub",
+        rootThreadId: "root",
+        title: "Plan Ops",
+        createdBy: "root",
+      });
+
+      const runFeed = yield* collectBus(2);
+      yield* handleStoredEvent(stored(10, "run.updated", "c1"));
+      yield* flushTreePings;
+      const runEvents = [...(yield* Fiber.join(runFeed))];
+      expect(
+        runEvents.some((event) => event.type === "ops" && event.sections.includes("plan")),
+      ).toBe(false);
+
+      const termFeed = yield* collectBus(3);
+      yield* handleStoredEvent(
+        stored(11, "subagent.updated", "root", {
+          id: "task-c1",
+          threadId: "root",
+          childThreadId: "c1",
+          origin: "app_owned",
+          status: "completed",
+        }),
+      );
+      const termEvents = [...(yield* Fiber.join(termFeed))];
+      expect(
+        termEvents.some(
+          (event) =>
+            event.type === "ops" &&
+            event.rootThreadId === "root" &&
+            event.sections.includes("plan"),
+        ),
+      ).toBe(true);
+
+      const delFeed = yield* collectBus(4);
+      yield* handleStoredEvent({
+        sequence: 12,
+        commandId: null,
+        event: {
+          type: "thread.deleted",
+          threadId: "c2",
+          occurredAt: DateTime.makeUnsafe("2026-01-03T00:00:00.000Z"),
+        },
+      } as never);
+      const delEvents = [...(yield* Fiber.join(delFeed))];
+      expect(
+        delEvents.some(
+          (event) =>
+            event.type === "ops" &&
+            event.rootThreadId === "root" &&
+            event.sections.includes("plan"),
+        ),
+      ).toBe(true);
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+  },
+);
+
+it.effect(
+  "notifies plan metadata listener on thread.metadata-updated for bound running plan threads",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    const seen: Array<PlanMetadataUpdate> = [];
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          setPlanMetadataListener((update) => Effect.sync(() => void seen.push(update)));
+        }),
+        () => Effect.sync(() => setPlanMetadataListener(null)),
+      );
+      yield* store.plans.init({
+        planId: "plan_meta_hook",
+        rootThreadId: "root",
+        title: "Meta Plan",
+        createdBy: "root",
+        nodes: [{ nodeId: "lane-1", title: "Lane 1", kind: "lane", ownedFiles: ["src/a.ts"] }],
+      });
+      yield* store.plans.claimNode("plan_meta_hook", "lane-1", {
+        launchAttemptId: "la_meta1",
+        dispatchCommandId: "cmd-meta-1",
+        clientRequestAlias: null,
+        claimRootHead: null,
+      });
+      yield* store.plans.bindNodeExecution("plan_meta_hook", "lane-1", {
+        launchAttemptId: "la_meta1",
+        threadId: "child-plan",
+        taskId: "task-plan",
+      });
+
+      yield* handleStoredEvent(
+        stored(20, "thread.metadata-updated", "unrelated-thread", {
+          worktreePath: "/tmp/unrelated",
+        }),
+      );
+      expect(seen).toEqual([]);
+
+      yield* handleStoredEvent(
+        stored(21, "thread.metadata-updated", "child-plan", {
+          worktreePath: "/tmp/worktree-lane-1",
+        }),
+      );
+      expect(seen).toEqual([
+        {
+          rootThreadId: "root",
+          planId: "plan_meta_hook",
+          nodeId: "lane-1",
+          threadId: "child-plan",
+          worktreePath: "/tmp/worktree-lane-1",
+        },
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+  },
+);

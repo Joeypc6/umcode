@@ -1,0 +1,802 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+
+import * as VcsProcess from "../../vcs/VcsProcess.ts";
+import {
+  isBinaryBuffer,
+  parseCatFileBatch,
+  parseDiffTreeRawZ,
+  parseUnifiedBlobDiffAddedLines,
+  resolveExplicitBaseRef,
+  splitTextLines,
+  validateSymlinkTarget,
+  verifyCheckoutDiff,
+  type VerifyCheckoutDiffInput,
+} from "./planVerify.ts";
+import { PlanVerifyResult, type Policy } from "./planWire.ts";
+
+const decodeVerifyResult = Schema.decodeUnknownSync(PlanVerifyResult);
+
+const testLayer = Layer.merge(
+  NodeServices.layer,
+  VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+);
+
+const gitEnv: NodeJS.ProcessEnv = {
+  GIT_AUTHOR_NAME: "Test",
+  GIT_AUTHOR_EMAIL: "test@example.com",
+  GIT_COMMITTER_NAME: "Test",
+  GIT_COMMITTER_EMAIL: "test@example.com",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_SYSTEM: "/dev/null",
+};
+
+const gitExec = (cwd: string, args: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    const vcs = yield* VcsProcess.VcsProcess;
+    const result = yield* vcs.run({
+      operation: "test.planVerify.git",
+      command: "git",
+      cwd,
+      args,
+      env: gitEnv,
+    });
+    return result.stdout.trim();
+  });
+
+const makeTempRepo = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const rawDir = yield* fs.makeTempDirectoryScoped({ prefix: "plan-verify-test-" });
+  const dir = yield* fs.realPath(rawDir);
+  yield* gitExec(dir, ["init", "-b", "main"]);
+  yield* fs.writeFileString(path.join(dir, "README.md"), "# Seed\n");
+  yield* gitExec(dir, ["add", "README.md"]);
+  yield* gitExec(dir, ["commit", "-m", "seed"]);
+  const baseSha = yield* gitExec(dir, ["rev-parse", "HEAD"]);
+  return { dir, baseSha };
+});
+
+const emptyPolicy: Policy = { rules: [], builtins: [] };
+
+const makeVerifyInput = (
+  dir: string,
+  baseSha: string,
+  overrides: Partial<VerifyCheckoutDiffInput> = {},
+): VerifyCheckoutDiffInput => ({
+  nodeId: "lane-1",
+  launchAttemptId: "la_attempt1",
+  worktreePath: dir,
+  baseCommitSha: baseSha,
+  baseSource: "manual",
+  ownedFiles: ["src/**"],
+  allowEmpty: false,
+  policy: emptyPolicy,
+  ...overrides,
+});
+
+describe("planVerify pure parsers", () => {
+  it("parses single-line -U0 hunk headers with omitted counts and rejects mismatched counts", () => {
+    const diff = Buffer.from(
+      `${[
+        "diff --git a/aaa b/bbb",
+        "index aaa..bbb 100644",
+        "--- a/aaa",
+        "+++ b/bbb",
+        "@@ -296 +296 @@",
+        "-old296",
+        "+new296",
+        "@@ -296,0 +297 @@",
+        "+inserted297",
+        "@@ -300 +300,2 @@",
+        "-old300",
+        "+new300a",
+        "+new300b",
+        "@@ -310,2 +310,0 @@",
+        "-del1",
+        "-del2",
+      ].join("\n")}\n`,
+    );
+    const parsed = parseUnifiedBlobDiffAddedLines(diff, 400);
+    expect(parsed).toEqual({ ok: true, addedLines: [296, 297, 300, 301] });
+
+    const mismatch = Buffer.from("@@ -1 +1,2 @@\n+only-one\n");
+    expect(parseUnifiedBlobDiffAddedLines(mismatch, 10).ok).toBe(false);
+
+    const contextLine = Buffer.from("@@ -1 +1 @@\n unexpected-context\n+added\n");
+    expect(parseUnifiedBlobDiffAddedLines(contextLine, 10).ok).toBe(false);
+  });
+
+  it("splits text lines consistently with git line numbering", () => {
+    expect(splitTextLines("")).toEqual([]);
+    expect(splitTextLines("\n")).toEqual([""]);
+    expect(splitTextLines("a\nb\n")).toEqual(["a", "b"]);
+    expect(splitTextLines("a\r\nb\r\n")).toEqual(["a", "b"]);
+    expect(splitTextLines("a\n\n")).toEqual(["a", ""]);
+  });
+
+  it("detects binary NUL bytes in first 8000 bytes and validates symlink targets", () => {
+    const withEarlyNul = Buffer.alloc(9000, 0x61);
+    withEarlyNul[7999] = 0;
+    expect(isBinaryBuffer(withEarlyNul)).toBe(true);
+
+    const withLateNul = Buffer.alloc(9000, 0x61);
+    withLateNul[8000] = 0;
+    expect(isBinaryBuffer(withLateNul)).toBe(false);
+
+    expect(validateSymlinkTarget("CLAUDE.md", Buffer.from("AGENTS.md")).ok).toBe(true);
+    expect(validateSymlinkTarget("a/b/link", Buffer.from("../c/file")).ok).toBe(true);
+    expect(validateSymlinkTarget("a/link", Buffer.from("/etc/passwd")).ok).toBe(false);
+    expect(validateSymlinkTarget("a/link", Buffer.from("../../outside")).ok).toBe(false);
+    expect(validateSymlinkTarget("a/link", Buffer.alloc(4097, 0x61)).ok).toBe(false);
+  });
+
+  it("parses raw cat-file --batch framing safely even with binary/fake headers inside content", () => {
+    const oid = "a".repeat(40);
+    const body = Buffer.from(`${oid} blob 999\n\x00\xff\xfe\n`);
+    const frame = Buffer.concat([
+      Buffer.from(`${oid} blob ${body.length}\n`),
+      body,
+      Buffer.from("\n"),
+    ]);
+    const parsed = parseCatFileBatch(frame, [oid]);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.blobs.get(oid)?.equals(body)).toBe(true);
+    }
+  });
+
+  it("parses raw diff-tree records including paths with quotes, tabs, and newlines", () => {
+    const sha1 = "1".repeat(40);
+    const sha2 = "2".repeat(40);
+    const raw = Buffer.concat([
+      Buffer.from(`:000000 100644 ${sha1} ${sha2} A\0`),
+      Buffer.from('src/a\t"b"\nc.ts'),
+      Buffer.from([0]),
+    ]);
+    const parsed = parseDiffTreeRawZ(raw);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.records.length).toBe(1);
+      expect(parsed.records[0]!.pathBytes.toString("utf8")).toBe('src/a\t"b"\nc.ts');
+    }
+  });
+});
+
+describe("planVerify git integration", () => {
+  it.live("passes on clean diff inside ownedFiles and decodes against PlanVerifyResult", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { dir, baseSha } = yield* makeTempRepo;
+        yield* fs.makeDirectory(path.join(dir, "src"), { recursive: true });
+        yield* fs.writeFileString(path.join(dir, "src/app.ts"), "export const x = 1;\n");
+        yield* gitExec(dir, ["add", "src/app.ts"]);
+        yield* gitExec(dir, ["commit", "-m", "add app"]);
+        const headSha = yield* gitExec(dir, ["rev-parse", "HEAD"]);
+
+        const result = yield* verifyCheckoutDiff(makeVerifyInput(dir, baseSha));
+        const decoded = decodeVerifyResult(result);
+        expect(decoded.ok).toBe(true);
+        expect(decoded.head).toBe(headSha);
+        expect(decoded.diffHash).toMatch(/^[0-9a-f]{64}$/);
+        expect(decoded.changed).toEqual(["src/app.ts"]);
+        expect(decoded.strays).toEqual([]);
+        expect(decoded.dirty).toEqual([]);
+        expect(decoded.policyErrors).toEqual([]);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("fails on stray files including case-variant paths", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { dir, baseSha } = yield* makeTempRepo;
+        yield* fs.makeDirectory(path.join(dir, "src"), { recursive: true });
+        yield* fs.writeFileString(path.join(dir, "src/ok.ts"), "export const a = 1;\n");
+        yield* fs.writeFileString(path.join(dir, "README.md"), "# Changed\n");
+        yield* gitExec(dir, ["add", "."]);
+        yield* gitExec(dir, ["commit", "-m", "touch readme"]);
+
+        const result = yield* verifyCheckoutDiff(
+          makeVerifyInput(dir, baseSha, { ownedFiles: ["src/**", "readme.md"] }),
+        );
+        expect(result.ok).toBe(false);
+        expect(result.strays).toEqual(["README.md"]);
+        expect(result.straysCount).toBe(1);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("fails on dirty tracked file and on untracked file", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { dir, baseSha } = yield* makeTempRepo;
+        yield* fs.makeDirectory(path.join(dir, "src"), { recursive: true });
+        yield* fs.writeFileString(path.join(dir, "src/a.ts"), "export const a = 1;\n");
+        yield* gitExec(dir, ["add", "src/a.ts"]);
+        yield* gitExec(dir, ["commit", "-m", "add a"]);
+        yield* fs.writeFileString(path.join(dir, "src/a.ts"), "export const a = 2;\n");
+
+        const dirtyTracked = yield* verifyCheckoutDiff(makeVerifyInput(dir, baseSha));
+        expect(dirtyTracked.ok).toBe(false);
+        expect(dirtyTracked.dirty).toContain("src/a.ts");
+        expect(dirtyTracked.policyErrors.some((e) => e.code === "dirty")).toBe(true);
+
+        yield* gitExec(dir, ["checkout", "--", "src/a.ts"]);
+        yield* fs.writeFileString(path.join(dir, "untracked.tmp"), "temp\n");
+        const dirtyUntracked = yield* verifyCheckoutDiff(makeVerifyInput(dir, baseSha));
+        expect(dirtyUntracked.ok).toBe(false);
+        expect(dirtyUntracked.dirty).toContain("untracked.tmp");
+        expect(dirtyUntracked.policyErrors.some((e) => e.code === "dirty")).toBe(true);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("fails on empty diff unless allowEmpty is true", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { dir, baseSha } = yield* makeTempRepo;
+        const denied = yield* verifyCheckoutDiff(
+          makeVerifyInput(dir, baseSha, { allowEmpty: false }),
+        );
+        expect(denied.ok).toBe(false);
+        expect(denied.policyErrors.some((e) => e.code === "empty_diff")).toBe(true);
+
+        const allowed = yield* verifyCheckoutDiff(
+          makeVerifyInput(dir, baseSha, { allowEmpty: true }),
+        );
+        expect(allowed.ok).toBe(true);
+        expect(allowed.changedCount).toBe(0);
+        expect(allowed.diffHash).toMatch(/^[0-9a-f]{64}$/);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live(
+    "produces identical diffHash and added_lines violations under hostile git config and .gitattributes",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { dir } = yield* makeTempRepo;
+          yield* fs.makeDirectory(path.join(dir, "src"), { recursive: true });
+          const seedLines = Array.from({ length: 300 }, (_, i) => `const line${i + 1} = ${i + 1};`);
+          seedLines[9] = "const oldForbidden = FORBIDDEN_TOKEN;";
+          yield* fs.writeFileString(path.join(dir, "src/big.ts"), `${seedLines.join("\n")}\n`);
+          yield* fs.writeFileString(path.join(dir, "src/b.ts"), "export const b = 1;\n");
+          yield* gitExec(dir, ["add", "."]);
+          yield* gitExec(dir, ["commit", "-m", "seed files"]);
+          const cleanBase = yield* gitExec(dir, ["rev-parse", "HEAD"]);
+
+          seedLines[295] = "const newForbidden = FORBIDDEN_TOKEN;";
+          yield* fs.writeFileString(path.join(dir, "src/big.ts"), `${seedLines.join("\n")}\n`);
+          yield* fs.writeFileString(path.join(dir, "src/b.ts"), "export const b = 2;\n");
+          yield* fs.writeFileString(
+            path.join(dir, ".gitattributes"),
+            "*.ts diff=custom -diff binary\n",
+          );
+          yield* gitExec(dir, ["add", "."]);
+          yield* gitExec(dir, ["commit", "-m", "modify line 296 and add attributes"]);
+
+          const policy: Policy = {
+            rules: [
+              {
+                id: "no-forbidden",
+                description: "Disallow FORBIDDEN_TOKEN on added lines",
+                pattern: "FORBIDDEN_TOKEN",
+                scope: "added_lines",
+              },
+            ],
+            builtins: [],
+          };
+
+          const cleanResult = yield* verifyCheckoutDiff(
+            makeVerifyInput(dir, cleanBase, {
+              ownedFiles: ["src/**", ".gitattributes"],
+              policy,
+            }),
+          );
+          expect(cleanResult.ok).toBe(false);
+          expect(cleanResult.violations).toHaveLength(1);
+          expect(cleanResult.violations[0]).toMatchObject({
+            ruleId: "no-forbidden",
+            path: "src/big.ts",
+            line: 296,
+          });
+
+          const orderFilePath = path.join(dir, ".git", "reverse-order");
+          yield* fs.writeFileString(orderFilePath, "src/b.ts\nsrc/big.ts\n.gitattributes\n");
+          yield* gitExec(dir, ["config", "diff.noprefix", "true"]);
+          yield* gitExec(dir, ["config", "diff.mnemonicPrefix", "true"]);
+          yield* gitExec(dir, ["config", "diff.orderFile", orderFilePath]);
+          yield* gitExec(dir, ["config", "diff.interHunkContext", "5"]);
+          yield* gitExec(dir, ["config", "core.quotepath", "true"]);
+          yield* gitExec(dir, ["config", "diff.algorithm", "histogram"]);
+
+          const hostileResult = yield* verifyCheckoutDiff(
+            makeVerifyInput(dir, cleanBase, {
+              ownedFiles: ["src/**", ".gitattributes"],
+              policy,
+            }),
+          );
+          expect(hostileResult.policyErrors).toEqual([]);
+          expect(hostileResult.diffHash).toBe(cleanResult.diffHash);
+          expect(hostileResult.violations).toEqual(cleanResult.violations);
+        }),
+      ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("handles commit 4cb676cc16 symlink-to-file (120000 -> 100644, T record) regression", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { dir } = yield* makeTempRepo;
+        yield* fs.writeFileString(path.join(dir, "AGENTS.md"), "# Agents\n");
+        yield* fs.symlink("AGENTS.md", path.join(dir, "CLAUDE.md"));
+        yield* fs.symlink("/etc/passwd", path.join(dir, "ESCAPE.md"));
+        yield* gitExec(dir, ["add", "AGENTS.md", "CLAUDE.md", "ESCAPE.md"]);
+        yield* gitExec(dir, ["commit", "-m", "pre-4cb676cc16 symlinks"]);
+        const preSha = yield* gitExec(dir, ["rev-parse", "HEAD"]);
+
+        yield* fs.remove(path.join(dir, "CLAUDE.md"));
+        yield* fs.writeFileString(path.join(dir, "CLAUDE.md"), "@AGENTS.md\n");
+        yield* fs.remove(path.join(dir, "ESCAPE.md"));
+        yield* fs.writeFileString(path.join(dir, "ESCAPE.md"), "SAFE_CONTENT\nBAD_IMPORT\n");
+        yield* gitExec(dir, ["add", "CLAUDE.md", "ESCAPE.md"]);
+        yield* gitExec(dir, ["commit", "-m", "4cb676cc16 symlink to regular file typechange"]);
+
+        const result = yield* verifyCheckoutDiff(
+          makeVerifyInput(dir, preSha, {
+            ownedFiles: ["CLAUDE.md", "ESCAPE.md"],
+            policy: {
+              rules: [
+                {
+                  id: "no-bad-import",
+                  description: "Catch added lines in typechanged file",
+                  pattern: "BAD_IMPORT",
+                  scope: "added_lines",
+                },
+              ],
+              builtins: [],
+            },
+          }),
+        );
+        expect(result.policyErrors).toEqual([]);
+        expect(result.strays).toEqual([]);
+        expect(result.violations).toHaveLength(1);
+        expect(result.violations[0]).toMatchObject({
+          ruleId: "no-bad-import",
+          path: "ESCAPE.md",
+          line: 2,
+        });
+
+        const cleanTypechange = yield* verifyCheckoutDiff(
+          makeVerifyInput(dir, preSha, {
+            ownedFiles: ["CLAUDE.md", "ESCAPE.md"],
+            policy: {
+              rules: [
+                {
+                  id: "check-claude",
+                  description: "Verify CLAUDE.md scanned without error",
+                  pattern: "NEVER_MATCHES",
+                  scope: "added_lines",
+                },
+              ],
+              builtins: [],
+            },
+          }),
+        );
+        expect(cleanTypechange.ok).toBe(true);
+        expect(cleanTypechange.stats.scannedFiles).toBe(2);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("handles symlinks, symlink escapes, gitlinks, mode-only changes, and renames", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { dir, baseSha } = yield* makeTempRepo;
+        yield* fs.makeDirectory(path.join(dir, "src"), { recursive: true });
+        yield* fs.writeFileString(path.join(dir, "src/target.ts"), "export const t = 1;\n");
+        yield* fs.symlink("target.ts", path.join(dir, "src/good-link"));
+        yield* gitExec(dir, ["add", "src/target.ts", "src/good-link"]);
+        yield* gitExec(dir, ["commit", "-m", "add valid symlink"]);
+
+        const goodLinkRes = yield* verifyCheckoutDiff(makeVerifyInput(dir, baseSha));
+        expect(goodLinkRes.ok).toBe(true);
+
+        const shaAfterGood = yield* gitExec(dir, ["rev-parse", "HEAD"]);
+        yield* fs.symlink("../../etc/passwd", path.join(dir, "src/bad-link"));
+        yield* gitExec(dir, ["add", "src/bad-link"]);
+        yield* gitExec(dir, ["commit", "-m", "add escaping symlink"]);
+
+        const escapeRes = yield* verifyCheckoutDiff(makeVerifyInput(dir, shaAfterGood));
+        expect(escapeRes.ok).toBe(false);
+        expect(escapeRes.policyErrors.some((e) => e.code === "symlink_escape")).toBe(true);
+
+        yield* gitExec(dir, ["reset", "--hard", shaAfterGood]);
+        yield* gitExec(dir, ["update-index", "--chmod=+x", "src/target.ts"]);
+        yield* gitExec(dir, ["commit", "-m", "chmod only"]);
+        yield* gitExec(dir, ["reset", "--hard", "HEAD"]);
+
+        const modeOnlyRes = yield* verifyCheckoutDiff(
+          makeVerifyInput(dir, shaAfterGood, {
+            policy: {
+              rules: [
+                {
+                  id: "added-export",
+                  description: "No added export",
+                  pattern: "export",
+                  scope: "added_lines",
+                },
+              ],
+              builtins: [],
+            },
+          }),
+        );
+        expect(modeOnlyRes.ok).toBe(true);
+        expect(modeOnlyRes.violations).toEqual([]);
+
+        const shaBeforeRename = yield* gitExec(dir, ["rev-parse", "HEAD"]);
+        yield* gitExec(dir, ["mv", "src/target.ts", "src/renamed.ts"]);
+        yield* gitExec(dir, ["commit", "-m", "rename file"]);
+
+        const renameStray = yield* verifyCheckoutDiff(
+          makeVerifyInput(dir, shaBeforeRename, { ownedFiles: ["src/renamed.ts"] }),
+        );
+        expect(renameStray.ok).toBe(false);
+        expect(renameStray.strays).toEqual(["src/target.ts"]);
+
+        const shaBeforeGitlink = yield* gitExec(dir, ["rev-parse", "HEAD"]);
+        const fakeCommit = "c".repeat(40);
+        yield* gitExec(dir, [
+          "update-index",
+          "--add",
+          "--cacheinfo",
+          `160000,${fakeCommit},src/submod`,
+        ]);
+        yield* gitExec(dir, ["commit", "-m", "add gitlink"]);
+        yield* gitExec(dir, ["reset", "--hard", "HEAD"]);
+
+        const gitlinkOk = yield* verifyCheckoutDiff(
+          makeVerifyInput(dir, shaBeforeGitlink, {
+            ownedFiles: ["src/**"],
+            policy: {
+              rules: [{ id: "any", description: "Match", pattern: "x", scope: "all_lines" }],
+              builtins: [],
+            },
+          }),
+        );
+        expect(gitlinkOk.ok).toBe(true);
+        expect(gitlinkOk.changed).toEqual(["src/submod"]);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("handles quotes in paths cleanly and rejects tab/newline paths as unsafe_path", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { dir, baseSha } = yield* makeTempRepo;
+        yield* fs.makeDirectory(path.join(dir, "src"), { recursive: true });
+        yield* fs.writeFileString(path.join(dir, 'src/has"quote.ts'), "export const q = 1;\n");
+        yield* gitExec(dir, ["add", "."]);
+        yield* gitExec(dir, ["commit", "-m", "quote path"]);
+
+        const quoteRes = yield* verifyCheckoutDiff(
+          makeVerifyInput(dir, baseSha, {
+            policy: {
+              rules: [{ id: "q", description: "Check", pattern: "NEVER", scope: "added_lines" }],
+              builtins: [],
+            },
+          }),
+        );
+        expect(quoteRes.ok).toBe(true);
+        expect(quoteRes.changed).toEqual(['src/has"quote.ts']);
+
+        const afterQuote = yield* gitExec(dir, ["rev-parse", "HEAD"]);
+        yield* fs.writeFileString(
+          path.join(dir, "src/bad\tname\nfile.ts"),
+          "export const z = 1;\n",
+        );
+        yield* gitExec(dir, ["add", "."]);
+        yield* gitExec(dir, ["commit", "-m", "tab newline path"]);
+
+        const unsafeRes = yield* verifyCheckoutDiff(makeVerifyInput(dir, afterQuote));
+        expect(unsafeRes.ok).toBe(false);
+        expect(unsafeRes.policyErrors.some((e) => e.code === "unsafe_path")).toBe(true);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live(
+    "excludes binary blobs and out-of-scope large files, and scans full lines beyond column 2000",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { dir, baseSha } = yield* makeTempRepo;
+          yield* fs.makeDirectory(path.join(dir, "src"), { recursive: true });
+          yield* fs.makeDirectory(path.join(dir, "assets"), { recursive: true });
+          const binaryBuf = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]);
+          yield* fs.writeFile(path.join(dir, "src/icon.bin"), binaryBuf);
+          yield* fs.writeFile(
+            path.join(dir, "assets/large.dat"),
+            new Uint8Array(2 * 1024 * 1024).fill(0x41),
+          );
+          const longLine = `${"a".repeat(3000)}SECRET_TOKEN${"b".repeat(1988)}\n`;
+          yield* fs.writeFileString(path.join(dir, "src/long.ts"), longLine);
+          yield* gitExec(dir, ["add", "."]);
+          yield* gitExec(dir, ["commit", "-m", "add binary, large unscanned, and long line"]);
+
+          const result = yield* verifyCheckoutDiff(
+            makeVerifyInput(dir, baseSha, {
+              ownedFiles: ["src/**", "assets/**"],
+              policy: {
+                rules: [
+                  {
+                    id: "no-secret",
+                    description: "Disallow SECRET_TOKEN",
+                    pattern: "SECRET_TOKEN",
+                    pathGlob: "src/**",
+                    scope: "added_lines",
+                  },
+                ],
+                builtins: [],
+              },
+            }),
+          );
+          expect(result.ok).toBe(false);
+          expect(result.policyErrors).toEqual([]);
+          expect(result.stats.binary).toEqual(["src/icon.bin"]);
+          expect(result.stats.binaryCount).toBe(1);
+          expect(result.stats.unscanned).toEqual(["assets/large.dat"]);
+          expect(result.stats.unscannedCount).toBe(1);
+          expect(result.violations).toHaveLength(1);
+          expect(result.violations[0]).toMatchObject({
+            ruleId: "no-secret",
+            path: "src/long.ts",
+            line: 1,
+          });
+          expect(result.violations[0]!.text).toContain("SECRET_TOKEN");
+        }),
+      ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live(
+    "enforces 512 KiB per-file (new and old blob) and 4 MiB total scan budgets via scan_incomplete",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const policy: Policy = {
+            rules: [{ id: "check", description: "Check", pattern: "NOPE", scope: "added_lines" }],
+            builtins: [],
+          };
+
+          const repo1 = yield* makeTempRepo;
+          yield* fs.makeDirectory(path.join(repo1.dir, "src"), { recursive: true });
+          yield* fs.writeFile(
+            path.join(repo1.dir, "src/huge.ts"),
+            new Uint8Array(513 * 1024).fill(0x61),
+          );
+          yield* gitExec(repo1.dir, ["add", "."]);
+          yield* gitExec(repo1.dir, ["commit", "-m", "add 513 KiB file"]);
+
+          const hugeNew = yield* verifyCheckoutDiff(
+            makeVerifyInput(repo1.dir, repo1.baseSha, { policy }),
+          );
+          expect(hugeNew.ok).toBe(false);
+          expect(hugeNew.policyErrors).toContainEqual(
+            expect.objectContaining({
+              code: "scan_incomplete",
+              path: "src/huge.ts",
+              size: 513 * 1024,
+            }),
+          );
+
+          const shaWithHuge = yield* gitExec(repo1.dir, ["rev-parse", "HEAD"]);
+          yield* fs.writeFileString(path.join(repo1.dir, "src/huge.ts"), "small = 1\n");
+          yield* gitExec(repo1.dir, ["add", "."]);
+          yield* gitExec(repo1.dir, ["commit", "-m", "shrink 513 KiB old blob to 10 B"]);
+
+          const hugeOld = yield* verifyCheckoutDiff(
+            makeVerifyInput(repo1.dir, shaWithHuge, { policy }),
+          );
+          expect(hugeOld.ok).toBe(false);
+          expect(hugeOld.policyErrors).toContainEqual(
+            expect.objectContaining({
+              code: "scan_incomplete",
+              path: "src/huge.ts",
+              size: 513 * 1024,
+            }),
+          );
+
+          const repo2 = yield* makeTempRepo;
+          yield* fs.makeDirectory(path.join(repo2.dir, "src"), { recursive: true });
+          for (let i = 0; i < 9; i++) {
+            const size = i < 8 ? 500 * 1024 : 196 * 1024;
+            yield* fs.writeFile(
+              path.join(repo2.dir, `src/f${i}.ts`),
+              new Uint8Array(size).fill(0x61 + i),
+            );
+          }
+          yield* gitExec(repo2.dir, ["add", "."]);
+          yield* gitExec(repo2.dir, ["commit", "-m", "exceed 4 MiB total"]);
+
+          const overTotal = yield* verifyCheckoutDiff(
+            makeVerifyInput(repo2.dir, repo2.baseSha, { policy }),
+          );
+          expect(overTotal.ok).toBe(false);
+          expect(
+            overTotal.policyErrors.some(
+              (e) => e.code === "scan_incomplete" && (e.totalBytes ?? 0) > 4 * 1024 * 1024,
+            ),
+          ).toBe(true);
+        }),
+      ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("rejects 401 changed symlinks immediately after diff-tree before any cat-file call", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { dir, baseSha } = yield* makeTempRepo;
+        yield* fs.makeDirectory(path.join(dir, "src"), { recursive: true });
+        yield* fs.writeFileString(path.join(dir, "src/target.txt"), "ok\n");
+        for (let i = 0; i < 401; i++) {
+          yield* fs.symlink("target.txt", path.join(dir, `src/link-${i}`));
+        }
+        yield* gitExec(dir, ["add", "."]);
+        yield* gitExec(dir, ["commit", "-m", "add 401 symlinks"]);
+
+        const calledOps: Array<string> = [];
+        const realVcs = yield* VcsProcess.VcsProcess;
+        const spyVcs = VcsProcess.VcsProcess.of({
+          run: (input) => {
+            calledOps.push(`${input.operation}:${input.args.join(" ")}`);
+            return realVcs.run(input);
+          },
+        });
+
+        const result = yield* verifyCheckoutDiff(makeVerifyInput(dir, baseSha)).pipe(
+          Effect.provideService(VcsProcess.VcsProcess, spyVcs),
+        );
+        expect(result.ok).toBe(false);
+        expect(result.policyErrors).toContainEqual(
+          expect.objectContaining({ code: "scan_incomplete", files: 402 }),
+        );
+        expect(calledOps.some((entry) => entry.includes("cat-file"))).toBe(false);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("catches quiescence, shared checkout, and final re-check races", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { dir, baseSha } = yield* makeTempRepo;
+        yield* fs.makeDirectory(path.join(dir, "src"), { recursive: true });
+        yield* fs.writeFileString(path.join(dir, "src/ok.ts"), "export const x = 1;\n");
+        yield* gitExec(dir, ["add", "."]);
+        yield* gitExec(dir, ["commit", "-m", "ok"]);
+
+        const activeRes = yield* verifyCheckoutDiff(
+          makeVerifyInput(dir, baseSha, {
+            checkChildState: () =>
+              Effect.succeed({
+                quiescent: false,
+                worktreePath: dir,
+                threadLink: "[t](thread://1)",
+              }),
+          }),
+        );
+        expect(activeRes.ok).toBe(false);
+        expect(activeRes.policyErrors.some((e) => e.code === "lane_active")).toBe(true);
+
+        const sharedRes = yield* verifyCheckoutDiff(
+          makeVerifyInput(dir, baseSha, { excludedCheckouts: [dir] }),
+        );
+        expect(sharedRes.ok).toBe(false);
+        expect(sharedRes.policyErrors.some((e) => e.code === "shared_checkout")).toBe(true);
+
+        const untrackedRace = yield* verifyCheckoutDiff(
+          makeVerifyInput(dir, baseSha, {
+            hooks: {
+              duringPolicyScan: () =>
+                fs.writeFileString(path.join(dir, "race.tmp"), "dirty").pipe(Effect.ignore),
+            },
+          }),
+        );
+        expect(untrackedRace.ok).toBe(false);
+        expect(untrackedRace.policyErrors.some((e) => e.code === "checkout_changed")).toBe(true);
+        yield* fs.remove(path.join(dir, "race.tmp"));
+
+        const vcs = yield* VcsProcess.VcsProcess;
+        const commitRace = yield* verifyCheckoutDiff(
+          makeVerifyInput(dir, baseSha, {
+            hooks: {
+              duringPolicyScan: () =>
+                gitExec(dir, ["commit", "--allow-empty", "-m", "race commit"]).pipe(
+                  Effect.provideService(VcsProcess.VcsProcess, vcs),
+                  Effect.ignore,
+                ),
+            },
+          }),
+        );
+        expect(commitRace.ok).toBe(false);
+        expect(commitRace.policyErrors.some((e) => e.code === "checkout_changed")).toBe(true);
+
+        let projectedWorktree: string | null = dir;
+        const projectionRace = yield* verifyCheckoutDiff(
+          makeVerifyInput(dir, baseSha, {
+            checkChildState: () =>
+              Effect.succeed({ quiescent: true, worktreePath: projectedWorktree }),
+            hooks: {
+              afterFinalGitCheck: () =>
+                Effect.sync(() => {
+                  projectedWorktree = "/nonexistent/moved-worktree";
+                }),
+            },
+          }),
+        );
+        expect(projectionRace.ok).toBe(false);
+        expect(projectionRace.policyErrors.some((e) => e.code === "checkout_changed")).toBe(true);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live(
+    "resolveExplicitBaseRef validates refs, checks ancestry, and rejects option injection",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { dir, baseSha } = yield* makeTempRepo;
+          yield* fs.writeFileString(path.join(dir, "a.txt"), "one\n");
+          yield* gitExec(dir, ["add", "a.txt"]);
+          yield* gitExec(dir, ["commit", "-m", "second"]);
+          const headSha = yield* gitExec(dir, ["rev-parse", "HEAD"]);
+
+          const okRes = yield* resolveExplicitBaseRef(dir, "HEAD~1");
+          expect(okRes).toEqual({ ok: true, baseCommitSha: baseSha, headCommitSha: headSha });
+
+          yield* gitExec(dir, ["checkout", "-b", "side", baseSha]);
+          yield* fs.writeFileString(path.join(dir, "side.txt"), "side\n");
+          yield* gitExec(dir, ["add", "side.txt"]);
+          yield* gitExec(dir, ["commit", "-m", "side commit"]);
+          const sideSha = yield* gitExec(dir, ["rev-parse", "HEAD"]);
+          yield* gitExec(dir, ["checkout", "main"]);
+
+          const notAnc = yield* resolveExplicitBaseRef(dir, sideSha);
+          expect(notAnc).toMatchObject({ ok: false, code: "base_not_ancestor" });
+
+          for (const badRef of ["--help", "-x", "-", "--all", "main --flag", ""]) {
+            const injected = yield* resolveExplicitBaseRef(dir, badRef);
+            expect(injected).toMatchObject({ ok: false, code: "invalid_base_ref" });
+          }
+        }),
+      ).pipe(Effect.provide(testLayer)),
+  );
+});

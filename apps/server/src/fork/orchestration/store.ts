@@ -15,6 +15,12 @@ import * as Bus from "./bus.ts";
 import { importFronts, type LegacyFronts, retireImportedFronts } from "./cutover.ts";
 import { deleteBoundRoot, setBoundRoot } from "./membershipCache.ts";
 import { publishRevision } from "./revisionFeed.ts";
+import {
+  makePlanQueries,
+  PLAN_MIGRATION,
+  planOutboxPrefixRange,
+  type PlanQueries,
+} from "./planStore.ts";
 import { ROLE_CATALOG } from "./roles/catalog.ts";
 import { makeTodoQueries, TODO_MIGRATION, type TodoQueries } from "./todoStore.ts";
 import {
@@ -65,7 +71,8 @@ export type OutboxKind =
   | "silent_exit"
   | "ancestor_cancel"
   | "failover"
-  | "achat";
+  | "achat"
+  | "plan_decision";
 export type OutboxState = "pending" | "sent" | "abandoned";
 export type OutboxDelivery = "started" | "queued" | "steered" | "restarted";
 
@@ -357,7 +364,12 @@ export class OrchStore extends Context.Service<
       todoId: string,
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E, R>;
+    readonly withPlanLock: <A, E, R>(
+      rootThreadId: string,
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
     readonly todos: TodoQueries;
+    readonly plans: PlanQueries;
     readonly threadRevision: (threadId: string) => StoreResult<number>;
     readonly getMode: (threadId: string) => StoreResult<ModeRow | null>;
     readonly listModes: () => StoreResult<ReadonlyArray<ModeRow>>;
@@ -499,6 +511,11 @@ export class OrchStore extends Context.Service<
     readonly abandonPendingAChatOutbox: (
       rootThreadId: string,
       reason: string,
+    ) => StoreResult<number>;
+    readonly abandonPendingPlanDecisionOutbox: (
+      planId: string,
+      reason: string,
+      decisionId?: string,
     ) => StoreResult<number>;
     readonly getAChatCursor: (identity: string) => StoreResult<AChatCursorRow | null>;
     /** Seen rows, cursor and note in one transaction, only while the binding revision still matches. */
@@ -715,6 +732,7 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
       `CREATE INDEX fork_orch_achat_sent_at ON fork_orch_achat_sent (sent_at)`,
     ],
   ],
+  [5, PLAN_MIGRATION],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
@@ -984,6 +1002,26 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
   const locks = new Map<string, { readonly semaphore: Semaphore.Semaphore; users: number }>();
   const now = Effect.map(DateTime.now, DateTime.formatIso);
 
+  yield* Effect.gen(function* () {
+    yield* sql.unsafe("PRAGMA foreign_keys = ON");
+    yield* sql.unsafe("PRAGMA recursive_triggers = ON");
+    const [fk] = yield* sql.unsafe<{ readonly foreign_keys: number }>("PRAGMA foreign_keys");
+    const [rt] = yield* sql.unsafe<{ readonly recursive_triggers: number }>(
+      "PRAGMA recursive_triggers",
+    );
+    if (fk?.foreign_keys !== 1 || rt?.recursive_triggers !== 1) {
+      return yield* new OrchStoreError({
+        message: "orchestration.sqlite opened without foreign_keys/recursive_triggers",
+      });
+    }
+  }).pipe(
+    Effect.mapError((error) =>
+      error._tag === "OrchStoreError"
+        ? error
+        : storeError("orchestration.sqlite opened without foreign_keys/recursive_triggers")(error),
+    ),
+  );
+
   yield* sql
     .withTransaction(
       Effect.gen(function* () {
@@ -1047,6 +1085,9 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
 
   const withTodoLock: OrchStore["Service"]["withTodoLock"] = (threadId, todoId, effect) =>
     withLock(`todo\u0000${threadId}\u0000${todoId}`, effect);
+
+  const withPlanLock: OrchStore["Service"]["withPlanLock"] = (rootThreadId, effect) =>
+    withLock(`plan\u0000${rootThreadId}`, effect);
 
   const transaction: OrchStore["Service"]["transaction"] = (effect) =>
     guard("The orchestration store failed.", sql.withTransaction(effect));
@@ -1326,6 +1367,30 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
         }>`SELECT count(*) AS n FROM fork_orch_modes WHERE thread_id = ${threadId} AND deleted_at = ${at}`;
         yield* sql`DELETE FROM fork_orch_request_routes WHERE root_thread_id = ${threadId}`;
         yield* abandonAChat(threadId, ACHAT_BINDING_CHANGED, at);
+        const [modeDeleted] = yield* sql<{
+          readonly n: number;
+        }>`SELECT count(*) AS n FROM fork_orch_modes WHERE thread_id = ${threadId} AND deleted_at IS NOT NULL`;
+        const [activePlan] = yield* sql<{
+          readonly plan_id: string;
+        }>`SELECT plan_id FROM fork_orch_plans WHERE root_thread_id = ${threadId} AND state = 'active'`;
+        if (activePlan !== undefined && (modeDeleted?.n ?? 0) > 0) {
+          yield* sql`UPDATE fork_orch_plans
+            SET state = 'archived', archive_reason = 'root_deleted', archived_at = ${at},
+              revision = revision + 1, updated_at = ${at}
+            WHERE plan_id = ${activePlan.plan_id} AND state = 'active'`;
+          const range = planOutboxPrefixRange(activePlan.plan_id);
+          yield* sql`UPDATE fork_orch_outbox
+            SET state = 'abandoned', last_error = 'root deleted', updated_at = ${at}
+            WHERE kind = 'plan_decision' AND state = 'pending'
+              AND subject_id >= ${range.low} AND subject_id < ${range.high}`;
+          yield* sql.afterCommit(
+            Effect.sync(() => {
+              Bus.publish({ type: "ops", rootThreadId: threadId, sections: ["plan"] });
+              Bus.publish({ type: "ops", rootThreadId: threadId, sections: ["holds", "summary"] });
+              Bus.publish({ type: "summary", rootThreadId: threadId });
+            }),
+          );
+        }
         const binding = yield* readAChatBinding(threadId);
         if (binding !== null) {
           const revision = yield* nextAChatRevision(threadId, binding);
@@ -2233,10 +2298,15 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     );
 
   const todos = makeTodoQueries({ sql, now, bump, query, toOutbox });
+  const plans = makePlanQueries({ sql, now, query });
+  const abandonPendingPlanDecisionOutbox: OrchStore["Service"]["abandonPendingPlanDecisionOutbox"] =
+    (planId, reason, decisionId) => plans.abandonDecisionOutbox(planId, reason, decisionId);
 
   return OrchStore.of({
     todos,
+    plans,
     withTodoLock,
+    withPlanLock,
     getMeta,
     setMeta,
     metaWithPrefix,
@@ -2295,6 +2365,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     deleteAChatBinding,
     disableAChatListener,
     abandonPendingAChatOutbox,
+    abandonPendingPlanDecisionOutbox,
     getAChatCursor,
     commitAChatPage,
     pruneAChatSeen,
@@ -2304,8 +2375,10 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
   });
 });
 
+export const layerFromSql = (options: StoreOptions = {}) => Layer.effect(OrchStore, make(options));
+
 export const layerFile = (filename: string, options: StoreOptions = {}) =>
-  Layer.effect(OrchStore, make(options)).pipe(Layer.provide(NodeSqliteClient.layer({ filename })));
+  layerFromSql(options).pipe(Layer.provide(NodeSqliteClient.layer({ filename })));
 
 export const layerMemory = layerFile(":memory:");
 

@@ -7,6 +7,7 @@ import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
 import { backoffMs, deliver, drain, enqueueAncestorCancel, pruneAChat } from "./outbox.ts";
+import { addPlanDecision, initPlan, mintOwnerProof, ownerPlanOps } from "./plan.ts";
 import { OrchStore } from "./store.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
 
@@ -219,3 +220,87 @@ it.effect("prunes seen a-chat ids after 7 days and sent ids after 14", () => {
     expect(yield* pruneAChat()).toEqual({ seen: 0, sent: 1 });
   }).pipe(Effect.provide(env(fake)));
 });
+
+const OWNER_PROOF = mintOwnerProof("session:outbox-owner");
+
+it.effect(
+  "serializes plan_decision send with reopen on the root thread lock, including for creator rows",
+  () => {
+    const fake = achatWorld();
+    fake.add("creator", { parent: "root" });
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "creator",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-creator",
+        source: "follower",
+      });
+      const view = yield* initPlan({
+        rootThreadId: "root",
+        callerId: "root",
+        title: "Outbox Plan",
+        nodes: [{ nodeId: "a", title: "A", kind: "review" }],
+      });
+      const planId = view.plan!.planId;
+      const dec = yield* addPlanDecision({
+        rootThreadId: "root",
+        callerId: "creator",
+        canGate: false,
+        planId,
+        question: "Ship?",
+      });
+      const resolved = yield* ownerPlanOps.resolveDecision(OWNER_PROOF, {
+        rootThreadId: "root",
+        planId,
+        decisionId: dec.decision.decisionId,
+        expectedRevision: dec.decision.revision,
+        answer: { kind: "custom", text: "yes" },
+        deferLinkedFindings: false,
+        deliverMode: "skip",
+      });
+      expect(resolved.outboxRows).toHaveLength(2);
+      const creatorRow = resolved.outboxRows.find((r) => r.threadId === "creator")!;
+      const rootRow = resolved.outboxRows.find((r) => r.threadId === "root")!;
+
+      // Hold the root thread lock -> creator row delivery MUST wait on root lock (not creator lock).
+      const held = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const holder = yield* store
+        .withThreadLock(
+          "root",
+          Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        )
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(held);
+
+      const creatorDelivery = yield* deliver(creatorRow).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Effect.yieldNow;
+      expect(fake.sent).toEqual([]);
+
+      // Release root lock so creator delivery proceeds and finishes.
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(holder);
+      const sentCreator = yield* Fiber.join(creatorDelivery);
+      expect(sentCreator?.state).toBe("sent");
+      expect(fake.sent).toHaveLength(1);
+      expect(fake.sent[0]!.threadId).toBe("creator");
+
+      // Reopen committed before root row delivery -> root row is abandoned and never sent.
+      yield* ownerPlanOps.reopenDecision(OWNER_PROOF, {
+        rootThreadId: "root",
+        planId,
+        decisionId: dec.decision.decisionId,
+        expectedRevision: resolved.decision.revision,
+      });
+      const afterReopen = yield* deliver(rootRow);
+      expect(afterReopen?.state).toBe("abandoned");
+      expect(fake.sent).toHaveLength(1);
+    }).pipe(Effect.provide(env(fake)));
+  },
+);

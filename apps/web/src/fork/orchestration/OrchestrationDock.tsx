@@ -17,6 +17,7 @@ import {
   type LucideIcon,
   MessagesSquareIcon,
   NetworkIcon,
+  WaypointsIcon,
   WorkflowIcon,
 } from "lucide-react";
 import { type CSSProperties, useEffect, useState } from "react";
@@ -60,14 +61,15 @@ import {
   PREVIEW_PANEL_WIDTH_STORAGE_KEY,
 } from "./layout";
 import { OrchestrationAccent } from "./OrchestrationAccent";
-import { todosBadgeCount } from "./holds";
+import { planBadgeCount, todosBadgeCount } from "./holds";
+import { PlanTab } from "./PlanTab";
 import { SideChatFronts } from "./SideChatFronts";
 import { buildForest, type TreeFocus, TREE_FOCUSES } from "./tree";
 import { TodosHoldsTab } from "./TodosHoldsTab";
 import { TreeTab } from "./TreeTab";
 import type { Mode } from "./wire";
 
-export type DockTab = "tree" | "todos" | "scripts" | "usage" | "chat";
+export type DockTab = "tree" | "todos" | "plan" | "scripts" | "usage" | "chat";
 
 const TABS: ReadonlyArray<{
   readonly id: DockTab;
@@ -76,6 +78,7 @@ const TABS: ReadonlyArray<{
 }> = [
   { id: "tree", label: "Tree", Icon: NetworkIcon },
   { id: "todos", label: "Todos", Icon: ListTodoIcon },
+  { id: "plan", label: "Plan", Icon: WaypointsIcon },
   { id: "scripts", label: "Scripts", Icon: WorkflowIcon },
   { id: "usage", label: "Usage", Icon: GaugeIcon },
   { id: "chat", label: "Chat", Icon: MessagesSquareIcon },
@@ -86,7 +89,7 @@ const FOCUS_STORAGE_KEY = "umcode:orch:tree-focus";
 const WIDTH_STORAGE_KEY = "umcode:orch:dock-width";
 const NARROW_LABELS_BELOW = 340;
 
-const TabSchema = Schema.Literals(["tree", "todos", "scripts", "usage", "chat"]);
+const TabSchema = Schema.Literals(["tree", "todos", "plan", "scripts", "usage", "chat"]);
 const FocusSchema = Schema.Literals(TREE_FOCUSES);
 
 function readStored<A>(key: string, schema: Schema.Codec<A, unknown>, fallback: A): A {
@@ -219,6 +222,7 @@ export function OrchestrationDock({ variant, shown, root }: DockProps) {
       ops?.todos === undefined
         ? todoCount
         : todosBadgeCount(ops.todos, ops.flags ?? [], shown.threadId),
+    plan: planBadgeCount(ops?.holds),
     scripts: scripts.running,
     usage: cooldownCount,
     chat: 0,
@@ -446,8 +450,11 @@ function DockPanel({
             root={root}
             live={live}
             onOpenScripts={() => onTab("scripts")}
+            onOpenPlan={() => onTab("plan")}
             onNavigate={onNavigate}
           />
+        ) : tab === "plan" ? (
+          <PlanHost shown={shown} panelRef={variant === "root" ? root : shown} root={root} />
         ) : tab === "scripts" ? (
           <ScriptRunsList
             threadRef={shown}
@@ -462,6 +469,19 @@ function DockPanel({
       </div>
     </div>
   );
+}
+
+function PlanHost({
+  shown,
+  panelRef,
+  root,
+}: {
+  readonly shown: ScopedThreadRef;
+  readonly panelRef: ScopedThreadRef;
+  readonly root: ScopedThreadRef;
+}) {
+  const refreshOps = useAtomRefresh(opsAtomFamily(threadKey(shown)));
+  return <PlanTab shown={shown} panelRef={panelRef} root={root} onOpsChanged={refreshOps} />;
 }
 
 function ChatHost({
@@ -495,6 +515,7 @@ function TodosHost({
   root,
   live,
   onOpenScripts,
+  onOpenPlan,
   onNavigate,
 }: {
   readonly shown: ScopedThreadRef;
@@ -502,6 +523,7 @@ function TodosHost({
   readonly root: ScopedThreadRef;
   readonly live: Parameters<typeof FrontsList>[0]["live"];
   readonly onOpenScripts: () => void;
+  readonly onOpenPlan: () => void;
   readonly onNavigate: (() => void) | undefined;
 }) {
   const atom = opsAtomFamily(threadKey(shown));
@@ -523,6 +545,7 @@ function TodosHost({
           flags={data.flags ?? []}
           threadTitles={new Map(data.tree.map((node) => [node.threadId, node.title]))}
           onOpenScripts={onOpenScripts}
+          onOpenPlan={onOpenPlan}
           onChanged={refresh}
         />
       )}

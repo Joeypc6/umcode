@@ -1,0 +1,786 @@
+import { NodeHttpServer } from "@effect/platform-node";
+import { describe, expect, it } from "@effect/vitest";
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import type * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
+import { HttpBody, HttpClient, HttpRouter } from "effect/http";
+
+import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as Bus from "./bus.ts";
+import { putMember } from "./membershipCache.ts";
+import {
+  addPlanDecision,
+  addPlanFinding,
+  initPlan,
+  resetPlanRuntimeForTests,
+  updatePlanNode,
+} from "./plan.ts";
+import { planRoutesLayer } from "./planHttp.ts";
+import { OrchStore } from "./store.ts";
+import { FakeWorld, layerWithRoots } from "./testkit.ts";
+
+const ROOT = "thread-root";
+const KID = "thread-kid";
+const PLAIN = "thread-plain";
+
+type AuthMode =
+  | { readonly kind: "ok"; readonly scopes: ReadonlyArray<string>; readonly sessionId?: string }
+  | { readonly kind: "missing" }
+  | { readonly kind: "guest" }
+  | { readonly kind: "expired" }
+  | { readonly kind: "mcp" };
+
+const authLayer = (mode: AuthMode) =>
+  Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+    authenticateHttpRequest: () => {
+      switch (mode.kind) {
+        case "ok":
+          return Effect.succeed({
+            scopes: mode.scopes,
+            sessionId: mode.sessionId ?? "session:owner-1",
+            proofKeyThumbprint: undefined,
+          } as never);
+        case "missing":
+          return Effect.fail(new EnvironmentAuth.ServerAuthMissingCredentialError());
+        case "guest":
+          return Effect.fail(
+            new EnvironmentAuth.ServerAuthInvalidCredentialError({ diagnostic: "guest_share" }),
+          );
+        case "expired":
+          return Effect.fail(
+            new EnvironmentAuth.ServerAuthInvalidCredentialError({ diagnostic: "expired_session" }),
+          );
+        case "mcp":
+          return Effect.fail(
+            new EnvironmentAuth.ServerAuthInvalidCredentialError({
+              diagnostic: "mcp_client_audience",
+            }),
+          );
+      }
+    },
+  });
+
+const json = (body: unknown) => HttpBody.text(JSON.stringify(body), "application/json");
+
+const postJson = (client: HttpClient.HttpClient, url: string, body: unknown) =>
+  client.post(url, { body: json(body) }).pipe(
+    Effect.flatMap((response) =>
+      Effect.map(response.json, (payload) => ({
+        status: response.status,
+        headers: response.headers,
+        body: payload as any,
+      })),
+    ),
+  );
+
+const baseWorld = () => {
+  const fake = new FakeWorld();
+  fake.add(ROOT);
+  fake.add(PLAIN);
+  fake.child(ROOT, KID, "task-kid");
+  return fake;
+};
+
+const idleThreadsLayer = (fake: FakeWorld) =>
+  Layer.mock(ThreadManagementService.ThreadManagementService)({
+    getThreadShell: (id) => {
+      const shell = fake.shellOf(id) as Record<string, unknown> | null;
+      return Effect.succeed(
+        (shell === null
+          ? null
+          : { ...shell, activeRunId: null, pendingBackgroundTasks: [] }) as never,
+      );
+    },
+    sendToThread: (input) =>
+      Effect.sync(() => {
+        fake.sent.push({
+          threadId: input.threadId,
+          text: input.text,
+          commandId: input.commandId,
+        });
+        return { delivery: "queued" } as never;
+      }),
+  });
+
+const runWith = <A, E>(
+  options: {
+    readonly fake?: FakeWorld;
+    readonly auth?: AuthMode;
+    readonly wrapStore?: (store: OrchStore["Service"]) => OrchStore["Service"];
+  },
+  body: (
+    client: HttpClient.HttpClient,
+  ) => Effect.Effect<
+    A,
+    E,
+    OrchStore | ThreadManagementService.ThreadManagementService | Scope.Scope
+  >,
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      resetPlanRuntimeForTests();
+      const fake = options.fake ?? baseWorld();
+      const threads = idleThreadsLayer(fake);
+      const auth = authLayer(
+        options.auth ?? {
+          kind: "ok",
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+        },
+      );
+      const storeContext = yield* Layer.build(layerWithRoots([ROOT]));
+      const rawStore = storeContext.mapUnsafe.get(OrchStore.key) as OrchStore["Service"];
+      const serverStoreLayer =
+        options.wrapStore === undefined
+          ? Layer.succeedContext(storeContext)
+          : Layer.succeed(OrchStore, options.wrapStore(rawStore));
+      yield* HttpRouter.serve(planRoutesLayer, {
+        disableListenLog: true,
+        disableLogger: true,
+      }).pipe(Layer.provide(Layer.mergeAll(threads, auth, serverStoreLayer)), Layer.build);
+      return yield* body(yield* HttpClient.HttpClient).pipe(
+        Effect.provideContext(storeContext),
+        Effect.provide(threads),
+      );
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+const seedPlanWithDecision = Effect.gen(function* () {
+  const view = yield* initPlan({
+    rootThreadId: ROOT,
+    callerId: ROOT,
+    title: "Plan HTTP Test",
+    nodes: [
+      { nodeId: "prereq", title: "Prerequisite", kind: "review" },
+      { nodeId: "after", title: "Downstream", kind: "review" },
+    ],
+  });
+  const planId = view.plan!.planId;
+  const finding = yield* addPlanFinding({
+    rootThreadId: ROOT,
+    callerId: ROOT,
+    planId,
+    source: "review",
+    severity: "P1",
+    summary: "Linked finding",
+    nodeId: "prereq",
+  });
+  const dec = yield* addPlanDecision({
+    rootThreadId: ROOT,
+    callerId: ROOT,
+    canGate: true,
+    planId,
+    nodeId: "dec-1",
+    title: "Choose path",
+    question: "Which option?",
+    options: [
+      { id: "opt-a", label: "Option A" },
+      { id: "opt-b", label: "Option B" },
+    ],
+    dependsOn: ["prereq"],
+    gates: ["after"],
+    linkedFindingIds: [finding.finding.findingId],
+  });
+  return {
+    planId,
+    planRevision: dec.planRevision,
+    decisionId: dec.decision.decisionId,
+    decisionRevision: dec.decision.revision,
+    findingId: finding.finding.findingId,
+  };
+});
+
+const resolveUrl = (threadId: string, planId: string, decisionId: string) =>
+  `/api/fork/orchestration/threads/${threadId}/plans/${planId}/decisions/${decisionId}/resolve`;
+
+const reopenUrl = (threadId: string, planId: string, decisionId: string) =>
+  `/api/fork/orchestration/threads/${threadId}/plans/${planId}/decisions/${decisionId}/reopen`;
+
+const archiveUrl = (threadId: string, planId: string) =>
+  `/api/fork/orchestration/threads/${threadId}/plans/${planId}/archive`;
+
+describe("planHttp owner routes", () => {
+  it.live("enforces auth matrix (401 x4 credential kinds and 403 read-only) on all 3 routes", () =>
+    Effect.gen(function* () {
+      const urls: ReadonlyArray<readonly [string, unknown]> = [
+        [
+          resolveUrl(ROOT, "plan_1", "D1"),
+          {
+            expectedRevision: 1,
+            answer: { kind: "custom", text: "yes" },
+            deferLinkedFindings: false,
+          },
+        ],
+        [reopenUrl(ROOT, "plan_1", "D1"), { expectedRevision: 1 }],
+        [archiveUrl(ROOT, "plan_1"), { expectedRevision: 1 }],
+      ];
+      for (const kind of ["missing", "guest", "expired", "mcp"] as const) {
+        yield* runWith({ auth: { kind } }, (client) =>
+          Effect.gen(function* () {
+            for (const [url, payload] of urls) {
+              const res = yield* postJson(client, url, payload);
+              expect(res.status, `${kind} ${url}`).toBe(401);
+              expect(res.body.error, `${kind} ${url}`).toBe("unauthorized");
+              expect(res.headers["cache-control"]).toBe("no-store");
+            }
+          }),
+        );
+      }
+      yield* runWith({ auth: { kind: "ok", scopes: [AuthOrchestrationReadScope] } }, (client) =>
+        Effect.gen(function* () {
+          for (const [url, payload] of urls) {
+            const res = yield* postJson(client, url, payload);
+            expect(res.status, `read-only ${url}`).toBe(403);
+            expect(res.body.error, `read-only ${url}`).toBe("insufficient_scope");
+          }
+        }),
+      );
+    }),
+  );
+
+  it.live(
+    "enforces steps 3-7: bad path param (400), non-JSON (415), oversize (413), malformed/schema (400 before rootOf), missing/deleted root (404)",
+    () =>
+      runWith({}, (client) =>
+        Effect.gen(function* () {
+          const seeded = yield* seedPlanWithDecision;
+
+          const badThread = yield* postJson(
+            client,
+            resolveUrl("%20", seeded.planId, seeded.decisionId),
+            {
+              expectedRevision: 1,
+              answer: { kind: "custom", text: "ok" },
+              deferLinkedFindings: false,
+            },
+          );
+          expect(badThread.status).toBe(400);
+          expect(badThread.body.error).toBe("bad_request");
+
+          const badParam = yield* postJson(client, resolveUrl(ROOT, "plan_%25ZZ", "D1"), {
+            expectedRevision: 1,
+            answer: { kind: "custom", text: "ok" },
+            deferLinkedFindings: false,
+          });
+          expect(badParam.status).toBe(400);
+          expect(badParam.body.error).toBe("bad_request");
+
+          const wrongType = yield* client.post(resolveUrl(ROOT, seeded.planId, seeded.decisionId), {
+            body: HttpBody.text("{}", "text/plain"),
+          });
+          expect(wrongType.status).toBe(415);
+          expect(((yield* wrongType.json) as any).error).toBe("unsupported_media_type");
+
+          const hugeText = "x".repeat(20_000);
+          const tooLarge = yield* client.post(archiveUrl(ROOT, seeded.planId), {
+            body: HttpBody.text(
+              JSON.stringify({ expectedRevision: 1, pad: hugeText }),
+              "application/json",
+            ),
+          });
+          expect(tooLarge.status).toBe(413);
+          expect(((yield* tooLarge.json) as any).error).toBe("too_large");
+
+          const badJson = yield* client.post(archiveUrl(ROOT, seeded.planId), {
+            body: HttpBody.text("{not-json", "application/json"),
+          });
+          expect(badJson.status).toBe(400);
+          expect(((yield* badJson.json) as any).error).toBe("bad_request");
+
+          const unknownKind = yield* postJson(
+            client,
+            resolveUrl(ROOT, seeded.planId, seeded.decisionId),
+            {
+              expectedRevision: 1,
+              answer: { kind: "magic", text: "yes" },
+              deferLinkedFindings: false,
+            },
+          );
+          expect(unknownKind.status).toBe(400);
+          expect(unknownKind.body.error).toBe("bad_request");
+
+          const emptyCustom = yield* postJson(
+            client,
+            resolveUrl(ROOT, seeded.planId, seeded.decisionId),
+            {
+              expectedRevision: 1,
+              answer: { kind: "custom", text: "" },
+              deferLinkedFindings: false,
+            },
+          );
+          expect(emptyCustom.status).toBe(400);
+          expect(emptyCustom.body.error).toBe("bad_request");
+
+          // Precedence: malformed body checked at step 6 before rootOf at step 7.
+          const badBodyMissingRoot = yield* postJson(
+            client,
+            archiveUrl("thread-missing", seeded.planId),
+            {
+              expectedRevision: "not-an-int",
+            },
+          );
+          expect(badBodyMissingRoot.status).toBe(400);
+          expect(badBodyMissingRoot.body.error).toBe("bad_request");
+
+          const missingRoot = yield* postJson(client, archiveUrl("thread-missing", seeded.planId), {
+            expectedRevision: 1,
+          });
+          expect(missingRoot.status).toBe(404);
+          expect(missingRoot.body.error).toBe("member_not_found");
+
+          const nonMember = yield* postJson(client, archiveUrl(PLAIN, seeded.planId), {
+            expectedRevision: 1,
+          });
+          expect(nonMember.status).toBe(404);
+          expect(nonMember.body.error).toBe("member_not_found");
+
+          const store = yield* OrchStore;
+          const at = DateTime.formatIso(yield* DateTime.now);
+          yield* store.transaction(store.deleteRoot(ROOT, at));
+          const deletedRoot = yield* postJson(client, archiveUrl(ROOT, seeded.planId), {
+            expectedRevision: seeded.planRevision,
+          });
+          expect(deletedRoot.status).toBe(404);
+          expect(deletedRoot.body.error).toBe("member_not_found");
+        }),
+      ),
+  );
+
+  it.live(
+    "returns 409 stale with currentPlanId: null when root deletion races inside the transaction",
+    () => {
+      let deleteOnce = false;
+      return runWith(
+        {
+          wrapStore: (real) => ({
+            ...real,
+            withPlanLock: (rootThreadId, eff) =>
+              real.withPlanLock(
+                rootThreadId,
+                Effect.gen(function* () {
+                  if (deleteOnce) {
+                    deleteOnce = false;
+                    const at = DateTime.formatIso(yield* DateTime.now);
+                    yield* real.deleteRoot(rootThreadId, at).pipe(Effect.orDie);
+                  }
+                  return yield* eff;
+                }),
+              ),
+          }),
+        },
+        (client) =>
+          Effect.gen(function* () {
+            const seeded = yield* seedPlanWithDecision;
+            deleteOnce = true;
+            const res = yield* postJson(client, archiveUrl(ROOT, seeded.planId), {
+              expectedRevision: seeded.planRevision,
+            });
+            expect(res.status).toBe(409);
+            expect(res.body).toMatchObject({ error: "stale", currentPlanId: null });
+          }),
+      );
+    },
+  );
+
+  it.live(
+    "enforces steps 8-12 precedence: stale planId > not_found > stale revision > conflict > 422 semantic validation",
+    () =>
+      runWith({}, (client) =>
+        Effect.gen(function* () {
+          const seeded = yield* seedPlanWithDecision;
+
+          // Step 8 beats step 9: stale planId with unknown decisionId -> 409 stale with currentPlanId.
+          const stalePlanUnknownDec = yield* postJson(client, resolveUrl(ROOT, "plan_old", "D99"), {
+            expectedRevision: 1,
+            answer: { kind: "custom", text: "ok" },
+            deferLinkedFindings: false,
+          });
+          expect(stalePlanUnknownDec.status).toBe(409);
+          expect(stalePlanUnknownDec.body).toMatchObject({
+            error: "stale",
+            currentPlanId: seeded.planId,
+          });
+
+          // Step 9: unknown decision in active plan -> 404 not_found.
+          const unknownDec = yield* postJson(client, resolveUrl(ROOT, seeded.planId, "D99"), {
+            expectedRevision: 1,
+            answer: { kind: "custom", text: "ok" },
+            deferLinkedFindings: false,
+          });
+          expect(unknownDec.status).toBe(404);
+          expect(unknownDec.body.error).toBe("not_found");
+
+          const unknownReopen = yield* postJson(client, reopenUrl(ROOT, seeded.planId, "D99"), {
+            expectedRevision: 1,
+          });
+          expect(unknownReopen.status).toBe(404);
+          expect(unknownReopen.body.error).toBe("not_found");
+
+          // Step 10 beats step 11: stale revision while prerequisites incomplete -> 409 stale, not conflict.
+          const staleBeforeConflict = yield* postJson(
+            client,
+            resolveUrl(ROOT, seeded.planId, seeded.decisionId),
+            {
+              expectedRevision: seeded.decisionRevision + 99,
+              answer: { kind: "option", optionId: "opt-a" },
+              deferLinkedFindings: false,
+            },
+          );
+          expect(staleBeforeConflict.status).toBe(409);
+          expect(staleBeforeConflict.body).toMatchObject({
+            error: "stale",
+            currentRevision: seeded.decisionRevision,
+          });
+
+          // Step 11: incomplete prerequisites -> 409 conflict with prerequisites list.
+          const prereqConflict = yield* postJson(
+            client,
+            resolveUrl(ROOT, seeded.planId, seeded.decisionId),
+            {
+              expectedRevision: seeded.decisionRevision,
+              answer: { kind: "option", optionId: "opt-a" },
+              deferLinkedFindings: false,
+            },
+          );
+          expect(prereqConflict.status).toBe(409);
+          expect(prereqConflict.body).toMatchObject({
+            error: "conflict",
+            reason: "prerequisites",
+            prerequisites: [{ nodeId: "prereq", status: "pending" }],
+          });
+
+          // Step 11 on reopen: not resolved -> 409 conflict not_resolved.
+          const notResolved = yield* postJson(
+            client,
+            reopenUrl(ROOT, seeded.planId, seeded.decisionId),
+            { expectedRevision: seeded.decisionRevision },
+          );
+          expect(notResolved.status).toBe(409);
+          expect(notResolved.body).toMatchObject({ error: "conflict", reason: "not_resolved" });
+
+          // Complete prerequisite so step 12 checks can run (prereq has open finding F1, so close F1 first).
+          const store = yield* OrchStore;
+          yield* store.upsertMember({
+            threadId: KID,
+            rootThreadId: ROOT,
+            parentThreadId: ROOT,
+            depth: 1,
+            kind: "subagent",
+            taskId: "task-kid",
+            source: "delegate",
+          });
+          yield* store.plans.updateFinding(seeded.planId, seeded.findingId, {
+            status: "verified_closed",
+            note: "closed for prereq",
+            closedBy: ROOT,
+          });
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId: seeded.planId,
+            nodeId: "prereq",
+            status: "running",
+            threadId: KID,
+          });
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId: seeded.planId,
+            nodeId: "prereq",
+            status: "done",
+          });
+
+          // Step 12: unknown optionId -> 422 bad_request.
+          const unknownOpt = yield* postJson(
+            client,
+            resolveUrl(ROOT, seeded.planId, seeded.decisionId),
+            {
+              expectedRevision: seeded.decisionRevision,
+              answer: { kind: "option", optionId: "opt-unknown" },
+              deferLinkedFindings: false,
+            },
+          );
+          expect(unknownOpt.status).toBe(422);
+          expect(unknownOpt.body.error).toBe("bad_request");
+
+          // Step 12: blank custom text after trim -> 422 bad_request.
+          const blankCustom = yield* postJson(
+            client,
+            resolveUrl(ROOT, seeded.planId, seeded.decisionId),
+            {
+              expectedRevision: seeded.decisionRevision,
+              answer: { kind: "custom", text: "   \t\n" },
+              deferLinkedFindings: false,
+            },
+          );
+          expect(blankCustom.status).toBe(422);
+          expect(blankCustom.body.error).toBe("bad_request");
+
+          // Step 12: note on custom answer -> 422 bad_request.
+          const customWithNote = yield* postJson(
+            client,
+            resolveUrl(ROOT, seeded.planId, seeded.decisionId),
+            {
+              expectedRevision: seeded.decisionRevision,
+              answer: { kind: "custom", text: "Proceed", note: "Not allowed" },
+              deferLinkedFindings: false,
+            },
+          );
+          expect(customWithNote.status).toBe(422);
+          expect(customWithNote.body.error).toBe("bad_request");
+
+          // Step 13: resolve succeeds (200).
+          const resolved = yield* postJson(
+            client,
+            resolveUrl(ROOT, seeded.planId, seeded.decisionId),
+            {
+              expectedRevision: seeded.decisionRevision,
+              answer: { kind: "option", optionId: "opt-a", note: "Ship it" },
+              deferLinkedFindings: false,
+            },
+          );
+          expect(resolved.status).toBe(200);
+          expect(resolved.body.outboxRows).toBeUndefined();
+          expect(resolved.body).toMatchObject({
+            version: 1,
+            decision: {
+              decisionId: seeded.decisionId,
+              status: "resolved",
+              optionId: "opt-a",
+              resolvedBy: "session:owner-1",
+            },
+            newlyReady: ["after"],
+            notified: [ROOT],
+          });
+
+          // Step 10 beats step 11: stale revision on already-resolved decision -> 409 stale, not conflict.
+          const staleResolved = yield* postJson(
+            client,
+            resolveUrl(ROOT, seeded.planId, seeded.decisionId),
+            {
+              expectedRevision: seeded.decisionRevision,
+              answer: { kind: "option", optionId: "opt-b" },
+              deferLinkedFindings: false,
+            },
+          );
+          expect(staleResolved.status).toBe(409);
+          expect(staleResolved.body).toMatchObject({
+            error: "stale",
+            currentRevision: resolved.body.decision.revision,
+          });
+
+          // Step 11: current revision on already-resolved decision -> 409 conflict already_resolved.
+          const alreadyResolved = yield* postJson(
+            client,
+            resolveUrl(ROOT, seeded.planId, seeded.decisionId),
+            {
+              expectedRevision: resolved.body.decision.revision,
+              answer: { kind: "option", optionId: "opt-b" },
+              deferLinkedFindings: false,
+            },
+          );
+          expect(alreadyResolved.status).toBe(409);
+          expect(alreadyResolved.body).toMatchObject({
+            error: "conflict",
+            reason: "already_resolved",
+          });
+
+          // Step 11 on reopen: downstream progressed -> 409 conflict with affected list.
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId: seeded.planId,
+            nodeId: "after",
+            status: "running",
+            threadId: KID,
+          });
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId: seeded.planId,
+            nodeId: "after",
+            status: "done",
+          });
+          const downstreamBlocked = yield* postJson(
+            client,
+            reopenUrl(ROOT, seeded.planId, seeded.decisionId),
+            { expectedRevision: resolved.body.decision.revision },
+          );
+          expect(downstreamBlocked.status).toBe(409);
+          expect(downstreamBlocked.body).toMatchObject({
+            error: "conflict",
+            reason: "downstream_progressed",
+            affected: ["after"],
+          });
+        }),
+      ),
+  );
+
+  it.live(
+    "resolves with linked finding deferral, reopens, and archives with running-node conflict check",
+    () => {
+      const fake = baseWorld();
+      return runWith({ fake }, (client) =>
+        Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* store.upsertMember({
+            threadId: KID,
+            rootThreadId: ROOT,
+            parentThreadId: ROOT,
+            depth: 1,
+            kind: "subagent",
+            taskId: "task-kid",
+            source: "delegate",
+          });
+          putMember(KID, {
+            rootThreadId: ROOT,
+            depth: 1,
+            kind: "subagent",
+            parentThreadId: ROOT,
+          });
+
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Lifecycle Plan",
+            nodes: [
+              { nodeId: "work", title: "Work", kind: "review" },
+              { nodeId: "after", title: "After", kind: "review" },
+            ],
+          });
+          const planId = view.plan!.planId;
+          const f1 = yield* addPlanFinding({
+            rootThreadId: ROOT,
+            callerId: KID,
+            planId,
+            source: "review",
+            severity: "P1",
+            summary: "Needs owner call",
+            nodeId: "work",
+          });
+          const dec = yield* addPlanDecision({
+            rootThreadId: ROOT,
+            callerId: KID,
+            canGate: true,
+            planId,
+            nodeId: "dec-life",
+            title: "Defer or fix",
+            question: "Defer finding?",
+            options: [{ id: "defer", label: "Defer" }],
+            linkedFindingIds: [f1.finding.findingId],
+            gates: ["after"],
+          });
+
+          const events = yield* Bus.subscribe;
+          const planPublishes: Array<Bus.BusEvent> = [];
+          const gotOps = yield* Deferred.make<void>();
+          const collector = yield* Stream.runForEach(events, (event) =>
+            Effect.gen(function* () {
+              if (event.type === "ops" && event.rootThreadId === ROOT) {
+                planPublishes.push(event);
+                if (event.sections.includes("plan")) yield* Deferred.succeed(gotOps, undefined);
+              }
+            }),
+          ).pipe(Effect.forkChild({ startImmediately: true }));
+
+          // Resolve via member threadId (routes to root plan) and defer linked finding.
+          const resolved = yield* postJson(
+            client,
+            resolveUrl(KID, planId, dec.decision.decisionId),
+            {
+              expectedRevision: dec.decision.revision,
+              answer: { kind: "option", optionId: "defer", note: "Next release" },
+              deferLinkedFindings: true,
+            },
+          );
+          expect(resolved.status).toBe(200);
+          expect(resolved.body).toMatchObject({
+            version: 1,
+            decision: {
+              decisionId: dec.decision.decisionId,
+              status: "resolved",
+              deferredFindingIds: [f1.finding.findingId],
+            },
+            newlyReady: ["after"],
+            notified: [ROOT, KID],
+          });
+          yield* Deferred.await(gotOps);
+          yield* Fiber.interrupt(collector);
+          expect(planPublishes.some((e) => e.type === "ops" && e.sections.includes("plan"))).toBe(
+            true,
+          );
+
+          // Reopen reverses deferral and restores pending decision.
+          const reopened = yield* postJson(
+            client,
+            reopenUrl(ROOT, planId, dec.decision.decisionId),
+            {
+              expectedRevision: resolved.body.decision.revision,
+            },
+          );
+          expect(reopened.status).toBe(200);
+          expect(reopened.body).toMatchObject({
+            version: 1,
+            decision: { decisionId: dec.decision.decisionId, status: "pending" },
+            reopenedFindings: [f1.finding.findingId],
+          });
+
+          // Mark work running -> archive returns 409 stale on wrong rev, 409 conflict on current rev.
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "work",
+            status: "running",
+            threadId: KID,
+          });
+          const snapRunning = (yield* store.plans.getActive(ROOT))!;
+          const staleArchive = yield* postJson(client, archiveUrl(ROOT, planId), {
+            expectedRevision: snapRunning.revision - 1,
+          });
+          expect(staleArchive.status).toBe(409);
+          expect(staleArchive.body).toMatchObject({
+            error: "stale",
+            currentRevision: snapRunning.revision,
+          });
+
+          const runningConflict = yield* postJson(client, archiveUrl(ROOT, planId), {
+            expectedRevision: snapRunning.revision,
+          });
+          expect(runningConflict.status).toBe(409);
+          expect(runningConflict.body).toMatchObject({
+            error: "conflict",
+            reason: "running",
+            affected: ["work"],
+          });
+
+          // Stop work node -> owner archive succeeds even with pending decision + open finding.
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "work",
+            status: "failed",
+            notes: "stopped for archive",
+          });
+          const snapIdle = (yield* store.plans.getActive(ROOT))!;
+          const archived = yield* postJson(client, archiveUrl(ROOT, planId), {
+            expectedRevision: snapIdle.revision,
+          });
+          expect(archived.status).toBe(200);
+          expect(archived.body).toMatchObject({
+            version: 1,
+            planId,
+            archivedAt: expect.any(String),
+          });
+
+          // Archived plan is no longer active -> subsequent call returns 409 stale { currentPlanId: null }.
+          const afterArchive = yield* postJson(client, archiveUrl(ROOT, planId), {
+            expectedRevision: snapIdle.revision,
+          });
+          expect(afterArchive.status).toBe(409);
+          expect(afterArchive.body).toMatchObject({ error: "stale", currentPlanId: null });
+        }),
+      );
+    },
+  );
+});

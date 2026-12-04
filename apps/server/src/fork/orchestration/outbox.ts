@@ -12,6 +12,7 @@ import { forkParked } from "../../serverActivation.ts";
 import { ACHAT_BINDING_CHANGED, OrchStore, type OrchStoreError, type OutboxRow } from "./store.ts";
 
 const GONE = "thread is gone";
+const PLAN_DECISION_SUPERSEDED = "plan decision superseded";
 const SEND_FAILED = "Could not send the note to the thread.";
 const POLL_EVERY = Duration.seconds(5);
 const BACKOFF_BASE_MS = 5_000;
@@ -33,11 +34,22 @@ type Delivered = Exit.Exit<OutboxRow | null, OrchStoreError>;
 
 const inflight = new Map<string, Deferred.Deferred<Delivered>>();
 
+const parsePlanSubject = (
+  subjectId: string | null,
+): { readonly planId: string; readonly decisionId: string } | null => {
+  if (subjectId === null) return null;
+  const slash = subjectId.indexOf("/");
+  if (slash <= 0 || slash >= subjectId.length - 1) return null;
+  return { planId: subjectId.slice(0, slash), decisionId: subjectId.slice(slash + 1) };
+};
+
 const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
   const store = yield* OrchStore;
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const first = yield* store.getOutbox(row.commandId);
   if (first === null || first.state !== "pending") return first;
+  const planSubject = row.kind === "plan_decision" ? parsePlanSubject(row.subjectId) : null;
+  const planRoot = planSubject === null ? null : yield* store.plans.getPlanRoot(planSubject.planId);
   const threadId = ThreadId.make(row.threadId);
   const shell = yield* threads.getThreadShell(threadId).pipe(Effect.result);
   const failed = (error: unknown) =>
@@ -62,6 +74,16 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
       mode?.enabled === true
     );
   });
+  const planDecisionHolds = Effect.gen(function* () {
+    if (row.kind !== "plan_decision") return true;
+    if (planSubject === null || row.fromRevision === null) return false;
+    const plan = yield* store.plans.get(planSubject.planId);
+    if (plan === null || plan.state !== "active") return false;
+    const decision = yield* store.plans.getDecision(planSubject.planId, planSubject.decisionId);
+    return (
+      decision !== null && decision.status === "resolved" && decision.revision === row.fromRevision
+    );
+  });
   const critical = Effect.gen(function* () {
     const current = yield* store.getOutbox(row.commandId);
     if (current === null || current.state !== "pending") return current;
@@ -69,6 +91,12 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
       return yield* store.markOutbox(row.commandId, {
         _tag: "Abandoned",
         reason: ACHAT_BINDING_CHANGED,
+      });
+    }
+    if (!(yield* planDecisionHolds)) {
+      return yield* store.markOutbox(row.commandId, {
+        _tag: "Abandoned",
+        reason: PLAN_DECISION_SUPERSEDED,
       });
     }
     if (shell._tag === "Failure") return yield* failed(shell.failure);
@@ -102,6 +130,10 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
   // Todo writes that supersede an unpark note take this lock, so check, send and record are one step for them.
   if (row.kind === "unpark" && row.subjectId !== null) {
     return yield* store.withTodoLock(row.threadId, row.subjectId, critical);
+  }
+  // Plan reopen/archive/replace take the root's thread lock before abandoning, so re-check and send stay serialized.
+  if (row.kind === "plan_decision") {
+    return yield* planRoot === null ? critical : store.withThreadLock(planRoot, critical);
   }
   // Binding changes take the root's thread lock, so none can commit between the re-check and the send.
   return yield* row.kind === "achat" ? store.withThreadLock(row.threadId, critical) : critical;

@@ -1,0 +1,390 @@
+// @effect-diagnostics nodeBuiltinImport:off -- reads server and web wire files directly for parity.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import { describe, expect, it } from "@effect/vitest";
+import * as Schema from "effect/Schema";
+
+import {
+  PLAN_LIMITS,
+  PLAN_VIEW_MAX_BYTES,
+  PlanBaseRef,
+  PlanCommitSha,
+  PlanDecisionId,
+  PlanDiffHash,
+  PlanFindingId,
+  PlanId,
+  PlanInterfaceName,
+  PlanNodeId,
+  PlanView,
+  ResolveDecisionRequest,
+  computePlanViewMaxBytes,
+  emptyPlanView,
+  type DecisionView,
+  type FindingView,
+  type PlanEdgeView,
+  type PlanNodeView,
+  type ValidationIssue,
+} from "./planWire.ts";
+import { HoldItem, HoldKind, OpsPartialResponse, OpsSection, OrchErrorResponse } from "./wire.ts";
+
+const root = NodePath.resolve(import.meta.dirname, "../../../../..");
+
+const decodePlanView = Schema.decodeUnknownSync(PlanView);
+const decodePlanId = Schema.decodeUnknownExit(PlanId);
+const decodePlanNodeId = Schema.decodeUnknownExit(PlanNodeId);
+const decodePlanFindingId = Schema.decodeUnknownExit(PlanFindingId);
+const decodePlanDecisionId = Schema.decodeUnknownExit(PlanDecisionId);
+const decodePlanBaseRef = Schema.decodeUnknownExit(PlanBaseRef);
+const decodePlanInterfaceName = Schema.decodeUnknownExit(PlanInterfaceName);
+const decodePlanCommitSha = Schema.decodeUnknownExit(PlanCommitSha);
+const decodePlanDiffHash = Schema.decodeUnknownExit(PlanDiffHash);
+const decodeResolveDecisionRequest = Schema.decodeUnknownExit(ResolveDecisionRequest);
+const decodeOpsSection = Schema.decodeUnknownSync(OpsSection);
+const decodeHoldKind = Schema.decodeUnknownSync(HoldKind);
+const decodeHoldItem = Schema.decodeUnknownSync(HoldItem);
+const decodeOpsPartialResponse = Schema.decodeUnknownSync(OpsPartialResponse);
+const decodeOrchErrorResponse = Schema.decodeUnknownSync(OrchErrorResponse);
+
+const padId = (prefix: string, index: number, width: number) => {
+  const stem = `${prefix}${index}-`;
+  return stem + "a".repeat(Math.max(0, width - stem.length));
+};
+
+const fillToUnits = (pattern: string, units: number) => {
+  let out = "";
+  while (out.length < units) {
+    const remaining = units - out.length;
+    if (remaining >= pattern.length) {
+      out += pattern;
+    } else {
+      out += "\u001f".repeat(remaining);
+    }
+  }
+  return out;
+};
+
+const buildWorstCasePlanView = (freeTextUnit: string): PlanView => {
+  const ts = "2026-12-04T23:59:59.999Z";
+  const sha64 = "f".repeat(64);
+  const id64 = "u".repeat(64);
+  const attempt40 = `la_${"a".repeat(37)}`;
+  const iface80 = `I${"a".repeat(79)}`;
+
+  const nodes: PlanNodeView[] = Array.from({ length: PLAN_LIMITS.maxNodes }, (_, idx) => {
+    const ownedCount = idx < 5 ? PLAN_LIMITS.maxOwnedFilesPerNode : 0;
+    const producesCount = idx < 6 ? PLAN_LIMITS.maxInterfacesPerList : idx === 6 ? 4 : 0;
+    const consumesCount =
+      idx >= 7 && idx < 13 ? PLAN_LIMITS.maxInterfacesPerList : idx === 13 ? 4 : 0;
+    return {
+      nodeId: padId("n", idx, 48),
+      title: fillToUnits(freeTextUnit, PLAN_LIMITS.maxNodeTitle),
+      kind: "lane",
+      status: "running",
+      allowEmpty: true,
+      ownedFiles: Array.from({ length: ownedCount }, () =>
+        fillToUnits(freeTextUnit, PLAN_LIMITS.maxPatternLength),
+      ),
+      produces: Array.from({ length: producesCount }, () => iface80),
+      consumes: Array.from({ length: consumesCount }, () => iface80),
+      launchAttemptId: attempt40,
+      launchCount: PLAN_LIMITS.maxLaunchesPerNode,
+      threadId: id64,
+      taskId: id64,
+      threadEnded: false,
+      worktreeBound: true,
+      baseCommitSha: sha64,
+      baseSource: "prepared",
+      verifiedHeadSha: sha64,
+      stamp: {
+        stampId: PLAN_LIMITS.maxStampsPerNode,
+        launchAttemptId: attempt40,
+        baseCommitSha: sha64,
+        verifiedHeadSha: sha64,
+        diffHash: sha64,
+        policyRevision: 99999,
+        changedCount: PLAN_LIMITS.maxVerifyChangedFiles,
+        verifiedBy: id64,
+        verifiedAt: ts,
+      },
+      artifactPath: fillToUnits(freeTextUnit, PLAN_LIMITS.maxArtifactPath),
+      notes: fillToUnits(freeTextUnit, PLAN_LIMITS.maxNodeNotesView),
+      notesTruncated: true,
+      sortKey: idx,
+      revision: 99999,
+      createdAt: ts,
+      updatedAt: ts,
+      startedAt: ts,
+      finishedAt: ts,
+    };
+  });
+
+  const edges: PlanEdgeView[] = Array.from({ length: PLAN_LIMITS.maxEdges }, (_, idx) => ({
+    nodeId: padId("n", idx % PLAN_LIMITS.maxNodes, 48),
+    dependsOn: padId("n", (idx + 1) % PLAN_LIMITS.maxNodes, 48),
+  }));
+
+  const findings: FindingView[] = Array.from({ length: PLAN_LIMITS.maxFindings }, (_, idx) => ({
+    findingId: `F${10000 + idx}`,
+    source: "s".repeat(PLAN_LIMITS.maxFindingSource),
+    severity: "info",
+    summary: fillToUnits(freeTextUnit, PLAN_LIMITS.maxFindingSummary),
+    nodeId: padId("n", idx % PLAN_LIMITS.maxNodes, 48),
+    status: "verified_closed",
+    deferredBy: "D10000",
+    note: fillToUnits(freeTextUnit, PLAN_LIMITS.maxFindingNoteView),
+    noteTruncated: true,
+    createdBy: id64,
+    closedBy: id64,
+    revision: 99999,
+    createdAt: ts,
+    updatedAt: ts,
+  }));
+
+  const decisions: DecisionView[] = Array.from({ length: PLAN_LIMITS.maxDecisions }, (_, idx) => ({
+    decisionId: `D${10000 + idx}`,
+    nodeId: padId("n", idx, 48),
+    question: fillToUnits(freeTextUnit, PLAN_LIMITS.maxDecisionQuestion),
+    options: Array.from({ length: PLAN_LIMITS.maxDecisionOptions }, (__, optIdx) => ({
+      id: padId("opt", optIdx, PLAN_LIMITS.maxDecisionOptionId),
+      label: fillToUnits(freeTextUnit, PLAN_LIMITS.maxDecisionOptionLabel),
+    })),
+    linkedFindingIds: Array.from(
+      { length: PLAN_LIMITS.maxDecisionLinkedFindings },
+      (__, fIdx) => `F${10000 + fIdx}`,
+    ),
+    deferredFindingIds: Array.from(
+      { length: PLAN_LIMITS.maxDecisionLinkedFindings },
+      (__, fIdx) => `F${10000 + fIdx}`,
+    ),
+    prerequisites: Array.from({ length: PLAN_LIMITS.maxDependsOnPerNode }, (__, pIdx) => ({
+      nodeId: padId("n", pIdx, 48),
+      status: "pending" as const,
+    })),
+    status: "resolved",
+    answer: fillToUnits(freeTextUnit, PLAN_LIMITS.maxDecisionAnswerView),
+    answerTruncated: true,
+    optionId: padId("opt", 0, PLAN_LIMITS.maxDecisionOptionId),
+    resolvedBy: id64,
+    resolvedAt: ts,
+    createdBy: id64,
+    revision: 99999,
+    createdAt: ts,
+    updatedAt: ts,
+  }));
+
+  const makeIssue = (idx: number): ValidationIssue => ({
+    code: "interface_consumer_not_downstream",
+    key: "k".repeat(PLAN_LIMITS.maxGateIssueKey),
+    nodeIds: Array.from({ length: PLAN_LIMITS.maxGateIssueNodeIds }, (__, nIdx) =>
+      padId("n", (idx + nIdx) % PLAN_LIMITS.maxNodes, 48),
+    ),
+    patterns: Array.from({ length: PLAN_LIMITS.maxGateCollisionPatterns }, (): [number, number] => [
+      31, 31,
+    ]),
+    interface: iface80,
+    detail: "d".repeat(PLAN_LIMITS.maxGateIssueDetail),
+  });
+
+  return {
+    plan: {
+      planId: `plan_${"a".repeat(35)}`,
+      rootThreadId: id64,
+      title: fillToUnits(freeTextUnit, PLAN_LIMITS.maxPlanTitle),
+      state: "active",
+      policy: {
+        rules: Array.from({ length: PLAN_LIMITS.maxPolicyRules }, (_, idx) => ({
+          id: padId("r", idx, PLAN_LIMITS.maxPolicyRuleId),
+          description: fillToUnits(freeTextUnit, PLAN_LIMITS.maxPolicyRuleDescription),
+          pattern: fillToUnits(freeTextUnit, PLAN_LIMITS.maxPolicyRulePattern),
+          flags: "i" as const,
+          pathGlob: fillToUnits(freeTextUnit, PLAN_LIMITS.maxPolicyRulePathGlob),
+          scope: "added_lines" as const,
+        })),
+        builtins: ["no_multiline_comments"],
+      },
+      policyRevision: 99999,
+      revision: 99999,
+      createdBy: id64,
+      createdAt: ts,
+      updatedAt: ts,
+    },
+    nodes,
+    edges,
+    findings,
+    decisions,
+    gate: {
+      valid: false,
+      totalErrors: 1000,
+      totalWarnings: 1000,
+      errors: Array.from({ length: PLAN_LIMITS.maxGateErrors }, (_, idx) => makeIssue(idx)),
+      warnings: Array.from({ length: PLAN_LIMITS.maxGateWarnings }, (_, idx) => makeIssue(idx)),
+      truncated: true,
+    },
+    counts: {
+      running: 100,
+      ready: 100,
+      blocked: 100,
+      pending: 100,
+      done: 100,
+      failed: 100,
+      pendingDecisions: 24,
+      decisionsAwaitingPrerequisites: 24,
+      openFindings: { total: 120, p0: 120, unassigned: 120 },
+      complete: false,
+    },
+  };
+};
+
+describe("planWire parity and §2.6 bounds", () => {
+  it("keeps server and web planWire.ts byte-identical", () => {
+    const server = NodeFS.readFileSync(
+      NodePath.join(root, "apps/server/src/fork/orchestration/planWire.ts"),
+      "utf8",
+    );
+    const web = NodeFS.readFileSync(
+      NodePath.join(root, "apps/web/src/fork/orchestration/planWire.ts"),
+      "utf8",
+    );
+    expect(web).toBe(server);
+  });
+
+  it("satisfies the §2.6 formula bound under ×6 JSON expansion", () => {
+    const bound = computePlanViewMaxBytes(PLAN_LIMITS);
+    expect(bound.freeTextUnits).toBe(101_120);
+    expect(bound.freeTextBytes).toBe(606_720);
+    expect(bound.asciiStructureBytes).toBe(376_064);
+    expect(bound.totalBytes).toBe(982_784);
+    expect(bound.totalBytes).toBeLessThanOrEqual(PLAN_VIEW_MAX_BYTES);
+
+    const overflow = computePlanViewMaxBytes({ ...PLAN_LIMITS, maxNodes: 150 });
+    expect(overflow.totalBytes).toBeGreaterThan(PLAN_VIEW_MAX_BYTES);
+  });
+
+  it("keeps worst-case JSON-escaped and multibyte PlanView strictly under 1 MiB", () => {
+    const worstControl = decodePlanView(buildWorstCasePlanView("\u001f"));
+    const controlBytes = Buffer.byteLength(JSON.stringify(worstControl), "utf8");
+    expect(controlBytes).toBeLessThan(PLAN_VIEW_MAX_BYTES);
+
+    const worstMixed = decodePlanView(buildWorstCasePlanView('\u001f"\\\u0800😀'));
+    const mixedBytes = Buffer.byteLength(JSON.stringify(worstMixed), "utf8");
+    expect(mixedBytes).toBeLessThan(PLAN_VIEW_MAX_BYTES);
+  });
+});
+
+describe("planWire schemas and shared wire extensions", () => {
+  it("validates ID and ref patterns", () => {
+    const ok = (decoder: (value: unknown) => { readonly _tag: string }, value: unknown) =>
+      decoder(value)._tag === "Success";
+
+    expect(ok(decodePlanId, "plan_abc-123")).toBe(true);
+    expect(ok(decodePlanId, "other_abc")).toBe(false);
+    expect(ok(decodePlanId, `plan_${"a".repeat(36)}`)).toBe(false);
+
+    expect(ok(decodePlanNodeId, "seam-1")).toBe(true);
+    expect(ok(decodePlanNodeId, "Bad_Id")).toBe(false);
+
+    expect(ok(decodePlanFindingId, "F1")).toBe(true);
+    expect(ok(decodePlanFindingId, "F99999")).toBe(true);
+    expect(ok(decodePlanFindingId, "F0")).toBe(false);
+    expect(ok(decodePlanFindingId, "F100000")).toBe(false);
+
+    expect(ok(decodePlanDecisionId, "D1")).toBe(true);
+    expect(ok(decodePlanDecisionId, "D0")).toBe(false);
+
+    expect(ok(decodePlanBaseRef, "HEAD~1")).toBe(true);
+    expect(ok(decodePlanBaseRef, "refs/heads/main")).toBe(true);
+    expect(ok(decodePlanBaseRef, "-bad-flag")).toBe(false);
+
+    expect(ok(decodePlanInterfaceName, "api.v1/PlanView:type_1-a")).toBe(true);
+    expect(ok(decodePlanInterfaceName, "1bad")).toBe(false);
+
+    expect(ok(decodePlanCommitSha, "a".repeat(40))).toBe(true);
+    expect(ok(decodePlanCommitSha, "0".repeat(64))).toBe(true);
+    expect(ok(decodePlanCommitSha, "a".repeat(39))).toBe(false);
+    expect(ok(decodePlanCommitSha, "A".repeat(40))).toBe(false);
+
+    expect(ok(decodePlanDiffHash, "0".repeat(64))).toBe(true);
+    expect(ok(decodePlanDiffHash, "0".repeat(40))).toBe(false);
+  });
+
+  it("enforces ResolveDecisionRequest decode vs 422 semantic boundary", () => {
+    expect(
+      decodeResolveDecisionRequest({
+        expectedRevision: 1,
+        answer: { kind: "option", optionId: "opt-1", note: "looks good" },
+        deferLinkedFindings: true,
+      })._tag,
+    ).toBe("Success");
+
+    expect(
+      decodeResolveDecisionRequest({
+        expectedRevision: 1,
+        answer: { kind: "custom", text: "   " },
+        deferLinkedFindings: false,
+      })._tag,
+    ).toBe("Success");
+
+    expect(
+      decodeResolveDecisionRequest({
+        expectedRevision: 1,
+        answer: { kind: "custom", text: "answer", note: "should trigger 422" },
+        deferLinkedFindings: false,
+      })._tag,
+    ).toBe("Success");
+
+    expect(
+      decodeResolveDecisionRequest({
+        expectedRevision: 1,
+        answer: { kind: "custom", text: "" },
+        deferLinkedFindings: false,
+      })._tag,
+    ).toBe("Failure");
+
+    expect(
+      decodeResolveDecisionRequest({
+        expectedRevision: 1,
+        answer: { kind: "bogus", text: "x" },
+        deferLinkedFindings: false,
+      })._tag,
+    ).toBe("Failure");
+  });
+
+  it("extends OpsSection, HoldKind, HoldItem, OpsPartialResponse, and OrchErrorResponse", () => {
+    expect(decodeOpsSection("plan")).toBe("plan");
+    expect(decodeHoldKind("plan_decision")).toBe("plan_decision");
+
+    const hold = decodeHoldItem({
+      id: "decision:plan_1:D1",
+      section: "waiting",
+      kind: "plan_decision",
+      title: "Ship Wave A?",
+      detail: null,
+      threadId: null,
+      planDecisionId: "D1",
+    });
+    expect(hold.planDecisionId).toBe("D1");
+
+    const partial = decodeOpsPartialResponse({
+      version: 1,
+      plan: emptyPlanView(),
+    });
+    expect(partial.plan?.plan).toBeNull();
+
+    const stale = decodeOrchErrorResponse({
+      error: "stale",
+      message: "Plan changed.",
+      currentPlanId: null,
+      currentRevision: 4,
+    });
+    expect(stale.currentPlanId).toBeNull();
+
+    const conflict = decodeOrchErrorResponse({
+      error: "conflict",
+      message: "Prerequisites incomplete.",
+      reason: "prerequisites",
+      prerequisites: [{ nodeId: "seam-1", status: "running" }],
+    });
+    expect(conflict.reason).toBe("prerequisites");
+    expect(conflict.prerequisites).toEqual([{ nodeId: "seam-1", status: "running" }]);
+  });
+});

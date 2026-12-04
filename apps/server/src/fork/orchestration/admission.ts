@@ -2,6 +2,7 @@ import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -29,7 +30,9 @@ import {
 } from "../workflows/scriptHooks.ts";
 import { requestBubble } from "./bubbleUp.ts";
 import * as Bus from "./bus.ts";
+import { setPlanMetadataListener } from "./membership.ts";
 import { cachedMembership, registerAdmittedWorker, rootModeOf } from "./membershipCache.ts";
+import { bootPlanRecover, handlePlanMetadataUpdate } from "./plan.ts";
 import { putCooldown } from "./roles/cooldowns.ts";
 import { OrchStore, OrchStoreError, type ReservationKind, type ReservationRow } from "./store.ts";
 import { isPreExecutionFailure, limitReasonOf, cooldownFromFailure } from "./roles/cooldowns.ts";
@@ -225,6 +228,8 @@ export const releaseRefusedSlot = Effect.fn("OrchAdmission.releaseRefused")(func
 
 const dispatching = new Map<string, number>();
 
+export const isDispatching = (reservationId: string): boolean => dispatching.has(reservationId);
+
 /** Marks a live reservation as dispatching under its root lock, the lock a sweep abandons under; none when it was released first. */
 export const whileDispatching = Effect.fn("OrchAdmission.whileDispatching")(function* <A, E, R>(
   row: ReservationRow,
@@ -266,6 +271,11 @@ const endWorkerOf = Effect.fn("OrchAdmission.endWorker")(function* (childRunId: 
   if (yield* store.markEnded(member.threadId, at)) {
     publishSummary(member.rootThreadId);
     Bus.publish({ type: "ops", rootThreadId: member.rootThreadId, sections: ["tree"] });
+    if (
+      yield* store.plans.hasActivePlan(member.rootThreadId).pipe(Effect.orElseSucceed(() => false))
+    ) {
+      Bus.publish({ type: "ops", rootThreadId: member.rootThreadId, sections: ["plan"] });
+    }
     requestBubble(member.parentThreadId);
   }
 });
@@ -685,6 +695,15 @@ export const admissionLayer = Layer.effectDiscard(
     const hooks = yield* makeScriptHooks;
     holdScriptHooks("admission");
     installScriptHooks(hooks);
+    const fsOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
+    setPlanMetadataListener((update) =>
+      handlePlanMetadataUpdate(update).pipe(
+        Option.isSome(fsOpt)
+          ? Effect.provideService(FileSystem.FileSystem, fsOpt.value)
+          : (effect) => effect,
+        Effect.ignore,
+      ),
+    );
     const stopListening = onJobChange(onJobChanged);
     const wakes = yield* Bus.subscribeSummary;
     yield* Effect.forkScoped(Stream.runForEach(wakes, () => Effect.sync(capacityFreed)));
@@ -692,14 +711,28 @@ export const admissionLayer = Layer.effectDiscard(
       Effect.sync(() => {
         stopListening();
         installScriptHooks(undefined);
+        setPlanMetadataListener(null);
       }),
     );
     yield* forkParked(
-      openScriptHooksAfter("admission", reconcile(), (cause, failures) =>
-        Effect.logWarning("The orchestration reconciler failed; retrying.", {
-          cause: Cause.pretty(cause),
-          failures,
-        }),
+      openScriptHooksAfter(
+        "admission",
+        reconcile().pipe(
+          Effect.andThen(
+            bootPlanRecover().pipe(
+              Effect.catch((error) =>
+                Effect.logWarning("Plan claim recovery at boot failed.", {
+                  message: String(error),
+                }),
+              ),
+            ),
+          ),
+        ),
+        (cause, failures) =>
+          Effect.logWarning("The orchestration reconciler failed; retrying.", {
+            cause: Cause.pretty(cause),
+            failures,
+          }),
       ).pipe(
         Effect.andThen(
           Effect.forever(

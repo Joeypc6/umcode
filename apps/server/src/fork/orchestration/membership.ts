@@ -763,6 +763,33 @@ type Deferred = Effect.Effect<
   OrchStore | ThreadManagementService.ThreadManagementService
 >;
 
+export interface PlanMetadataUpdate {
+  readonly rootThreadId: string;
+  readonly planId: string;
+  readonly nodeId: string;
+  readonly threadId: string;
+  readonly worktreePath: string | null;
+}
+
+export type PlanMetadataListener = (update: PlanMetadataUpdate) => Deferred;
+
+let planMetadataListener: PlanMetadataListener | null = null;
+
+export const setPlanMetadataListener = (listener: PlanMetadataListener | null): void => {
+  planMetadataListener = listener;
+};
+
+const notePlanThreadEnded = (
+  store: OrchStore["Service"],
+  rootThreadId: string,
+  publish: (message: Parameters<typeof Bus.publish>[0]) => void,
+) =>
+  Effect.flatMap(store.plans.hasActivePlan(rootThreadId), (active) =>
+    active
+      ? Effect.sync(() => publish({ type: "ops", rootThreadId, sections: ["plan"] }))
+      : Effect.void,
+  );
+
 // A queued steer lands when its queued run starts or is dropped, or its message moves into the target run.
 const STEER_EVENTS: ReadonlySet<string> = new Set([
   "run.updated",
@@ -849,6 +876,7 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
       }
       if (yield* workerTerminal({ ...origin, childRunId: runId })) {
         yield* store.markEnded(thread.id, at);
+        yield* notePlanThreadEnded(store, parent.rootThreadId, publish);
       }
       publish({ type: "members", rootThreadId: parent.rootThreadId, threadIds: [thread.id] });
       publish({ type: "summary", rootThreadId: parent.rootThreadId });
@@ -878,7 +906,10 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         const child = yield* store.getMember(task.childThreadId);
         if (child !== null) yield* enqueueFailoverNote(child, task.id, at);
       }
-      if (task.childThreadId !== null) yield* store.markEnded(task.childThreadId, at);
+      if (task.childThreadId !== null) {
+        yield* store.markEnded(task.childThreadId, at);
+        yield* notePlanThreadEnded(store, rootThreadId, publish);
+      }
       if (owner !== undefined) defer(Effect.sync(() => requestBubble(task.threadId)));
       yield* store.releaseByChild(
         {
@@ -925,6 +956,19 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
     if (member !== undefined) pingTree(member.rootThreadId, event.type === "run.updated");
     return false;
   }
+  if (event.type === "thread.metadata-updated") {
+    const bound = yield* store.plans.findRunningNodeByThread(event.threadId);
+    if (bound !== null && planMetadataListener !== null) {
+      const listener = planMetadataListener;
+      defer(
+        listener({
+          ...bound,
+          worktreePath: event.payload.worktreePath ?? null,
+        }),
+      );
+    }
+    return false;
+  }
   if (event.type === "thread.deleted") {
     const id = event.threadId;
     const member = membershipOf(id);
@@ -951,6 +995,7 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         rootThreadId: row.rootThreadId,
         sections: ["todos", "holds", "flags"],
       });
+      yield* notePlanThreadEnded(store, row.rootThreadId, publish);
     }
     return member !== undefined || root !== null;
   }
@@ -975,10 +1020,13 @@ const commitStoredEvent = Effect.fn("OrchMembership.commitEvent")(function* (
       return handled;
     }),
   );
-  // Lock before the transaction on root deletion so outbox delivery cannot race with binding removal.
+  // Lock thread before plan before transaction on root deletion to match the global lock order.
   const relevant =
     stored.event.type === "thread.deleted"
-      ? yield* store.withThreadLock(stored.event.threadId, run)
+      ? yield* store.withThreadLock(
+          stored.event.threadId,
+          store.withPlanLock(stored.event.threadId, run),
+        )
       : yield* run;
   for (const effect of after) yield* effect;
   return relevant;
@@ -996,6 +1044,7 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const workflows = yield* Effect.serviceOption(WorkflowsJobStore);
   const at = DateTime.formatIso(yield* DateTime.now);
+  let endedAny = false;
   const queue: Array<{ readonly id: string; readonly depth: number }> = [
     { id: rootThreadId, depth: 0 },
   ];
@@ -1037,7 +1086,9 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
           source,
         ),
       );
-      if (TERMINAL.has(statusOf.get(child) ?? "")) yield* store.markEnded(child, at);
+      if (TERMINAL.has(statusOf.get(child) ?? "") && (yield* store.markEnded(child, at))) {
+        endedAny = true;
+      }
       queue.push({ id: child, depth: next.depth + 1 });
     }
     if (Option.isNone(workflows)) continue;
@@ -1063,9 +1114,14 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
           source,
         ),
       );
-      if (yield* workerTerminal(worker)) yield* store.markEnded(threadId, at);
+      if ((yield* workerTerminal(worker)) && (yield* store.markEnded(threadId, at))) {
+        endedAny = true;
+      }
       queue.push({ id: threadId, depth: next.depth + 1 });
     }
+  }
+  if (endedAny && (yield* store.plans.hasActivePlan(rootThreadId))) {
+    Bus.publish({ type: "ops", rootThreadId, sections: ["plan"] });
   }
 });
 
@@ -1080,7 +1136,7 @@ const rootIsLive = Effect.fn("OrchMembership.rootIsLive")(function* (rootThreadI
   const at = DateTime.formatIso(yield* DateTime.now);
   const deleted = yield* store.withThreadLock(
     rootThreadId,
-    store.transaction(store.deleteRoot(rootThreadId, at)),
+    store.withPlanLock(rootThreadId, store.transaction(store.deleteRoot(rootThreadId, at))),
   );
   if (deleted) {
     const evicted = evictTree(rootThreadId);

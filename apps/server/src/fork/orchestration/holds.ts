@@ -25,6 +25,14 @@ const FLAG_TITLES = {
 
 const tid = (threadId: string) => ThreadId.make(threadId);
 
+const truncateTitle = (text: string, maxChars: number): string => {
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return text.slice(0, end);
+};
+
 /** One aggregation of what keeps a tree open: what runs, and what waits on someone. */
 export const computeHolds = Effect.fn("OrchHolds.compute")(function* (rootThreadId: string) {
   const store = yield* OrchStore;
@@ -182,6 +190,21 @@ export const computeHolds = Effect.fn("OrchHolds.compute")(function* (rootThread
       flagKind: flag.kind,
       flagEpisode: flag.episode,
       ...(flag.detail.todoId === undefined ? {} : { todoId: flag.detail.todoId }),
+    });
+  }
+
+  for (const decision of yield* store.plans.listPendingDecisionHolds(rootThreadId)) {
+    waiting.push({
+      id: `decision:${decision.planId}:${decision.decisionId}`,
+      section: "waiting",
+      kind: "plan_decision",
+      title: truncateTitle(decision.question, 200),
+      detail:
+        decision.prerequisitesPending > 0
+          ? `${decision.decisionId} (${decision.prerequisitesPending} prerequisite${decision.prerequisitesPending === 1 ? "" : "s"} pending)`
+          : `${decision.decisionId} awaiting owner answer`,
+      threadId: tid(rootThreadId),
+      planDecisionId: decision.decisionId,
     });
   }
 

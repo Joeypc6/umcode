@@ -36,6 +36,7 @@ import {
   checklistProgress,
   dismissibleFlag,
   findFlag,
+  holdBadgeLabel,
   holdSections,
   holdTarget,
   recentJournal,
@@ -430,17 +431,20 @@ function HoldRow({
   shown,
   openThread,
   onOpenScripts,
+  onOpenPlan,
   actions,
 }: {
   readonly item: HoldItem;
   readonly shown: ScopedThreadRef;
   readonly openThread: OpenThread;
   readonly onOpenScripts: () => void;
+  readonly onOpenPlan: (() => void) | undefined;
   readonly actions: Actions;
 }) {
   const openPrLink = useOpenPrLink(shown);
   const target = holdTarget(item);
   const flag = dismissibleFlag(item);
+  const badgeLabel = holdBadgeLabel(item);
   const text = (
     <>
       <span className="min-w-0 truncate font-medium">{item.title}</span>
@@ -467,6 +471,10 @@ function HoldRow({
         <button type="button" className={className} onClick={onOpenScripts}>
           {text}
         </button>
+      ) : target._tag === "plan" && onOpenPlan !== undefined ? (
+        <button type="button" className={className} onClick={onOpenPlan}>
+          {text}
+        </button>
       ) : target._tag === "thread" ? (
         <button type="button" className={className} {...openThread(target.threadId)}>
           {text}
@@ -474,10 +482,20 @@ function HoldRow({
       ) : (
         <span className={className}>{text}</span>
       )}
+      {badgeLabel === null ? null : (
+        <Badge size="sm" variant="warning">
+          {badgeLabel}
+        </Badge>
+      )}
       {item.needsRecheck === true ? (
         <Badge size="sm" variant="warning">
           Needs recheck
         </Badge>
+      ) : null}
+      {target._tag === "plan" && onOpenPlan !== undefined ? (
+        <Button size="xs" variant="outline" onClick={onOpenPlan}>
+          Open Plan
+        </Button>
       ) : null}
       {flag === null || !actions.canOperate ? null : (
         <Button
@@ -504,12 +522,14 @@ function HoldsSections({
   shown,
   openThread,
   onOpenScripts,
+  onOpenPlan,
   actions,
 }: {
   readonly holds: HoldsView;
   readonly shown: ScopedThreadRef;
   readonly openThread: OpenThread;
   readonly onOpenScripts: () => void;
+  readonly onOpenPlan: (() => void) | undefined;
   readonly actions: Actions;
 }) {
   const sections = holdSections(holds).filter((section) => section.items.length > 0);
@@ -535,6 +555,7 @@ function HoldsSections({
                 shown={shown}
                 openThread={openThread}
                 onOpenScripts={onOpenScripts}
+                onOpenPlan={onOpenPlan}
                 actions={actions}
               />
             ))}
@@ -582,6 +603,7 @@ export function TodosHoldsTab({
   flags,
   threadTitles,
   onOpenScripts,
+  onOpenPlan,
   onChanged,
 }: {
   readonly shown: ScopedThreadRef;
@@ -592,6 +614,7 @@ export function TodosHoldsTab({
   readonly flags: ReadonlyArray<FlagView>;
   readonly threadTitles: ReadonlyMap<string, string>;
   readonly onOpenScripts: () => void;
+  readonly onOpenPlan?: () => void;
   readonly onChanged: () => void;
 }) {
   const canOperate = useEnvironmentScope(shown.environmentId, AuthOrchestrationOperateScope);
@@ -684,6 +707,7 @@ export function TodosHoldsTab({
           shown={shown}
           openThread={openThread}
           onOpenScripts={onOpenScripts}
+          onOpenPlan={onOpenPlan}
           actions={actions}
         />
       )}

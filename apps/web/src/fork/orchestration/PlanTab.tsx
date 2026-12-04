@@ -1,0 +1,1435 @@
+/* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import { useAtomRefresh, useAtomSet, useAtomValue } from "@effect/atom-react";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { threadKey } from "@t3tools/client-runtime/state/entities";
+import {
+  AuthOrchestrationOperateScope,
+  type ScopedThreadRef,
+  type ThreadId,
+} from "@t3tools/contracts";
+import { useNavigate } from "@tanstack/react-router";
+import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { AsyncResult } from "effect/reactivity";
+import {
+  AlertTriangleIcon,
+  ArchiveIcon,
+  CheckCircle2Icon,
+  ChevronRightIcon,
+  ExternalLinkIcon,
+  GitBranchIcon,
+  ListTreeIcon,
+  RotateCcwIcon,
+  XIcon,
+} from "lucide-react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
+
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import { Checkbox } from "~/components/ui/checkbox";
+import { Input } from "~/components/ui/input";
+import { Textarea } from "~/components/ui/textarea";
+import { getLocalStorageItem, setLocalStorageItem } from "~/hooks/useLocalStorage";
+import { useSideThreadTrigger } from "~/hooks/useSideThreadTrigger";
+import { observeResize } from "~/lib/observeResize";
+import { openSideThread } from "~/lib/sideChatPane";
+import { cn } from "~/lib/utils";
+import { useEnvironmentScope } from "~/state/session";
+import { buildThreadRouteParams } from "~/threadRoutes";
+import type { PlanMutation } from "./client";
+import {
+  archivePlanAtom,
+  planOpsAtomFamily,
+  reopenPlanDecisionAtom,
+  resolvePlanDecisionAtom,
+} from "./clientAtoms";
+import {
+  buildPlanTree,
+  layoutPlanDag,
+  PLAN_DAG_HORIZONTAL_MIN_WIDTH,
+  PLAN_NODE_HEIGHT,
+  PLAN_NODE_WIDTH,
+  visibleTreeRows,
+} from "./planDag";
+import type {
+  DecisionAnswerInput,
+  DecisionView,
+  FindingView,
+  GateView,
+  PlanHeader,
+  PlanNodeId,
+  PlanNodeKind,
+  PlanNodeStatus,
+  PlanNodeView,
+  PlanView,
+  ValidationIssue,
+} from "./planWire";
+
+const PLAN_VIEWS = ["tree", "dag"] as const;
+type PlanViewMode = (typeof PLAN_VIEWS)[number];
+const PLAN_VIEW_STORAGE_KEY = "umcode:orch:plan-view";
+const PlanViewModeSchema = Schema.Literals(PLAN_VIEWS);
+
+const NAME_CLIP = 24;
+const clipText = (value: string, max = NAME_CLIP) =>
+  value.length > max ? `${value.slice(0, max - 1)}…` : value;
+
+function readPlanViewMode(): PlanViewMode {
+  try {
+    return getLocalStorageItem(PLAN_VIEW_STORAGE_KEY, PlanViewModeSchema) ?? "tree";
+  } catch {
+    return "tree";
+  }
+}
+
+function writePlanViewMode(mode: PlanViewMode) {
+  try {
+    setLocalStorageItem(PLAN_VIEW_STORAGE_KEY, mode, PlanViewModeSchema);
+  } catch {
+    // Storage may be blocked; keep the choice in session state only.
+  }
+}
+
+const NODE_STATUS_VARIANT: Record<
+  PlanNodeStatus,
+  "secondary" | "info" | "success" | "error" | "warning"
+> = {
+  pending: "secondary",
+  running: "info",
+  done: "success",
+  failed: "error",
+  blocked: "warning",
+};
+
+const NODE_KIND_LABEL: Record<PlanNodeKind, string> = {
+  seam: "seam",
+  lane: "lane",
+  build: "build",
+  review: "review",
+  decision: "decision",
+};
+
+const FINDING_SEVERITY_VARIANT: Record<
+  FindingView["severity"],
+  "error" | "warning" | "info" | "secondary"
+> = {
+  P0: "error",
+  P1: "warning",
+  P2: "info",
+  info: "secondary",
+};
+
+function useOpenPlanThread(shown: ScopedThreadRef, panelRef: ScopedThreadRef) {
+  const trigger = useSideThreadTrigger();
+  const navigate = useNavigate();
+  return (threadId: string) =>
+    trigger((intent) =>
+      openSideThread({
+        threadRef: scopeThreadRef(shown.environmentId, threadId as ThreadId),
+        panelRef,
+        intent,
+        navigate: (target) =>
+          void navigate({
+            to: "/$environmentId/$threadId",
+            params: buildThreadRouteParams(target),
+          }),
+      }),
+    );
+}
+
+type OpenPlanThread = ReturnType<typeof useOpenPlanThread>;
+
+function resolveCollisionPairs(
+  issue: ValidationIssue,
+  nodeById: ReadonlyMap<PlanNodeId, PlanNodeView>,
+): ReadonlyArray<string> {
+  if (issue.patterns === undefined || issue.patterns.length === 0) return [];
+  const firstNode = issue.nodeIds[0] === undefined ? undefined : nodeById.get(issue.nodeIds[0]);
+  const secondNode = issue.nodeIds[1] === undefined ? undefined : nodeById.get(issue.nodeIds[1]);
+  return issue.patterns.map(([firstIdx, secondIdx]) => {
+    const left = firstNode?.ownedFiles[firstIdx] ?? `#${firstIdx}`;
+    const right = secondNode?.ownedFiles[secondIdx] ?? `#${secondIdx}`;
+    return `${left} ↔ ${right}`;
+  });
+}
+
+function formatConflictMessage(
+  result: Extract<PlanMutation<unknown>, { readonly _tag: "Conflict" }>,
+): string {
+  const parts: Array<string> = [result.message];
+  if (result.prerequisites !== undefined && result.prerequisites.length > 0) {
+    const waiting = result.prerequisites
+      .filter((prereq) => prereq.status !== "done")
+      .map((prereq) => `${prereq.nodeId} (${prereq.status})`);
+    if (waiting.length > 0) parts.push(`Waiting on: ${waiting.join(", ")}.`);
+  }
+  if (result.affected !== undefined && result.affected.length > 0) {
+    parts.push(`Affected nodes: ${result.affected.join(", ")}.`);
+  }
+  return parts.join(" ");
+}
+
+function formatBaseStatus(node: PlanNodeView): string | null {
+  if (node.baseSource === "unknown") return "Base unknown: supply an explicit baseRef";
+  if (
+    (node.baseSource === "prepared" || node.baseSource === "manual") &&
+    node.baseCommitSha !== null
+  ) {
+    return `base ${node.baseCommitSha.slice(0, 12)} (${node.baseSource})`;
+  }
+  if (
+    !node.worktreeBound &&
+    node.baseSource === null &&
+    (node.launchAttemptId !== null || node.status === "running")
+  ) {
+    return "Base pending: worktree still being prepared";
+  }
+  return null;
+}
+
+type AnswerDraft =
+  | { readonly kind: "none" }
+  | { readonly kind: "option"; readonly optionId: string; readonly note: string }
+  | { readonly kind: "custom"; readonly text: string };
+
+function PendingDecisionCard({
+  planId,
+  rootThreadId,
+  decision,
+  findingById,
+  canOperate,
+  onMutated,
+}: {
+  readonly planId: PlanHeader["planId"];
+  readonly rootThreadId: string;
+  readonly decision: DecisionView;
+  readonly findingById: ReadonlyMap<string, FindingView>;
+  readonly canOperate: boolean;
+  readonly onMutated: () => void;
+}) {
+  const resolveDecision = useAtomSet(resolvePlanDecisionAtom, { mode: "promiseExit" });
+  const [answer, setAnswer] = useState<AnswerDraft>({ kind: "none" });
+  const [deferLinkedFindings, setDeferLinkedFindings] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [affectedNodes, setAffectedNodes] = useState<ReadonlyArray<string>>([]);
+
+  const incompletePrereqs = decision.prerequisites.filter((prereq) => prereq.status !== "done");
+  const blockedByPrereqs = incompletePrereqs.length > 0;
+  const canSubmit =
+    answer.kind === "option" || (answer.kind === "custom" && answer.text.trim().length > 0);
+
+  const submit = async () => {
+    if (!canOperate || blockedByPrereqs || !canSubmit) return;
+    const payloadAnswer: DecisionAnswerInput =
+      answer.kind === "option"
+        ? {
+            kind: "option",
+            optionId: answer.optionId,
+            ...(answer.note.trim().length > 0 ? { note: answer.note } : {}),
+          }
+        : { kind: "custom", text: answer.text };
+
+    setBusy(true);
+    setError(null);
+    setAffectedNodes([]);
+    const exit = await resolveDecision({
+      threadId: rootThreadId,
+      planId,
+      decisionId: decision.decisionId,
+      request: {
+        expectedRevision: decision.revision,
+        answer: payloadAnswer,
+        deferLinkedFindings: decision.linkedFindingIds.length > 0 ? deferLinkedFindings : false,
+      },
+    });
+    setBusy(false);
+    if (Exit.isFailure(exit)) {
+      setError("Could not reach the server.");
+      return;
+    }
+    const result = exit.value;
+    switch (result._tag) {
+      case "Done":
+        onMutated();
+        return;
+      case "Stale":
+        setError("Changed elsewhere; reloaded.");
+        onMutated();
+        return;
+      case "NotFound":
+        setError("This decision no longer exists.");
+        onMutated();
+        return;
+      case "Conflict":
+        setAffectedNodes(result.affected ?? []);
+        setError(formatConflictMessage(result));
+        return;
+      case "Invalid":
+      case "Forbidden":
+      case "Failed":
+        setError(result.message);
+        return;
+    }
+  };
+
+  return (
+    <li
+      data-umcode-plan-decision={decision.decisionId}
+      data-umcode-decision-status="pending"
+      className="flex flex-col gap-2 rounded-md border border-l-4 border-l-warning p-2.5 text-sm"
+    >
+      <div className="flex items-start gap-1.5">
+        <Badge size="sm" variant="warning">
+          {decision.decisionId}
+        </Badge>
+        <span className="min-w-0 flex-1 font-medium">{decision.question}</span>
+      </div>
+
+      {decision.prerequisites.length > 0 ? (
+        <div className="flex flex-col gap-1">
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="text-xs text-muted-foreground">Prerequisites:</span>
+            {decision.prerequisites.map((prereq) => (
+              <Badge
+                key={prereq.nodeId}
+                size="sm"
+                variant={prereq.status === "done" ? "success" : "warning"}
+              >
+                {prereq.nodeId}: {prereq.status}
+              </Badge>
+            ))}
+          </div>
+          {blockedByPrereqs ? (
+            <p className="text-xs text-muted-foreground" data-umcode-decision-waiting>
+              Waiting on: {incompletePrereqs.map((prereq) => prereq.nodeId).join(", ")}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
+      {decision.linkedFindingIds.length > 0 ? (
+        <div className="flex flex-col gap-1.5">
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="text-xs text-muted-foreground">Linked findings:</span>
+            {decision.linkedFindingIds.map((findingId) => {
+              const found = findingById.get(findingId);
+              return found === undefined ? (
+                <span
+                  key={findingId}
+                  data-umcode-linked-finding={findingId}
+                  data-umcode-missing-finding="true"
+                  className="inline-flex items-center rounded-sm border border-dashed px-1.5 py-0.5 text-2xs text-muted-foreground"
+                >
+                  {findingId} (unavailable)
+                </span>
+              ) : (
+                <Badge
+                  key={findingId}
+                  size="sm"
+                  variant={FINDING_SEVERITY_VARIANT[found.severity]}
+                  data-umcode-linked-finding={findingId}
+                >
+                  {found.findingId} · {found.severity}: {clipText(found.summary, 40)}
+                </Badge>
+              );
+            })}
+          </div>
+          {canOperate ? (
+            <label className="flex items-center gap-1.5 text-xs">
+              <Checkbox
+                checked={deferLinkedFindings}
+                disabled={busy}
+                onCheckedChange={(next) => setDeferLinkedFindings(next === true)}
+              />
+              <span>Defer linked findings ({decision.linkedFindingIds.join(", ")})</span>
+            </label>
+          ) : null}
+        </div>
+      ) : null}
+
+      {decision.options.length > 0 ? (
+        <div
+          role="group"
+          aria-label={`Options for ${decision.decisionId}`}
+          className="flex flex-wrap gap-1.5"
+        >
+          {decision.options.map((option) => {
+            const selected = answer.kind === "option" && answer.optionId === option.id;
+            return (
+              <Button
+                key={option.id}
+                type="button"
+                size="xs"
+                variant={selected ? "default" : "outline"}
+                aria-pressed={selected}
+                disabled={!canOperate || busy}
+                onClick={() =>
+                  setAnswer((current) =>
+                    current.kind === "option" && current.optionId === option.id
+                      ? { kind: "none" }
+                      : {
+                          kind: "option",
+                          optionId: option.id,
+                          note: current.kind === "option" ? current.note : "",
+                        },
+                  )
+                }
+              >
+                {option.label}
+              </Button>
+            );
+          })}
+        </div>
+      ) : null}
+
+      {canOperate && answer.kind === "option" ? (
+        <Input
+          size="sm"
+          aria-label={`Option note for ${decision.decisionId}`}
+          placeholder="Optional note for selected option…"
+          disabled={busy}
+          value={answer.note}
+          onChange={(event) => {
+            const nextNote = event.target.value;
+            setAnswer((current) =>
+              current.kind === "option" ? { ...current, note: nextNote } : current,
+            );
+          }}
+        />
+      ) : null}
+
+      {canOperate ? (
+        <Textarea
+          size="sm"
+          rows={2}
+          aria-label={`Custom answer for ${decision.decisionId}`}
+          placeholder="Write a custom answer…"
+          disabled={busy}
+          value={answer.kind === "custom" ? answer.text : ""}
+          onChange={(event) => {
+            const nextText = event.target.value;
+            setAnswer(
+              nextText.length === 0 ? { kind: "none" } : { kind: "custom", text: nextText },
+            );
+          }}
+        />
+      ) : null}
+
+      {canOperate ? (
+        <div className="flex items-center gap-2">
+          <Button
+            type="button"
+            size="xs"
+            disabled={busy || blockedByPrereqs || !canSubmit}
+            onClick={() => void submit()}
+          >
+            Resolve
+          </Button>
+          {answer.kind === "option" ? (
+            <span className="text-xs text-muted-foreground">Option: {answer.optionId}</span>
+          ) : answer.kind === "custom" ? (
+            <span className="text-xs text-muted-foreground">Custom answer</span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {error === null ? null : (
+        <div role="status" className="flex flex-col gap-1 text-xs text-destructive-foreground">
+          <p>{error}</p>
+          {affectedNodes.length > 0 ? (
+            <div className="flex flex-wrap gap-1">
+              {affectedNodes.map((nodeId) => (
+                <Badge key={nodeId} size="sm" variant="error">
+                  {nodeId}
+                </Badge>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      )}
+    </li>
+  );
+}
+
+function ResolvedDecisionCard({
+  planId,
+  rootThreadId,
+  decision,
+  canOperate,
+  onMutated,
+}: {
+  readonly planId: PlanHeader["planId"];
+  readonly rootThreadId: string;
+  readonly decision: DecisionView;
+  readonly canOperate: boolean;
+  readonly onMutated: () => void;
+}) {
+  const reopenDecision = useAtomSet(reopenPlanDecisionAtom, { mode: "promiseExit" });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [affectedNodes, setAffectedNodes] = useState<ReadonlyArray<string>>([]);
+
+  const reopen = async () => {
+    if (!canOperate) return;
+    setBusy(true);
+    setError(null);
+    setAffectedNodes([]);
+    const exit = await reopenDecision({
+      threadId: rootThreadId,
+      planId,
+      decisionId: decision.decisionId,
+      request: { expectedRevision: decision.revision },
+    });
+    setBusy(false);
+    if (Exit.isFailure(exit)) {
+      setError("Could not reach the server.");
+      return;
+    }
+    const result = exit.value;
+    switch (result._tag) {
+      case "Done":
+        onMutated();
+        return;
+      case "Stale":
+        setError("Changed elsewhere; reloaded.");
+        onMutated();
+        return;
+      case "NotFound":
+        setError("This decision no longer exists.");
+        onMutated();
+        return;
+      case "Conflict":
+        setAffectedNodes(result.affected ?? []);
+        setError(formatConflictMessage(result));
+        return;
+      case "Invalid":
+      case "Forbidden":
+      case "Failed":
+        setError(result.message);
+        return;
+    }
+  };
+
+  return (
+    <li
+      data-umcode-plan-decision={decision.decisionId}
+      data-umcode-decision-status="resolved"
+      className="flex flex-col gap-1.5 rounded-md border p-2 text-xs"
+    >
+      <div className="flex items-start gap-1.5">
+        <Badge size="sm" variant="success">
+          {decision.decisionId}
+        </Badge>
+        <span className="min-w-0 flex-1 font-medium text-sm">{decision.question}</span>
+        {canOperate ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={busy}
+            aria-label={`Reopen ${decision.decisionId}`}
+            onClick={() => void reopen()}
+          >
+            <RotateCcwIcon aria-hidden />
+            Reopen
+          </Button>
+        ) : null}
+      </div>
+      {decision.answer === null ? null : (
+        <p className="text-muted-foreground">
+          {decision.optionId === null ? null : (
+            <span className="font-medium text-foreground">[{decision.optionId}] </span>
+          )}
+          {decision.answer}
+          {decision.answerTruncated ? " (truncated)" : ""}
+        </p>
+      )}
+      {decision.deferredFindingIds.length > 0 ? (
+        <p className="text-muted-foreground">
+          Deferred findings: {decision.deferredFindingIds.join(", ")}
+        </p>
+      ) : null}
+      {error === null ? null : (
+        <div role="status" className="flex flex-col gap-1 text-xs text-destructive-foreground">
+          <p>{error}</p>
+          {affectedNodes.length > 0 ? (
+            <div className="flex flex-wrap gap-1" data-umcode-reopen-affected>
+              {affectedNodes.map((nodeId) => (
+                <Badge key={nodeId} size="sm" variant="error">
+                  {nodeId}
+                </Badge>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      )}
+    </li>
+  );
+}
+
+function GateIssueList({
+  issues,
+  severity,
+  nodeById,
+}: {
+  readonly issues: ReadonlyArray<ValidationIssue>;
+  readonly severity: "error" | "warning";
+  readonly nodeById: ReadonlyMap<PlanNodeId, PlanNodeView>;
+}) {
+  if (issues.length === 0) return null;
+  return (
+    <ul className="flex flex-col gap-1">
+      {issues.map((issue) => {
+        const pairs = resolveCollisionPairs(issue, nodeById);
+        return (
+          <li
+            key={issue.key}
+            data-umcode-gate-issue={issue.code}
+            className="flex flex-col gap-0.5 rounded-sm border px-2 py-1 text-xs"
+          >
+            <div className="flex flex-wrap items-center gap-1">
+              <Badge size="sm" variant={severity === "error" ? "error" : "warning"}>
+                {issue.code}
+              </Badge>
+              {issue.nodeIds.length > 0 ? (
+                <span className="font-mono text-2xs text-muted-foreground">
+                  {issue.nodeIds.join(", ")}
+                </span>
+              ) : null}
+              {issue.interface === undefined ? null : (
+                <Badge size="sm" variant="outline">
+                  {issue.interface}
+                </Badge>
+              )}
+            </div>
+            <span>{issue.detail}</span>
+            {pairs.length > 0 ? (
+              <span
+                className="font-mono text-2xs text-muted-foreground"
+                data-umcode-collision-patterns
+              >
+                {pairs.join("; ")}
+              </span>
+            ) : null}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function GateAndFindingsBar({
+  gate,
+  findings,
+  openP0,
+  nodeById,
+}: {
+  readonly gate: GateView;
+  readonly findings: ReadonlyArray<FindingView>;
+  readonly openP0: number;
+  readonly nodeById: ReadonlyMap<PlanNodeId, PlanNodeView>;
+}) {
+  const [issuesToggle, setIssuesToggle] = useState<boolean | null>(null);
+  const issuesOpen = issuesToggle ?? !gate.valid;
+  let openCount = 0;
+  let assignedCount = 0;
+  let closedCount = 0;
+  let deferredCount = 0;
+  for (const finding of findings) {
+    switch (finding.status) {
+      case "open":
+        openCount += 1;
+        break;
+      case "assigned":
+        assignedCount += 1;
+        break;
+      case "verified_closed":
+        closedCount += 1;
+        break;
+      case "owner_deferred":
+        deferredCount += 1;
+        break;
+    }
+  }
+  const hasIssues = gate.errors.length > 0 || gate.warnings.length > 0;
+  return (
+    <div className="flex flex-col gap-2 rounded-md border p-2 text-xs">
+      <div className="flex flex-wrap items-center gap-1.5" data-umcode-plan-gate>
+        {gate.valid ? (
+          <Badge size="sm" variant="success">
+            <CheckCircle2Icon aria-hidden />
+            Gate-1 valid
+          </Badge>
+        ) : (
+          <Badge size="sm" variant="error">
+            <AlertTriangleIcon aria-hidden />
+            Gate-1: {gate.totalErrors} {gate.totalErrors === 1 ? "error" : "errors"}
+          </Badge>
+        )}
+        {gate.totalWarnings > 0 ? (
+          <Badge size="sm" variant="warning">
+            {gate.totalWarnings} {gate.totalWarnings === 1 ? "warning" : "warnings"}
+          </Badge>
+        ) : null}
+        {gate.truncated ? (
+          <Badge size="sm" variant="warning" data-umcode-gate-truncated="true">
+            Truncated
+          </Badge>
+        ) : null}
+        {hasIssues ? (
+          <button
+            type="button"
+            aria-expanded={issuesOpen}
+            className="ml-auto inline-flex items-center gap-0.5 text-muted-foreground hover:text-foreground"
+            onClick={() => setIssuesToggle(!issuesOpen)}
+          >
+            <ChevronRightIcon
+              aria-hidden
+              className={cn("size-3 transition-transform", issuesOpen && "rotate-90")}
+            />
+            {issuesOpen ? "Hide issues" : "Show issues"}
+          </button>
+        ) : null}
+      </div>
+
+      {hasIssues && issuesOpen ? (
+        <div className="flex flex-col gap-1.5">
+          <GateIssueList issues={gate.errors} severity="error" nodeById={nodeById} />
+          <GateIssueList issues={gate.warnings} severity="warning" nodeById={nodeById} />
+        </div>
+      ) : null}
+
+      <div className="flex flex-wrap items-center gap-1.5" data-umcode-plan-findings>
+        <span className="text-muted-foreground">Findings:</span>
+        <Badge size="sm" variant={openCount > 0 ? "warning" : "secondary"}>
+          Open {openCount}
+        </Badge>
+        <Badge size="sm" variant={assignedCount > 0 ? "info" : "secondary"}>
+          Assigned {assignedCount}
+        </Badge>
+        <Badge size="sm" variant="success">
+          Closed {closedCount}
+        </Badge>
+        <Badge size="sm" variant="outline">
+          Deferred {deferredCount}
+        </Badge>
+        {openP0 > 0 ? (
+          <Badge size="sm" variant="error">
+            {openP0} P0
+          </Badge>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function PlanDagGraph({
+  planView,
+  selectedNodeId,
+  openFindingsByNode,
+  onSelectNode,
+}: {
+  readonly planView: PlanView;
+  readonly selectedNodeId: PlanNodeId | null;
+  readonly openFindingsByNode: ReadonlyMap<PlanNodeId, number>;
+  readonly onSelectNode: (nodeId: PlanNodeId) => void;
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  const markerId = useId();
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- observes container width for vertical vs horizontal DAG layout
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    const update = () => setWidth(container.getBoundingClientRect().width);
+    update();
+    return observeResize(container, update);
+  }, []);
+
+  const orientation = width >= PLAN_DAG_HORIZONTAL_MIN_WIDTH ? "horizontal" : "vertical";
+  const layout = layoutPlanDag(planView, orientation);
+
+  return (
+    <div ref={containerRef} className="flex w-full min-w-0 flex-col gap-2 overflow-x-auto">
+      {layout.hasCycles ? (
+        <p className="text-xs text-warning-foreground" data-umcode-plan-cycle-notice>
+          Cycle detected; back-edges shown dashed.
+        </p>
+      ) : null}
+      {layout.nodes.length === 0 ? (
+        <p className="text-xs text-muted-foreground">No nodes in this plan yet.</p>
+      ) : (
+        <svg
+          role="img"
+          aria-label="Plan dependency graph"
+          width={layout.width}
+          height={layout.height}
+          viewBox={`0 0 ${layout.width} ${layout.height}`}
+          data-orientation={layout.orientation}
+          className="max-w-none text-muted-foreground"
+        >
+          <defs>
+            <marker
+              id={markerId}
+              viewBox="0 0 10 10"
+              refX="9"
+              refY="5"
+              markerWidth="7"
+              markerHeight="7"
+              orient="auto-start-reverse"
+            >
+              <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+            </marker>
+          </defs>
+          {layout.edges.map((edge) => (
+            <path
+              key={edge.id}
+              d={edge.path}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={1.5}
+              strokeDasharray={edge.isBackEdge ? "4 3" : undefined}
+              markerEnd={`url(#${markerId})`}
+              data-umcode-plan-edge={edge.isBackEdge ? "back" : "forward"}
+            />
+          ))}
+          {layout.nodes.map((placed) => {
+            const { node } = placed;
+            const selected = selectedNodeId === node.nodeId;
+            const openCount = openFindingsByNode.get(node.nodeId) ?? 0;
+            const metaParts = [
+              `${NODE_KIND_LABEL[node.kind]} · ${node.status}`,
+              ...(node.ownedFiles.length > 0 ? [`${node.ownedFiles.length}f`] : []),
+              ...(openCount > 0 ? [`${openCount} open`] : []),
+            ];
+            return (
+              <g
+                key={node.nodeId}
+                transform={`translate(${placed.x} ${placed.y})`}
+                data-umcode-plan-dag-node={node.nodeId}
+                role="button"
+                tabIndex={0}
+                aria-label={`${node.title} (${node.kind}, ${node.status})`}
+                className="cursor-pointer outline-none"
+                onClick={() => onSelectNode(node.nodeId)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    onSelectNode(node.nodeId);
+                  }
+                }}
+              >
+                <title>{`${node.title} (${node.nodeId})`}</title>
+                <rect
+                  width={PLAN_NODE_WIDTH}
+                  height={PLAN_NODE_HEIGHT}
+                  rx={10}
+                  className={cn("fill-card", selected ? "stroke-primary" : "stroke-border")}
+                  strokeWidth={selected ? 2 : 1}
+                />
+                <text x={12} y={22} fontSize={12} fontWeight={600} className="fill-foreground">
+                  {clipText(node.title, 22)}
+                </text>
+                <text x={12} y={40} fontSize={10} className="fill-muted-foreground">
+                  {clipText(node.nodeId, 26)}
+                </text>
+                <text x={12} y={56} fontSize={10} className="fill-muted-foreground">
+                  {clipText(metaParts.join(" · "), 28)}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      )}
+    </div>
+  );
+}
+
+function PlanTreeList({
+  planView,
+  collapsed,
+  selectedNodeId,
+  openFindingsByNode,
+  onToggleCollapse,
+  onSelectNode,
+  openThread,
+}: {
+  readonly planView: PlanView;
+  readonly collapsed: ReadonlySet<string>;
+  readonly selectedNodeId: PlanNodeId | null;
+  readonly openFindingsByNode: ReadonlyMap<PlanNodeId, number>;
+  readonly onToggleCollapse: (nodeId: string) => void;
+  readonly onSelectNode: (nodeId: PlanNodeId) => void;
+  readonly openThread: OpenPlanThread;
+}) {
+  const tree = buildPlanTree(planView);
+  const rows = visibleTreeRows(tree, collapsed);
+
+  if (rows.length === 0) {
+    return <p className="text-xs text-muted-foreground">No nodes in this plan yet.</p>;
+  }
+
+  return (
+    <div className="flex flex-col gap-1.5">
+      {tree.hasCycles ? (
+        <p className="text-xs text-warning-foreground" data-umcode-plan-cycle-notice>
+          Cycle detected in plan dependencies.
+        </p>
+      ) : null}
+      <ul role="tree" aria-label="Plan nodes" className="flex flex-col gap-1">
+        {rows.map((row) => {
+          const { node } = row;
+          const openCount = openFindingsByNode.get(node.nodeId) ?? 0;
+          const selected = selectedNodeId === node.nodeId;
+          return (
+            <li
+              key={row.key}
+              role="treeitem"
+              aria-level={row.depth + 1}
+              aria-expanded={row.hasChildren ? !row.isCollapsed : undefined}
+              aria-selected={selected}
+              data-umcode-plan-node={node.nodeId}
+              data-umcode-plan-tree-row={row.key}
+              className={cn(
+                "flex items-center gap-1 rounded-md border px-1.5 py-1 text-xs",
+                selected && "border-primary bg-accent/40",
+                row.isRef && "opacity-75",
+              )}
+              style={{ marginLeft: `${Math.min(row.depth, 6) * 12}px` }}
+            >
+              {row.hasChildren ? (
+                <button
+                  type="button"
+                  className="inline-flex size-4 shrink-0 items-center justify-center text-muted-foreground hover:text-foreground"
+                  aria-label={row.isCollapsed ? `Expand ${node.title}` : `Collapse ${node.title}`}
+                  onClick={() => onToggleCollapse(row.nodeId)}
+                >
+                  <ChevronRightIcon
+                    aria-hidden
+                    className={cn("size-3.5 transition-transform", !row.isCollapsed && "rotate-90")}
+                  />
+                </button>
+              ) : (
+                <span className="size-4 shrink-0" aria-hidden />
+              )}
+
+              <button
+                type="button"
+                aria-pressed={selected}
+                className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-left"
+                onClick={() => onSelectNode(node.nodeId)}
+              >
+                <Badge size="sm" variant="outline">
+                  {NODE_KIND_LABEL[node.kind]}
+                </Badge>
+                <Badge size="sm" variant={NODE_STATUS_VARIANT[node.status]}>
+                  {node.status}
+                </Badge>
+                <span className="min-w-0 truncate font-medium text-sm">{node.title}</span>
+                {row.isCycleRef ? (
+                  <Badge size="sm" variant="warning">
+                    ↻ cycle
+                  </Badge>
+                ) : row.isRef ? (
+                  <Badge size="sm" variant="secondary">
+                    ref
+                  </Badge>
+                ) : null}
+                {node.ownedFiles.length > 0 ? (
+                  <Badge size="sm" variant="secondary" data-umcode-node-files={node.nodeId}>
+                    {node.ownedFiles.length} {node.ownedFiles.length === 1 ? "file" : "files"}
+                  </Badge>
+                ) : null}
+                {openCount > 0 ? (
+                  <Badge size="sm" variant="warning" data-umcode-node-findings={node.nodeId}>
+                    {openCount} open
+                  </Badge>
+                ) : null}
+              </button>
+
+              {node.threadId === null ? null : (
+                <button
+                  type="button"
+                  aria-label={`Open thread for ${node.title}`}
+                  data-umcode-node-thread={node.threadId}
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded-sm border px-1.5 py-0.5 text-2xs text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+                  {...openThread(node.threadId)}
+                >
+                  <ExternalLinkIcon aria-hidden className="size-3" />
+                  <span>Thread</span>
+                </button>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+function NodeDetailDrawer({
+  node,
+  findings,
+  gateIssues,
+  nodeById,
+  openThread,
+  onClose,
+}: {
+  readonly node: PlanNodeView;
+  readonly findings: ReadonlyArray<FindingView>;
+  readonly gateIssues: ReadonlyArray<ValidationIssue>;
+  readonly nodeById: ReadonlyMap<PlanNodeId, PlanNodeView>;
+  readonly openThread: OpenPlanThread;
+  readonly onClose: () => void;
+}) {
+  const baseLine = formatBaseStatus(node);
+  return (
+    <section
+      aria-label="Node details"
+      data-umcode-plan-drawer={node.nodeId}
+      className="flex flex-col gap-2.5 rounded-md border bg-muted/20 p-2.5 text-xs"
+    >
+      <div className="flex items-start gap-1.5">
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-medium text-sm">{node.title}</span>
+            <Badge size="sm" variant="outline">
+              {NODE_KIND_LABEL[node.kind]}
+            </Badge>
+            <Badge size="sm" variant={NODE_STATUS_VARIANT[node.status]}>
+              {node.status}
+            </Badge>
+          </div>
+          <span className="font-mono text-2xs text-muted-foreground">{node.nodeId}</span>
+        </div>
+        <Button
+          type="button"
+          size="icon-xs"
+          variant="ghost"
+          aria-label="Close node details"
+          onClick={onClose}
+        >
+          <XIcon aria-hidden />
+        </Button>
+      </div>
+
+      {node.threadId === null ? null : (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            aria-label={`Open child thread ${node.threadId}`}
+            className="inline-flex items-center gap-1 rounded-sm border px-2 py-0.5 text-xs hover:bg-accent/50"
+            {...openThread(node.threadId)}
+          >
+            <ExternalLinkIcon aria-hidden className="size-3" />
+            <span>Open thread ({node.threadId})</span>
+          </button>
+          {node.threadEnded ? (
+            <Badge size="sm" variant="secondary">
+              Ended
+            </Badge>
+          ) : null}
+        </div>
+      )}
+
+      {baseLine === null ? null : (
+        <p className="font-mono text-2xs text-muted-foreground" data-umcode-drawer-base>
+          {baseLine}
+        </p>
+      )}
+
+      {node.stamp === null ? null : (
+        <div className="flex flex-col gap-0.5 rounded-sm border p-2" data-umcode-drawer-stamp>
+          <span className="font-medium">Verified stamp #{node.stamp.stampId}</span>
+          <span className="font-mono text-2xs text-muted-foreground">
+            head {node.stamp.verifiedHeadSha.slice(0, 12)} · base{" "}
+            {node.stamp.baseCommitSha.slice(0, 12)}
+            {node.baseSource === null ? "" : ` (${node.baseSource})`}
+          </span>
+          <span className="font-mono text-2xs text-muted-foreground">
+            diff {node.stamp.diffHash.slice(0, 12)} · {node.stamp.changedCount} changed · policy r
+            {node.stamp.policyRevision}
+          </span>
+        </div>
+      )}
+
+      <div className="flex flex-col gap-1">
+        <span className="font-medium">Owned files ({node.ownedFiles.length})</span>
+        {node.ownedFiles.length === 0 ? (
+          <span className="text-muted-foreground">None</span>
+        ) : (
+          <ul className="flex flex-col gap-0.5 font-mono text-2xs">
+            {node.ownedFiles.map((pattern) => (
+              <li key={pattern}>{pattern}</li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {node.produces.length > 0 || node.consumes.length > 0 ? (
+        <div className="flex flex-col gap-1">
+          {node.produces.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="font-medium">Produces:</span>
+              {node.produces.map((iface) => (
+                <Badge key={iface} size="sm" variant="outline">
+                  {iface}
+                </Badge>
+              ))}
+            </div>
+          ) : null}
+          {node.consumes.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="font-medium">Consumes:</span>
+              {node.consumes.map((iface) => (
+                <Badge key={iface} size="sm" variant="secondary">
+                  {iface}
+                </Badge>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {node.artifactPath === null ? null : (
+        <div className="flex items-center gap-1">
+          <span className="font-medium">Artifact:</span>
+          <span className="font-mono text-2xs">{node.artifactPath}</span>
+        </div>
+      )}
+
+      {node.notes === null ? null : (
+        <p className="text-muted-foreground">
+          {node.notes}
+          {node.notesTruncated ? " (truncated)" : ""}
+        </p>
+      )}
+
+      {findings.length > 0 ? (
+        <div className="flex flex-col gap-1">
+          <span className="font-medium">Linked findings ({findings.length})</span>
+          <ul className="flex flex-col gap-1">
+            {findings.map((finding) => (
+              <li key={finding.findingId} className="flex flex-wrap items-center gap-1">
+                <Badge size="sm" variant={FINDING_SEVERITY_VARIANT[finding.severity]}>
+                  {finding.findingId} · {finding.severity}
+                </Badge>
+                <Badge size="sm" variant="outline">
+                  {finding.status}
+                </Badge>
+                <span>{finding.summary}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {gateIssues.length > 0 ? (
+        <div className="flex flex-col gap-1">
+          <span className="font-medium">Gate-1 issues ({gateIssues.length})</span>
+          <GateIssueList issues={gateIssues} severity="error" nodeById={nodeById} />
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+export function PlanTab({
+  shown,
+  panelRef,
+  root,
+  onOpsChanged,
+}: {
+  readonly shown: ScopedThreadRef;
+  readonly panelRef: ScopedThreadRef;
+  readonly root: ScopedThreadRef;
+  readonly onOpsChanged?: () => void;
+}) {
+  const key = threadKey(shown);
+  const planAtom = planOpsAtomFamily(key);
+  const planState = Option.getOrUndefined(AsyncResult.value(useAtomValue(planAtom)));
+  const refreshPlan = useAtomRefresh(planAtom);
+  const archivePlan = useAtomSet(archivePlanAtom, { mode: "promiseExit" });
+  const canOperate = useEnvironmentScope(root.environmentId, AuthOrchestrationOperateScope);
+  const openThread = useOpenPlanThread(shown, panelRef);
+
+  const [viewMode, setViewModeState] = useState<PlanViewMode>(readPlanViewMode);
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const [selectedNodeId, setSelectedNodeId] = useState<PlanNodeId | null>(null);
+  const [archiving, setArchiving] = useState(false);
+  const [archiveError, setArchiveError] = useState<string | null>(null);
+
+  const selectViewMode = (next: PlanViewMode) => {
+    setViewModeState(next);
+    writePlanViewMode(next);
+  };
+
+  const toggleCollapsed = (nodeId: string) =>
+    setCollapsed((current) => {
+      const next = new Set(current);
+      if (!next.delete(nodeId)) next.add(nodeId);
+      return next;
+    });
+
+  const onMutated = () => {
+    refreshPlan();
+    onOpsChanged?.();
+  };
+
+  if (planState === undefined) {
+    return <p className="text-sm text-muted-foreground">Loading…</p>;
+  }
+  if (planState._tag === "Unsupported") {
+    return (
+      <div data-umcode-plan-state="unsupported" className="flex flex-col gap-1.5">
+        <p className="font-medium text-sm">Plan DAG requires a newer server build.</p>
+        <p className="text-xs text-muted-foreground">
+          Upgrade the server to view and resolve orchestration plans. Other dock tabs keep working.
+        </p>
+      </div>
+    );
+  }
+  if (planState._tag === "NotFound") {
+    return (
+      <p data-umcode-plan-state="not-found" className="text-sm text-muted-foreground">
+        This thread is not part of an orchestration.
+      </p>
+    );
+  }
+
+  const planView = planState.data;
+  const plan = planView.plan;
+  if (plan === null) {
+    return (
+      <div data-umcode-plan-state="empty" className="flex flex-col gap-1.5">
+        <p className="font-medium text-sm">No active plan yet.</p>
+        <p className="text-xs text-muted-foreground">
+          The coordinator can create a persistent plan DAG with t3_orch_plan.
+        </p>
+      </div>
+    );
+  }
+
+  const nodeById = new Map<PlanNodeId, PlanNodeView>(
+    planView.nodes.map((node) => [node.nodeId, node]),
+  );
+  const findingById = new Map<string, FindingView>(
+    planView.findings.map((finding) => [finding.findingId, finding]),
+  );
+  const openFindingsByNode = new Map<PlanNodeId, number>();
+  for (const finding of planView.findings) {
+    if (finding.nodeId !== null && (finding.status === "open" || finding.status === "assigned")) {
+      openFindingsByNode.set(finding.nodeId, (openFindingsByNode.get(finding.nodeId) ?? 0) + 1);
+    }
+  }
+
+  const pendingDecisions = planView.decisions.filter((decision) => decision.status === "pending");
+  const resolvedDecisions = planView.decisions.filter((decision) => decision.status === "resolved");
+  const selectedNode = selectedNodeId === null ? null : (nodeById.get(selectedNodeId) ?? null);
+  const selectedNodeFindings =
+    selectedNode === null
+      ? []
+      : planView.findings.filter((finding) => finding.nodeId === selectedNode.nodeId);
+  const selectedNodeGateIssues =
+    selectedNode === null
+      ? []
+      : [...planView.gate.errors, ...planView.gate.warnings].filter((issue) =>
+          issue.nodeIds.includes(selectedNode.nodeId),
+        );
+
+  const handleArchive = async () => {
+    if (!canOperate || plan.state !== "active") return;
+    setArchiving(true);
+    setArchiveError(null);
+    const exit = await archivePlan({
+      threadId: root.threadId,
+      planId: plan.planId,
+      request: { expectedRevision: plan.revision },
+    });
+    setArchiving(false);
+    if (Exit.isFailure(exit)) {
+      setArchiveError("Could not reach the server.");
+      return;
+    }
+    const result = exit.value;
+    switch (result._tag) {
+      case "Done":
+        onMutated();
+        return;
+      case "Stale":
+        setArchiveError("Changed elsewhere; reloaded.");
+        onMutated();
+        return;
+      case "NotFound":
+        setArchiveError("This plan no longer exists.");
+        onMutated();
+        return;
+      case "Conflict":
+        setArchiveError(formatConflictMessage(result));
+        return;
+      case "Invalid":
+      case "Forbidden":
+      case "Failed":
+        setArchiveError(result.message);
+        return;
+    }
+  };
+
+  return (
+    <div data-umcode-plan-id={plan.planId} className="flex min-h-0 flex-col gap-3">
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <h3 className="truncate font-medium text-sm">{plan.title}</h3>
+          <span className="text-xs text-muted-foreground">
+            {planView.counts.done}/{planView.nodes.length} done · rev {plan.revision}
+          </span>
+        </div>
+        {canOperate && plan.state === "active" ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={archiving}
+            onClick={() => void handleArchive()}
+          >
+            <ArchiveIcon aria-hidden />
+            Archive plan
+          </Button>
+        ) : null}
+      </div>
+
+      {archiveError === null ? null : (
+        <p role="status" className="text-xs text-destructive-foreground">
+          {archiveError}
+        </p>
+      )}
+
+      {!canOperate ? (
+        <p className="text-xs text-muted-foreground">
+          Read-only: resolving decisions and archiving plans needs orchestration operate access.
+        </p>
+      ) : null}
+
+      {pendingDecisions.length > 0 ? (
+        <section aria-label="Pending decisions" className="flex flex-col gap-2">
+          <h4 className="font-medium text-xs text-muted-foreground">
+            Pending decisions ({pendingDecisions.length})
+          </h4>
+          <ul className="flex flex-col gap-2">
+            {pendingDecisions.map((decision) => (
+              <PendingDecisionCard
+                key={`${plan.planId}/${decision.decisionId}/${decision.revision}`}
+                planId={plan.planId}
+                rootThreadId={root.threadId}
+                decision={decision}
+                findingById={findingById}
+                canOperate={canOperate}
+                onMutated={onMutated}
+              />
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
+      <GateAndFindingsBar
+        gate={planView.gate}
+        findings={planView.findings}
+        openP0={planView.counts.openFindings.p0}
+        nodeById={nodeById}
+      />
+
+      <div className="flex items-center justify-between gap-2">
+        <div role="group" aria-label="Plan view" className="flex gap-1">
+          <button
+            type="button"
+            aria-pressed={viewMode === "tree"}
+            className={cn(
+              "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs",
+              viewMode === "tree"
+                ? "bg-accent text-accent-foreground"
+                : "text-muted-foreground hover:bg-accent/50",
+            )}
+            onClick={() => selectViewMode("tree")}
+          >
+            <ListTreeIcon aria-hidden className="size-3" />
+            Tree
+          </button>
+          <button
+            type="button"
+            aria-pressed={viewMode === "dag"}
+            className={cn(
+              "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs",
+              viewMode === "dag"
+                ? "bg-accent text-accent-foreground"
+                : "text-muted-foreground hover:bg-accent/50",
+            )}
+            onClick={() => selectViewMode("dag")}
+          >
+            <GitBranchIcon aria-hidden className="size-3" />
+            DAG
+          </button>
+        </div>
+        <span className="text-xs text-muted-foreground">
+          {planView.nodes.length} {planView.nodes.length === 1 ? "node" : "nodes"}
+        </span>
+      </div>
+
+      {viewMode === "tree" ? (
+        <PlanTreeList
+          planView={planView}
+          collapsed={collapsed}
+          selectedNodeId={selectedNode?.nodeId ?? null}
+          openFindingsByNode={openFindingsByNode}
+          onToggleCollapse={toggleCollapsed}
+          onSelectNode={(nodeId) =>
+            setSelectedNodeId((current) => (current === nodeId ? null : nodeId))
+          }
+          openThread={openThread}
+        />
+      ) : (
+        <PlanDagGraph
+          planView={planView}
+          selectedNodeId={selectedNode?.nodeId ?? null}
+          openFindingsByNode={openFindingsByNode}
+          onSelectNode={(nodeId) =>
+            setSelectedNodeId((current) => (current === nodeId ? null : nodeId))
+          }
+        />
+      )}
+
+      {selectedNode === null ? null : (
+        <NodeDetailDrawer
+          node={selectedNode}
+          findings={selectedNodeFindings}
+          gateIssues={selectedNodeGateIssues}
+          nodeById={nodeById}
+          openThread={openThread}
+          onClose={() => setSelectedNodeId(null)}
+        />
+      )}
+
+      {resolvedDecisions.length > 0 ? (
+        <section aria-label="Resolved decisions" className="flex flex-col gap-2">
+          <h4 className="font-medium text-xs text-muted-foreground">
+            Resolved decisions ({resolvedDecisions.length})
+          </h4>
+          <ul className="flex flex-col gap-2">
+            {resolvedDecisions.map((decision) => (
+              <ResolvedDecisionCard
+                key={`${plan.planId}/${decision.decisionId}/${decision.revision}`}
+                planId={plan.planId}
+                rootThreadId={root.threadId}
+                decision={decision}
+                canOperate={canOperate}
+                onMutated={onMutated}
+              />
+            ))}
+          </ul>
+        </section>
+      ) : null}
+    </div>
+  );
+}

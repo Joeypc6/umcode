@@ -9,6 +9,18 @@ import * as Sse from "effect/encoding/Sse";
 import { HttpClient, HttpClientError, HttpClientRequest } from "effect/http";
 
 import {
+  type ArchivePlanRequest,
+  ArchivePlanResponse,
+  type DecisionPrerequisite,
+  type PlanConflictReason,
+  type PlanNodeId,
+  type PlanView,
+  type ReopenDecisionRequest,
+  ReopenDecisionResponse,
+  type ResolveDecisionRequest,
+  ResolveDecisionResponse,
+} from "./planWire";
+import {
   type MemberEntry,
   MemberResponse,
   CooldownClearResponse,
@@ -338,6 +350,7 @@ export const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): Ops
   const holds = partial.holds ?? current.holds;
   const flags = partial.flags ?? current.flags;
   const achat = partial.achat === undefined ? current.achat : partial.achat;
+  const plan = partial.plan === undefined ? current.plan : partial.plan;
   return {
     version: current.version,
     mode: partial.mode ?? current.mode,
@@ -350,6 +363,7 @@ export const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): Ops
     ...(holds === undefined ? {} : { holds }),
     ...(flags === undefined ? {} : { flags }),
     ...(achat === undefined ? {} : { achat }),
+    ...(plan === undefined ? {} : { plan }),
   };
 };
 
@@ -388,6 +402,64 @@ export const opsStreamAt = (
           const named = wanted.filter((section) => event.sections.includes(section));
           return named.length === 0 ? Effect.succeed(null) : loadSections(named);
         }),
+        Stream.filterMap((state) => (state === null ? Result.failVoid : Result.succeed(state))),
+      );
+      return Stream.unwrap(
+        load().pipe(
+          Effect.map((first) =>
+            first === null
+              ? Stream.fail(new Disconnected())
+              : first._tag === "Ok"
+                ? Stream.concat(Stream.make(first), events)
+                : Stream.make(first),
+          ),
+        ),
+      ).pipe(Stream.retry(timing.reconnect), Stream.orDie);
+    }),
+  );
+
+export type PlanState = Exclude<Fetched<PlanView>, { readonly _tag: "Failed" }>;
+
+export const fetchPlanAt = Effect.fn("orchestration.plan.fetch")(function* (url: string) {
+  const decode = Schema.decodeUnknownEffect(Schema.fromJsonString(OpsPartialResponse));
+  const client = yield* HttpClient.HttpClient;
+  const response = yield* client.get(url);
+  if (response.status >= 500) return failed(response.status);
+  // Older servers reject unknown section "plan" with 400; treat as terminal Unsupported.
+  if (response.status === 400) return UNSUPPORTED;
+  if (!isJson(response.headers["content-type"])) return UNSUPPORTED;
+  const text = yield* response.text;
+  if (response.status === 200) {
+    return yield* decode(text).pipe(
+      Effect.map((data): Fetched<PlanView> =>
+        data.plan === undefined ? UNSUPPORTED : { _tag: "Ok", data: data.plan },
+      ),
+      Effect.orElseSucceed((): Fetched<PlanView> => UNSUPPORTED),
+    );
+  }
+  const error = yield* decodeError(text).pipe(Effect.option);
+  if (Option.isNone(error)) return response.status === 404 ? UNSUPPORTED : failed(response.status);
+  if (response.status === 404) return { _tag: "NotFound" } as Fetched<PlanView>;
+  return { _tag: "Failed", message: error.value.message } as Fetched<PlanView>;
+});
+
+export const planStreamAt = (
+  urls: { readonly snapshot: string; readonly events: string },
+  timing: Timing = DEFAULT_TIMING,
+): Stream.Stream<PlanState, never, HttpClient.HttpClient> =>
+  Stream.unwrap(
+    Effect.sync(() => {
+      const planUrl = sectionsUrl(urls.snapshot, ["plan"]);
+      let last: PlanState | null = null;
+      const load = Effect.fn("orchestration.plan.load")(function* () {
+        const result = yield* readWithRetry(fetchPlanAt(planUrl), timing.read);
+        if (result._tag === "Failed") return last;
+        return (last = result);
+      });
+      const events = eventsAt(urls.events, OpsEvent).pipe(
+        Stream.mapEffect((event) =>
+          event.type === "ready" || event.sections.includes("plan") ? load() : Effect.succeed(null),
+        ),
         Stream.filterMap((state) => (state === null ? Result.failVoid : Result.succeed(state))),
       );
       return Stream.unwrap(
@@ -504,6 +576,83 @@ export const postTodoActionAt = (url: string, body: TodoActionRequest) =>
 
 export const postFlagDismissAt = (url: string) =>
   mutateAt(HttpClientRequest.post(url), FlagDismissResponse);
+
+export type PlanMutation<A> =
+  | { readonly _tag: "Done"; readonly value: A }
+  | {
+      readonly _tag: "Stale";
+      readonly message: string;
+      readonly currentRevision: number | undefined;
+      readonly currentPlanId: string | null | undefined;
+    }
+  | {
+      readonly _tag: "Conflict";
+      readonly message: string;
+      readonly reason: PlanConflictReason | undefined;
+      readonly affected: ReadonlyArray<PlanNodeId> | undefined;
+      readonly prerequisites: ReadonlyArray<DecisionPrerequisite> | undefined;
+    }
+  | { readonly _tag: "Invalid"; readonly message: string }
+  | { readonly _tag: "Forbidden"; readonly message: string }
+  | { readonly _tag: "NotFound"; readonly message: string }
+  | { readonly _tag: "Failed"; readonly message: string };
+
+const mutatePlanAt = Effect.fn("orchestration.plan.mutate")(
+  function* <S extends Schema.Top>(request: HttpClientRequest.HttpClientRequest, schema: S) {
+    const client = yield* HttpClient.HttpClient;
+    const response = yield* client.execute(request);
+    const text = yield* response.text;
+    if (response.status === 200) {
+      const value = yield* Schema.decodeEffect(Schema.fromJsonString(schema))(text);
+      return { _tag: "Done", value } as PlanMutation<S["Type"]>;
+    }
+    const error = yield* decodeError(text).pipe(Effect.option);
+    const message = Option.isSome(error)
+      ? error.value.message
+      : `The server answered ${response.status}.`;
+    if (response.status === 401 || response.status === 403) {
+      return { _tag: "Forbidden", message } as PlanMutation<S["Type"]>;
+    }
+    if (response.status === 404) {
+      return { _tag: "NotFound", message } as PlanMutation<S["Type"]>;
+    }
+    if (response.status === 400 || response.status === 422) {
+      return { _tag: "Invalid", message } as PlanMutation<S["Type"]>;
+    }
+    if (response.status === 409 && Option.isSome(error)) {
+      if (error.value.error === "conflict") {
+        return {
+          _tag: "Conflict",
+          message,
+          reason: error.value.reason,
+          affected: error.value.affected,
+          prerequisites: error.value.prerequisites,
+        } as PlanMutation<S["Type"]>;
+      }
+      if (error.value.error === "stale") {
+        return {
+          _tag: "Stale",
+          message,
+          currentRevision: error.value.currentRevision,
+          currentPlanId: error.value.currentPlanId,
+        } as PlanMutation<S["Type"]>;
+      }
+    }
+    return { _tag: "Failed", message } as PlanMutation<S["Type"]>;
+  },
+  Effect.catch((error) =>
+    Effect.succeed<PlanMutation<never>>({ _tag: "Failed", message: String(error.message) }),
+  ),
+);
+
+export const resolvePlanDecisionAt = (url: string, body: ResolveDecisionRequest) =>
+  mutatePlanAt(withBody(HttpClientRequest.post(url), body), ResolveDecisionResponse);
+
+export const reopenPlanDecisionAt = (url: string, body: ReopenDecisionRequest) =>
+  mutatePlanAt(withBody(HttpClientRequest.post(url), body), ReopenDecisionResponse);
+
+export const archivePlanAt = (url: string, body: ArchivePlanRequest) =>
+  mutatePlanAt(withBody(HttpClientRequest.post(url), body), ArchivePlanResponse);
 
 /** Fresh roles for rebasing; null when unreadable, so the edit is reported rather than guessed. */
 const fetchRolesAt = (opsUrl: string) =>

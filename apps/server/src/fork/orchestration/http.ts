@@ -20,6 +20,7 @@ import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
 import { eventStreamResponse } from "../../eventStreamResponse.ts";
+import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
@@ -37,6 +38,7 @@ import { daemonsLayer } from "./mcp.ts";
 import { deliver } from "./outbox.ts";
 import { applyMode, bootScan, resolveMembership, shellFacts } from "./membership.ts";
 import { cachedMembership, isTopLevel } from "./membershipCache.ts";
+import { planRoutesLayer } from "./planHttp.ts";
 import { clearCooldown, cooldownView, ownerCooldown, putCooldown } from "./roles/cooldowns.ts";
 import { providerSnapshot } from "./roles/cache.ts";
 import { computeRootRoles, liveRolesLayer } from "./roles/live.ts";
@@ -481,8 +483,8 @@ const modeRoute = (services: Services) =>
   );
 
 const OPS_SECTIONS: ReadonlyArray<
-  "mode" | "summary" | "tree" | "roles" | "burn" | "todos" | "holds" | "flags" | "achat"
-> = ["mode", "summary", "tree", "roles", "burn", "todos", "holds", "flags", "achat"];
+  "mode" | "summary" | "tree" | "roles" | "burn" | "todos" | "holds" | "flags" | "achat" | "plan"
+> = ["mode", "summary", "tree", "roles", "burn", "todos", "holds", "flags", "achat", "plan"];
 
 const STORAGE_HOST_PATTERN = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
 const MAX_STORAGE_HOSTS = 32;
@@ -608,7 +610,9 @@ const opsRoute = (services: Services) =>
           );
         }
         const wants = (name: (typeof OPS_SECTIONS)[number]) =>
-          sections === undefined || sections.has(name);
+          name === "plan"
+            ? sections !== undefined && sections.has("plan")
+            : sections === undefined || sections.has(name);
         const tree = wants("tree")
           ? yield* buildTree({
               rootThreadId: membership.rootThreadId,
@@ -647,6 +651,11 @@ const opsRoute = (services: Services) =>
               Effect.mapError(internal("Could not read the Agent Chat binding.")),
             )
           : undefined;
+        const plan = wants("plan")
+          ? yield* store.plans
+              .getPlanView(membership.rootThreadId)
+              .pipe(Effect.mapError(internal("Could not read the plan.")))
+          : undefined;
         return ok({
           version: ORCH_API_VERSION,
           ...(wants("mode") ? { mode: toModeView(mode) } : {}),
@@ -660,6 +669,7 @@ const opsRoute = (services: Services) =>
           ...(holds === undefined ? {} : { holds }),
           ...(lists !== undefined && wants("flags") ? { flags: lists.flags } : {}),
           ...(wants("achat") ? { achat: achat ?? null } : {}),
+          ...(plan === undefined ? {} : { plan }),
         } as OpsPartialResponse);
       }),
     ),
@@ -862,10 +872,19 @@ const opsEventsRoute = (services: Services) =>
                 return Stream.make(event.sections);
               }),
               Stream.groupedWithin(256, OPS_COALESCE),
-              Stream.map((batches): OpsEvent => ({
-                type: "changed",
-                sections: [...new Set(batches.flat())] as never,
-              })),
+              Stream.map((batches): ReadonlyArray<OpsEvent> => {
+                const unique = [...new Set(batches.flat())];
+                const nonPlan = unique.filter((section) => section !== "plan");
+                const frames: Array<OpsEvent> = [];
+                if (nonPlan.length > 0) {
+                  frames.push({ type: "changed", sections: nonPlan as never });
+                }
+                if (unique.includes("plan")) {
+                  frames.push({ type: "changed", sections: ["plan"] });
+                }
+                return frames;
+              }),
+              Stream.flattenIterable,
             );
             return Stream.make<[OpsEvent]>({ type: "ready" }).pipe(Stream.concat(changed));
           }),
@@ -1151,10 +1170,17 @@ export const routesLayer = Layer.unwrap(
       cooldownSetRoute(services),
       cooldownClearRoute(services),
       achatBindingRoute(services),
+      planRoutesLayer,
     );
   }),
 );
 
 export const routeLayer = Layer.mergeAll(routesLayer, daemonsLayer, liveRolesLayer, burnLayer).pipe(
-  Layer.provide(Layer.mergeAll(storeLayer, workflowsStoreLayer)),
+  Layer.provide(
+    Layer.mergeAll(
+      storeLayer,
+      workflowsStoreLayer,
+      CommandReceiptStore.layerFromApplicationReceipts,
+    ),
+  ),
 );

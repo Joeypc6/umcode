@@ -1,0 +1,466 @@
+import { describe, expect, it } from "vite-plus/test";
+
+import {
+  PLAN_NODE_HEIGHT,
+  PLAN_NODE_WIDTH,
+  buildPlanTree,
+  layoutPlanDag,
+  visibleTreeRows,
+  type PlanDagLayout,
+  type PlanTreeNode,
+} from "./planDag";
+import {
+  emptyPlanView,
+  type PlanEdgeView,
+  type PlanNodeId,
+  type PlanNodeKind,
+  type PlanNodeView,
+  type PlanView,
+} from "./planWire";
+
+const makeNode = (nodeId: PlanNodeId, sortKey = 0, kind: PlanNodeKind = "lane"): PlanNodeView => ({
+  nodeId,
+  title: `Node ${nodeId}`,
+  kind,
+  status: "pending",
+  allowEmpty: false,
+  ownedFiles: [],
+  produces: [],
+  consumes: [],
+  launchAttemptId: null,
+  launchCount: 0,
+  threadId: null,
+  taskId: null,
+  threadEnded: false,
+  worktreeBound: false,
+  baseCommitSha: null,
+  baseSource: null,
+  verifiedHeadSha: null,
+  stamp: null,
+  artifactPath: null,
+  notes: null,
+  notesTruncated: false,
+  sortKey,
+  revision: 1,
+  createdAt: "2026-12-04T00:00:00.000Z",
+  updatedAt: "2026-12-04T00:00:00.000Z",
+  startedAt: null,
+  finishedAt: null,
+});
+
+const makeEdge = (dependsOn: PlanNodeId, nodeId: PlanNodeId): PlanEdgeView => ({
+  nodeId,
+  dependsOn,
+});
+
+const makePlan = (
+  nodes: ReadonlyArray<PlanNodeView>,
+  edges: ReadonlyArray<PlanEdgeView> = [],
+): PlanView => ({
+  ...emptyPlanView(),
+  nodes,
+  edges,
+});
+
+const assertValidLayout = (layout: PlanDagLayout, expectedNodeCount: number) => {
+  expect(layout.nodes).toHaveLength(expectedNodeCount);
+  for (const node of layout.nodes) {
+    expect(node.width).toBe(PLAN_NODE_WIDTH);
+    expect(node.height).toBe(PLAN_NODE_HEIGHT);
+    expect(node.x).toBeGreaterThanOrEqual(0);
+    expect(node.y).toBeGreaterThanOrEqual(0);
+    expect(node.x + node.width).toBeLessThanOrEqual(layout.width);
+    expect(node.y + node.height).toBeLessThanOrEqual(layout.height);
+  }
+  for (let i = 0; i < layout.nodes.length; i += 1) {
+    const a = layout.nodes[i]!;
+    for (let j = i + 1; j < layout.nodes.length; j += 1) {
+      const b = layout.nodes[j]!;
+      const separated =
+        a.x + a.width <= b.x ||
+        b.x + b.width <= a.x ||
+        a.y + a.height <= b.y ||
+        b.y + b.height <= a.y;
+      expect(separated).toBe(true);
+    }
+  }
+  for (const edge of layout.edges) {
+    expect(edge.path).toMatch(/^M -?\d+(?:\.\d+)? -?\d+(?:\.\d+)? C /);
+  }
+};
+
+const collectPrimaryIds = (roots: ReadonlyArray<PlanTreeNode>): Array<PlanNodeId> => {
+  const ids: Array<PlanNodeId> = [];
+  const walk = (entries: ReadonlyArray<PlanTreeNode>) => {
+    for (const entry of entries) {
+      if (!entry.isRef) ids.push(entry.nodeId);
+      walk(entry.children);
+    }
+  };
+  walk(roots);
+  return ids;
+};
+
+describe("layoutPlanDag", () => {
+  it("returns an empty layout for an empty plan", () => {
+    const horizontal = layoutPlanDag(emptyPlanView(), "horizontal");
+    expect(horizontal).toEqual({
+      orientation: "horizontal",
+      width: 0,
+      height: 0,
+      nodes: [],
+      edges: [],
+      hasCycles: false,
+    });
+
+    const vertical = layoutPlanDag(emptyPlanView(), "vertical");
+    expect(vertical).toEqual({
+      orientation: "vertical",
+      width: 0,
+      height: 0,
+      nodes: [],
+      edges: [],
+      hasCycles: false,
+    });
+  });
+
+  it("places a linear chain along increasing ranks in horizontal and vertical orientations", () => {
+    const plan = makePlan(
+      [makeNode("a", 1), makeNode("b", 2), makeNode("c", 3)],
+      [makeEdge("a", "b"), makeEdge("b", "c")],
+    );
+
+    const horizontal = layoutPlanDag(plan);
+    assertValidLayout(horizontal, 3);
+    expect(horizontal.orientation).toBe("horizontal");
+    expect(horizontal.hasCycles).toBe(false);
+    expect(horizontal.nodes.map((n) => [n.nodeId, n.rank])).toEqual([
+      ["a", 0],
+      ["b", 1],
+      ["c", 2],
+    ]);
+    expect(horizontal.nodes[0]!.x).toBeLessThan(horizontal.nodes[1]!.x);
+    expect(horizontal.nodes[1]!.x).toBeLessThan(horizontal.nodes[2]!.x);
+    expect(new Set(horizontal.nodes.map((n) => n.y)).size).toBe(1);
+    expect(horizontal.width).toBeGreaterThan(horizontal.height);
+    expect(horizontal.edges.every((edge) => !edge.isBackEdge)).toBe(true);
+
+    const vertical = layoutPlanDag(plan, "vertical");
+    assertValidLayout(vertical, 3);
+    expect(vertical.orientation).toBe("vertical");
+    expect(vertical.hasCycles).toBe(false);
+    expect(vertical.nodes[0]!.y).toBeLessThan(vertical.nodes[1]!.y);
+    expect(vertical.nodes[1]!.y).toBeLessThan(vertical.nodes[2]!.y);
+    expect(new Set(vertical.nodes.map((n) => n.x)).size).toBe(1);
+    expect(vertical.height).toBeGreaterThan(vertical.width);
+  });
+
+  it("lays out a diamond DAG with centered layers and non-overlapping boxes", () => {
+    const plan = makePlan(
+      [makeNode("a", 1), makeNode("b", 2), makeNode("c", 3), makeNode("d", 4)],
+      [makeEdge("a", "b"), makeEdge("a", "c"), makeEdge("b", "d"), makeEdge("c", "d")],
+    );
+
+    for (const orientation of ["horizontal", "vertical"] as const) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, 4);
+      expect(layout.hasCycles).toBe(false);
+      expect(layout.edges).toHaveLength(4);
+      expect(layout.edges.every((edge) => !edge.isBackEdge)).toBe(true);
+      const byId = new Map(layout.nodes.map((node) => [node.nodeId, node]));
+      expect(byId.get("a")?.rank).toBe(0);
+      expect(byId.get("b")?.rank).toBe(1);
+      expect(byId.get("c")?.rank).toBe(1);
+      expect(byId.get("d")?.rank).toBe(2);
+    }
+  });
+
+  it("uses longest-path ranks and routes skip-edges cleanly around intermediate nodes", () => {
+    const plan = makePlan(
+      [makeNode("a", 1), makeNode("b", 2), makeNode("c", 3)],
+      [makeEdge("a", "b"), makeEdge("b", "c"), makeEdge("a", "c")],
+    );
+
+    for (const orientation of ["horizontal", "vertical"] as const) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, 3);
+      const byId = new Map(layout.nodes.map((node) => [node.nodeId, node]));
+      expect(byId.get("a")?.rank).toBe(0);
+      expect(byId.get("b")?.rank).toBe(1);
+      expect(byId.get("c")?.rank).toBe(2);
+      const skip = layout.edges.find((edge) => edge.from === "a" && edge.to === "c");
+      expect(skip).toBeDefined();
+      expect(skip?.isBackEdge).toBe(false);
+    }
+  });
+
+  it("orders rank-1 nodes by barycenter to avoid unnecessary crossings", () => {
+    const plan = makePlan(
+      [makeNode("r1", 1), makeNode("r2", 2), makeNode("x", 1), makeNode("y", 2)],
+      [makeEdge("r2", "x"), makeEdge("r1", "y")],
+    );
+
+    const layout = layoutPlanDag(plan, "horizontal");
+    assertValidLayout(layout, 4);
+    const byId = new Map(layout.nodes.map((node) => [node.nodeId, node]));
+    expect(byId.get("y")!.order).toBe(0);
+    expect(byId.get("x")!.order).toBe(1);
+    expect(byId.get("y")!.y).toBeLessThan(byId.get("x")!.y);
+  });
+
+  it("lays out disconnected components without overlapping boxes", () => {
+    const plan = makePlan(
+      [
+        makeNode("a1", 1),
+        makeNode("a2", 2),
+        makeNode("b1", 3),
+        makeNode("b2", 4),
+        makeNode("z", 5),
+      ],
+      [makeEdge("a1", "a2"), makeEdge("b1", "b2")],
+    );
+
+    for (const orientation of ["horizontal", "vertical"] as const) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, 5);
+      expect(layout.hasCycles).toBe(false);
+    }
+  });
+
+  it("breaks self-loops, 2-node cycles, and 3-node cycles cleanly into back-edges", () => {
+    const selfLoop = makePlan([makeNode("self", 1)], [makeEdge("self", "self")]);
+    for (const orientation of ["horizontal", "vertical"] as const) {
+      const layout = layoutPlanDag(selfLoop, orientation);
+      assertValidLayout(layout, 1);
+      expect(layout.hasCycles).toBe(true);
+      expect(layout.edges).toHaveLength(1);
+      expect(layout.edges[0]?.isBackEdge).toBe(true);
+    }
+
+    const twoCycle = makePlan(
+      [makeNode("a", 1), makeNode("b", 2)],
+      [makeEdge("a", "b"), makeEdge("b", "a")],
+    );
+    for (const orientation of ["horizontal", "vertical"] as const) {
+      const layout = layoutPlanDag(twoCycle, orientation);
+      assertValidLayout(layout, 2);
+      expect(layout.hasCycles).toBe(true);
+      expect(layout.edges.filter((edge) => edge.isBackEdge)).toHaveLength(1);
+      expect(layout.edges.filter((edge) => !edge.isBackEdge)).toHaveLength(1);
+    }
+
+    const threeCycle = makePlan(
+      [makeNode("a", 1), makeNode("b", 2), makeNode("c", 3)],
+      [makeEdge("a", "b"), makeEdge("b", "c"), makeEdge("c", "a")],
+    );
+    for (const orientation of ["horizontal", "vertical"] as const) {
+      const layout = layoutPlanDag(threeCycle, orientation);
+      assertValidLayout(layout, 3);
+      expect(layout.hasCycles).toBe(true);
+      expect(layout.edges.filter((edge) => edge.isBackEdge)).toHaveLength(1);
+      expect(layout.edges.filter((edge) => !edge.isBackEdge)).toHaveLength(2);
+    }
+  });
+
+  it("is deterministic regardless of input node or edge order and ignores dangling/duplicate edges", () => {
+    const nodes = [makeNode("a", 1), makeNode("b", 2), makeNode("c", 2), makeNode("d", 3)];
+    const edges = [makeEdge("a", "b"), makeEdge("a", "c"), makeEdge("b", "d"), makeEdge("c", "d")];
+    const forward = layoutPlanDag(makePlan(nodes, edges), "horizontal");
+    const reversed = layoutPlanDag(
+      makePlan(
+        [...nodes].reverse(),
+        [...edges, makeEdge("a", "b"), makeEdge("missing", "a"), makeEdge("d", "ghost")].reverse(),
+      ),
+      "horizontal",
+    );
+    expect(reversed).toEqual(forward);
+  });
+});
+
+describe("buildPlanTree", () => {
+  it("returns an empty tree for an empty plan", () => {
+    expect(buildPlanTree(emptyPlanView())).toEqual({
+      roots: [],
+      hasCycles: false,
+      nodeCount: 0,
+    });
+  });
+
+  it("builds a single rooted chain for a linear plan", () => {
+    const plan = makePlan(
+      [makeNode("a", 1), makeNode("b", 2), makeNode("c", 3)],
+      [makeEdge("a", "b"), makeEdge("b", "c")],
+    );
+    const tree = buildPlanTree(plan);
+    expect(tree.hasCycles).toBe(false);
+    expect(tree.nodeCount).toBe(3);
+    expect(tree.roots).toHaveLength(1);
+    expect(collectPrimaryIds(tree.roots)).toEqual(["a", "b", "c"]);
+    expect(tree.roots[0]?.children[0]?.children[0]?.depth).toBe(2);
+    expect(tree.roots[0]?.alsoDependsOn).toEqual([]);
+  });
+
+  it("handles diamond DAGs with one primary parent, alsoDependsOn, and ref leaves without exponential duplication", () => {
+    const plan = makePlan(
+      [makeNode("a", 1), makeNode("b", 2), makeNode("c", 3), makeNode("d", 4), makeNode("e", 5)],
+      [
+        makeEdge("a", "b"),
+        makeEdge("a", "c"),
+        makeEdge("b", "d"),
+        makeEdge("c", "d"),
+        makeEdge("d", "e"),
+      ],
+    );
+    const tree = buildPlanTree(plan);
+    expect(tree.hasCycles).toBe(false);
+    expect(collectPrimaryIds(tree.roots)).toEqual(["a", "b", "d", "e", "c"]);
+
+    const root = tree.roots[0]!;
+    const branchB = root.children[0]!;
+    const branchC = root.children[1]!;
+    expect(branchB.nodeId).toBe("b");
+    expect(branchC.nodeId).toBe("c");
+
+    const primaryD = branchB.children[0]!;
+    expect(primaryD.nodeId).toBe("d");
+    expect(primaryD.isRef).toBe(false);
+    expect(primaryD.isCycleRef).toBe(false);
+    expect(primaryD.alsoDependsOn).toEqual(["c"]);
+    expect(primaryD.children.map((child) => child.nodeId)).toEqual(["e"]);
+
+    const refD = branchC.children[0]!;
+    expect(refD.nodeId).toBe("d");
+    expect(refD.isRef).toBe(true);
+    expect(refD.isCycleRef).toBe(false);
+    expect(refD.children).toEqual([]);
+  });
+
+  it("stays linear on 15 stacked diamonds instead of exploding exponentially", () => {
+    const nodes: Array<PlanNodeView> = [makeNode("n0", 0)];
+    const edges: Array<PlanEdgeView> = [];
+    for (let i = 1; i <= 15; i += 1) {
+      const prev = `n${i - 1}` as PlanNodeId;
+      const left = `l${i}` as PlanNodeId;
+      const right = `r${i}` as PlanNodeId;
+      const next = `n${i}` as PlanNodeId;
+      nodes.push(makeNode(left, i * 3 - 2), makeNode(right, i * 3 - 1), makeNode(next, i * 3));
+      edges.push(
+        makeEdge(prev, left),
+        makeEdge(prev, right),
+        makeEdge(left, next),
+        makeEdge(right, next),
+      );
+    }
+
+    const tree = buildPlanTree(makePlan(nodes, edges));
+    const rows = visibleTreeRows(tree, new Set());
+    expect(tree.nodeCount).toBe(46);
+    expect(collectPrimaryIds(tree.roots)).toHaveLength(46);
+    expect(rows).toHaveLength(61);
+  });
+
+  it("includes every disconnected component as roots in (sortKey, nodeId) order", () => {
+    const plan = makePlan(
+      [makeNode("z", 1), makeNode("a", 1), makeNode("b", 2), makeNode("c", 3)],
+      [makeEdge("a", "b")],
+    );
+    const tree = buildPlanTree(plan);
+    expect(tree.roots.map((root) => root.nodeId)).toEqual(["a", "z", "c"]);
+    expect(collectPrimaryIds(tree.roots)).toEqual(["a", "b", "z", "c"]);
+  });
+
+  it("terminates cleanly and includes every node for self-loops, 2-cycles, 3-cycles, and lead-in cycles", () => {
+    const selfLoop = buildPlanTree(makePlan([makeNode("self", 1)], [makeEdge("self", "self")]));
+    expect(selfLoop.hasCycles).toBe(true);
+    expect(collectPrimaryIds(selfLoop.roots)).toEqual(["self"]);
+    expect(selfLoop.roots[0]?.isCycleRoot).toBe(true);
+    expect(selfLoop.roots[0]?.children).toHaveLength(1);
+    expect(selfLoop.roots[0]?.children[0]?.isCycleRef).toBe(true);
+
+    const twoCycle = buildPlanTree(
+      makePlan([makeNode("a", 1), makeNode("b", 2)], [makeEdge("a", "b"), makeEdge("b", "a")]),
+    );
+    expect(twoCycle.hasCycles).toBe(true);
+    expect(collectPrimaryIds(twoCycle.roots)).toEqual(["a", "b"]);
+    expect(twoCycle.roots[0]?.isCycleRoot).toBe(true);
+    expect(twoCycle.roots[0]?.alsoDependsOn).toEqual(["b"]);
+    expect(twoCycle.roots[0]?.children[0]?.children[0]?.isCycleRef).toBe(true);
+    expect(twoCycle.roots[0]?.children[0]?.children[0]?.nodeId).toBe("a");
+
+    const threeCycle = buildPlanTree(
+      makePlan(
+        [makeNode("a", 1), makeNode("b", 2), makeNode("c", 3)],
+        [makeEdge("a", "b"), makeEdge("b", "c"), makeEdge("c", "a")],
+      ),
+    );
+    expect(threeCycle.hasCycles).toBe(true);
+    expect(collectPrimaryIds(threeCycle.roots)).toEqual(["a", "b", "c"]);
+    const tailRef = threeCycle.roots[0]?.children[0]?.children[0]?.children[0];
+    expect(tailRef?.nodeId).toBe("a");
+    expect(tailRef?.isRef).toBe(true);
+    expect(tailRef?.isCycleRef).toBe(true);
+
+    const leadInCycle = buildPlanTree(
+      makePlan(
+        [makeNode("r", 10), makeNode("a", 1), makeNode("b", 2)],
+        [makeEdge("r", "a"), makeEdge("a", "b"), makeEdge("b", "a")],
+      ),
+    );
+    expect(leadInCycle.hasCycles).toBe(true);
+    expect(leadInCycle.roots.map((root) => root.nodeId)).toEqual(["r"]);
+    expect(leadInCycle.roots[0]?.isCycleRoot).toBe(false);
+    expect(collectPrimaryIds(leadInCycle.roots)).toEqual(["r", "a", "b"]);
+    const leadInRef = leadInCycle.roots[0]?.children[0]?.children[0]?.children[0];
+    expect(leadInRef?.nodeId).toBe("a");
+    expect(leadInRef?.isCycleRef).toBe(true);
+  });
+});
+
+describe("visibleTreeRows", () => {
+  const diamondPlan = makePlan(
+    [makeNode("a", 1), makeNode("b", 2), makeNode("c", 3), makeNode("d", 4), makeNode("e", 5)],
+    [
+      makeEdge("a", "b"),
+      makeEdge("a", "c"),
+      makeEdge("b", "d"),
+      makeEdge("c", "d"),
+      makeEdge("d", "e"),
+    ],
+  );
+
+  it("flattens all rows in pre-order when nothing is collapsed", () => {
+    const tree = buildPlanTree(diamondPlan);
+    const rows = visibleTreeRows(tree, new Set());
+    expect(rows.map((row) => [row.key, row.depth, row.isRef, row.hasChildren])).toEqual([
+      ["a", 0, false, true],
+      ["b", 1, false, true],
+      ["d", 2, false, true],
+      ["e", 3, false, false],
+      ["c", 1, false, true],
+      ["c->d", 2, true, false],
+    ]);
+  });
+
+  it("hides descendants of collapsed nodes while keeping siblings and ref leaves intact", () => {
+    const tree = buildPlanTree(diamondPlan);
+    const collapsedB = visibleTreeRows(tree, new Set(["b"]));
+    expect(collapsedB.map((row) => [row.key, row.isCollapsed])).toEqual([
+      ["a", false],
+      ["b", true],
+      ["c", false],
+      ["c->d", false],
+    ]);
+
+    const collapsedRoot = visibleTreeRows(tree.roots, new Set(["a"]));
+    expect(collapsedRoot.map((row) => [row.key, row.isCollapsed, row.childCount])).toEqual([
+      ["a", true, 2],
+    ]);
+  });
+
+  it("ignores collapse entries for leaf nodes", () => {
+    const tree = buildPlanTree(diamondPlan);
+    const rows = visibleTreeRows(tree, new Set(["e", "c->d"]));
+    expect(rows).toHaveLength(6);
+    expect(rows.every((row) => !row.isCollapsed)).toBe(true);
+  });
+});

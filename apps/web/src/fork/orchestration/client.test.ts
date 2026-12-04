@@ -7,16 +7,20 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 
 import {
   applyModesEvent,
+  archivePlanAt,
   BURN_SECTIONS,
   deleteCooldownAt,
   DOCK_SECTIONS,
   fetchMemberAt,
   fetchModesAt,
+  fetchPlanAt,
   mergeOps,
   modesStreamAt,
   type ModesState,
   opsStreamAt,
   type OpsState,
+  type PlanState,
+  planStreamAt,
   putModeAt,
   postFlagDismissAt,
   postTodoActionAt,
@@ -25,9 +29,12 @@ import {
   putRootOverrideAt,
   readyModes,
   type ReadyModes,
+  reopenPlanDecisionAt,
+  resolvePlanDecisionAt,
   saveRebased,
   SNAPSHOT_SECTIONS,
 } from "./client";
+import { emptyPlanView, type PlanView } from "./planWire";
 import {
   cooldownFor,
   formatRemaining,
@@ -1419,6 +1426,290 @@ describe("todo and flag mutations", () => {
       );
       expect(seen[0]).toMatchObject({ method: "POST", url: "http://x/flags/quiet/e1/dismiss" });
       expect(result._tag === "Done" && result.value.dismissed).toBe(true);
+    }),
+  );
+});
+
+const ACTIVE_PLAN: PlanView = {
+  ...emptyPlanView(),
+  plan: {
+    planId: "plan_alpha",
+    rootThreadId: THREAD,
+    title: "Phase 6 Plan",
+    state: "active",
+    policy: { rules: [], builtins: [] },
+    policyRevision: 1,
+    revision: 2,
+    createdBy: THREAD,
+    createdAt: "2026-12-04T10:00:00.000Z",
+    updatedAt: "2026-12-04T10:05:00.000Z",
+  },
+};
+
+const RESOLVED_DECISION = {
+  decisionId: "D1",
+  nodeId: "decide-db",
+  question: "Pick storage?",
+  options: [{ id: "sqlite", label: "SQLite" }],
+  linkedFindingIds: [],
+  deferredFindingIds: [],
+  prerequisites: [],
+  status: "resolved",
+  answer: "SQLite",
+  answerTruncated: false,
+  optionId: "sqlite",
+  resolvedBy: "owner",
+  resolvedAt: "2026-12-04T10:10:00.000Z",
+  createdBy: THREAD,
+  revision: 2,
+  createdAt: "2026-12-04T10:00:00.000Z",
+  updatedAt: "2026-12-04T10:10:00.000Z",
+};
+
+describe("plan opt-in client and mergeOps", () => {
+  it("keeps plan out of DOCK_SECTIONS and merges empty PlanView over stale state", () => {
+    expect(DOCK_SECTIONS).not.toContain("plan");
+    const base = decodeOps({
+      version: 1,
+      mode: MODE,
+      summary: { active: 0, activeScripts: 0 },
+      tree: [NODE],
+    });
+    const withPlan = mergeOps(base, decodeOpsPartial({ version: 1, plan: ACTIVE_PLAN }));
+    expect(withPlan.plan?.plan?.planId).toBe("plan_alpha");
+    expect(mergeOps(withPlan, { version: 1, tree: [] }).plan).toBe(withPlan.plan);
+    const cleared = mergeOps(withPlan, decodeOpsPartial({ version: 1, plan: emptyPlanView() }));
+    expect(cleared.plan?.plan).toBeNull();
+    expect(cleared.plan?.nodes).toEqual([]);
+  });
+
+  it.effect("fetchPlanAt maps 400 from an older server directly to Unsupported", () =>
+    Effect.gen(function* () {
+      const older = respond(
+        400,
+        JSON.stringify({ error: "bad_request", message: "Unknown section: plan" }),
+      );
+      expect(
+        yield* fetchPlanAt("http://x/ops?sections=plan").pipe(
+          Effect.provideService(HttpClient.HttpClient, older),
+        ),
+      ).toEqual(UNSUPPORTED);
+      const missingSection = respond(200, JSON.stringify({ version: 1 }));
+      expect(
+        yield* fetchPlanAt("http://x/ops?sections=plan").pipe(
+          Effect.provideService(HttpClient.HttpClient, missingSection),
+        ),
+      ).toEqual(UNSUPPORTED);
+      const notFound = respond(
+        404,
+        JSON.stringify({ error: "member_not_found", message: "Not a member." }),
+      );
+      expect(
+        yield* fetchPlanAt("http://x/ops?sections=plan").pipe(
+          Effect.provideService(HttpClient.HttpClient, notFound),
+        ),
+      ).toEqual({ _tag: "NotFound" });
+    }),
+  );
+
+  it.effect("planStreamAt terminates on 400 Unsupported in a single request without retrying", () =>
+    Effect.gen(function* () {
+      const served = serve({
+        snapshot: () => ({
+          status: 400,
+          body: JSON.stringify({ error: "bad_request", message: "Unknown section: plan" }),
+        }),
+        streams: [sse({ type: "ready" })],
+      });
+      const seen: Array<PlanState> = yield* collect(
+        planStreamAt({ snapshot: "http://x/ops", events: "http://x/ops/events" }, NO_RETRY),
+        served.client,
+      );
+      expect(seen).toEqual([UNSUPPORTED]);
+      expect(served.snapshots.count).toBe(1);
+      expect(served.snapshotUrls).toEqual(["http://x/ops?sections=plan"]);
+      expect(served.connections.count).toBe(0);
+    }),
+  );
+
+  it.effect(
+    "planStreamAt refreshes only on plan events and wipes stale state on empty PlanView",
+    () =>
+      Effect.gen(function* () {
+        const served = serve({
+          snapshot: (call) => ({
+            status: 200,
+            body: JSON.stringify({
+              version: 1,
+              plan: call === 0 ? ACTIVE_PLAN : emptyPlanView(),
+            }),
+          }),
+          streams: [
+            sse(
+              { type: "changed", sections: ["holds", "summary"] },
+              { type: "changed", sections: ["plan"] },
+            ),
+          ],
+        });
+        const seen: Array<PlanState> = yield* collect(
+          planStreamAt({ snapshot: "http://x/ops", events: "http://x/ops/events" }, NO_RETRY),
+          served.client,
+        );
+        expect(served.snapshotUrls.every((url) => url === "http://x/ops?sections=plan")).toBe(true);
+        const plans = seen.flatMap((entry) =>
+          entry._tag === "Ok" ? [entry.data.plan?.planId ?? null] : [],
+        );
+        expect(plans.slice(0, 2)).toEqual(["plan_alpha", null]);
+        expect(served.snapshots.count).toBe(3);
+      }),
+  );
+});
+
+describe("plan owner mutations", () => {
+  const request = (status: number, body: unknown) => {
+    const seen: Array<{ method: string; url: string; body: string }> = [];
+    const client = HttpClient.make((req) =>
+      Effect.sync(() => {
+        const text = req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "";
+        seen.push({ method: req.method, url: req.url, body: text });
+        return HttpClientResponse.fromWeb(
+          req,
+          new Response(JSON.stringify(body), {
+            status,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }),
+    );
+    return { seen, client };
+  };
+
+  it.effect("preserves distinct 409 stale vs 409 conflict with their metadata", () =>
+    Effect.gen(function* () {
+      const stale = request(409, {
+        error: "stale",
+        message: "Plan changed.",
+        currentRevision: 5,
+        currentPlanId: "plan_beta",
+      });
+      expect(
+        yield* resolvePlanDecisionAt("http://x/resolve", {
+          expectedRevision: 1,
+          answer: { kind: "custom", text: "Go ahead" },
+          deferLinkedFindings: false,
+        }).pipe(Effect.provideService(HttpClient.HttpClient, stale.client)),
+      ).toEqual({
+        _tag: "Stale",
+        message: "Plan changed.",
+        currentRevision: 5,
+        currentPlanId: "plan_beta",
+      });
+
+      const conflict = request(409, {
+        error: "conflict",
+        message: "Downstream progressed.",
+        reason: "downstream_progressed",
+        affected: ["lane-a", "build-1"],
+      });
+      expect(
+        yield* reopenPlanDecisionAt("http://x/reopen", { expectedRevision: 2 }).pipe(
+          Effect.provideService(HttpClient.HttpClient, conflict.client),
+        ),
+      ).toEqual({
+        _tag: "Conflict",
+        message: "Downstream progressed.",
+        reason: "downstream_progressed",
+        affected: ["lane-a", "build-1"],
+        prerequisites: undefined,
+      });
+
+      const prereqConflict = request(409, {
+        error: "conflict",
+        message: "Prerequisites incomplete.",
+        reason: "prerequisites",
+        prerequisites: [{ nodeId: "seam-1", status: "running" }],
+      });
+      expect(
+        yield* resolvePlanDecisionAt("http://x/resolve", {
+          expectedRevision: 1,
+          answer: { kind: "option", optionId: "sqlite" },
+          deferLinkedFindings: true,
+        }).pipe(Effect.provideService(HttpClient.HttpClient, prereqConflict.client)),
+      ).toEqual({
+        _tag: "Conflict",
+        message: "Prerequisites incomplete.",
+        reason: "prerequisites",
+        affected: undefined,
+        prerequisites: [{ nodeId: "seam-1", status: "running" }],
+      });
+    }),
+  );
+
+  it.effect("maps 200, 400, 422, 401, 403, 404, and 500 cleanly across plan mutations", () =>
+    Effect.gen(function* () {
+      const okResolve = request(200, {
+        version: 1,
+        planRevision: 3,
+        decision: RESOLVED_DECISION,
+        newlyReady: ["lane-a"],
+        notified: [THREAD],
+      });
+      const resolved = yield* resolvePlanDecisionAt("http://x/resolve", {
+        expectedRevision: 1,
+        answer: { kind: "option", optionId: "sqlite", note: "Fast" },
+        deferLinkedFindings: false,
+      }).pipe(Effect.provideService(HttpClient.HttpClient, okResolve.client));
+      expect(resolved._tag).toBe("Done");
+
+      const okArchive = request(200, {
+        version: 1,
+        planId: "plan_alpha",
+        archivedAt: "2026-12-04T11:00:00.000Z",
+      });
+      const archived = yield* archivePlanAt("http://x/archive", { expectedRevision: 2 }).pipe(
+        Effect.provideService(HttpClient.HttpClient, okArchive.client),
+      );
+      expect(archived).toEqual({
+        _tag: "Done",
+        value: { version: 1, planId: "plan_alpha", archivedAt: "2026-12-04T11:00:00.000Z" },
+      });
+
+      const invalid400 = request(400, { error: "bad_request", message: "Malformed body." });
+      expect(
+        yield* archivePlanAt("http://x/archive", { expectedRevision: 2 }).pipe(
+          Effect.provideService(HttpClient.HttpClient, invalid400.client),
+        ),
+      ).toEqual({ _tag: "Invalid", message: "Malformed body." });
+
+      const invalid422 = request(422, { error: "bad_request", message: "Unknown option." });
+      expect(
+        yield* resolvePlanDecisionAt("http://x/resolve", {
+          expectedRevision: 1,
+          answer: { kind: "option", optionId: "nope" },
+          deferLinkedFindings: false,
+        }).pipe(Effect.provideService(HttpClient.HttpClient, invalid422.client)),
+      ).toEqual({ _tag: "Invalid", message: "Unknown option." });
+
+      const forbidden = request(403, { error: "insufficient_scope", message: "Operate required." });
+      expect(
+        yield* archivePlanAt("http://x/archive", { expectedRevision: 2 }).pipe(
+          Effect.provideService(HttpClient.HttpClient, forbidden.client),
+        ),
+      ).toEqual({ _tag: "Forbidden", message: "Operate required." });
+
+      const notFound = request(404, { error: "not_found", message: "Decision missing." });
+      expect(
+        yield* reopenPlanDecisionAt("http://x/reopen", { expectedRevision: 2 }).pipe(
+          Effect.provideService(HttpClient.HttpClient, notFound.client),
+        ),
+      ).toEqual({ _tag: "NotFound", message: "Decision missing." });
+
+      const serverError = request(500, { error: "internal", message: "Oops." });
+      expect(
+        yield* archivePlanAt("http://x/archive", { expectedRevision: 2 }).pipe(
+          Effect.provideService(HttpClient.HttpClient, serverError.client),
+        ),
+      ).toEqual({ _tag: "Failed", message: "Oops." });
     }),
   );
 });

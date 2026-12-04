@@ -1,6 +1,7 @@
 import { ThreadId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
+import { DecisionPrerequisite, PlanConflictReason, PlanNodeId, PlanView } from "./planWire";
 import { ROLE_GLYPH_KEYS, ROLE_TINT_KEYS } from "./roles/catalog";
 
 const ORCHESTRATION_API_VERSION = 1;
@@ -192,6 +193,7 @@ const HOLD_KINDS = [
   "script_paused",
   "script_held",
   "flag",
+  "plan_decision",
 ] as const;
 
 export const HoldItem = Schema.Struct({
@@ -204,6 +206,7 @@ export const HoldItem = Schema.Struct({
   scriptRunId: Schema.optionalKey(Schema.String),
   url: Schema.optionalKey(Schema.String),
   todoId: Schema.optionalKey(Schema.String),
+  planDecisionId: Schema.optionalKey(Schema.String),
   flagKind: Schema.optionalKey(FlagKind),
   flagEpisode: Schema.optionalKey(Schema.String),
   needsRecheck: Schema.optionalKey(Schema.Literal(true)),
@@ -430,6 +433,7 @@ export const OpsResponse = Schema.Struct({
   holds: Schema.optionalKey(HoldsView),
   flags: Schema.optionalKey(Schema.Array(FlagView)),
   achat: Schema.optionalKey(Schema.NullOr(AChatBindingInfo)),
+  plan: Schema.optionalKey(PlanView),
 });
 export type OpsResponse = typeof OpsResponse.Type;
 
@@ -445,6 +449,7 @@ export const OpsPartialResponse = Schema.Struct({
   holds: Schema.optionalKey(HoldsView),
   flags: Schema.optionalKey(Schema.Array(FlagView)),
   achat: Schema.optionalKey(Schema.NullOr(AChatBindingInfo)),
+  plan: Schema.optionalKey(PlanView),
 });
 export type OpsPartialResponse = typeof OpsPartialResponse.Type;
 
@@ -574,6 +579,10 @@ export const OrchestrationErrorResponse = Schema.Struct({
   error: OrchErrorCode,
   message: Schema.String,
   currentRevision: Schema.optionalKey(Schema.Int),
+  currentPlanId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  reason: Schema.optionalKey(PlanConflictReason),
+  affected: Schema.optionalKey(Schema.Array(PlanNodeId)),
+  prerequisites: Schema.optionalKey(Schema.Array(DecisionPrerequisite)),
 });
 export type OrchestrationErrorResponse = typeof OrchestrationErrorResponse.Type;
 
@@ -600,6 +609,7 @@ export const OpsSection = Schema.Literals([
   "holds",
   "flags",
   "achat",
+  "plan",
 ]);
 export type OpsSection = typeof OpsSection.Type;
 

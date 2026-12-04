@@ -10,6 +10,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import * as PrimaryEnvironmentHttpLayer from "../../environments/primary/httpLayer";
 import { resolvePrimaryEnvironmentHttpUrl } from "../../environments/primary/target";
 import {
+  archivePlanAt,
   BURN_SECTIONS,
   deleteCooldownAt,
   deleteRoleAt,
@@ -19,6 +20,9 @@ import {
   type ModeMutation,
   modesStreamAt,
   opsStreamAt,
+  type PlanMutation,
+  type PlanState,
+  planStreamAt,
   postFlagDismissAt,
   postTodoActionAt,
   putCooldownAt,
@@ -26,6 +30,8 @@ import {
   putRoleAt,
   putRoleOrderAt,
   putRootOverrideAt,
+  reopenPlanDecisionAt,
+  resolvePlanDecisionAt,
   saveRebased,
   UNSUPPORTED_STATE,
   type ModesState,
@@ -33,6 +39,7 @@ import {
 } from "./client";
 import { frontsAtomFamily } from "../fronts/clientAtoms";
 import type { FrontItem } from "../fronts/wire";
+import type { ArchivePlanRequest, ReopenDecisionRequest, ResolveDecisionRequest } from "./planWire";
 import type {
   CooldownRequest,
   FlagKind,
@@ -94,6 +101,7 @@ export interface MemberRole {
 const NOT_FOUND_URL = "primary environment off" as const;
 
 const UNSUPPORTED_OPS: OpsState = { _tag: "Unsupported" };
+const UNSUPPORTED_PLAN: PlanState = { _tag: "Unsupported" };
 
 const memberFetchAtomFamily = Atom.family((stamp: string) => {
   const [threadId = ""] = stamp.split("|");
@@ -162,6 +170,24 @@ export const opsAtomFamily = Atom.family((key: string) => opsAtomFor(key, "ops",
 export const burnOpsAtomFamily = Atom.family((key: string) =>
   opsAtomFor(key, "ops-burn", BURN_SECTIONS),
 );
+
+export const planOpsAtomFamily = Atom.family((key: string) => {
+  const { threadId } = parseThreadKey(key);
+  const stream = Effect.try({
+    try: () => ({
+      snapshot: threadUrl(threadId, "ops"),
+      events: threadUrl(threadId, "ops/events"),
+    }),
+    catch: () => NOT_FOUND_URL,
+  }).pipe(
+    Effect.map((urls) => planStreamAt(urls)),
+    Effect.orElseSucceed(() => Stream.make(UNSUPPORTED_PLAN)),
+    Stream.unwrap,
+  );
+  return orchestrationRuntime
+    .atom(stream)
+    .pipe(Atom.withLabel(`fork-orchestration:ops-plan:${key}`));
+});
 
 const decodeKeys = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 
@@ -332,5 +358,69 @@ export const cooldownClearAtom = orchestrationRuntime.fn<CooldownClearInput>()(
           `${API}/cooldowns/${encodeURIComponent(providerInstanceId)}/${encodeURIComponent(model)}`,
         ),
       deleteCooldownAt,
+    ),
+);
+
+const planUrlOrOff = <U, A, R>(
+  build: () => U,
+  run: (urls: U) => Effect.Effect<PlanMutation<A>, never, R>,
+) =>
+  Effect.try({ try: build, catch: () => NOT_FOUND_URL }).pipe(
+    Effect.flatMap(run),
+    Effect.orElseSucceed((): PlanMutation<A> => ({
+      _tag: "Failed",
+      message: "The primary environment is off.",
+    })),
+  );
+
+export interface ResolvePlanDecisionInput {
+  readonly threadId: string;
+  readonly planId: string;
+  readonly decisionId: string;
+  readonly request: ResolveDecisionRequest;
+}
+
+export const resolvePlanDecisionAtom = orchestrationRuntime.fn<ResolvePlanDecisionInput>()(
+  ({ threadId, planId, decisionId, request }) =>
+    planUrlOrOff(
+      () =>
+        threadUrl(
+          threadId,
+          `plans/${encodeURIComponent(planId)}/decisions/${encodeURIComponent(decisionId)}/resolve`,
+        ),
+      (url) => resolvePlanDecisionAt(url, request),
+    ),
+);
+
+export interface ReopenPlanDecisionInput {
+  readonly threadId: string;
+  readonly planId: string;
+  readonly decisionId: string;
+  readonly request: ReopenDecisionRequest;
+}
+
+export const reopenPlanDecisionAtom = orchestrationRuntime.fn<ReopenPlanDecisionInput>()(
+  ({ threadId, planId, decisionId, request }) =>
+    planUrlOrOff(
+      () =>
+        threadUrl(
+          threadId,
+          `plans/${encodeURIComponent(planId)}/decisions/${encodeURIComponent(decisionId)}/reopen`,
+        ),
+      (url) => reopenPlanDecisionAt(url, request),
+    ),
+);
+
+export interface ArchivePlanInput {
+  readonly threadId: string;
+  readonly planId: string;
+  readonly request: ArchivePlanRequest;
+}
+
+export const archivePlanAtom = orchestrationRuntime.fn<ArchivePlanInput>()(
+  ({ threadId, planId, request }) =>
+    planUrlOrOff(
+      () => threadUrl(threadId, `plans/${encodeURIComponent(planId)}/archive`),
+      (url) => archivePlanAt(url, request),
     ),
 );

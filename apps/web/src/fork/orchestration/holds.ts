@@ -55,19 +55,37 @@ interface HoldSection {
 
 export const holdSections = (holds: HoldsView): ReadonlyArray<HoldSection> => [
   { id: "running", title: "Actively running", items: holds.running },
-  { id: "waiting", title: "Waiting / owes work", items: holds.waiting },
+  {
+    id: "waiting",
+    title: "Waiting / owes work",
+    items: [
+      ...holds.waiting.filter((item) => item.kind === "plan_decision"),
+      ...holds.waiting.filter((item) => item.kind !== "plan_decision"),
+    ],
+  },
 ];
+
+export const planBadgeCount = (holds: HoldsView | undefined): number =>
+  holds === undefined
+    ? 0
+    : holds.running.filter((item) => item.kind === "plan_decision").length +
+      holds.waiting.filter((item) => item.kind === "plan_decision").length;
+
+export const holdBadgeLabel = (item: HoldItem): string | null =>
+  item.kind === "plan_decision" ? "Plan decision" : null;
 
 type HoldTarget =
   | { readonly _tag: "link"; readonly url: string }
   | { readonly _tag: "scripts" }
+  | { readonly _tag: "plan" }
   | { readonly _tag: "thread"; readonly threadId: ThreadId }
   | { readonly _tag: "none" };
 
-/** Where a click on a hold row goes: a PR opens its link, a script run the Scripts tab, anything else its thread. */
+/** Where a click on a hold row goes: a PR opens its link, a script run the Scripts tab, a plan decision the Plan tab, anything else its thread. */
 export function holdTarget(item: HoldItem): HoldTarget {
   if (item.url !== undefined) return { _tag: "link", url: item.url };
   if (item.scriptRunId !== undefined) return { _tag: "scripts" };
+  if (item.kind === "plan_decision" || item.planDecisionId !== undefined) return { _tag: "plan" };
   if (item.threadId !== null) return { _tag: "thread", threadId: item.threadId };
   return { _tag: "none" };
 }
