@@ -5,6 +5,7 @@ import {
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -22,7 +23,7 @@ import { OrchStore } from "./store.ts";
 import { resetLiveRolesForTests } from "./roles/cache.ts";
 import { resetRolesSnapshotForTests } from "./roles/store.ts";
 import { FakeRouting, FakeWorld, fakeProvider, layerWithRoots } from "./testkit.ts";
-import { upsertTodo } from "./todos.ts";
+import { retireFrontByAgent, upsertTodo } from "./todos.ts";
 
 const ROOT = "thread-root";
 
@@ -818,3 +819,59 @@ it.live("reopening a todo on a full list answers 422 limit_reached", () => {
     }),
   );
 });
+
+it.live(
+  "agent retirement with reason handed_up stays visible and reopenable while system tombstones do not consume ops.todos budget",
+  () => {
+    const fake = world();
+    return run(fake, (client) =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const now = DateTime.formatIso(yield* DateTime.now);
+        for (let index = 0; index < 500; index += 1) {
+          yield* store.todos.write({
+            threadId: ROOT,
+            id: `tomb-${String(index).padStart(3, "0")}`,
+            title: `Moved ${index}`,
+            status: "dropped",
+            frontState: null,
+            why: null,
+            unparkCondition: null,
+            doneCondition: null,
+            ref: null,
+            ownerThreadId: null,
+            originThreadId: ROOT,
+            checklist: [],
+            journal: [],
+            sortKey: index,
+            revision: 2,
+            createdAt: now,
+            updatedAt: now,
+            closedAt: now,
+            closedBy: "system",
+            closeReason: "handed_up",
+            lastFrontState: null,
+            handedUpFrom: null,
+          });
+        }
+        yield* upsertTodo(store, ROOT, {
+          id: "real",
+          title: "Retired with handed_up reason",
+          front: { state: "parked", why: "w", unparkCondition: "u" },
+        });
+        yield* retireFrontByAgent(store, ROOT, "real", "handed_up");
+        const ops = (yield* (yield* client.get(
+          `/api/fork/orchestration/threads/${ROOT}/ops?sections=todos`,
+        )).json) as any;
+        expect(ops.todos.map((item: any) => item.id)).toEqual(["real"]);
+        const reopen = yield* post(
+          client,
+          `/api/fork/orchestration/threads/${ROOT}/todos/real/actions`,
+          { action: "reopen", expectedRevision: 2 },
+        );
+        expect(reopen.status).toBe(200);
+        expect(reopen.body.todo).toMatchObject({ id: "real", status: "pending", revision: 3 });
+      }),
+    );
+  },
+);

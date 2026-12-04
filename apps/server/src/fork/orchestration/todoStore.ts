@@ -82,6 +82,9 @@ export interface TodoRow {
   readonly handedUpFrom: string | null;
 }
 
+export const isHandedUpTombstone = (row: TodoRow): boolean =>
+  row.status === "dropped" && row.closedBy === "system" && row.closeReason === "handed_up";
+
 export interface MovedTodo {
   readonly threadId: string;
   readonly id: string;
@@ -245,6 +248,7 @@ export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) =>
       "Could not list todos.",
       sql<TodoDb>`SELECT * FROM fork_orch_todos
         WHERE thread_id IN (SELECT value FROM json_each(${ids(threadIds)}))
+          AND NOT (status = 'dropped' AND closed_by = 'system' AND close_reason = 'handed_up')
           AND (status IN ('pending','in_progress')
             OR (${closedSince} IS NOT NULL AND closed_at >= ${closedSince}))
         ORDER BY CASE WHEN status IN ('pending','in_progress') THEN 0 ELSE 1 END, thread_id, sort_key, id

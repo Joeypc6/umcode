@@ -492,12 +492,10 @@ const todosAndFlags = Effect.fn("orchestration.http.todosAndFlags")(function* (
   const rows = new Map<string, TodoRow>();
   for (const listId of new Set([threadId, rootThreadId])) {
     for (const row of yield* store.todos.listForThreads([listId], closedSince, OPS_TODO_LIMIT)) {
-      if (row.closeReason === "handed_up") continue;
       rows.set(`${row.threadId}\u0000${row.id}`, row);
     }
   }
   for (const row of yield* store.todos.listForThreads(listIds, closedSince, OPS_TODO_LIMIT)) {
-    if (row.closeReason === "handed_up") continue;
     const key = `${row.threadId}\u0000${row.id}`;
     if (!rows.has(key)) rows.set(key, row);
   }

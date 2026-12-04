@@ -6,7 +6,7 @@ import * as Schema from "effect/Schema";
 import { formatUnparkText } from "../fronts/summary.ts";
 import * as Bus from "./bus.ts";
 import type { OrchStore, OrchStoreError, OutboxRow } from "./store.ts";
-import { isOpenTodo, type FlagRow, type TodoRow } from "./todoStore.ts";
+import { isHandedUpTombstone, isOpenTodo, type FlagRow, type TodoRow } from "./todoStore.ts";
 import {
   TODO_JOURNAL_LIMIT,
   TODO_OPEN_LIMIT,
@@ -324,7 +324,7 @@ export const upsertTodo = (store: Store, threadId: string, input: UpsertInput) =
         }
         yield* ensureCapacity(store, threadId, true, fronting);
         base = blank(threadId, input.id, input.title, at, yield* store.todos.nextSortKey(threadId));
-      } else if (!isOpenTodo(existing) && existing.closeReason === "handed_up") {
+      } else if (isHandedUpTombstone(existing)) {
         if (input.title === undefined) {
           return yield* new TodoInvalid({
             message: `No todo "${input.id}"; upsert needs a title to create it.`,
@@ -363,15 +363,13 @@ export const upsertTodo = (store: Store, threadId: string, input: UpsertInput) =
     }),
   );
 
-const isHandedUp = (row: TodoRow) => !isOpenTodo(row) && row.closeReason === "handed_up";
-
 const requireRow = Effect.fn("OrchTodos.requireRow")(function* (
   store: Store,
   threadId: string,
   id: string,
 ) {
   const row = yield* store.todos.get(threadId, id);
-  if (row === null || isHandedUp(row)) return yield* new TodoNotFound({ todoId: id });
+  if (row === null || isHandedUpTombstone(row)) return yield* new TodoNotFound({ todoId: id });
   return row;
 });
 
@@ -568,7 +566,7 @@ export const ownerTodoAction = (
     todoId,
     Effect.gen(function* () {
       const row = yield* store.todos.get(threadId, todoId);
-      if (row === null || isHandedUp(row)) return yield* new TodoNotFound({ todoId });
+      if (row === null || isHandedUpTombstone(row)) return yield* new TodoNotFound({ todoId });
       if (row.revision === expected && applicable(row, action)) {
         const at = yield* now;
         const journal = withJournal(row.journal, at, "owner", OWNER_LINES[action]);
