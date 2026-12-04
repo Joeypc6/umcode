@@ -1,3 +1,4 @@
+import * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -19,6 +20,7 @@ import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
 import * as ServerConfig from "../../config.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
+import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as McpSessionRegistry from "../../mcp/McpSessionRegistry.ts";
 import * as McpAppModelContext from "../../mcpApps/McpAppModelContext.ts";
 import * as McpToolAccessTestkit from "../../mcp/McpToolAccess.testkit.ts";
@@ -28,9 +30,19 @@ import * as ServerSettings from "../../serverSettings.ts";
 import { routeLayer } from "../http.ts";
 import { handlerServices, scopeFor } from "../fronts/testkit.ts";
 import { NOTE_KEY } from "./instructions.ts";
-import { applyMode } from "./membership.ts";
-import { putMember, resetForTests } from "./membershipCache.ts";
+import { reconcile, reserveSlot, resetBarriers } from "./admission.ts";
+import { applyMode, membershipOf } from "./membership.ts";
+import {
+  drainFallbackUpserts,
+  openFallback,
+  putMember,
+  putRoot,
+  resetForTests,
+} from "./membershipCache.ts";
 import { OrchStore, storeLayer as orchStoreLayer } from "./store.ts";
+import { FakeWorld, layerWithRoots } from "./testkit.ts";
+import { orchestrationMembersOnly } from "./visibility.ts";
+import { layerFile as workflowsLayerFile, WorkflowsJobStore } from "../workflows/store.ts";
 
 const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
   getThreadShell: (id) => {
@@ -309,4 +321,181 @@ it.effect("keeps every Phase 1 seam wired into the fork and listed in SEAMS.md",
       for (const marker of markers) expect(source, `${path}: ${marker}`).toContain(marker);
     }
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+const guestScope = () => ({
+  ...scopeFor("guest"),
+  thread: undefined,
+  client: { sessionId: "guest", label: "Guest", access: "approval-required" as const },
+});
+
+const GUEST_TOOLS = ["t3_orch_tree", "t3_fronts", "t3_workflow_script"] as const;
+
+it.live(
+  "hides and refuses the orchestration tools for a guest client and a non-member thread",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        resetForTests();
+        yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* store.putMode("thread-lead", { enabled: true, source: "owner" }, null);
+        }).pipe(Effect.provide(orchStoreLayer));
+        yield* HttpRouter.serve(Layer.mergeAll(McpHttpServer.layer, routeLayer), {
+          disableListenLog: true,
+          disableLogger: true,
+        }).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              handlerServices,
+              MilestoneHub.layer,
+              threads,
+              auth,
+              Layer.succeed(SessionStore.SessionStore, {} as never),
+              Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+                resolve: (token) =>
+                  Effect.succeed(
+                    token === "guest"
+                      ? (guestScope() as never)
+                      : TOKENS.includes(token)
+                        ? scopeFor(token)
+                        : undefined,
+                  ),
+              }),
+            ),
+          ),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.build,
+        );
+        const httpClient = yield* HttpClient.HttpClient;
+        const refusal = (response: any) =>
+          response.error !== undefined ||
+          response.result?.isError === true ||
+          JSON.stringify(response).includes("works only in Umcode Orchestration Mode threads");
+
+        const lead = yield* mcpSession(httpClient, "lead");
+        for (const tool of GUEST_TOOLS) expect(yield* lead.tools).toContain(tool);
+        for (const token of ["guest", "outsider"]) {
+          const session = yield* mcpSession(httpClient, token);
+          const listed = yield* session.tools;
+          for (const tool of GUEST_TOOLS) {
+            expect(listed, `${token} lists ${tool}`).not.toContain(tool);
+            const response = yield* session.call(tool, { action: "list" });
+            expect(refusal(response), `${token} calls ${tool}`).toBe(true);
+            expect(JSON.stringify(response), `${token} calls ${tool}`).not.toContain(
+              "rootThreadId",
+            );
+          }
+        }
+      }).pipe(Effect.provide(environment)),
+    ),
+);
+
+const rootMode = {
+  enabledAt: "2026-01-01T00:00:00.000Z",
+  maxDepth: 3,
+  maxActive: 24,
+  scriptsForLeads: true,
+  quietAfterMs: 540_000,
+};
+
+it.effect("discovers a script worker on its first call from the attempt row, follower paused", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "orch-first-call-" });
+    const workflowsPath = path.join(directory, "workflows.sqlite");
+    const projectionPath = path.join(directory, "state.sqlite");
+    resetForTests();
+    putRoot("thread-lead", rootMode);
+    yield* Effect.gen(function* () {
+      const jobs = yield* WorkflowsJobStore;
+      yield* jobs.admit({
+        startKey: "key",
+        hostVersion: 1,
+        callerThreadId: "thread-lead",
+        projectId: "p",
+        payloadJson: "{}",
+      });
+      yield* jobs.started("key", "script-run");
+      yield* jobs.appendCall("script-run", "a", { callHash: "a", call: {} });
+      yield* jobs.journalAttempt({
+        runId: "script-run",
+        callName: "a",
+        payloadJson: "{}",
+        payloadHash: "a",
+        reservationId: "res-a",
+      });
+      yield* jobs.bindAttemptChild("script-run", "a", "child-run");
+    }).pipe(Effect.provide(workflowsLayerFile(workflowsPath)));
+    const projection = new NodeSqlite.DatabaseSync(projectionPath);
+    projection.exec(
+      "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT, deleted_at TEXT)",
+    );
+    projection.exec("CREATE TABLE orchestration_v2_events (sequence INTEGER PRIMARY KEY)");
+    const insert = projection.prepare(
+      "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL)",
+    );
+    insert.run("thread-lead", JSON.stringify({}));
+    insert.run(
+      "thread-sw",
+      JSON.stringify({
+        lineage: { parentThreadId: "thread-lead", relationshipToParent: null, workflowStep: true },
+        workflowRun: { runId: "child-run" },
+      }),
+    );
+    projection.close();
+    const close = openFallback({ projectionPath, workflowsPath });
+    yield* Effect.addFinalizer(() => Effect.sync(close));
+
+    expect(membershipOf("thread-sw")).toMatchObject({
+      rootThreadId: "thread-lead",
+      kind: "script_worker",
+      depth: 1,
+    });
+    const visible = yield* Effect.sync(() => orchestrationMembersOnly()).pipe(
+      Effect.provideService(McpInvocationContext.McpInvocationContext, scopeFor("sw")),
+    );
+    expect(visible).toBe(true);
+    expect(drainFallbackUpserts().map((upsert) => upsert.threadId)).toContain("thread-sw");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "binds a reservation whose dispatch landed before a crash, without counting it twice",
+  () => {
+    const fake = new FakeWorld();
+    fake.add("root");
+    const key = "command:mcp:ns:delegate-task:dispatched";
+    fake.receipts.add(key);
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const first = yield* reserveSlot({
+        rootThreadId: "root",
+        parentThreadId: "root",
+        kind: "local_delegate",
+        requestKey: key,
+        requestNamespace: "ns",
+        clientRequestId: "dispatched",
+      });
+      expect(first._tag).toBe("Reserved");
+      expect(yield* store.activeCount("root")).toBe(1);
+      resetBarriers();
+      yield* reconcile();
+      yield* reconcile();
+      const row = yield* store.reservationByKey("local_delegate", key);
+      expect(row?.state).toBe("bound");
+      expect(yield* store.activeCount("root")).toBe(1);
+      const replay = yield* reserveSlot({
+        rootThreadId: "root",
+        parentThreadId: "root",
+        kind: "local_delegate",
+        requestKey: key,
+        requestNamespace: "ns",
+        clientRequestId: "dispatched",
+      });
+      expect(replay._tag === "Reserved" && replay.row.id === row?.id).toBe(true);
+      expect(yield* store.activeCount("root")).toBe(1);
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), fake.layer)));
+  },
 );

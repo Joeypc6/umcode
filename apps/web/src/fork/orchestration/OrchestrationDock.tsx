@@ -497,34 +497,19 @@ function DockHeader({
         </Badge>
       )}
       {variant === "root" && entry !== undefined ? (
-        <ModeSettings
-          root={root}
-          revision={entry.revision}
-          maxDepth={entry.maxDepth}
-          maxActive={entry.maxActive}
-          disabled={!canOperate}
-        />
+        <ModeSettings root={root} disabled={!canOperate} />
       ) : null}
     </header>
   );
 }
 
-const QUIET_MINUTES_DEFAULT = 9;
-
-const minutesOf = (mode: Mode | undefined) =>
-  mode === undefined ? QUIET_MINUTES_DEFAULT : Math.round(mode.quietAfterMs / 60_000);
+const minutesOf = (mode: Mode) => Math.round(mode.quietAfterMs / 60_000);
 
 function ModeSettings({
   root,
-  revision,
-  maxDepth,
-  maxActive,
   disabled,
 }: {
   readonly root: ScopedThreadRef;
-  readonly revision: number;
-  readonly maxDepth: number;
-  readonly maxActive: number;
   readonly disabled: boolean;
 }) {
   const opsValue = Option.getOrUndefined(
@@ -533,25 +518,36 @@ function ModeSettings({
   const mode: Mode | undefined = opsValue?._tag === "Ok" ? opsValue.data.mode : undefined;
   const save = useAtomSet(setModeAtom, { mode: "promiseExit" });
   const [open, setOpen] = useState(false);
-  const [depth, setDepth] = useState(String(maxDepth));
-  const [active, setActive] = useState(String(maxActive));
-  const [quiet, setQuiet] = useState(String(minutesOf(mode)));
-  const [scripts, setScripts] = useState(mode?.scriptsForLeads ?? true);
+  const [depth, setDepth] = useState("");
+  const [active, setActive] = useState("");
+  const [quiet, setQuiet] = useState("");
+  const [scripts, setScripts] = useState(true);
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const submit = async () => {
+    if (mode === undefined) return;
+    const nextDepth = Number(depth);
+    const nextActive = Number(active);
+    const nextQuietMs = Number(quiet) * 60_000;
+    const patch = {
+      ...(nextDepth !== mode.maxDepth ? { maxDepth: nextDepth } : {}),
+      ...(nextActive !== mode.maxActive ? { maxActive: nextActive } : {}),
+      ...(nextQuietMs !== mode.quietAfterMs ? { quietAfterMs: nextQuietMs } : {}),
+      ...(scripts !== mode.scriptsForLeads ? { scriptsForLeads: scripts } : {}),
+    };
+    if (Object.keys(patch).length === 0) {
+      setOpen(false);
+      return;
+    }
     setBusy(true);
     setMessage(null);
     const exit = await save({
       threadId: root.threadId,
       request: {
         enabled: true,
-        expectedRevision: revision,
-        maxDepth: Number(depth),
-        maxActive: Number(active),
-        quietAfterMs: Number(quiet) * 60_000,
-        scriptsForLeads: scripts,
+        expectedRevision: mode.revision,
+        ...patch,
       },
     });
     setBusy(false);
@@ -566,10 +562,11 @@ function ModeSettings({
       open={open}
       onOpenChange={(next) => {
         if (next) {
-          setDepth(String(maxDepth));
-          setActive(String(maxActive));
+          if (mode === undefined) return;
+          setDepth(String(mode.maxDepth));
+          setActive(String(mode.maxActive));
           setQuiet(String(minutesOf(mode)));
-          setScripts(mode?.scriptsForLeads ?? true);
+          setScripts(mode.scriptsForLeads);
           setMessage(null);
         }
         setOpen(next);
@@ -581,7 +578,7 @@ function ModeSettings({
             variant="ghost"
             size="icon-xs"
             aria-label="Orchestration settings"
-            disabled={disabled}
+            disabled={disabled || mode === undefined}
           />
         }
       >

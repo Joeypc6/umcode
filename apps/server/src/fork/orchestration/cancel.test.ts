@@ -11,7 +11,12 @@ import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import { Workflows } from "../../workflows/Workflows.ts";
 import { layerMemory as workflowsLayer, WorkflowsJobStore } from "../workflows/store.ts";
 import { barrierOver } from "./admission.ts";
-import { cancelLimits, forkCancelTask } from "./cancel.ts";
+import {
+  cancelLimits,
+  cascadeCancelledChild,
+  forkCancelTask,
+  rememberCancelRunner,
+} from "./cancel.ts";
 import { putMember } from "./membershipCache.ts";
 import { OrchStore } from "./store.ts";
 import { FakeWorld, layerWithRoots, withProjection } from "./testkit.ts";
@@ -478,4 +483,97 @@ it.effect("clears every barrier id, the swept ones too, when the cancel dies mid
     expect(Exit.isFailure(exit)).toBe(true);
     for (const id of ["worker", "leaf", "late"]) expect(barrierOver(id)).toBeUndefined();
   }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("stops a linked task owned directly by a script worker", () => {
+  const fake = workerWorld();
+  fake.threads.get("sw")!.tasks.push({
+    id: "task-remote",
+    childThreadId: null,
+    status: "running",
+    remote: true,
+  });
+  const stopped: Array<string> = [];
+  const { seen, run } = recorder();
+  return withSw(
+    Effect.gen(function* () {
+      yield* seedWorker(stopped);
+      yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run);
+      expect(seen.map((entry) => `${entry.threadId}:${entry.taskId}`)).toEqual([
+        "lead:task-worker",
+        "sw:task-nested",
+        "sw:task-remote",
+      ]);
+      expect(stopped).toEqual(["run-leaf"]);
+    }).pipe(Effect.provide(workerEnv(fake, stopped))),
+  );
+});
+
+it.effect(
+  "leaves a script running when a worker rose above the ceiling after the preflight",
+  () => {
+    const fake = workerWorld();
+    const stopped: Array<string> = [];
+    const seen: Array<string> = [];
+    const run = (
+      scope: McpInvocationContext.McpInvocationScope,
+      input: OrchestratorMcpTaskCancelInput,
+    ) => {
+      seen.push(`${scope.thread!.threadId}:${input.taskId}`);
+      if (input.taskId === "task-worker") fake.threads.get("sw")!.runtimeMode = "full-access";
+      return Effect.succeed(cancelled);
+    };
+    return withSw(
+      Effect.gen(function* () {
+        yield* seedWorker(stopped);
+        yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run);
+        expect(stopped).toEqual([]);
+        expect(seen).toEqual(["lead:task-worker"]);
+        expect(barrierOver("sw")).toBeUndefined();
+      }).pipe(Effect.provide(workerEnv(fake, stopped))),
+    );
+  },
+);
+
+it.effect(
+  "runs the same plan for a task cancelled upstream, delegates of its workers included",
+  () => {
+    const fake = workerWorld();
+    fake.threads.get("sw")!.tasks.push({
+      id: "task-remote",
+      childThreadId: null,
+      status: "running",
+      remote: true,
+    });
+    const stopped: Array<string> = [];
+    const { seen, run } = recorder();
+    return withSw(
+      Effect.gen(function* () {
+        yield* seedWorker(stopped);
+        rememberCancelRunner(run);
+        yield* cascadeCancelledChild({ ownerThreadId: "lead", childThreadId: "worker" });
+        expect(stopped).toEqual(["run-leaf"]);
+        expect(seen.map((entry) => `${entry.threadId}:${entry.taskId}`)).toEqual([
+          "sw:task-nested",
+          "sw:task-remote",
+        ]);
+      }).pipe(
+        Effect.provide(workerEnv(fake, stopped)),
+        Effect.ensuring(Effect.sync(() => rememberCancelRunner(undefined))),
+      ),
+    );
+  },
+);
+
+it.effect("cascades only the scripts when no cancel runner is known yet", () => {
+  const fake = workerWorld();
+  const stopped: Array<string> = [];
+  return withSw(
+    Effect.gen(function* () {
+      yield* seedWorker(stopped);
+      rememberCancelRunner(undefined);
+      yield* cascadeCancelledChild({ ownerThreadId: "lead", childThreadId: "worker" });
+      expect(stopped).toEqual(["run-leaf"]);
+    }).pipe(Effect.provide(workerEnv(fake, stopped))),
+  );
 });

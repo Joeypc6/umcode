@@ -259,10 +259,10 @@ async function publishModes(stub: Stub) {
   await expect.poll(() => stub.modesFetches).toBeGreaterThan(before);
 }
 
-const harness = (threadId: string, extra?: React.ReactNode) => (
+const harness = (threadId: string, extra?: React.ReactNode, hidden = false) => (
   <SidebarProvider>
     <SidebarInset>chat{extra}</SidebarInset>
-    <ForkThreadChrome target={target(threadId)} hidden={false} />
+    <ForkThreadChrome target={target(threadId)} hidden={hidden} />
   </SidebarProvider>
 );
 
@@ -534,6 +534,12 @@ describe("accent edge", () => {
     await screen.rerender(harness("member-1"));
     await expect.poll(() => dock()?.getAttribute("data-umcode-orch-dock")).toBe("member");
     expect(edge(inset).content).toBe("none");
+    await screen.rerender(harness("root-1", null, true));
+    await expect.poll(() => dock()).toBeNull();
+    expect(edge(inset).content).toBe("none");
+    await screen.rerender(harness("root-1", null, false));
+    await expect.poll(() => dock()?.getAttribute("data-umcode-orch-dock")).toBe("root");
+    expect(edge(inset).content).toBe('""');
     await screen.rerender(harness("standard-1"));
     await expect.poll(() => dock()).toBeNull();
     expect(edge(inset).content).toBe("none");
@@ -959,12 +965,22 @@ describe("settings", () => {
     return { stub, screen };
   };
 
-  it("saves depth, breadth and the quiet threshold against the root's revision", async () => {
+  it("saves only edited fields against the loaded mode revision without clobbering scriptsForLeads", async () => {
     const { stub, screen } = await open();
     using _stub = stub;
     await using _screen = screen;
     stub.putResponse = { status: 200, body: { version: 1, mode: mode("root-1") } };
     await expect.element(page.getByText("max depth 3")).toBeVisible();
+    await expect
+      .poll(
+        () =>
+          (
+            page
+              .getByRole("button", { name: "Orchestration settings" })
+              .element() as HTMLButtonElement
+          ).disabled,
+      )
+      .toBe(false);
     await press("Orchestration settings");
     const depth = page.getByLabelText("Max depth (1–4)");
     await expect.element(depth).toBeVisible();
@@ -982,19 +998,26 @@ describe("settings", () => {
         enabled: true,
         expectedRevision: 5,
         maxDepth: 2,
-        maxActive: 24,
-        quietAfterMs: 540_000,
-        scriptsForLeads: true,
       },
     });
   });
 
-  it("toggles whether leads may run workflow scripts and sends it with the save", async () => {
+  it("toggles whether leads may run workflow scripts and sends only that change", async () => {
     const { stub, screen } = await open();
     using _stub = stub;
     await using _screen = screen;
     stub.putResponse = { status: 200, body: { version: 1, mode: mode("root-1") } };
     await expect.element(page.getByText("max depth 3")).toBeVisible();
+    await expect
+      .poll(
+        () =>
+          (
+            page
+              .getByRole("button", { name: "Orchestration settings" })
+              .element() as HTMLButtonElement
+          ).disabled,
+      )
+      .toBe(false);
     await press("Orchestration settings");
     const toggle = page.getByRole("switch", { name: "Allow leads to run workflow scripts" });
     await expect.element(toggle).toBeVisible();
@@ -1003,7 +1026,14 @@ describe("settings", () => {
     expect(toggle.element().getAttribute("aria-checked")).toBe("false");
     await press("Save");
     await expect.poll(() => stub.puts).toHaveLength(1);
-    expect(stub.puts[0]?.body).toMatchObject({ enabled: true, scriptsForLeads: false });
+    expect(stub.puts[0]).toEqual({
+      threadId: "root-1",
+      body: {
+        enabled: true,
+        expectedRevision: 5,
+        scriptsForLeads: false,
+      },
+    });
   });
 
   it("is disabled without the operate scope", async () => {

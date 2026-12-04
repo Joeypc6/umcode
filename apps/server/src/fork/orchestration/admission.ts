@@ -7,17 +7,20 @@ import * as Option from "effect/Option";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../../serverActivation.ts";
-import * as Workflows from "../../workflows/Workflows.ts";
 import { onJobChange } from "../workflows/changes.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import {
   expectScriptHooks,
+  holdScriptHooks,
   installScriptHooks,
+  openScriptHooksAfter,
+  type ScriptAttempt,
   type ScriptHooks,
 } from "../workflows/scriptHooks.ts";
 import * as Bus from "./bus.ts";
 import { cachedMembership, registerAdmittedWorker, rootModeOf } from "./membershipCache.ts";
 import { OrchStore, type ReservationKind, type ReservationRow } from "./store.ts";
+import { resolveWorkerTerminalState, terminalSourcesFromContext } from "./workerTerminal.ts";
 import { CommandId } from "@t3tools/contracts";
 
 const LEASE_MS = 2 * 60 * 60 * 1000;
@@ -60,6 +63,7 @@ export const resetBarriers = (): void => cancelling.clear();
 
 export type Slot =
   | { readonly _tag: "Reserved"; readonly row: ReservationRow; readonly replay: boolean }
+  | { readonly _tag: "Terminal"; readonly row: ReservationRow }
   | { readonly _tag: "Full"; readonly active: number; readonly limit: number };
 
 export interface SlotRequest {
@@ -104,6 +108,9 @@ export const reserveSlot = Effect.fn("OrchAdmission.reserve")(function* (input: 
       }
       if (reserved.row.state !== "released") {
         return { _tag: "Reserved", row: reserved.row, replay: !reserved.created } as Slot;
+      }
+      if (input.kind !== "script_attempt" && reserved.row.releaseReason === "terminal") {
+        return { _tag: "Terminal", row: reserved.row } as Slot;
       }
       const revived = yield* store.reviveReservation(reserved.row.id, leaseUntil ?? null, limit);
       if (revived === "full" || revived === null) {
@@ -162,40 +169,25 @@ const releaseScriptRow = Effect.fn("OrchAdmission.releaseScriptRow")(function* (
   yield* endWorkerOf(childRunId ?? row.childRunId);
 });
 
+/** A script reservation survives only while its attempt is admitted or its child run is live. */
 const reconcileScriptAttempt = Effect.fn("OrchAdmission.reconcileScript")(function* (
   row: ReservationRow,
 ) {
   const store = yield* OrchStore;
-  const jobs = yield* Effect.serviceOption(WorkflowsJobStore);
+  const sources = yield* terminalSourcesFromContext;
   const separator = row.requestKey.indexOf("/");
-  if (Option.isNone(jobs) || separator < 0) return;
-  const runId = row.requestKey.slice(0, separator);
-  const name = row.requestKey.slice(separator + 1);
-  const events = yield* jobs.value.events(runId);
-  const attempt = yield* jobs.value.attempt(runId, name);
-  const mine = events.filter((event) => event.callName === name);
-  const child =
-    attempt?.childRunId ?? mine.find((event) => event.childRunId !== null)?.childRunId ?? null;
-  const closed =
-    attempt !== null &&
-    (attempt.status === "settled" || attempt.status === "refused" || attempt.status === "stopped");
-  if (closed || mine.some((event) => event.kind === "settle")) {
-    return yield* releaseScriptRow(row, child, "terminal");
-  }
-  if (child !== null) {
-    const workflows = yield* Effect.serviceOption(Workflows.Workflows);
-    const detail = Option.isNone(workflows)
-      ? undefined
-      : yield* workflows.value.get(child).pipe(Effect.option);
-    if (detail !== undefined && Option.isSome(detail) && detail.value.run.endedAt !== null) {
-      return yield* releaseScriptRow(row, child, "terminal");
-    }
-    yield* store.bindReservation(row.id, { childRunId: child });
+  if (sources.jobs === undefined || separator < 0) return;
+  const state = yield* resolveWorkerTerminalState(sources, {
+    scriptRunId: row.requestKey.slice(0, separator),
+    callName: row.requestKey.slice(separator + 1),
+  });
+  if (state.terminal) return yield* releaseScriptRow(row, state.childRunId, "terminal");
+  if (state.childRunId !== null) {
+    yield* store.bindReservation(row.id, { childRunId: state.childRunId });
     return;
   }
-  if (attempt === null && !mine.some((event) => event.kind === "call")) {
-    yield* store.releaseReservation(row.id, "interrupted");
-  }
+  if (state.attempt?.status === "admitted") return;
+  yield* releaseSlot(row, "interrupted");
 });
 
 const reconcileOne = Effect.fn("OrchAdmission.reconcileOne")(function* (row: ReservationRow) {
@@ -208,7 +200,7 @@ const reconcileOne = Effect.fn("OrchAdmission.reconcileOne")(function* (row: Res
   if (receipt) {
     yield* store.bindReservation(row.id, {});
   } else if (row.kind === "local_delegate" && ageMs(row.createdAt, now) > ABANDON_AFTER_MS) {
-    yield* store.releaseReservation(row.id, "abandoned");
+    yield* releaseSlot(row, "abandoned");
   }
 });
 
@@ -246,7 +238,7 @@ const abandonStaleLocal = Effect.fn("OrchAdmission.abandonStale")(function* () {
 export const sweep = Effect.fn("OrchAdmission.sweep")(function* () {
   const store = yield* OrchStore;
   const at = yield* DateTime.now;
-  yield* store.expireLeases(DateTime.formatIso(at));
+  for (const root of yield* store.expireLeases(DateTime.formatIso(at))) publishSummary(root);
   yield* abandonStaleLocal();
   yield* store.pruneReleased(
     DateTime.formatIso(DateTime.subtract(at, { milliseconds: PRUNE_AFTER_MS })),
@@ -259,6 +251,40 @@ const rootOfCaller = (callerThreadId: string) => {
 };
 
 const CANCELLING_REASON = "this subtree is being cancelled; the agent was not started.";
+const UNRESERVED_REASON =
+  "its slot in the orchestration tree was released; the agent was not started.";
+
+/** Dispatch is allowed only while no cancel is over the caller and the attempt's own reservation is still live. */
+export const checkFence = Effect.fn("OrchAdmission.checkFence")(function* (
+  attempt: ScriptAttempt,
+  reservationId: string | null,
+) {
+  const store = yield* OrchStore;
+  const root = rootOfCaller(attempt.callerThreadId);
+  if (root === undefined) return { ok: true } as const;
+  if (barrierOver(attempt.callerThreadId) !== undefined) {
+    const row =
+      reservationId === null
+        ? yield* store.reservationByKey(
+            "script_attempt",
+            scriptRequestKey(attempt.scriptRunId, attempt.attemptKey),
+          )
+        : yield* store.getReservation(reservationId);
+    if (row !== null && (yield* store.releaseReservation(row.id, "cancelling"))) {
+      publishSummary(row.rootThreadId);
+    }
+    return { ok: false, reason: CANCELLING_REASON } as const;
+  }
+  if (reservationId === null) return { ok: true } as const;
+  const row = yield* store.getReservation(reservationId);
+  if (row === null || row.state === "released") {
+    return {
+      ok: false,
+      reason: row?.releaseReason === "cancelling" ? CANCELLING_REASON : UNRESERVED_REASON,
+    } as const;
+  }
+  return { ok: true } as const;
+});
 
 const makeScriptHooks = Effect.gen(function* () {
   const store = yield* OrchStore;
@@ -295,20 +321,11 @@ const makeScriptHooks = Effect.gen(function* () {
     ),
     Effect.provideService(OrchStore, store),
   );
-  const fence: ScriptHooks["fence"] = Effect.fn("OrchAdmission.fence")(
-    function* (attempt: Parameters<ScriptHooks["fence"]>[0]) {
-      if (barrierOver(attempt.callerThreadId) === undefined) return { ok: true } as const;
-      const row = yield* store.reservationByKey(
-        "script_attempt",
-        scriptRequestKey(attempt.scriptRunId, attempt.attemptKey),
-      );
-      if (row !== null && (yield* store.releaseReservation(row.id, "cancelling"))) {
-        publishSummary(row.rootThreadId);
-      }
-      return { ok: false, reason: CANCELLING_REASON } as const;
-    },
-    Effect.orElseSucceed(() => ({ ok: false, reason: CANCELLING_REASON }) as const),
-  );
+  const fence: ScriptHooks["fence"] = (attempt, reservationId) =>
+    checkFence(attempt, reservationId ?? null).pipe(
+      Effect.provideService(OrchStore, store),
+      Effect.orElseSucceed(() => ({ ok: false, reason: CANCELLING_REASON }) as const),
+    );
   const bind: ScriptHooks["bind"] = (attempt, childRunId) =>
     Effect.sync(() =>
       registerAdmittedWorker(childRunId, {
@@ -346,9 +363,10 @@ const makeScriptHooks = Effect.gen(function* () {
       const recorded =
         jobs === undefined
           ? null
-          : ((yield* jobs.attempt(attempt.scriptRunId, attempt.attemptKey))?.childRunId ??
-            (yield* jobs.call(attempt.scriptRunId, attempt.attemptKey))?.childRunId ??
-            null);
+          : (yield* resolveWorkerTerminalState(
+              { jobs, workflows: undefined },
+              { scriptRunId: attempt.scriptRunId, callName: attempt.attemptKey },
+            )).childRunId;
       if (row === null) return yield* endWorkerOf(recorded);
       yield* releaseScriptRow(row, row.childRunId ?? recorded, reason);
     },
@@ -365,12 +383,13 @@ const onJobChanged = (callerThreadId: string) => {
   Bus.publish({ type: "ops", rootThreadId: root, sections: ["tree"] });
 };
 
-expectScriptHooks();
+expectScriptHooks("membership", "admission");
 
 /** Installs script admission for the driver and runs the reconciler and the lease sweep. */
 export const admissionLayer = Layer.effectDiscard(
   Effect.gen(function* () {
     const hooks = yield* makeScriptHooks;
+    holdScriptHooks("admission");
     installScriptHooks(hooks);
     const stopListening = onJobChange(onJobChanged);
     yield* Effect.addFinalizer(() =>
@@ -380,7 +399,12 @@ export const admissionLayer = Layer.effectDiscard(
       }),
     );
     yield* forkParked(
-      reconcile().pipe(
+      openScriptHooksAfter("admission", reconcile(), (error, failures) =>
+        Effect.logWarning("The orchestration reconciler failed; retrying.", {
+          message: String(error),
+          failures,
+        }),
+      ).pipe(
         Effect.andThen(
           Effect.forever(
             Effect.sleep(SWEEP_EVERY).pipe(
@@ -390,9 +414,6 @@ export const admissionLayer = Layer.effectDiscard(
               ),
             ),
           ),
-        ),
-        Effect.catch((error) =>
-          Effect.logWarning("The orchestration reconciler failed.", { message: String(error) }),
         ),
       ),
     );

@@ -6,14 +6,17 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import {
+  checkFence,
   delegateRequestKey,
   lowerBarrier,
   barrierOver,
   raiseBarrier,
   reconcile,
+  releaseSlot,
   reserveSlot,
   scriptRequestKey,
   sweep,
@@ -399,4 +402,176 @@ it.effect("bridges a script job change to summary and tree events for the caller
     ]);
     installScriptHooks(undefined);
   }).pipe(Effect.scoped, Effect.provide(env())),
+);
+
+it.effect(
+  "refuses the launch fence once a cancel released the reservation and lowered its barrier",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* Layer.build(admissionLayer);
+      const verdict = yield* scriptHooks.admit(attemptOf("a"));
+      if (!verdict.ok || verdict.reservationId === undefined) throw new Error("expected a slot");
+      expect(yield* scriptHooks.fence(attemptOf("a"), verdict.reservationId)).toEqual({ ok: true });
+      raiseBarrier(["root"], "t");
+      yield* store.releaseReservation(verdict.reservationId, "cancelling");
+      lowerBarrier(["root"], "t");
+      expect(barrierOver("root")).toBeUndefined();
+      const fenced = yield* scriptHooks.fence(attemptOf("a"), verdict.reservationId);
+      expect(fenced.ok).toBe(false);
+      expect(yield* checkFence(attemptOf("a"), verdict.reservationId)).toMatchObject({ ok: false });
+      expect(yield* checkFence(attemptOf("a"), null)).toEqual({ ok: true });
+      installScriptHooks(undefined);
+    }).pipe(Effect.scoped, Effect.provide(env())),
+);
+
+it.effect(
+  "keeps a script reservation only while its attempt is admitted or its child is live",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* reserveAttempt("callonly");
+      yield* reserveAttempt("admitted");
+      yield* reserveAttempt("journaled");
+      const jobs = yield* WorkflowsJobStore;
+      yield* jobs.admit({
+        startKey: "key",
+        hostVersion: 1,
+        callerThreadId: "root",
+        projectId: "p",
+        payloadJson: "{}",
+      });
+      yield* jobs.started("key", "run");
+      for (const name of ["callonly", "admitted", "journaled"]) {
+        yield* jobs.appendCall("run", name, { callHash: name, call: {} });
+      }
+      const journal = (name: string, reservationId: string | null) =>
+        jobs.journalAttempt({
+          runId: "run",
+          callName: name,
+          payloadJson: "{}",
+          payloadHash: name,
+          reservationId,
+        });
+      yield* journal("admitted", "res-admitted");
+      yield* journal("journaled", null);
+      yield* reconcile();
+      const read = (name: string) => store.reservationByKey("script_attempt", `run/${name}`);
+      expect(yield* read("callonly")).toMatchObject({
+        state: "released",
+        releaseReason: "interrupted",
+      });
+      expect(yield* read("journaled")).toMatchObject({
+        state: "released",
+        releaseReason: "interrupted",
+      });
+      expect(yield* read("admitted")).toMatchObject({ state: "reserved" });
+    }).pipe(Effect.provide(scriptEnv())),
+);
+
+it.effect("releases a script reservation whose attempt stopped without a settle event", () =>
+  Effect.gen(function* () {
+    const store = yield* reserveAttempt("drained");
+    const jobs = yield* WorkflowsJobStore;
+    yield* jobs.admit({
+      startKey: "key",
+      hostVersion: 1,
+      callerThreadId: "root",
+      projectId: "p",
+      payloadJson: "{}",
+    });
+    yield* jobs.started("key", "run");
+    yield* jobs.appendCall("run", "drained", { callHash: "d", call: {} });
+    yield* jobs.journalAttempt({
+      runId: "run",
+      callName: "drained",
+      payloadJson: "{}",
+      payloadHash: "d",
+      reservationId: "res-drained",
+    });
+    yield* jobs.bindAttemptChild("run", "drained", "child-drained");
+    yield* jobs.closeAttempt("run", "drained", "stopped");
+    yield* reconcile();
+    expect(yield* store.reservationByKey("script_attempt", "run/drained")).toMatchObject({
+      state: "released",
+      releaseReason: "terminal",
+    });
+  }).pipe(Effect.provide(scriptEnv())),
+);
+
+it.effect("replays a terminal delegate without needing a free slot", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const { applyMode } = yield* Effect.promise(() => import("./membership.ts"));
+    applyMode(yield* store.putMode("root", { enabled: true, maxActive: 1, source: "owner" }, 1));
+    const remote = {
+      ...request("command:mcp:ns:remote-delegate:done"),
+      kind: "remote_delegate" as const,
+      environmentId: "environment:peer",
+    };
+    const first = yield* reserveSlot(remote);
+    if (first._tag !== "Reserved") throw new Error("expected a reservation");
+    yield* releaseSlot(first.row, "terminal");
+    const filler = yield* reserveSlot(request("other"));
+    if (filler._tag !== "Reserved") throw new Error("expected a reservation");
+    expect(yield* store.activeCount("root")).toBe(1);
+    expect(yield* reserveSlot(remote)).toMatchObject({ _tag: "Terminal" });
+    expect(yield* store.activeCount("root")).toBe(1);
+    yield* releaseSlot(filler.row, "refused");
+    const failed = yield* reserveSlot(request("failed-one"));
+    if (failed._tag !== "Reserved") throw new Error("expected a reservation");
+    yield* releaseSlot(failed.row, "failed");
+    yield* reserveSlot(request("holds-the-slot"));
+    expect(yield* reserveSlot(request("failed-one"))).toMatchObject({ _tag: "Full" });
+  }).pipe(Effect.provide(env())),
+);
+
+const summariesDuring = <A, E, R>(body: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const feed = yield* Bus.subscribe;
+    yield* body;
+    return [...(yield* Stream.runCollect(feed.pipe(Stream.take(2))))];
+  }).pipe(Effect.scoped);
+
+it.effect("tells the dock when a lease expires on a sweep", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.reserve(
+      {
+        id: "lease",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        kind: "remote_delegate",
+        requestKey: "command:mcp:ns:remote-delegate:lease",
+        requestNamespace: "ns",
+        clientRequestId: "lease",
+        environmentId: "environment:peer",
+        leaseUntil: "2020-01-01T00:00:00.000Z",
+      },
+      5,
+    );
+    yield* TestClock.adjust("20000 days");
+    const events = yield* summariesDuring(sweep());
+    expect(events).toEqual([
+      { type: "summary", rootThreadId: "root" },
+      { type: "ops", rootThreadId: "root", sections: ["summary"] },
+    ]);
+    expect(yield* store.activeCount("root")).toBe(0);
+  }).pipe(Effect.provide(env())),
+);
+
+it.effect("tells the dock when a sweep abandons a receipt-less local reservation", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* reserveSlot(request("command:mcp:ns:delegate-task:stale"));
+    yield* TestClock.adjust("3 minutes");
+    const events = yield* summariesDuring(sweep());
+    expect(events).toEqual([
+      { type: "summary", rootThreadId: "root" },
+      { type: "ops", rootThreadId: "root", sections: ["summary"] },
+    ]);
+    expect(
+      (yield* store.reservationByKey("local_delegate", "command:mcp:ns:delegate-task:stale"))
+        ?.releaseReason,
+    ).toBe("abandoned");
+  }).pipe(Effect.provide(env())),
 );

@@ -275,7 +275,8 @@ export class OrchStore extends Context.Service<
     readonly liveReservations: (
       rootThreadId?: string,
     ) => StoreResult<ReadonlyArray<ReservationRow>>;
-    readonly expireLeases: (nowIso: string) => StoreResult<number>;
+    /** The roots whose leases expired, so the caller can refresh their counts. */
+    readonly expireLeases: (nowIso: string) => StoreResult<ReadonlyArray<string>>;
     readonly pruneReleased: (beforeIso: string) => StoreResult<number>;
     readonly activeCount: (rootThreadId: string) => StoreResult<number>;
     readonly getRoute: (originCommandId: string) => StoreResult<RequestRoute | null>;
@@ -1016,10 +1017,12 @@ const make = Effect.gen(function* () {
     query(
       "Could not expire reservation leases.",
       sql<{
-        readonly id: string;
+        readonly root_thread_id: string;
       }>`UPDATE fork_orch_reservations SET state = 'released', release_reason = 'lease_expired', updated_at = ${nowIso}
         WHERE state = 'reserved' AND kind = 'remote_delegate' AND lease_until IS NOT NULL AND lease_until <= ${nowIso}
-        RETURNING id`.pipe(Effect.map((rows) => rows.length)),
+        RETURNING root_thread_id`.pipe(
+        Effect.map((rows) => [...new Set(rows.map((row) => row.root_thread_id))]),
+      ),
     );
 
   const pruneReleased: OrchStore["Service"]["pruneReleased"] = (beforeIso) =>

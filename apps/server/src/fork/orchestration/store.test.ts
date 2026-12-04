@@ -253,7 +253,7 @@ it.effect("expires only unbound remote leases", () =>
         5,
       );
       yield* store.bindReservation("id-r2", { taskId: "t" });
-      expect(yield* store.expireLeases("2026-06-01T00:00:00.000Z")).toBe(1);
+      expect(yield* store.expireLeases("2026-06-01T00:00:00.000Z")).toEqual(["root"]);
       expect((yield* store.getReservation("id-r1"))?.releaseReason).toBe("lease_expired");
       expect((yield* store.getReservation("id-r2"))?.state).toBe("bound");
     }),

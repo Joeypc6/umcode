@@ -7,6 +7,7 @@ import {
   type ProviderInteractionMode,
   type RuntimeMode,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
@@ -18,7 +19,7 @@ import { type JobRow, WorkflowsJobStore } from "../workflows/store.ts";
 import { lowerBarrier, newId, raiseBarrier } from "./admission.ts";
 import { linkOf } from "./context.ts";
 import { resolveMembership } from "./membership.ts";
-import { MAX_WALK_HOPS, readRunThreadMap } from "./membershipCache.ts";
+import { environmentIdOf, MAX_WALK_HOPS, readRunThreadMap } from "./membershipCache.ts";
 import { enqueueAncestorCancel } from "./outbox.ts";
 import { OrchStore } from "./store.ts";
 
@@ -177,19 +178,118 @@ export type RunCancel = (
   input: OrchestratorMcpTaskCancelInput,
 ) => Effect.Effect<OrchestratorMcpTaskCancelResult, OrchestratorMcpFailure>;
 
-interface StopInput {
-  readonly scope?: McpInvocationContext.McpThreadInvocationScope | undefined;
+let cancelRunner: RunCancel | undefined;
+
+/** The upstream cancel the last `task_cancel` call used; the follower cascade runs the same plan through it. */
+export const rememberCancelRunner = (run: RunCancel | undefined): void => {
+  cancelRunner = run;
+};
+
+export type PlanAction =
+  | { readonly _tag: "Script"; readonly runId: string; readonly modes: Modes | null }
+  | {
+      readonly _tag: "Task";
+      readonly taskId: string;
+      readonly ownerThreadId: string;
+      readonly childThreadId: string | null;
+    }
+  | { readonly _tag: "Linked"; readonly taskId: string; readonly ownerThreadId: string };
+
+export interface CancellationPlan {
   readonly collected: Collected;
   readonly effectiveCeiling: Modes;
-  readonly reason: string;
+  readonly actions: ReadonlyArray<PlanAction>;
+}
+
+const denied = (over: "runtime" | "interaction", message: string) =>
+  failure(
+    over === "runtime" ? "runtime_mode_escalation_denied" : "interaction_mode_escalation_denied",
+    message,
+  );
+
+/** The refusal for a subtree that holds anything above the ceiling, naming it; undefined when every part is stoppable. */
+const refusalOf = (collected: Collected, ceiling: Modes) => {
+  for (const [threadId, modes] of collected.threads) {
+    const over = exceeds(modes, ceiling);
+    if (over !== null) {
+      return denied(
+        over,
+        `Thread ${linkOf(threadId)} runs in ${modes.runtimeMode}/${modes.interactionMode} mode, above what this cancel may stop (${ceiling.runtimeMode}/${ceiling.interactionMode}). Nothing was stopped.`,
+      );
+    }
+  }
+  for (const entry of collected.jobs.values()) {
+    const over = entry.modes === null ? "runtime" : exceeds(entry.modes, ceiling);
+    if (over !== null) {
+      return denied(
+        over,
+        `A script of ${linkOf(entry.job.callerThreadId)} runs above what this cancel may stop. Nothing was stopped.`,
+      );
+    }
+  }
+  for (const [taskId, entry] of collected.linked) {
+    const owner = collected.threads.get(entry.ownerThreadId);
+    const over = owner === undefined ? "runtime" : exceeds(owner, ceiling);
+    if (over !== null) {
+      return denied(
+        over,
+        `The linked task ${taskId} of ${linkOf(entry.ownerThreadId)} may run above what this cancel may stop. Nothing was stopped.`,
+      );
+    }
+  }
+  return undefined;
+};
+
+/** What a cancel stops beyond upstream's cancel of the target: scripts, linked tasks, live workers' tasks, late children. */
+const planCancellation = (
+  collected: Collected,
+  effectiveCeiling: Modes,
+  known?: Collected,
+): CancellationPlan => {
+  const actions: Array<PlanAction> = [];
+  for (const [runId, entry] of collected.jobs) {
+    actions.push({ _tag: "Script", runId, modes: entry.modes });
+  }
+  for (const [taskId, task] of collected.tasks) {
+    const late =
+      known !== undefined && task.childThreadId !== null && !known.threads.has(task.childThreadId);
+    if (collected.workers.has(task.ownerThreadId) || late) {
+      actions.push({ _tag: "Task", taskId, ...task });
+    }
+  }
+  for (const [taskId, entry] of collected.linked) {
+    actions.push({ _tag: "Linked", taskId, ownerThreadId: entry.ownerThreadId });
+  }
+  return { collected, effectiveCeiling, actions };
+};
+
+/** Live reads of the whole subtree, planned; fails when the subtree is too large to check before stopping. */
+const buildCancellationPlan = Effect.fn("OrchCancel.plan")(function* (
+  services: Services,
+  input: { readonly start: string; readonly effectiveCeiling: Modes },
+) {
+  const collected = yield* collect(services, input.start);
+  if (collected.overflow) {
+    return yield* failure(
+      "orchestration_error",
+      `This subtree has more than ${cancelLimits.maxCollected} threads, too many to check before stopping. Nothing was stopped.`,
+    );
+  }
+  return planCancellation(collected, input.effectiveCeiling);
+});
+
+export interface ExecuteInput {
+  readonly scope?: McpInvocationContext.McpThreadInvocationScope | undefined;
   readonly run?: RunCancel | undefined;
+  readonly reason: string;
   readonly stopped: Set<string>;
 }
 
-/** Stops one collected task as its owner, after re-reading the owner and the child against the ceiling. */
+/** Stops one task as its owner, after re-reading the owner and the child against the ceiling. */
 const stopTaskAsOwner = Effect.fn("OrchCancel.stopTask")(function* (
   services: Services,
-  input: StopInput,
+  plan: CancellationPlan,
+  input: ExecuteInput,
   taskId: string,
   ownerId: string,
   childThreadId: string | null,
@@ -197,10 +297,10 @@ const stopTaskAsOwner = Effect.fn("OrchCancel.stopTask")(function* (
   if (input.scope === undefined || input.run === undefined || input.stopped.has(taskId)) return;
   const owner = yield* services.threads.getThreadShell(ThreadId.make(ownerId));
   if (owner === null || owner.deletedAt !== null) return;
-  if (exceeds(owner, input.effectiveCeiling) !== null) return;
+  if (exceeds(owner, plan.effectiveCeiling) !== null) return;
   if (childThreadId !== null) {
     const child = yield* services.threads.getThreadShell(ThreadId.make(childThreadId));
-    if (child !== null && exceeds(child, input.effectiveCeiling) !== null) return;
+    if (child !== null && exceeds(child, plan.effectiveCeiling) !== null) return;
   }
   input.stopped.add(taskId);
   const scope = ownerScopeOf(input.scope, ownerId, owner.providerInstanceId);
@@ -209,43 +309,69 @@ const stopTaskAsOwner = Effect.fn("OrchCancel.stopTask")(function* (
     .pipe(Effect.ignore);
 });
 
-/** Stops the collected scripts and the delegates of their live workers, each re-checked against the ceiling. */
-const stopScriptsInSubtree = Effect.fn("OrchCancel.stopScripts")(function* (
+/** Live reads right before the interrupt: a script goes down only while none of its workers runs above the ceiling. */
+const stopScript = Effect.fn("OrchCancel.stopScript")(function* (
   services: Services,
-  input: StopInput,
+  plan: CancellationPlan,
+  input: ExecuteInput,
+  action: Extract<PlanAction, { readonly _tag: "Script" }>,
 ) {
   const { jobs, workflows } = services;
-  if (jobs === undefined || workflows === undefined) return;
-  for (const [runId, entry] of input.collected.jobs) {
-    if (input.stopped.has(runId)) continue;
-    const current = yield* jobs.jobByRun(runId);
-    if (current === null || current.state === "ended") continue;
-    const modes = modesOfPayload(current.payloadJson) ?? entry.modes;
-    if (modes !== null && exceeds(modes, input.effectiveCeiling) !== null) continue;
-    input.stopped.add(runId);
-    yield* workflows.cancel(runId, input.reason).pipe(Effect.ignore);
+  if (jobs === undefined || workflows === undefined || input.stopped.has(action.runId)) return;
+  const current = yield* jobs.jobByRun(action.runId);
+  if (current === null || current.state === "ended") return;
+  const modes = modesOfPayload(current.payloadJson) ?? action.modes;
+  if (modes !== null && exceeds(modes, plan.effectiveCeiling) !== null) return;
+  const runThreads = readRunThreadMap();
+  for (const worker of yield* jobs.liveWorkersOfRun(action.runId)) {
+    const threadId = runThreads.get(worker.childRunId);
+    if (threadId === undefined) continue;
+    const shell = yield* services.threads.getThreadShell(ThreadId.make(threadId));
+    if (
+      shell !== null &&
+      shell.deletedAt === null &&
+      exceeds(shell, plan.effectiveCeiling) !== null
+    ) {
+      yield* Effect.logWarning(
+        "A script was left running: one of its workers runs above the ceiling.",
+        {
+          runId: action.runId,
+          threadId,
+        },
+      );
+      return;
+    }
   }
-  for (const [taskId, task] of input.collected.tasks) {
-    if (!input.collected.workers.has(task.ownerThreadId)) continue;
-    yield* stopTaskAsOwner(services, input, taskId, task.ownerThreadId, task.childThreadId);
+  input.stopped.add(action.runId);
+  yield* workflows.cancel(action.runId, input.reason).pipe(Effect.ignore);
+});
+
+/** Every planned action, scripts first, each re-validated against live state; nothing stops that rose above the ceiling. */
+const executeCancellationPlan = Effect.fn("OrchCancel.execute")(function* (
+  services: Services,
+  plan: CancellationPlan,
+  input: ExecuteInput,
+) {
+  for (const action of plan.actions) {
+    if (action._tag === "Script") yield* stopScript(services, plan, input, action);
+  }
+  for (const action of plan.actions) {
+    if (action._tag === "Task") {
+      yield* stopTaskAsOwner(
+        services,
+        plan,
+        input,
+        action.taskId,
+        action.ownerThreadId,
+        action.childThreadId,
+      );
+    } else if (action._tag === "Linked") {
+      yield* stopTaskAsOwner(services, plan, input, action.taskId, action.ownerThreadId, null);
+    }
   }
 }, Effect.mapError(unexpected));
 
-/** Children that appeared after the first collect: stopped as their owner, linked ones included. */
-const stopLateChildren = Effect.fn("OrchCancel.stopLate")(function* (
-  services: Services,
-  input: StopInput & { readonly initial: Collected },
-) {
-  for (const [taskId, task] of input.collected.tasks) {
-    const late = task.childThreadId !== null && !input.initial.threads.has(task.childThreadId);
-    if (late)
-      yield* stopTaskAsOwner(services, input, taskId, task.ownerThreadId, task.childThreadId);
-  }
-  for (const [taskId, entry] of input.collected.linked) {
-    if (input.initial.linked.has(taskId)) continue;
-    yield* stopTaskAsOwner(services, input, taskId, entry.ownerThreadId, null);
-  }
-}, Effect.mapError(unexpected));
+const FOLLOWER_NAMESPACE = "umcode-orch-follower";
 
 /** An upstream cancel of a delegated task has no script cascade of its own; the follower asks for it here. */
 export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (input: {
@@ -261,19 +387,44 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
   const owner = yield* threads.getThreadShell(ThreadId.make(input.ownerThreadId));
   const child = yield* threads.getThreadShell(ThreadId.make(input.childThreadId));
   if (owner === null || child === null) return;
-  const collected = yield* collect(services, input.childThreadId);
-  if (collected.overflow) {
+  const planned = yield* buildCancellationPlan(services, {
+    start: input.childThreadId,
+    effectiveCeiling: ceilingOf([owner, child]),
+  }).pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("A cancelled task's subtree is too large to cascade into.", {
+        childThreadId: input.childThreadId,
+        message: error.message,
+      }).pipe(Effect.as(undefined)),
+    ),
+  );
+  if (planned === undefined) return;
+  const at = yield* DateTime.now;
+  const run = cancelRunner;
+  const scope = {
+    environmentId: environmentIdOf(),
+    requestNamespace: FOLLOWER_NAMESPACE,
+    thread: {
+      threadId: ThreadId.make(input.ownerThreadId),
+      providerSessionId: FOLLOWER_NAMESPACE,
+      providerInstanceId: owner.providerInstanceId,
+      subagent: true,
+    },
+    client: undefined,
+    capabilities: new Set(["orchestration"]),
+    issuedAt: at.epochMilliseconds,
+  } as unknown as McpInvocationContext.McpThreadInvocationScope;
+  if (run === undefined && planned.actions.some((action) => action._tag !== "Script")) {
     yield* Effect.logWarning(
-      "A cancelled task's subtree is too large to cascade into its scripts.",
+      "Delegates under a cancelled task were not stopped: no cancel runner yet.",
       {
         childThreadId: input.childThreadId,
       },
     );
-    return;
   }
-  yield* stopScriptsInSubtree(services, {
-    collected,
-    effectiveCeiling: ceilingOf([owner, child]),
+  yield* executeCancellationPlan(services, planned, {
+    scope,
+    run,
     reason: "stopped because its owner task was cancelled",
     stopped: new Set<string>(),
   });
@@ -284,6 +435,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
   input: OrchestratorMcpTaskCancelInput,
   run: RunCancel,
 ) {
+  rememberCancelRunner(run);
   const store = yield* Effect.serviceOption(OrchStore);
   const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
   if (scope.thread === undefined || Option.isNone(store) || Option.isNone(threads)) {
@@ -353,55 +505,16 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
     if (shell !== null) pathModes.push(shell);
   }
   const effectiveCeiling = ceilingOf(pathModes);
-  const initial = yield* collect(services, target.threadId);
-  if (initial.overflow) {
-    return yield* failure(
-      "orchestration_error",
-      `This subtree has more than ${cancelLimits.maxCollected} threads, too many to check before stopping. Nothing was stopped.`,
-    );
-  }
-  const denied = (over: "runtime" | "interaction", message: string) =>
-    failure(
-      over === "runtime" ? "runtime_mode_escalation_denied" : "interaction_mode_escalation_denied",
-      message,
-    );
-  const refuse = (collected: Collected) => {
-    for (const [threadId, modes] of collected.threads) {
-      const over = exceeds(modes, effectiveCeiling);
-      if (over !== null) {
-        return denied(
-          over,
-          `Thread ${linkOf(threadId)} runs in ${modes.runtimeMode}/${modes.interactionMode} mode, above what this cancel may stop (${effectiveCeiling.runtimeMode}/${effectiveCeiling.interactionMode}). Nothing was stopped.`,
-        );
-      }
-    }
-    for (const entry of collected.jobs.values()) {
-      const over = entry.modes === null ? "runtime" : exceeds(entry.modes, effectiveCeiling);
-      if (over !== null) {
-        return denied(
-          over,
-          `A script of ${linkOf(entry.job.callerThreadId)} runs above what this cancel may stop. Nothing was stopped.`,
-        );
-      }
-    }
-    for (const [taskId, entry] of collected.linked) {
-      const owner = collected.threads.get(entry.ownerThreadId);
-      const over = owner === undefined ? "runtime" : exceeds(owner, effectiveCeiling);
-      if (over !== null) {
-        return denied(
-          over,
-          `The linked task ${taskId} of ${linkOf(entry.ownerThreadId)} may run above what this cancel may stop. Nothing was stopped.`,
-        );
-      }
-    }
-    return undefined;
-  };
-  const refused = refuse(initial);
+  const initial = yield* buildCancellationPlan(services, {
+    start: target.threadId,
+    effectiveCeiling,
+  });
+  const refused = refusalOf(initial.collected, effectiveCeiling);
   if (refused !== undefined) return yield* refused;
   const token = yield* newId;
-  const barrierIds = new Set<string>(initial.threads.keys());
+  const barrierIds = new Set<string>(initial.collected.threads.keys());
   const reason = input.reason ?? "stopped by ancestor cancel";
-  const stopped = new Set<string>([input.taskId]);
+  const execution: ExecuteInput = { scope: caller, run, reason, stopped: new Set([input.taskId]) };
   const result = yield* Effect.gen(function* () {
     raiseBarrier(barrierIds, token);
     return yield* services.store.withRootLock(
@@ -411,7 +524,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
           .liveReservations(membership.rootThreadId)
           .pipe(Effect.mapError(unexpected));
         for (const row of live) {
-          if (initial.threads.has(row.parentThreadId)) {
+          if (initial.collected.threads.has(row.parentThreadId)) {
             yield* services.store
               .releaseReservation(row.id, "cancelling")
               .pipe(Effect.mapError(unexpected));
@@ -419,21 +532,23 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
         }
         const ownerScope = ownerScopeOf(caller, ownerId, ownerShell.providerInstanceId);
         const outcome = yield* run(ownerScope, input);
-        const stopInput = { scope: caller, effectiveCeiling, reason, run, stopped };
-        yield* stopScriptsInSubtree(services, { ...stopInput, collected: initial });
+        yield* executeCancellationPlan(services, initial, execution);
         const sweep = yield* collect(services, target.threadId);
         for (const id of sweep.threads.keys()) {
           barrierIds.add(id);
           raiseBarrier([id], token);
         }
-        const late = sweep.overflow ? undefined : refuse(sweep);
+        const late = sweep.overflow ? undefined : refusalOf(sweep, effectiveCeiling);
         if (sweep.overflow || late !== undefined) {
           yield* Effect.logWarning("Late children of a cancelled subtree were left running.", {
             message: late?.message ?? "the subtree grew beyond the check limit",
           });
         } else {
-          yield* stopScriptsInSubtree(services, { ...stopInput, collected: sweep });
-          yield* stopLateChildren(services, { ...stopInput, collected: sweep, initial });
+          yield* executeCancellationPlan(
+            services,
+            planCancellation(sweep, effectiveCeiling, initial.collected),
+            execution,
+          );
         }
         return outcome;
       }),

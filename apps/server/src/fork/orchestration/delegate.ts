@@ -177,6 +177,7 @@ export const forkDelegate = Effect.fn("OrchDelegate.delegate")(function* (
       roleSource: roleSlug === null ? null : "delegate_role",
     }),
   ).pipe(Effect.mapError((error) => refuse(error.message, "orchestration_error")));
+  if (slot._tag === "Terminal") return yield* withOpenFronts(scope, yield* run(next));
   if (slot._tag === "Full") {
     return yield* refuse(
       `This orchestration tree already runs ${slot.active} agents (limit ${slot.limit}); wait for one to finish or cancel one.`,

@@ -7,8 +7,10 @@ import { McpSchema, Tool, Toolkit } from "effect/ai";
 import type * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
+import * as OrchestratorMcpService from "../../mcp/OrchestratorMcpService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { admissionLayer } from "./admission.ts";
+import { rememberCancelRunner } from "./cancel.ts";
 import { requireMember } from "./gate.ts";
 import { membershipLayer } from "./membership.ts";
 import { outboxLayer } from "./outbox.ts";
@@ -93,7 +95,21 @@ const handlersLayer = McpToolAccess.toLayer(OrchToolkit, {
 /** Tools plus the daemons that keep membership, reservations and notes true. */
 export const daemonsLayer = Layer.mergeAll(membershipLayer, admissionLayer, outboxLayer);
 
+const cancelRunnerLayer = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const orchestrator = yield* OrchestratorMcpService.OrchestratorMcpService;
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        rememberCancelRunner((scope, input) => orchestrator.cancelTask(scope, input)),
+      ),
+      () => Effect.sync(() => rememberCancelRunner(undefined)),
+    );
+  }),
+).pipe(Layer.provide(OrchestratorMcpService.layer));
+
 export const withForkTools =
   (register: typeof McpHttpServer.toolkitRegistration) =>
   <A, E, R>(upstream: Layer.Layer<A, E, R>) =>
-    Layer.merge(upstream, register(OrchToolkit, handlersLayer)).pipe(Layer.provide(storeLayer));
+    Layer.mergeAll(upstream, register(OrchToolkit, handlersLayer), cancelRunnerLayer).pipe(
+      Layer.provide(storeLayer),
+    );

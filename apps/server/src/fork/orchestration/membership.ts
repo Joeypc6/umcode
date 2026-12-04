@@ -8,7 +8,6 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 
@@ -16,8 +15,8 @@ import * as ServerConfig from "../../config.ts";
 import { ServerEnvironmentIdentity } from "../../environment/ServerEnvironment.ts";
 import { forkParked } from "../../serverActivation.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
-import * as Workflows from "../../workflows/Workflows.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
+import { holdScriptHooks, openScriptHooksAfter } from "../workflows/scriptHooks.ts";
 import * as Bus from "./bus.ts";
 import { cascadeCancelledChild } from "./cancel.ts";
 import {
@@ -52,6 +51,7 @@ import {
   type ModeRow,
   OrchStoreError,
 } from "./store.ts";
+import { resolveWorkerTerminalState, terminalSourcesFromContext } from "./workerTerminal.ts";
 
 export { membershipOf, type Membership } from "./membershipCache.ts";
 
@@ -68,6 +68,14 @@ type Shell = NonNullable<
     ReturnType<ThreadManagementService.ThreadManagementService["Service"]["getThreadShell"]>
   >
 >;
+
+const storeFailure = (error: unknown) =>
+  new OrchStoreError({
+    message:
+      typeof error === "object" && error !== null && "message" in error
+        ? String(error.message)
+        : String(error),
+  });
 
 export const shellFacts = (shell: Shell): ThreadFacts => ({
   deleted: shell.deletedAt !== null,
@@ -229,7 +237,7 @@ export const resolveMembership = Effect.fn("OrchMembership.resolve")(function* (
     visited.add(current);
     const shell = yield* threads
       .getThreadShell(ThreadId.make(current))
-      .pipe(Effect.mapError((error) => new OrchStoreError({ message: String(error) })));
+      .pipe(Effect.mapError(storeFailure));
     if (shell === null || shell.deletedAt !== null) return null;
     const facts = shellFacts(shell);
     const mode = yield* store.getMode(current);
@@ -296,6 +304,7 @@ const upsertChild = Effect.fn("OrchMembership.upsertChild")(function* (input: {
   readonly childRunId: string | null;
   readonly origin: WorkerOrigin | null;
   readonly source: MemberSource;
+  readonly defer: (effect: Deferred) => void;
 }) {
   const store = yield* OrchStore;
   const depth = input.parent.depth + 1;
@@ -315,15 +324,19 @@ const upsertChild = Effect.fn("OrchMembership.upsertChild")(function* (input: {
       input.source,
     ),
   );
-  putMember(input.threadId, {
-    rootThreadId: input.parent.rootThreadId,
-    depth,
-    kind: input.kind,
-    parentThreadId: input.parentThreadId,
-  });
-  if (input.childRunId !== null && input.origin !== null) {
-    registerWorkerRow(input.childRunId, input.origin);
-  }
+  input.defer(
+    Effect.sync(() => {
+      putMember(input.threadId, {
+        rootThreadId: input.parent.rootThreadId,
+        depth,
+        kind: input.kind,
+        parentThreadId: input.parentThreadId,
+      });
+      if (input.childRunId !== null && input.origin !== null) {
+        registerWorkerRow(input.childRunId, input.origin);
+      }
+    }),
+  );
   return true;
 });
 
@@ -355,31 +368,11 @@ const bindReservationFor = Effect.fn("OrchMembership.bindReservation")(function*
   }
 });
 
-const workerSettled = Effect.fn("OrchMembership.workerSettled")(function* (origin: WorkerOrigin) {
-  const workflows = yield* Effect.serviceOption(WorkflowsJobStore);
-  if (Option.isNone(workflows)) return false;
-  const settled = yield* workflows.value
-    .settleOf(origin.scriptRunId, origin.callName)
-    .pipe(Effect.orElseSucceed(() => null));
-  return settled !== null;
-});
-
-/** A historical script worker is over when its call settled, its script ended or its child run ended. */
 const workerTerminal = Effect.fn("OrchMembership.workerTerminal")(function* (
   worker: WorkerOrigin & { readonly childRunId: string },
 ) {
-  if (yield* workerSettled(worker)) return true;
-  const workflows = yield* Effect.serviceOption(WorkflowsJobStore);
-  if (Option.isSome(workflows)) {
-    const job = yield* workflows.value
-      .jobByRun(worker.scriptRunId)
-      .pipe(Effect.orElseSucceed(() => null));
-    if (job?.state === "ended") return true;
-  }
-  const engine = yield* Effect.serviceOption(Workflows.Workflows);
-  if (Option.isNone(engine)) return false;
-  const detail = yield* engine.value.get(worker.childRunId).pipe(Effect.option);
-  return Option.isSome(detail) && detail.value.run.endedAt !== null;
+  const sources = yield* terminalSourcesFromContext;
+  return (yield* resolveWorkerTerminalState(sources, worker)).terminal;
 });
 
 /** The root a thread belonged to, read from the durable rows, so a switched-off root still resolves. */
@@ -409,12 +402,22 @@ export const flushTreePings = Effect.sync(() => {
   treePings.clear();
 });
 
-export const handleStoredEvent = Effect.fn("OrchMembership.handleEvent")(function* (
+type Deferred = Effect.Effect<
+  void,
+  never,
+  OrchStore | ThreadManagementService.ThreadManagementService
+>;
+
+/** The durable writes of one event; publishes and the script cascade are handed to `defer` to run after the commit. */
+const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
   stored: OrchestrationV2StoredEvent,
+  defer: (effect: Deferred) => void,
 ) {
   const store = yield* OrchStore;
   const event = stored.event;
   const at = DateTime.formatIso(event.occurredAt);
+  const publish = (message: Parameters<typeof Bus.publish>[0]) =>
+    defer(Effect.sync(() => Bus.publish(message)));
   if (event.type === "thread.created") {
     const thread = event.payload;
     const lineage = thread.lineage;
@@ -431,6 +434,7 @@ export const handleStoredEvent = Effect.fn("OrchMembership.handleEvent")(functio
         childRunId: null,
         origin: null,
         source: "follower",
+        defer,
       });
       yield* bindReservationFor({
         commandId: stored.commandId,
@@ -438,15 +442,13 @@ export const handleStoredEvent = Effect.fn("OrchMembership.handleEvent")(functio
         childThreadId: thread.id,
         remote: false,
       });
-      Bus.publish({ type: "members", rootThreadId: parent.rootThreadId, threadIds: [thread.id] });
-      Bus.publish({ type: "summary", rootThreadId: parent.rootThreadId });
+      publish({ type: "members", rootThreadId: parent.rootThreadId, threadIds: [thread.id] });
+      publish({ type: "summary", rootThreadId: parent.rootThreadId });
       return true;
     }
     if (lineage.workflowStep === true && thread.workflowRun !== undefined) {
       const runId = thread.workflowRun.runId;
-      const origin = yield* workerOriginAuthoritative(runId).pipe(
-        Effect.orElseSucceed(() => undefined),
-      );
+      const origin = yield* workerOriginAuthoritative(runId);
       if (origin === undefined) return false;
       const parent = membershipOf(origin.callerThreadId);
       if (parent === undefined) return false;
@@ -459,10 +461,13 @@ export const handleStoredEvent = Effect.fn("OrchMembership.handleEvent")(functio
         childRunId: runId,
         origin,
         source: "follower",
+        defer,
       });
-      if (yield* workerSettled(origin)) yield* store.markEnded(thread.id, at);
-      Bus.publish({ type: "members", rootThreadId: parent.rootThreadId, threadIds: [thread.id] });
-      Bus.publish({ type: "summary", rootThreadId: parent.rootThreadId });
+      if (yield* workerTerminal({ ...origin, childRunId: runId })) {
+        yield* store.markEnded(thread.id, at);
+      }
+      publish({ type: "members", rootThreadId: parent.rootThreadId, threadIds: [thread.id] });
+      publish({ type: "summary", rootThreadId: parent.rootThreadId });
       return true;
     }
     return false;
@@ -494,20 +499,20 @@ export const handleStoredEvent = Effect.fn("OrchMembership.handleEvent")(functio
         "terminal",
       );
       if (task.status === "cancelled" && task.childThreadId !== null && owner !== undefined) {
-        yield* cascadeCancelledChild({
-          ownerThreadId: task.threadId,
-          childThreadId: task.childThreadId,
-        }).pipe(
-          Effect.catch((error) =>
-            Effect.logWarning("Could not stop the scripts of a cancelled task.", {
-              message: String(error),
-            }),
+        const childThreadId = task.childThreadId;
+        defer(
+          cascadeCancelledChild({ ownerThreadId: task.threadId, childThreadId }).pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("Could not stop the scripts of a cancelled task.", {
+                message: String(error),
+              }),
+            ),
           ),
         );
       }
     }
-    Bus.publish({ type: "summary", rootThreadId });
-    Bus.publish({ type: "ops", rootThreadId, sections: ["tree", "summary"] });
+    publish({ type: "summary", rootThreadId });
+    publish({ type: "ops", rootThreadId, sections: ["tree", "summary"] });
     return true;
   }
   if (
@@ -527,21 +532,48 @@ export const handleStoredEvent = Effect.fn("OrchMembership.handleEvent")(functio
     const root = yield* store.getMode(id);
     if (root !== null && root.deletedAt === null) {
       yield* store.deleteRoot(id, at);
-      const evicted = evictTree(id);
-      Bus.publish({ type: "mode", threadId: id, enabled: false });
-      Bus.publish({ type: "members", rootThreadId: id, threadIds: evicted });
+      defer(
+        Effect.sync(() => {
+          const evicted = evictTree(id);
+          Bus.publish({ type: "mode", threadId: id, enabled: false });
+          Bus.publish({ type: "members", rootThreadId: id, threadIds: evicted });
+        }),
+      );
     }
     const row = yield* store.softDeleteMember(id, at);
     if (row !== null) {
       yield* store.releaseByChild({ threadId: id }, "terminal");
-      evictThread(id);
-      Bus.publish({ type: "members", rootThreadId: row.rootThreadId, threadIds: [id] });
-      Bus.publish({ type: "summary", rootThreadId: row.rootThreadId });
+      defer(Effect.sync(() => evictThread(id)));
+      publish({ type: "members", rootThreadId: row.rootThreadId, threadIds: [id] });
+      publish({ type: "summary", rootThreadId: row.rootThreadId });
     }
     return member !== undefined || root !== null;
   }
   return false;
 });
+
+/** One event's writes in one transaction, with the watermark in it when `cursor` is set; the deferred work runs after the commit. */
+const commitStoredEvent = Effect.fn("OrchMembership.commitEvent")(function* (
+  stored: OrchestrationV2StoredEvent,
+  cursor: boolean,
+) {
+  const store = yield* OrchStore;
+  const after: Array<Deferred> = [];
+  const relevant = yield* store.transaction(
+    Effect.gen(function* () {
+      const handled = yield* applyStoredEvent(stored, (effect) => void after.push(effect)).pipe(
+        Effect.provideService(OrchStore, store),
+      );
+      if (handled && cursor) yield* store.setMeta(WATERMARK_KEY, String(stored.sequence));
+      return handled;
+    }),
+  );
+  for (const effect of after) yield* effect;
+  return relevant;
+});
+
+export const handleStoredEvent = (stored: OrchestrationV2StoredEvent) =>
+  commitStoredEvent(stored, false);
 
 const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
   rootThreadId: string,
@@ -621,9 +653,7 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
           source,
         ),
       );
-      if (yield* workerTerminal(worker).pipe(Effect.orElseSucceed(() => false))) {
-        yield* store.markEnded(threadId, at);
-      }
+      if (yield* workerTerminal(worker)) yield* store.markEnded(threadId, at);
       queue.push({ id: threadId, depth: next.depth + 1 });
     }
   }
@@ -633,9 +663,10 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
 const rootIsLive = Effect.fn("OrchMembership.rootIsLive")(function* (rootThreadId: string) {
   const store = yield* OrchStore;
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  const shell = yield* threads.getThreadShell(ThreadId.make(rootThreadId)).pipe(Effect.result);
-  if (Result.isFailure(shell)) return true;
-  if (shell.success !== null && shell.success.deletedAt === null) return true;
+  const shell = yield* threads
+    .getThreadShell(ThreadId.make(rootThreadId))
+    .pipe(Effect.mapError(storeFailure));
+  if (shell !== null && shell.deletedAt === null) return true;
   const at = DateTime.formatIso(yield* DateTime.now);
   if (yield* store.deleteRoot(rootThreadId, at)) {
     const evicted = evictTree(rootThreadId);
@@ -757,17 +788,17 @@ export const followTuning = {
   backoffCapMs: BACKOFF_CAP_MS,
 };
 
-/** Follows stored events from the durable watermark; every write is an idempotent upsert. */
+/** Follows stored events from the durable watermark; a relevant event commits its writes and the watermark together. */
 export const follow = Effect.fn("OrchMembership.follow")(function* (afterSequence: number) {
   const store = yield* OrchStore;
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  let highest = afterSequence;
-  let persisted = afterSequence;
+  let seen = afterSequence;
+  let flushed = afterSequence;
   const flush = Effect.gen(function* () {
-    if (highest === persisted) return;
-    const target = highest;
+    if (seen === flushed) return;
+    const target = seen;
     yield* store.setMeta(WATERMARK_KEY, String(target));
-    persisted = target;
+    flushed = target;
   }).pipe(
     Effect.catch((error) =>
       Effect.logWarning("Could not persist the orchestration watermark.", {
@@ -784,26 +815,33 @@ export const follow = Effect.fn("OrchMembership.follow")(function* (afterSequenc
     ),
   );
   const handle = (stored: OrchestrationV2StoredEvent) =>
-    handleStoredEvent(stored).pipe(
+    commitStoredEvent(stored, true).pipe(
       Effect.retry({
         times: followTuning.retries,
         schedule: Schedule.exponential(Duration.millis(followTuning.retryBaseMs)),
       }),
     );
+  const persistedCursor = store
+    .getMeta(WATERMARK_KEY)
+    .pipe(Effect.map((value) => (value === null ? afterSequence : Number(value))));
   let failures = 0;
   for (;;) {
-    const ended = yield* threads.streamStoredEventsFrom({ afterSequence: highest }).pipe(
-      Stream.runForEach((stored) =>
-        Effect.gen(function* () {
-          const relevant = yield* handle(stored);
-          highest = Math.max(highest, stored.sequence);
-          failures = 0;
-          if (relevant) yield* flush;
-          yield* flushFallbackUpserts().pipe(Effect.ignore);
-        }),
-      ),
-      Effect.exit,
-    );
+    const ended = yield* Effect.gen(function* () {
+      const cursor = yield* persistedCursor;
+      seen = Math.max(seen, cursor);
+      flushed = cursor;
+      return yield* threads.streamStoredEventsFrom({ afterSequence: cursor }).pipe(
+        Stream.runForEach((stored) =>
+          Effect.gen(function* () {
+            const relevant = yield* handle(stored);
+            seen = Math.max(seen, stored.sequence);
+            if (relevant) flushed = Math.max(flushed, stored.sequence);
+            failures = 0;
+            yield* flushFallbackUpserts().pipe(Effect.ignore);
+          }),
+        ),
+      );
+    }).pipe(Effect.exit);
     if (ended._tag === "Failure" && Cause.hasInterruptsOnly(ended.cause)) {
       yield* flush;
       return;
@@ -814,7 +852,6 @@ export const follow = Effect.fn("OrchMembership.follow")(function* (afterSequenc
       followTuning.retryBaseMs * 2 ** Math.min(failures, 16),
     );
     yield* Effect.logWarning("The orchestration follower lost its event stream; reconnecting.", {
-      afterSequence: highest,
       retryInMs: wait,
       cause: ended._tag === "Failure" ? Cause.pretty(ended.cause) : "the stream ended",
     });
@@ -844,6 +881,7 @@ export const membershipDaemon = Effect.fn("OrchMembership.daemon")(function* () 
   yield* Effect.addFinalizer(() => Effect.sync(close));
   const identity = yield* Effect.serviceOption(ServerEnvironmentIdentity);
   if (Option.isSome(identity)) setEnvironmentId(yield* identity.value.getEnvironmentId);
+  holdScriptHooks("membership");
   yield* refreshCache();
   const stored = yield* store.getMeta(WATERMARK_KEY);
   const afterSequence = stored === null ? yield* latestOrZero : Number(stored);
@@ -872,7 +910,12 @@ export const membershipDaemon = Effect.fn("OrchMembership.daemon")(function* () 
           warnOnly("The grandfather walk failed."),
         );
       }
-      yield* bootScan("boot").pipe(warnOnly("The orchestration boot scan failed."));
+      yield* openScriptHooksAfter("membership", bootScan("boot"), (error, failures) =>
+        Effect.logWarning("The orchestration boot scan failed; retrying.", {
+          message: String(error.message ?? error),
+          failures,
+        }),
+      );
       yield* follow(afterSequence);
     }),
   );

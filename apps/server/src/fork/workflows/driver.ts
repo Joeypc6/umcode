@@ -594,18 +594,21 @@ export const makeDriver = (env: DriverEnv) => {
     const fencedStart = Effect.fn("forkWorkflows.fencedStart")(function* (
       name: string,
       call: AgentCall,
+      reservationId: string | null,
     ) {
-      const fenced = yield* scriptHooks.fence(attemptOf(name, call));
+      const fenced = yield* scriptHooks.fence(attemptOf(name, call), reservationId);
       return fenced.ok ? yield* startAgent(call) : Result.fail({ message: fenced.reason });
     });
 
     const admitAndStart = Effect.fn("forkWorkflows.admitAndStart")(function* (
       name: string,
       call: AgentCall,
+      prior: AttemptRow | null,
     ) {
+      if (prior?.status === "admitted") return yield* fencedStart(name, call, prior.reservationId);
       const verdict = yield* scriptHooks.admit(attemptOf(name, call));
       if (!verdict.ok) return Result.fail({ message: verdict.reason });
-      yield* db(
+      const journaled = yield* db(
         store.journalAttempt({
           runId,
           callName: name,
@@ -614,7 +617,7 @@ export const makeDriver = (env: DriverEnv) => {
           reservationId: verdict.reservationId ?? null,
         }),
       );
-      return yield* fencedStart(name, call);
+      return yield* fencedStart(name, call, journaled.reservationId);
     });
 
     const startChild = Effect.fn("forkWorkflows.startChild")(function* (
@@ -622,7 +625,7 @@ export const makeDriver = (env: DriverEnv) => {
       call: AgentCall,
     ) {
       const attempt = attemptOf(name, call);
-      const started = yield* admitAndStart(name, call);
+      const started = yield* admitAndStart(name, call, null);
       if (Result.isFailure(started)) {
         yield* Effect.logWarning("A workflow agent run was refused.", {
           call: name,
@@ -727,18 +730,7 @@ export const makeDriver = (env: DriverEnv) => {
       if (event.childRunId !== null) childOf.set(name, event.childRunId);
       const prior = yield* db(store.attempt(runId, name));
       if (prior !== null && closedAttempt(prior)) return;
-      if (prior === null) {
-        yield* db(
-          store.journalAttempt({
-            runId,
-            callName: name,
-            payloadJson: jsonText(body.call),
-            payloadHash: hashOf(body.call),
-            reservationId: null,
-          }),
-        );
-      }
-      const started = yield* fencedStart(name, body.call);
+      const started = yield* admitAndStart(name, body.call, prior);
       if (Result.isFailure(started)) {
         yield* db(
           store.patchCall(runId, name, { startRefused: { reason: started.failure.message } }),
@@ -904,8 +896,17 @@ export const makeDriver = (env: DriverEnv) => {
       lost,
       Effect.fn("forkWorkflows.reconcile")(function* (event: EventRow) {
         const prior = yield* db(store.attempt(runId, event.callName!));
-        if (prior !== null && closedAttempt(prior)) return;
-        const started = yield* startAgent((event.body as CallBody).call);
+        if (prior === null || closedAttempt(prior)) return;
+        const call = (event.body as CallBody).call;
+        const attempt = {
+          callerThreadId: call.callerThreadId,
+          scriptRunId: runId,
+          attemptKey: event.callName!,
+        };
+        const fenced = yield* scriptHooks.fence(attempt, prior.reservationId);
+        const started = fenced.ok
+          ? yield* startAgent(call)
+          : Result.fail({ message: fenced.reason });
         if (Result.isFailure(started)) {
           yield* Effect.logWarning("A workflow agent run could not be reconciled.", {
             call: event.callName,
@@ -916,6 +917,8 @@ export const makeDriver = (env: DriverEnv) => {
               startRefused: { reason: started.failure.message },
             }),
           );
+          yield* db(store.closeAttempt(runId, event.callName!, "refused"));
+          yield* scriptHooks.release(attempt, "refused");
           return;
         }
         const child = started.success.runId;

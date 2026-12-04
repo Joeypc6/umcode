@@ -1914,3 +1914,102 @@ it.effect("starts no agent when the cancel fence trips after admission", () =>
     );
   }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
 );
+
+const heldCall = (kit: Kit) =>
+  Effect.gen(function* () {
+    kit.agents.hold("work");
+    return yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const submitted = yield* kit.submit(`return await agent("work");`);
+        yield* until(() => kit.agents.countFor("work") === 1);
+        return submitted;
+      }),
+    );
+  });
+
+it.effect("sends a replayed call through admission again when its attempt has no reservation", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    const first = yield* heldCall(kit);
+    const seen = recordingHooks();
+    installScriptHooks(seen.hooks);
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        yield* until(() => seen.log.some((line) => line.startsWith("bind:")));
+      }),
+    );
+    const call = yield* callOf(kit, first.runId);
+    const attempt = yield* kit
+      .inspect((store) => store.attempt(first.runId, call.callName!))
+      .pipe(Effect.orDie);
+    expect(seen.log[0]).toBe(`admit:${call.callName}`);
+    expect(attempt).toMatchObject({ status: "admitted", reservationId: "res-1" });
+  }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect(
+  "refuses a replayed call that admission turns down, without starting its agent again",
+  () =>
+    Effect.gen(function* () {
+      const { kit } = yield* setup();
+      const first = yield* heldCall(kit);
+      const seen = recordingHooks({
+        admit: () => Effect.succeed({ ok: false, reason: "the tree is full" }),
+      });
+      installScriptHooks(seen.hooks);
+      yield* serve(
+        kit,
+        Effect.gen(function* () {
+          yield* until(() => seen.log.includes("release:refused"));
+        }),
+      );
+      const call = yield* callOf(kit, first.runId);
+      const attempt = yield* kit
+        .inspect((store) => store.attempt(first.runId, call.callName!))
+        .pipe(Effect.orDie);
+      expect(attempt?.status).toBe("refused");
+      expect(kit.agents.countFor("work")).toBe(1);
+    }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
+
+it.effect("checks the fence before a drain starts a call whose agent was never recorded", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup({ crashOnce: ["umcode-agent"] });
+    const first = yield* serve(
+      kit,
+      Effect.gen(function* () {
+        const submitted = yield* kit.submit(`agent("x"); return 1;`);
+        for (let i = 0; i < 200; i++) {
+          const events = yield* kit.inspect((s) => s.events(submitted.runId)).pipe(Effect.orDie);
+          if (events.some((event) => event.kind === "call")) break;
+          yield* real(10);
+        }
+        return submitted;
+      }),
+    );
+    yield* kit
+      .inspect((store) =>
+        store.stopping(first.runId, ["running"], "completed", '{"ok":true,"result":1}'),
+      )
+      .pipe(Effect.orDie);
+    const seen = recordingHooks({
+      fence: () => Effect.succeed({ ok: false, reason: "this subtree is being cancelled" }),
+    });
+    installScriptHooks(seen.hooks);
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        expect(yield* finished(first.runId)).toMatchObject({ status: "completed", result: 1 });
+      }),
+    );
+    expect(kit.agents.countFor("x")).toBe(0);
+    const call = yield* callOf(kit, first.runId);
+    const attempt = yield* kit
+      .inspect((store) => store.attempt(first.runId, call.callName!))
+      .pipe(Effect.orDie);
+    expect(attempt?.status).toBe("refused");
+    expect(seen.log).toContain("release:refused");
+  }).pipe(ok, Effect.scoped, Effect.ensuring(Effect.sync(() => installScriptHooks(undefined)))),
+);
