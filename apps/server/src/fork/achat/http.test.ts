@@ -736,6 +736,236 @@ describe("channels and history", () => {
       ),
   );
 
+  it.live(
+    "never drops unread Mentions behind filtered messages and keeps per-conversation ceilings",
+    () => {
+      const dmA = "dm-000000000000000000000001";
+      const dmB = "dm-000000000000000000000002";
+      const dmC = "dm-000000000000000000000003";
+      const dmAMessages: Array<AChatMessage> = [
+        {
+          ...message("in-90", "unread behind self"),
+          channel: dmA,
+          at: "2026-12-04T00:01:30.000Z",
+        },
+        {
+          ...message("self-100", "own reply"),
+          channel: dmA,
+          from: IDENTITY,
+          at: "2026-12-04T00:01:40.000Z",
+        },
+      ];
+      const dmBMessages: Array<AChatMessage> = [
+        {
+          ...message("in-80", "older dm b"),
+          channel: dmB,
+          at: "2026-12-04T00:01:20.000Z",
+        },
+      ];
+      const dmCMessages: Array<AChatMessage> = [
+        {
+          ...message("in-50", "untouched dm c"),
+          channel: dmC,
+          at: "2026-12-04T00:00:50.000Z",
+        },
+      ];
+      const storeByChannel = new Map<string, Array<AChatMessage>>([
+        [dmA, dmAMessages],
+        [dmB, dmBMessages],
+        [dmC, dmCMessages],
+      ]);
+      const customProtocol: AChatProtocol = {
+        channels: async () =>
+          [dmA, dmB, dmC].map((name) => ({
+            name,
+            dm: true,
+            joined: true,
+            members: 2,
+            topic: null,
+          })),
+        history: async (_config, input = {}) => {
+          const list = storeByChannel.get(input.channel ?? "") ?? [];
+          const limit = input.limit ?? 50;
+          const end =
+            input.before === undefined
+              ? list.length
+              : Math.max(
+                  0,
+                  list.findIndex((msg) => msg.id === input.before),
+                );
+          const start = Math.max(0, end - limit);
+          return { messages: list.slice(start, end), hasMore: start > 0 };
+        },
+        poll: async () => ({ messages: [], cursor: "" }),
+        downloadFileStream: async () => {
+          throw new AChatError("unused", "not_found", 404);
+        },
+      };
+      return run(
+        (client) =>
+          Effect.gen(function* () {
+            yield* bind(ROOT);
+            const base = `/api/fork/achat/threads/${ROOT}/history`;
+            const page1 = (yield* (yield* client.get(`${base}?limit=1`, as("standard")))
+              .json) as any;
+            expect(page1.messages.map((m: any) => m.id)).toEqual(["in-80"]);
+            expect(page1.hasMore).toBe(true);
+            expect(typeof page1.nextBefore).toBe("string");
+
+            dmCMessages.push({
+              ...message("in-120", "arrived after page 1"),
+              channel: dmC,
+              at: "2026-12-04T00:02:00.000Z",
+            });
+
+            const page2 = (yield* (yield* client.get(
+              `${base}?limit=1&before=${encodeURIComponent(page1.nextBefore)}`,
+              as("standard"),
+            )).json) as any;
+            expect(page2.messages.map((m: any) => m.id)).toEqual(["in-90"]);
+            expect(page2.hasMore).toBe(true);
+            expect(typeof page2.nextBefore).toBe("string");
+
+            const page3 = (yield* (yield* client.get(
+              `${base}?limit=1&before=${encodeURIComponent(page2.nextBefore)}`,
+              as("standard"),
+            )).json) as any;
+            expect(page3.messages.map((m: any) => m.id)).toEqual(["in-50"]);
+            expect(page3.hasMore).toBe(false);
+            expect(page3.nextBefore).toBeNull();
+          }),
+        { protocol: customProtocol },
+      );
+    },
+  );
+
+  it.live(
+    "rejects Mentions with 413 too_large above 4096 conversations without fanning out or evicting cursors",
+    () => {
+      let oversized = false;
+      let historyCalls = 0;
+      const smallDms = [
+        { name: "dm-000000000000000000000001", dm: true, joined: true, members: 2, topic: null },
+        { name: "dm-000000000000000000000002", dm: true, joined: true, members: 2, topic: null },
+      ];
+      const largeDms = Array.from({ length: 4098 }, (_, i) => ({
+        name: `dm-${i.toString(16).padStart(24, "0")}`,
+        dm: true,
+        joined: true,
+        members: 2,
+        topic: null,
+      }));
+      const customProtocol: AChatProtocol = {
+        channels: async () => (oversized ? largeDms : smallDms),
+        history: async (_config, input = {}) => {
+          historyCalls += 1;
+          if (input.before === undefined) {
+            return {
+              messages: [{ ...message(`new-${input.channel}`), channel: input.channel ?? null }],
+              hasMore: true,
+            };
+          }
+          return {
+            messages: [{ ...message(`old-${input.channel}`), channel: input.channel ?? null }],
+            hasMore: false,
+          };
+        },
+        poll: async () => ({ messages: [], cursor: "" }),
+        downloadFileStream: async () => {
+          throw new AChatError("unused", "not_found", 404);
+        },
+      };
+      return run(
+        (client) =>
+          Effect.gen(function* () {
+            yield* bind(ROOT);
+            const base = `/api/fork/achat/threads/${ROOT}/history`;
+            const page1 = (yield* (yield* client.get(`${base}?limit=1`, as("standard")))
+              .json) as any;
+            expect(typeof page1.nextBefore).toBe("string");
+
+            oversized = true;
+            historyCalls = 0;
+            const rejected = yield* client.get(`${base}?limit=10`, as("standard"));
+            expect(rejected.status).toBe(413);
+            expect(yield* rejected.json).toMatchObject({ error: "too_large" });
+            expect(historyCalls).toBe(0);
+
+            const resumed = yield* client.get(
+              `${base}?limit=1&before=${encodeURIComponent(page1.nextBefore)}`,
+              as("standard"),
+            );
+            expect(resumed.status).toBe(200);
+          }),
+        { protocol: customProtocol },
+      );
+    },
+  );
+
+  it.live(
+    "returns 409 stale without dispatching join or leave when the binding changes during identity resolution",
+    () => {
+      let entered = Promise.withResolvers<void>();
+      let release = Promise.withResolvers<void>();
+      const config: AChatIdentityConfig = {
+        identity: IDENTITY,
+        api: "https://api.test",
+        keyPath: "/nonexistent",
+        publicKey: "ssh-ed25519 AAAATEST",
+        model: null,
+        ownersOnly: null,
+      };
+      return run(
+        (client, _revoked, fake) =>
+          Effect.gen(function* () {
+            const first = yield* bind(ROOT);
+            const joinPath = `/api/fork/achat/threads/${ROOT}/channels/join`;
+            const leavePath = `/api/fork/achat/threads/${ROOT}/channels/leave`;
+            const postJson = (path: string, body: unknown) =>
+              client.execute(
+                HttpClientRequest.post(path).pipe(
+                  HttpClientRequest.setHeader("x-test-auth", "admin"),
+                  HttpClientRequest.bodyJsonUnsafe(body),
+                ),
+              );
+
+            const joinFiber = yield* postJson(joinPath, {
+              channel: "#ops",
+              expectedRevision: first.revision,
+            }).pipe(Effect.forkChild({ startImmediately: true }));
+            yield* Effect.promise(() => entered.promise);
+            const second = yield* bind(ROOT, first.revision);
+            release.resolve();
+            const joinRes = yield* Fiber.join(joinFiber);
+            expect(joinRes.status).toBe(409);
+            expect(yield* joinRes.json).toMatchObject({ error: "stale" });
+            expect(fake.joins).toEqual([]);
+
+            entered = Promise.withResolvers<void>();
+            release = Promise.withResolvers<void>();
+            const leaveFiber = yield* postJson(leavePath, {
+              channel: "#ops",
+              expectedRevision: second.revision,
+            }).pipe(Effect.forkChild({ startImmediately: true }));
+            yield* Effect.promise(() => entered.promise);
+            yield* bind(ROOT, second.revision);
+            release.resolve();
+            const leaveRes = yield* Fiber.join(leaveFiber);
+            expect(leaveRes.status).toBe(409);
+            expect(yield* leaveRes.json).toMatchObject({ error: "stale" });
+            expect(fake.leaves).toEqual([]);
+          }),
+        {
+          resolveIdentity: async () => {
+            entered.resolve();
+            await release.promise;
+            return config;
+          },
+        },
+      );
+    },
+  );
+
   it.live("live feed does not repeat fromNow when the initial poll omits an empty cursor", () =>
     Effect.gen(function* () {
       const fake = new FakeProtocol();

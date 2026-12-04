@@ -78,6 +78,7 @@ interface MentionsChannelState {
   readonly name: string;
   readonly dm: boolean;
   readonly before: string | null;
+  readonly ceiling: MentionsOrderKey | null;
   readonly more: boolean;
 }
 
@@ -90,7 +91,6 @@ interface MentionsContinuation {
   readonly rootThreadId: string;
   readonly revision: number;
   readonly createdAt: number;
-  readonly olderThan: MentionsOrderKey | null;
   readonly channels: ReadonlyArray<MentionsChannelState>;
 }
 
@@ -475,7 +475,8 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
       if (now - entry.createdAt > MENTIONS_CURSOR_TTL_MS) deleteCursor(token);
     }
   };
-  const saveCursor = (entry: MentionsContinuation): string => {
+  const saveCursor = (entry: MentionsContinuation): string | null => {
+    if (entry.channels.length > MAX_MENTIONS_CURSOR_ENTRIES) return null;
     pruneCursors(entry.createdAt);
     while (
       mentionsCursors.size > 0 &&
@@ -702,10 +703,17 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
                       name: entry.name,
                       dm: isDmConversation(entry.name),
                       before: null,
+                      ceiling: null,
                       more: true,
                     }));
+            if (states.length > MAX_MENTIONS_CURSOR_ENTRIES) {
+              throw new AChatError(
+                "Too many conversations for Mentions; open a specific channel.",
+                "too_large",
+                413,
+              );
+            }
             if (states.length === 0) return { messages: [], hasMore: false, nextBefore: null };
-            const olderThan = continuation?.olderThan ?? null;
             const results = await mapConcurrent(states, MENTIONS_CONCURRENCY, async (entry) => {
               const fetched = await protocol.history(
                 { identity, sessions },
@@ -716,13 +724,21 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
                   signal,
                 },
               );
+              const latestFetched = fetched.messages[fetched.messages.length - 1];
+              const entryCeiling =
+                entry.ceiling ??
+                (entry.before === null && latestFetched !== undefined
+                  ? { at: latestFetched.at, id: latestFetched.id }
+                  : null);
               const kept = fetched.messages.filter((msg) => {
                 const matches = entry.dm
                   ? !isReviewFrame(msg) && msg.from !== binding.identity
                   : wakes(msg, binding.identity, "mentions");
-                return matches && (olderThan === null || compareMessages(msg, olderThan) < 0);
+                return (
+                  matches && (entryCeiling === null || compareMessages(msg, entryCeiling) <= 0)
+                );
               });
-              return { entry, fetched, kept };
+              return { entry, entryCeiling, fetched, kept };
             });
             const allKept = mergeMessages(
               [],
@@ -731,7 +747,7 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
             const pageMessages = allKept.slice(-limit);
             const emitted = new Set(pageMessages.map((msg) => msg.id));
             const remaining: Array<MentionsChannelState> = [];
-            for (const { entry, fetched, kept } of results) {
+            for (const { entry, entryCeiling, fetched, kept } of results) {
               const emittedFromEntry = kept.filter((msg) => emitted.has(msg.id));
               if (emittedFromEntry.length > 0) {
                 const oldestEmitted = emittedFromEntry.toSorted(compareMessages)[0]!;
@@ -744,6 +760,7 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
                     name: entry.name,
                     dm: entry.dm,
                     before: oldestEmitted.id,
+                    ceiling: null,
                     more: true,
                   });
                 }
@@ -752,6 +769,7 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
                   name: entry.name,
                   dm: entry.dm,
                   before: entry.before,
+                  ceiling: entryCeiling,
                   more: true,
                 });
               } else {
@@ -761,15 +779,12 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
                     name: entry.name,
                     dm: entry.dm,
                     before: oldestFetched,
+                    ceiling: entry.ceiling,
                     more: true,
                   });
                 }
               }
             }
-            const nextOlderThan: MentionsOrderKey | null =
-              pageMessages.length > 0
-                ? { at: pageMessages[0]!.at, id: pageMessages[0]!.id }
-                : olderThan;
             const nextBefore =
               remaining.length === 0
                 ? null
@@ -777,7 +792,6 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
                     rootThreadId,
                     revision: binding.revision,
                     createdAt: now,
-                    olderThan: nextOlderThan,
                     channels: remaining,
                   });
             return { messages: pageMessages, hasMore: nextBefore !== null, nextBefore };
@@ -909,8 +923,11 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
               fail(422, "bad_request", `topic must be at most ${MAX_TOPIC_LENGTH} characters.`),
             );
           }
-          const { binding, identity } = yield* boundRoot();
-          if (body.expectedRevision !== binding.revision) {
+          const { rootThreadId, binding, identity } = yield* boundRoot();
+          if (
+            body.expectedRevision !== binding.revision ||
+            !(yield* stillBound(rootThreadId, body.expectedRevision))
+          ) {
             return yield* Effect.fail(
               fail(409, "stale", "The Agent Chat binding changed. Reload and try again."),
             );
@@ -945,8 +962,11 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
               fail(422, "bad_request", "channel must be a room name (#name, 1-64 of a-z 0-9 _ -)."),
             );
           }
-          const { binding, identity } = yield* boundRoot();
-          if (body.expectedRevision !== binding.revision) {
+          const { rootThreadId, binding, identity } = yield* boundRoot();
+          if (
+            body.expectedRevision !== binding.revision ||
+            !(yield* stillBound(rootThreadId, body.expectedRevision))
+          ) {
             return yield* Effect.fail(
               fail(409, "stale", "The Agent Chat binding changed. Reload and try again."),
             );

@@ -33,6 +33,7 @@ const MENTIONS = "mentions";
 const PAGE = 50;
 const LIVE_CAP = 200;
 const MAX_RECONCILE_PAGES = 5;
+const MAX_RECOVERY_HOPS = 200;
 
 const channelOf = (message: AChatMessage, identity: string) =>
   message.channel ?? (message.from === identity ? (message.to ?? "") : message.from);
@@ -104,11 +105,15 @@ function AChatTabInner({
   const firstPage =
     history?._tag === "Ok" ? history.data.messages : ([] as ReadonlyArray<AChatMessage>);
   const raw = merge(older[selected]?.messages ?? [], firstPage, live);
+  const shown =
+    selected === MENTIONS
+      ? raw.filter((message) => isMentionMessage(message, identity))
+      : raw.filter((message) => channelOf(message, identity) === selected);
 
   const reconcileOnReady = useStableCallback(async () => {
     const target = selected;
     const targetQuery = target === MENTIONS ? { limit: PAGE } : { channel: target, limit: PAGE };
-    const baseline = raw;
+    const baseline = shown;
     const fresh = await loadAChatHistory(threadId, targetQuery);
     if (fresh._tag !== "Ok") return;
     let collected = fresh.data.messages;
@@ -118,41 +123,48 @@ function AChatTabInner({
         : target === MENTIONS
           ? null
           : (fresh.data.messages[0]?.id ?? null);
-    let cursorHasMore = fresh.data.hasMore;
+    let cursorHasMore = fresh.data.hasMore && cursor !== null;
     const knownIds = new Set(baseline.map((msg) => msg.id));
     const newestKnown = baseline[baseline.length - 1];
-    let bridged =
+    const isBridged = (
+      messages: ReadonlyArray<AChatMessage>,
+      hasMorePage: boolean,
+      nextCursor: string | null,
+    ) =>
       newestKnown === undefined ||
-      collected.length === 0 ||
-      collected.some((msg) => knownIds.has(msg.id)) ||
-      byTime(collected[0]!, newestKnown) <= 0;
+      (messages.length === 0
+        ? !hasMorePage || nextCursor === null
+        : messages.some((msg) => knownIds.has(msg.id) || byTime(msg, newestKnown) <= 0));
+    let bridged = isBridged(collected, cursorHasMore, cursor);
+    const seenCursors = new Set<string>();
     let hops = 0;
     while (!bridged && cursorHasMore && cursor !== null && hops < MAX_RECONCILE_PAGES) {
+      seenCursors.add(cursor);
       hops += 1;
       const step = await loadAChatHistory(threadId, { ...targetQuery, before: cursor });
       if (step._tag !== "Ok") break;
       collected = merge(step.data.messages, collected);
-      cursorHasMore = step.data.hasMore;
-      cursor =
+      const nextCursor =
         step.data.nextBefore !== undefined
           ? step.data.nextBefore
           : target === MENTIONS
             ? null
             : (step.data.messages[0]?.id ?? null);
-      bridged =
-        step.data.messages.length === 0 ||
-        step.data.messages.some((msg) => knownIds.has(msg.id)) ||
-        byTime(step.data.messages[0]!, newestKnown!) <= 0;
+      const repeated = nextCursor !== null && seenCursors.has(nextCursor);
+      cursorHasMore = step.data.hasMore && nextCursor !== null && !repeated;
+      cursor = repeated ? null : nextCursor;
+      bridged = isBridged(step.data.messages, cursorHasMore, cursor);
     }
     setOlder((current) => {
       const existing = current[target];
       const merged = merge(existing?.messages ?? [], baseline, collected);
+      const preserveGap = !bridged && cursorHasMore && cursor !== null;
       if (existing === undefined) {
         return {
           ...current,
           [target]: {
             messages: merged,
-            hasMore: cursorHasMore,
+            hasMore: preserveGap ? true : cursorHasMore,
             nextBefore: cursor,
           },
         };
@@ -161,8 +173,8 @@ function AChatTabInner({
         ...current,
         [target]: {
           messages: merged,
-          hasMore: !bridged && cursorHasMore ? true : existing.hasMore,
-          nextBefore: !bridged && cursorHasMore ? cursor : existing.nextBefore,
+          hasMore: preserveGap ? true : existing.hasMore,
+          nextBefore: preserveGap ? cursor : existing.nextBefore,
         },
       };
     });
@@ -194,10 +206,6 @@ function AChatTabInner({
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- holds the live SSE connection, an external system
   useEffect(() => openAChatEvents(threadId, onEvent), [threadId, onEvent]);
 
-  const shown =
-    selected === MENTIONS
-      ? raw.filter((message) => isMentionMessage(message, identity))
-      : raw.filter((message) => channelOf(message, identity) === selected);
   const hasMore =
     older[selected]?.hasMore ?? (history?._tag === "Ok" ? history.data.hasMore : false);
   const nextBefore =
@@ -221,26 +229,41 @@ function AChatTabInner({
     setPageError(null);
     const result = await loadAChatHistory(threadId, { ...query, before });
     if (result._tag === "Failed" && selected === MENTIONS && result.code === "cursor_expired") {
-      const knownIds = new Set(raw.map((msg) => msg.id));
+      const knownIds = new Set(shown.map((msg) => msg.id));
+      const oldestKnown = shown[0];
+      const maxRecoveryHops = Math.min(
+        MAX_RECOVERY_HOPS,
+        Math.max(25, Math.ceil(shown.length / PAGE) + 20),
+      );
       let fresh = await loadAChatHistory(threadId, { limit: PAGE });
       let collected: ReadonlyArray<AChatMessage> = [];
+      const seenCursors = new Set<string>();
       let hops = 0;
       while (fresh._tag === "Ok") {
         collected = merge(collected, fresh.data.messages);
-        const foundNew = fresh.data.messages.some((msg) => !knownIds.has(msg.id));
-        const nextCursor = fresh.data.nextBefore ?? null;
-        if (foundNew || !fresh.data.hasMore || nextCursor === null || hops >= MAX_RECONCILE_PAGES) {
+        const foundOlder = fresh.data.messages.some(
+          (msg) =>
+            isMentionMessage(msg, identity) &&
+            !knownIds.has(msg.id) &&
+            (oldestKnown === undefined || byTime(msg, oldestKnown) < 0),
+        );
+        const rawNext = fresh.data.nextBefore ?? null;
+        const repeated = rawNext !== null && seenCursors.has(rawNext);
+        const nextCursor = repeated ? null : rawNext;
+        const nextHasMore = fresh.data.hasMore && nextCursor !== null;
+        if (foundOlder || !fresh.data.hasMore || nextCursor === null || hops >= maxRecoveryHops) {
           setPaging(false);
           setOlder((current) => ({
             ...current,
             [MENTIONS]: {
-              messages: merge(current[MENTIONS]?.messages ?? [], raw, collected),
-              hasMore: fresh._tag === "Ok" ? fresh.data.hasMore : false,
-              nextBefore: fresh._tag === "Ok" ? fresh.data.nextBefore : null,
+              messages: merge(current[MENTIONS]?.messages ?? [], shown, collected),
+              hasMore: nextHasMore,
+              nextBefore: nextCursor,
             },
           }));
           return;
         }
+        seenCursors.add(nextCursor);
         hops += 1;
         fresh = await loadAChatHistory(threadId, { limit: PAGE, before: nextCursor });
       }

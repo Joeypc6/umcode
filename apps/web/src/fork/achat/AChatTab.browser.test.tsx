@@ -46,7 +46,9 @@ interface Stub {
   channels: ReadonlyArray<object>;
   history: (
     url: URL,
-  ) => { messages: ReadonlyArray<object>; hasMore: boolean } | { status: number; body: unknown };
+  ) =>
+    | { messages: ReadonlyArray<object>; hasMore: boolean; nextBefore?: string | null }
+    | { status: number; body: unknown };
   historyRequests: Array<URL>;
   joins: Array<unknown>;
   leaves: Array<unknown>;
@@ -691,5 +693,203 @@ describe("revoked binding", () => {
     await expect.element(page.getByText("msg 9")).toBeVisible();
     await expect.element(page.getByText("msg 6")).toBeVisible();
     await expect.element(page.getByText("msg 7")).toBeVisible();
+  });
+
+  it("advances past empty filtered Mentions pages on reconnect ready and keeps Load older when empty pages exceed the cap", async () => {
+    let headCalls = 0;
+    using stub = installStub((url) => {
+      const before = url.searchParams.get("before");
+      if (before === "m1_gap_p2") {
+        return {
+          messages: [
+            message("m-gap-found", {
+              at: "2026-12-04T10:00:02.000Z",
+              mentions: [ME],
+              text: "missing across empty page",
+            }),
+          ],
+          hasMore: false,
+          nextBefore: null,
+        };
+      }
+      if (before !== null && before.startsWith("m1_deep_")) {
+        const index = Number(before.slice("m1_deep_".length));
+        if (index < 6) {
+          return { messages: [], hasMore: true, nextBefore: `m1_deep_${index + 1}` };
+        }
+        return {
+          messages: [
+            message("m-deep-found", {
+              at: "2026-12-04T10:00:03.000Z",
+              mentions: [ME],
+              text: "reached via load older",
+            }),
+          ],
+          hasMore: false,
+          nextBefore: null,
+        };
+      }
+      headCalls += 1;
+      if (headCalls === 1) {
+        return {
+          messages: [
+            message("m-initial", {
+              at: "2026-12-04T10:00:01.000Z",
+              mentions: [ME],
+              text: "initial mention",
+            }),
+          ],
+          hasMore: false,
+          nextBefore: null,
+        };
+      }
+      if (headCalls === 2) {
+        return { messages: [], hasMore: true, nextBefore: "m1_gap_p2" };
+      }
+      return { messages: [], hasMore: true, nextBefore: "m1_deep_1" };
+    });
+    stub.deferReady = true;
+    await using _screen = await mount();
+    await expect.element(page.getByText("initial mention")).toBeVisible();
+    expect(page.getByRole("button", { name: "Load older" }).elements()).toHaveLength(0);
+
+    await stub.publish({ type: "ready" });
+    await expect.element(page.getByText("missing across empty page")).toBeVisible();
+    await expect.element(page.getByText("initial mention")).toBeVisible();
+    expect(page.getByRole("button", { name: "Load older" }).elements()).toHaveLength(0);
+
+    await stub.publish({ type: "ready" });
+    await expect.element(page.getByRole("button", { name: "Load older" })).toBeVisible();
+    await act(async () =>
+      (page.getByRole("button", { name: "Load older" }).element() as HTMLElement).click(),
+    );
+    await expect.element(page.getByText("reached via load older")).toBeVisible();
+    expect(stub.historyRequests.at(-1)?.searchParams.get("before")).toBe("m1_deep_6");
+    expect(page.getByRole("button", { name: "Load older" }).elements()).toHaveLength(0);
+  });
+
+  it("keeps scanning past unseen newer head messages during expired Mentions cursor recovery", async () => {
+    let headCalls = 0;
+    using stub = installStub((url) => {
+      const before = url.searchParams.get("before");
+      if (before === "m1_dead") {
+        return { status: 422, body: { error: "cursor_expired", message: "expired" } };
+      }
+      if (before === "m1_fresh2") {
+        return {
+          messages: [
+            message("m-older", {
+              at: "2026-12-04T10:00:05.000Z",
+              mentions: [ME],
+              text: "strictly older mention",
+            }),
+          ],
+          hasMore: false,
+          nextBefore: null,
+        };
+      }
+      headCalls += 1;
+      if (headCalls === 1) {
+        return {
+          messages: [
+            message("m-top", {
+              at: "2026-12-04T10:00:10.000Z",
+              mentions: [ME],
+              text: "top mention",
+            }),
+          ],
+          hasMore: true,
+          nextBefore: "m1_dead",
+        };
+      }
+      return {
+        messages: [
+          message("m-top", {
+            at: "2026-12-04T10:00:10.000Z",
+            mentions: [ME],
+            text: "top mention",
+          }),
+          message("m-brand-new-head", {
+            at: "2026-12-04T10:00:20.000Z",
+            mentions: [ME],
+            text: "brand new head",
+          }),
+        ],
+        hasMore: true,
+        nextBefore: "m1_fresh2",
+      };
+    });
+    stub.deferReady = true;
+    await using _screen = await mount();
+    await expect.element(page.getByText("top mention")).toBeVisible();
+
+    await act(async () =>
+      (page.getByRole("button", { name: "Load older" }).element() as HTMLElement).click(),
+    );
+    await expect.element(page.getByText("brand new head")).toBeVisible();
+    await expect.element(page.getByText("strictly older mention")).toBeVisible();
+    await expect.element(page.getByText("top mention")).toBeVisible();
+    expect(page.getByRole("button", { name: "Load older" }).elements()).toHaveLength(0);
+  });
+
+  it("recovers past more than 5 already-loaded Mentions pages when a cursor expires", async () => {
+    const pages = [
+      message("m-p1", { at: "2026-12-04T10:00:10.000Z", mentions: [ME], text: "mention page 1" }),
+      message("m-p2", { at: "2026-12-04T10:00:09.000Z", mentions: [ME], text: "mention page 2" }),
+      message("m-p3", { at: "2026-12-04T10:00:08.000Z", mentions: [ME], text: "mention page 3" }),
+      message("m-p4", { at: "2026-12-04T10:00:07.000Z", mentions: [ME], text: "mention page 4" }),
+      message("m-p5", { at: "2026-12-04T10:00:06.000Z", mentions: [ME], text: "mention page 5" }),
+      message("m-p6", { at: "2026-12-04T10:00:05.000Z", mentions: [ME], text: "mention page 6" }),
+      message("m-page-7-old", {
+        at: "2026-12-04T10:00:04.000Z",
+        mentions: [ME],
+        text: "mention page 7 old",
+      }),
+    ];
+    let headCalls = 0;
+    using stub = installStub((url) => {
+      const before = url.searchParams.get("before");
+      if (before === "m1_dead_after_6") {
+        return { status: 422, body: { error: "cursor_expired", message: "expired" } };
+      }
+      if (before !== null && before.startsWith("m1_init_")) {
+        const index = Number(before.slice("m1_init_".length));
+        return {
+          messages: [pages[index - 1]!],
+          hasMore: true,
+          nextBefore: index < 6 ? `m1_init_${index + 1}` : "m1_dead_after_6",
+        };
+      }
+      if (before !== null && before.startsWith("m1_rec_")) {
+        const index = Number(before.slice("m1_rec_".length));
+        return {
+          messages: [pages[index - 1]!],
+          hasMore: index < 7,
+          nextBefore: index < 7 ? `m1_rec_${index + 1}` : null,
+        };
+      }
+      headCalls += 1;
+      return {
+        messages: [pages[0]!],
+        hasMore: true,
+        nextBefore: headCalls === 1 ? "m1_init_2" : "m1_rec_2",
+      };
+    });
+    stub.deferReady = true;
+    await using _screen = await mount();
+    await expect.element(page.getByText("mention page 1")).toBeVisible();
+
+    for (let pageNum = 2; pageNum <= 6; pageNum += 1) {
+      await act(async () =>
+        (page.getByRole("button", { name: "Load older" }).element() as HTMLElement).click(),
+      );
+      await expect.element(page.getByText(`mention page ${pageNum}`)).toBeVisible();
+    }
+
+    await act(async () =>
+      (page.getByRole("button", { name: "Load older" }).element() as HTMLElement).click(),
+    );
+    await expect.element(page.getByText("mention page 7 old")).toBeVisible();
+    expect(page.getByRole("button", { name: "Load older" }).elements()).toHaveLength(0);
   });
 });
