@@ -2333,6 +2333,8 @@ it.effect(
         )
         .pipe(Effect.orDie);
       let failReleases = 1;
+      const failedOnce = yield* Deferred.make<void>();
+      const allowRetry = yield* Deferred.make<void>();
       const seen = recordingHooks();
       const flakyHooks: ScriptHooks = {
         ...seen.hooks,
@@ -2342,11 +2344,12 @@ it.effect(
                 failReleases -= 1;
                 seen.log.push(`release-failed:${reason}`);
               }).pipe(
+                Effect.andThen(Deferred.succeed(failedOnce, undefined)),
                 Effect.andThen(
                   Effect.fail(new Store.WorkflowsStoreError({ message: "orch sqlite busy" })),
                 ),
               )
-            : seen.hooks.release(attempt, reason),
+            : Deferred.await(allowRetry).pipe(Effect.andThen(seen.hooks.release(attempt, reason))),
       };
       yield* kit
         .inspect((store) =>
@@ -2357,12 +2360,13 @@ it.effect(
       yield* serve(
         kit,
         Effect.gen(function* () {
-          yield* until(() => seen.log.includes("release-failed:cancelling"));
+          yield* Deferred.await(failedOnce);
           // The settle must not be written before release succeeds; retry on backstop finishes both.
           const midSettle = yield* kit
             .inspect((store) => store.settleOf(first.runId, before.callName!))
             .pipe(Effect.orDie);
           expect(midSettle).toBeNull();
+          yield* Deferred.succeed(allowRetry, undefined);
           yield* TestClock.adjust("1 minute");
           expect(yield* finished(first.runId)).toMatchObject({ status: "completed", result: 1 });
         }),
@@ -2387,6 +2391,8 @@ it.effect(
       const first = yield* crashedCall(kit);
       const before = yield* callOf(kit, first.runId);
       let failReleases = 1;
+      const failedOnce = yield* Deferred.make<void>();
+      const allowRetry = yield* Deferred.make<void>();
       const seen = recordingHooks({
         fence: () =>
           Effect.succeed({
@@ -2403,11 +2409,12 @@ it.effect(
                 failReleases -= 1;
                 seen.log.push(`release-failed:${reason}`);
               }).pipe(
+                Effect.andThen(Deferred.succeed(failedOnce, undefined)),
                 Effect.andThen(
                   Effect.fail(new Store.WorkflowsStoreError({ message: "orch sqlite busy" })),
                 ),
               )
-            : seen.hooks.release(attempt, reason),
+            : Deferred.await(allowRetry).pipe(Effect.andThen(seen.hooks.release(attempt, reason))),
       };
       yield* kit
         .inspect((store) =>
@@ -2418,11 +2425,12 @@ it.effect(
       yield* serve(
         kit,
         Effect.gen(function* () {
-          yield* until(() => seen.log.includes("release-failed:cancelling"));
+          yield* Deferred.await(failedOnce);
           const midSettle = yield* kit
             .inspect((store) => store.settleOf(first.runId, before.callName!))
             .pipe(Effect.orDie);
           expect(midSettle).toBeNull();
+          yield* Deferred.succeed(allowRetry, undefined);
           yield* TestClock.adjust("1 minute");
           expect(yield* finished(first.runId)).toMatchObject({ status: "completed", result: 1 });
         }),
@@ -2463,6 +2471,8 @@ it.effect(
         .pipe(Effect.orDie);
       expect(beforeDrain?.reservationId).toBeNull();
       let failReleases = 1;
+      const failedOnce = yield* Deferred.make<void>();
+      const allowRetry = yield* Deferred.make<void>();
       const seen = recordingHooks();
       const flakyHooks: ScriptHooks = {
         ...seen.hooks,
@@ -2472,11 +2482,12 @@ it.effect(
                 failReleases -= 1;
                 seen.log.push(`release-failed:${reason}`);
               }).pipe(
+                Effect.andThen(Deferred.succeed(failedOnce, undefined)),
                 Effect.andThen(
                   Effect.fail(new Store.WorkflowsStoreError({ message: "orch sqlite busy" })),
                 ),
               )
-            : seen.hooks.release(attempt, reason),
+            : Deferred.await(allowRetry).pipe(Effect.andThen(seen.hooks.release(attempt, reason))),
       };
       yield* kit
         .inspect((store) =>
@@ -2487,11 +2498,12 @@ it.effect(
       yield* serve(
         kit,
         Effect.gen(function* () {
-          yield* until(() => seen.log.includes("release-failed:cancelling"));
+          yield* Deferred.await(failedOnce);
           const midSettle = yield* kit
             .inspect((store) => store.settleOf(first.runId, before.callName!))
             .pipe(Effect.orDie);
           expect(midSettle).toBeNull();
+          yield* Deferred.succeed(allowRetry, undefined);
           yield* TestClock.adjust("1 minute");
           expect(yield* finished(first.runId)).toMatchObject({ status: "completed", result: 1 });
         }),

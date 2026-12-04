@@ -922,6 +922,88 @@ it.effect(
     ),
 );
 
+it.effect(
+  "a stale follower that saw no retry entry never deletes a newer retry registered before it finishes",
+  () =>
+    withUnitWorld((world, store) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { state } = world.threads;
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          yield* seedCall(store, "fix-auth~1", "Fix auth", "child-auth");
+          state.land = () => "queued-follower";
+          state.runs.set("queued-follower", { id: "queued-follower", status: "queued" });
+          expect((yield* steerScriptWorker(input({ seq: 1 }))).state).toBe("queued");
+          // Follower reads `queued` while no retry entry exists, then pauses before persisting.
+          const followerPaused = yield* Deferred.make<void>();
+          const releaseFollower = yield* Deferred.make<void>();
+          let followerReads = 0;
+          const slowFollowerThreads: ThreadManagementService.ThreadManagementService["Service"] = {
+            ...threads,
+            getThreadRecords: (threadId, fields, filter) =>
+              threads.getThreadRecords(threadId, fields, filter).pipe(
+                Effect.tap(() => {
+                  followerReads += 1;
+                  return followerReads === 2
+                    ? Deferred.succeed(followerPaused, undefined).pipe(
+                        Effect.andThen(Deferred.await(releaseFollower)),
+                      )
+                    : Effect.void;
+                }),
+              ),
+          };
+          const follower = yield* reconcileQueuedSteersForThread("worker-auth").pipe(
+            Effect.provideService(
+              ThreadManagementService.ThreadManagementService,
+              slowFollowerThreads,
+            ),
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* Deferred.await(followerPaused);
+          // Concurrent request sees follow-up, fails to persist it, and registers a retry entry.
+          state.runs.set("queued-follower", { id: "queued-follower", status: "running" });
+          const failingStore: Store.WorkflowsJobStore["Service"] = {
+            ...store,
+            updateSteer: () =>
+              Effect.fail(new Store.WorkflowsStoreError({ message: "write failed" })),
+          };
+          const failed = yield* steerScriptWorker(input({ seq: 1 })).pipe(
+            Effect.provideService(Store.WorkflowsJobStore, failingStore),
+            Effect.flip,
+          );
+          expect(failed.code).toBe("internal");
+          // Stale follower resumes with stale `queued` and must NOT delete the newer retry entry.
+          yield* Deferred.succeed(releaseFollower, undefined);
+          yield* Fiber.join(follower);
+          const landed = yield* Deferred.make<void>();
+          const watchedStore: Store.WorkflowsJobStore["Service"] = {
+            ...store,
+            updateSteer: (runId, seq, patch) =>
+              store
+                .updateSteer(runId, seq, patch)
+                .pipe(
+                  Effect.tap((row) =>
+                    row?.state === "started_followup"
+                      ? Deferred.succeed(landed, undefined)
+                      : Effect.void,
+                  ),
+                ),
+          };
+          const watcher = yield* watchUnresolvedSteers(Duration.millis(5)).pipe(
+            Effect.provideService(Store.WorkflowsJobStore, watchedStore),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* Deferred.await(landed);
+          expect(yield* store.getSteer(RUN, 1)).toMatchObject({
+            state: "started_followup",
+            landedRunId: "queued-follower",
+          });
+          yield* Fiber.interrupt(watcher);
+        }),
+      ),
+    ),
+);
+
 it.effect("a cleanup that read before another cleanup never drops a steer queued after both", () =>
   withUnitWorld((world, store) =>
     Effect.gen(function* () {

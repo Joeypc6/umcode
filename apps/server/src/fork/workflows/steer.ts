@@ -240,11 +240,13 @@ const persist = Effect.fn("forkWorkflows.steerPersist")(function* (
   } else {
     const key = steerKey(next);
     const currentGen = acceptedPending.get(key)?.gen;
-    const sameGen = expectedGen === undefined || currentGen === expectedGen;
     if (
       patch !== null &&
       !keepPending &&
-      (TERMINAL.has(next.state) || (sameGen && (acceptedOwners.get(key) ?? 0) === 0))
+      (TERMINAL.has(next.state) ||
+        (expectedGen !== undefined &&
+          currentGen === expectedGen &&
+          (acceptedOwners.get(key) ?? 0) === 0))
     ) {
       acceptedPending.delete(key);
     }
