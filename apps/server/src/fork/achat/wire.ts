@@ -94,11 +94,13 @@ export type AChatHistoryResponse = typeof AChatHistoryResponse.Type;
 export const AChatJoinChannelRequest = Schema.Struct({
   channel: Schema.String,
   topic: Schema.optionalKey(Schema.String),
+  expectedRevision: Schema.Int,
 });
 export type AChatJoinChannelRequest = typeof AChatJoinChannelRequest.Type;
 
 export const AChatLeaveChannelRequest = Schema.Struct({
   channel: Schema.String,
+  expectedRevision: Schema.Int,
 });
 export type AChatLeaveChannelRequest = typeof AChatLeaveChannelRequest.Type;
 
@@ -122,6 +124,8 @@ export const AChatErrorCode = Schema.Literals([
   "forbidden",
   "insufficient_scope",
   "not_found",
+  "stale",
+  "cursor_expired",
   "bad_request",
   "too_large",
   "unsupported_media_type",

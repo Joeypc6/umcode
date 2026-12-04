@@ -71,6 +71,7 @@ const DM_CHANNEL = /^dm-[0-9a-f]{24}$/;
 const MENTIONS_CONCURRENCY = 6;
 const MENTIONS_CURSOR_PATTERN = /^m1_[0-9a-f]{32}$/;
 const MAX_MENTIONS_CURSORS = 64;
+const MAX_MENTIONS_CURSOR_ENTRIES = 4096;
 const MENTIONS_CURSOR_TTL_MS = 30 * 60_000;
 
 interface MentionsChannelState {
@@ -78,18 +79,34 @@ interface MentionsChannelState {
   readonly dm: boolean;
   readonly before: string | null;
   readonly more: boolean;
-  readonly buffered: ReadonlyArray<AChatMessage>;
+}
+
+interface MentionsOrderKey {
+  readonly at: string;
+  readonly id: string;
 }
 
 interface MentionsContinuation {
   readonly rootThreadId: string;
   readonly revision: number;
   readonly createdAt: number;
+  readonly olderThan: MentionsOrderKey | null;
   readonly channels: ReadonlyArray<MentionsChannelState>;
 }
 
-const compareMessages = (a: AChatMessage, b: AChatMessage) =>
+const compareMessages = (a: MentionsOrderKey, b: MentionsOrderKey) =>
   a.at < b.at ? -1 : a.at > b.at ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+
+const singleQueryParam = (params: URLSearchParams, name: string) => {
+  const values = params.getAll(name);
+  if (values.length === 0) return { _tag: "Missing" } as const;
+  if (values.length > 1) {
+    return { _tag: "Invalid", message: `${name} must not be repeated.` } as const;
+  }
+  const value = values[0]!;
+  if (value === "") return { _tag: "Invalid", message: `${name} must not be empty.` } as const;
+  return { _tag: "Ok", value } as const;
+};
 
 const mergeMessages = (
   existing: ReadonlyArray<AChatMessage>,
@@ -160,7 +177,9 @@ const ok = (
 const encodeStreamEvent = Schema.encodeEffect(Schema.fromJsonString(AChatStreamEvent));
 
 const frameOf = (event: AChatStreamEvent, json: string) =>
-  event.type === "revoked" ? `event: revoked\ndata: ${json}\n\n` : `data: ${json}\n\n`;
+  event.type === "revoked" || event.type === "ready"
+    ? `event: ${event.type}\ndata: ${json}\n\n`
+    : `data: ${json}\n\n`;
 
 /** Like eventStreamResponse, but flushes headers early and sends revocations as named events. */
 const achatEventStream = (events: Stream.Stream<AChatStreamEvent>) => {
@@ -444,20 +463,32 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
   const leaveChannel = protocol.leaveChannel ?? Protocol.leaveChannel;
   const identityOf = options.resolveIdentity ?? resolveIdentity;
   const mentionsCursors = new Map<string, MentionsContinuation>();
+  let totalCursorEntries = 0;
+  const deleteCursor = (token: string) => {
+    const existing = mentionsCursors.get(token);
+    if (existing === undefined) return;
+    mentionsCursors.delete(token);
+    totalCursorEntries -= existing.channels.length;
+  };
   const pruneCursors = (now: number) => {
     for (const [token, entry] of mentionsCursors) {
-      if (now - entry.createdAt > MENTIONS_CURSOR_TTL_MS) mentionsCursors.delete(token);
+      if (now - entry.createdAt > MENTIONS_CURSOR_TTL_MS) deleteCursor(token);
     }
   };
   const saveCursor = (entry: MentionsContinuation): string => {
     pruneCursors(entry.createdAt);
-    while (mentionsCursors.size >= MAX_MENTIONS_CURSORS) {
+    while (
+      mentionsCursors.size > 0 &&
+      (mentionsCursors.size >= MAX_MENTIONS_CURSORS ||
+        totalCursorEntries + entry.channels.length > MAX_MENTIONS_CURSOR_ENTRIES)
+    ) {
       const oldest = mentionsCursors.keys().next().value;
       if (oldest === undefined) break;
-      mentionsCursors.delete(oldest);
+      deleteCursor(oldest);
     }
     const token = `m1_${NodeCrypto.randomBytes(16).toString("hex")}`;
     mentionsCursors.set(token, entry);
+    totalCursorEntries += entry.channels.length;
     return token;
   };
   const loadCursor = (
@@ -566,14 +597,22 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
         Effect.gen(function* () {
           yield* authorize(AuthOrchestrationReadScope);
           const params = yield* searchParams();
-          const rawLimit = params.get("limit");
+          const limitParam = singleQueryParam(params, "limit");
+          if (limitParam._tag === "Invalid") {
+            return yield* Effect.fail(fail(422, "bad_request", limitParam.message));
+          }
+          const rawLimit = limitParam._tag === "Ok" ? limitParam.value : null;
           const limit = rawLimit === null ? DEFAULT_HISTORY_LIMIT : Number(rawLimit);
           if ((rawLimit !== null && !/^\d+$/.test(rawLimit)) || !(limit >= 1 && limit <= 100)) {
             return yield* Effect.fail(
               fail(422, "bad_request", "limit must be a whole number from 1 to 100."),
             );
           }
-          const rawChannel = params.get("channel") ?? undefined;
+          const channelParam = singleQueryParam(params, "channel");
+          if (channelParam._tag === "Invalid") {
+            return yield* Effect.fail(fail(422, "bad_request", channelParam.message));
+          }
+          const rawChannel = channelParam._tag === "Ok" ? channelParam.value : undefined;
           const channel =
             rawChannel === undefined
               ? undefined
@@ -591,18 +630,16 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
               fail(422, "bad_request", "channel must be #channel, dm-..., @login or @login/agent."),
             );
           }
-          const hasBefore = params.has("before");
-          const rawBefore = params.get("before");
-          if (hasBefore && (rawBefore === null || rawBefore === "")) {
-            return yield* Effect.fail(fail(422, "bad_request", "before must not be empty."));
+          const beforeParam = singleQueryParam(params, "before");
+          if (beforeParam._tag === "Invalid") {
+            return yield* Effect.fail(fail(422, "bad_request", beforeParam.message));
           }
-          const hasAfter = params.has("after");
-          const rawAfter = params.get("after");
-          if (hasAfter && (rawAfter === null || rawAfter === "")) {
-            return yield* Effect.fail(fail(422, "bad_request", "after must not be empty."));
+          const afterParam = singleQueryParam(params, "after");
+          if (afterParam._tag === "Invalid") {
+            return yield* Effect.fail(fail(422, "bad_request", afterParam.message));
           }
-          const before = rawBefore ?? undefined;
-          const after = rawAfter ?? undefined;
+          const before = beforeParam._tag === "Ok" ? beforeParam.value : undefined;
+          const after = afterParam._tag === "Ok" ? afterParam.value : undefined;
           if (before !== undefined && after !== undefined) {
             return yield* Effect.fail(
               fail(422, "bad_request", "before and after cannot be combined."),
@@ -619,13 +656,22 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
           }
           const { rootThreadId, binding, identity } = yield* boundRoot();
           const now = yield* Clock.currentTimeMillis;
+          if (
+            channel === undefined &&
+            before !== undefined &&
+            !MENTIONS_CURSOR_PATTERN.test(before)
+          ) {
+            return yield* Effect.fail(
+              fail(422, "bad_request", "before must be a valid Mentions continuation cursor."),
+            );
+          }
           const continuation =
             channel === undefined && before !== undefined
               ? loadCursor(before, rootThreadId, binding.revision, now)
               : null;
           if (channel === undefined && before !== undefined && continuation === null) {
             return yield* Effect.fail(
-              fail(422, "bad_request", "before must be a valid Mentions continuation cursor."),
+              fail(422, "cursor_expired", "This Mentions continuation expired."),
             );
           }
           const page = yield* callProtocol(async (signal) => {
@@ -657,11 +703,10 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
                       dm: isDmConversation(entry.name),
                       before: null,
                       more: true,
-                      buffered: [],
                     }));
             if (states.length === 0) return { messages: [], hasMore: false, nextBefore: null };
-            const updated = await mapConcurrent(states, MENTIONS_CONCURRENCY, async (entry) => {
-              if (!entry.more || entry.buffered.length >= limit) return entry;
+            const olderThan = continuation?.olderThan ?? null;
+            const results = await mapConcurrent(states, MENTIONS_CONCURRENCY, async (entry) => {
               const fetched = await protocol.history(
                 { identity, sessions },
                 {
@@ -671,33 +716,60 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
                   signal,
                 },
               );
-              const kept = fetched.messages.filter((msg) =>
-                entry.dm
+              const kept = fetched.messages.filter((msg) => {
+                const matches = entry.dm
                   ? !isReviewFrame(msg) && msg.from !== binding.identity
-                  : wakes(msg, binding.identity, "mentions"),
-              );
-              const oldest = fetched.messages[0]?.id ?? entry.before;
-              const more = fetched.hasMore && fetched.messages.length > 0 && oldest !== null;
-              return {
-                name: entry.name,
-                dm: entry.dm,
-                before: oldest,
-                more,
-                buffered: mergeMessages(entry.buffered, kept),
-              } satisfies MentionsChannelState;
+                  : wakes(msg, binding.identity, "mentions");
+                return matches && (olderThan === null || compareMessages(msg, olderThan) < 0);
+              });
+              return { entry, fetched, kept };
             });
-            const allBuffered = mergeMessages(
+            const allKept = mergeMessages(
               [],
-              updated.flatMap((entry) => entry.buffered),
+              results.flatMap((result) => result.kept),
             );
-            const pageMessages = allBuffered.slice(-limit);
+            const pageMessages = allKept.slice(-limit);
             const emitted = new Set(pageMessages.map((msg) => msg.id));
-            const remaining = updated
-              .map((entry) => ({
-                ...entry,
-                buffered: entry.buffered.filter((msg) => !emitted.has(msg.id)),
-              }))
-              .filter((entry) => entry.more || entry.buffered.length > 0);
+            const remaining: Array<MentionsChannelState> = [];
+            for (const { entry, fetched, kept } of results) {
+              const emittedFromEntry = kept.filter((msg) => emitted.has(msg.id));
+              if (emittedFromEntry.length > 0) {
+                const oldestEmitted = emittedFromEntry.toSorted(compareMessages)[0]!;
+                const hasUnemittedOlder = kept.some(
+                  (msg) => !emitted.has(msg.id) && compareMessages(msg, oldestEmitted) < 0,
+                );
+                const oldestFetched = fetched.messages[0]?.id ?? null;
+                if (hasUnemittedOlder || (fetched.hasMore && oldestFetched !== null)) {
+                  remaining.push({
+                    name: entry.name,
+                    dm: entry.dm,
+                    before: oldestEmitted.id,
+                    more: true,
+                  });
+                }
+              } else if (kept.length > 0) {
+                remaining.push({
+                  name: entry.name,
+                  dm: entry.dm,
+                  before: entry.before,
+                  more: true,
+                });
+              } else {
+                const oldestFetched = fetched.messages[0]?.id ?? entry.before;
+                if (fetched.hasMore && fetched.messages.length > 0 && oldestFetched !== null) {
+                  remaining.push({
+                    name: entry.name,
+                    dm: entry.dm,
+                    before: oldestFetched,
+                    more: true,
+                  });
+                }
+              }
+            }
+            const nextOlderThan: MentionsOrderKey | null =
+              pageMessages.length > 0
+                ? { at: pageMessages[0]!.at, id: pageMessages[0]!.id }
+                : olderThan;
             const nextBefore =
               remaining.length === 0
                 ? null
@@ -705,6 +777,7 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
                     rootThreadId,
                     revision: binding.revision,
                     createdAt: now,
+                    olderThan: nextOlderThan,
                     channels: remaining,
                   });
             return { messages: pageMessages, hasMore: nextBefore !== null, nextBefore };
@@ -837,6 +910,11 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
             );
           }
           const { binding, identity } = yield* boundRoot();
+          if (body.expectedRevision !== binding.revision) {
+            return yield* Effect.fail(
+              fail(409, "stale", "The Agent Chat binding changed. Reload and try again."),
+            );
+          }
           yield* callProtocol((signal) =>
             joinChannel(
               { identity, sessions },
@@ -868,6 +946,11 @@ export const makeRoutesLayer = (options: AChatHttpOptions = {}) => {
             );
           }
           const { binding, identity } = yield* boundRoot();
+          if (body.expectedRevision !== binding.revision) {
+            return yield* Effect.fail(
+              fail(409, "stale", "The Agent Chat binding changed. Reload and try again."),
+            );
+          }
           yield* callProtocol((signal) =>
             leaveChannel({ identity, sessions }, { channel: bare, signal }),
           );

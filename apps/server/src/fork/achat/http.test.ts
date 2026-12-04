@@ -527,9 +527,15 @@ describe("channels and history", () => {
             const rawBad = yield* client.get(`${base}?before=r17-new`, as("standard"));
             expect(rawBad.status).toBe(422);
             expect((yield* client.get(`${base}?before=`, as("standard"))).status).toBe(422);
+            expect((yield* client.get(`${base}?before=a&before=`, as("standard"))).status).toBe(
+              422,
+            );
             expect((yield* client.get(`${base}?after=m1`, as("standard"))).status).toBe(422);
             expect(
               (yield* client.get(`${base}?channel=general&after=`, as("standard"))).status,
+            ).toBe(422);
+            expect(
+              (yield* client.get(`${base}?channel=general&channel=ops`, as("standard"))).status,
             ).toBe(422);
             expect(
               (yield* client.get(`${base}?channel=general&before=a&after=b`, as("standard")))
@@ -638,55 +644,96 @@ describe("channels and history", () => {
               as("standard"),
             );
             expect(afterRevoke.status).toBe(422);
+            expect(yield* afterRevoke.json).toMatchObject({ error: "cursor_expired" });
           }),
         { protocol: customProtocol },
       );
     },
   );
 
-  it.live("joins and leaves rooms only for admin sessions and refuses DM keys", () =>
-    run((client, _revoked, fake) =>
-      Effect.gen(function* () {
-        yield* bind(ROOT);
-        const joinPath = `/api/fork/achat/threads/${ROOT}/channels/join`;
-        const leavePath = `/api/fork/achat/threads/${ROOT}/channels/leave`;
-        const postJson = (path: string, who: string, body: unknown) =>
-          client.execute(
-            HttpClientRequest.post(path).pipe(
-              HttpClientRequest.setHeader("x-test-auth", who),
-              HttpClientRequest.bodyJsonUnsafe(body),
-            ),
-          );
+  it.live(
+    "joins and leaves rooms only for admin sessions with matching binding revision and refuses DM keys",
+    () =>
+      run((client, _revoked, fake) =>
+        Effect.gen(function* () {
+          const binding = yield* bind(ROOT);
+          const rev = binding.revision;
+          const joinPath = `/api/fork/achat/threads/${ROOT}/channels/join`;
+          const leavePath = `/api/fork/achat/threads/${ROOT}/channels/leave`;
+          const postJson = (path: string, who: string, body: unknown) =>
+            client.execute(
+              HttpClientRequest.post(path).pipe(
+                HttpClientRequest.setHeader("x-test-auth", who),
+                HttpClientRequest.bodyJsonUnsafe(body),
+              ),
+            );
 
-        expect((yield* postJson(joinPath, "guest", { channel: "#ops" })).status).toBe(401);
-        expect((yield* postJson(joinPath, "standard", { channel: "#ops" })).status).toBe(403);
-        expect((yield* postJson(joinPath, "relayOnly", { channel: "#ops" })).status).toBe(403);
-        expect((yield* postJson(leavePath, "standard", { channel: "#ops" })).status).toBe(403);
+          expect(
+            (yield* postJson(joinPath, "guest", { channel: "#ops", expectedRevision: rev })).status,
+          ).toBe(401);
+          expect(
+            (yield* postJson(joinPath, "standard", { channel: "#ops", expectedRevision: rev }))
+              .status,
+          ).toBe(403);
+          expect(
+            (yield* postJson(joinPath, "relayOnly", { channel: "#ops", expectedRevision: rev }))
+              .status,
+          ).toBe(403);
+          expect(
+            (yield* postJson(leavePath, "standard", { channel: "#ops", expectedRevision: rev }))
+              .status,
+          ).toBe(403);
 
-        const dmKey = "dm-0123456789abcdef01234567";
-        expect((yield* postJson(joinPath, "admin", { channel: dmKey })).status).toBe(422);
-        expect((yield* postJson(leavePath, "admin", { channel: dmKey })).status).toBe(422);
+          const staleJoin = yield* postJson(joinPath, "admin", {
+            channel: "#ops",
+            expectedRevision: rev + 9,
+          });
+          expect(staleJoin.status).toBe(409);
+          expect(yield* staleJoin.json).toMatchObject({ error: "stale" });
+          const staleLeave = yield* postJson(leavePath, "admin", {
+            channel: "#ops",
+            expectedRevision: rev + 9,
+          });
+          expect(staleLeave.status).toBe(409);
+          expect(yield* staleLeave.json).toMatchObject({ error: "stale" });
+          expect(fake.joins).toEqual([]);
+          expect(fake.leaves).toEqual([]);
 
-        const joined = yield* postJson(joinPath, "admin", { channel: "#ops", topic: "triage" });
-        expect(joined.status).toBe(200);
-        expect(yield* joined.json).toEqual({
-          version: 1,
-          identity: IDENTITY,
-          channel: "#ops",
-          joined: true,
-        });
-        const left = yield* postJson(leavePath, "admin", { channel: "ops" });
-        expect(left.status).toBe(200);
-        expect(yield* left.json).toEqual({
-          version: 1,
-          identity: IDENTITY,
-          channel: "#ops",
-          joined: false,
-        });
-        expect(fake.joins).toEqual([{ channel: "ops", topic: "triage" }]);
-        expect(fake.leaves).toEqual([{ channel: "ops" }]);
-      }),
-    ),
+          const dmKey = "dm-0123456789abcdef01234567";
+          expect(
+            (yield* postJson(joinPath, "admin", { channel: dmKey, expectedRevision: rev })).status,
+          ).toBe(422);
+          expect(
+            (yield* postJson(leavePath, "admin", { channel: dmKey, expectedRevision: rev })).status,
+          ).toBe(422);
+
+          const joined = yield* postJson(joinPath, "admin", {
+            channel: "#ops",
+            topic: "triage",
+            expectedRevision: rev,
+          });
+          expect(joined.status).toBe(200);
+          expect(yield* joined.json).toEqual({
+            version: 1,
+            identity: IDENTITY,
+            channel: "#ops",
+            joined: true,
+          });
+          const left = yield* postJson(leavePath, "admin", {
+            channel: "ops",
+            expectedRevision: rev,
+          });
+          expect(left.status).toBe(200);
+          expect(yield* left.json).toEqual({
+            version: 1,
+            identity: IDENTITY,
+            channel: "#ops",
+            joined: false,
+          });
+          expect(fake.joins).toEqual([{ channel: "ops", topic: "triage" }]);
+          expect(fake.leaves).toEqual([{ channel: "ops" }]);
+        }),
+      ),
   );
 
   it.live("live feed does not repeat fromNow when the initial poll omits an empty cursor", () =>

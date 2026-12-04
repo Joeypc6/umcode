@@ -16,6 +16,7 @@ import {
 import {
   AChatChannelActionResponse,
   AChatChannelsResponse,
+  type AChatErrorCode,
   AChatErrorResponse,
   AChatHistoryResponse,
   AChatIdentitiesResponse,
@@ -31,7 +32,7 @@ export type AChatFetched<A> =
   | { readonly _tag: "Unsupported" }
   | { readonly _tag: "Forbidden"; readonly message: string }
   | { readonly _tag: "NotFound" }
-  | { readonly _tag: "Failed"; readonly message: string };
+  | { readonly _tag: "Failed"; readonly message: string; readonly code?: AChatErrorCode };
 
 export type BindingMutation =
   | { readonly _tag: "Done"; readonly response: PutAChatBindingResponse }
@@ -105,7 +106,7 @@ const fetchJsonAt = Effect.fn("achat.fetch")(function* <S extends Schema.Top>(
   if (response.status === 403 || code === "insufficient_scope" || code === "forbidden") {
     return { _tag: "Forbidden", message } as AChatFetched<S["Type"]>;
   }
-  return { _tag: "Failed", message } as AChatFetched<S["Type"]>;
+  return { _tag: "Failed", message, code } as AChatFetched<S["Type"]>;
 });
 
 const FAILED_OFF = (error: { readonly message: string }): AChatFetched<never> => ({
@@ -167,7 +168,7 @@ const postChannelActionAt = Effect.fn("achat.channel.action")(
     if (response.status === 403 || code === "insufficient_scope" || code === "forbidden") {
       return { _tag: "Forbidden", message } satisfies AChatFetched<AChatChannelActionResponse>;
     }
-    return { _tag: "Failed", message } satisfies AChatFetched<AChatChannelActionResponse>;
+    return { _tag: "Failed", message, code } satisfies AChatFetched<AChatChannelActionResponse>;
   },
   Effect.catch((e) => Effect.succeed<AChatFetched<AChatChannelActionResponse>>(FAILED_OFF(e))),
 );

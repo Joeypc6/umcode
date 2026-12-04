@@ -32,6 +32,7 @@ import type { AChatChannel, AChatFileRef, AChatMessage, AChatStreamEvent } from 
 const MENTIONS = "mentions";
 const PAGE = 50;
 const LIVE_CAP = 200;
+const MAX_RECONCILE_PAGES = 5;
 
 const channelOf = (message: AChatMessage, identity: string) =>
   message.channel ?? (message.from === identity ? (message.to ?? "") : message.from);
@@ -94,16 +95,82 @@ function AChatTabInner({
   const query = selected === MENTIONS ? { limit: PAGE } : { channel: selected, limit: PAGE };
   const historyAtom = achatHistoryAtomFamily(historyKey(threadId, query, binding.revision));
   const history = Option.getOrUndefined(AsyncResult.value(useAtomValue(historyAtom)));
-  const refreshHistory = useAtomRefresh(historyAtom);
   const channelsAtom = achatChannelsAtomFamily(channelsKey(threadId, binding.revision));
   const channelsResult = Option.getOrUndefined(AsyncResult.value(useAtomValue(channelsAtom)));
   const refreshChannels = useAtomRefresh(channelsAtom);
   const channels: ReadonlyArray<AChatChannel> =
     channelsResult?._tag === "Ok" ? channelsResult.data.channels : [];
 
+  const firstPage =
+    history?._tag === "Ok" ? history.data.messages : ([] as ReadonlyArray<AChatMessage>);
+  const raw = merge(older[selected]?.messages ?? [], firstPage, live);
+
+  const reconcileOnReady = useStableCallback(async () => {
+    const target = selected;
+    const targetQuery = target === MENTIONS ? { limit: PAGE } : { channel: target, limit: PAGE };
+    const baseline = raw;
+    const fresh = await loadAChatHistory(threadId, targetQuery);
+    if (fresh._tag !== "Ok") return;
+    let collected = fresh.data.messages;
+    let cursor =
+      fresh.data.nextBefore !== undefined
+        ? fresh.data.nextBefore
+        : target === MENTIONS
+          ? null
+          : (fresh.data.messages[0]?.id ?? null);
+    let cursorHasMore = fresh.data.hasMore;
+    const knownIds = new Set(baseline.map((msg) => msg.id));
+    const newestKnown = baseline[baseline.length - 1];
+    let bridged =
+      newestKnown === undefined ||
+      collected.length === 0 ||
+      collected.some((msg) => knownIds.has(msg.id)) ||
+      byTime(collected[0]!, newestKnown) <= 0;
+    let hops = 0;
+    while (!bridged && cursorHasMore && cursor !== null && hops < MAX_RECONCILE_PAGES) {
+      hops += 1;
+      const step = await loadAChatHistory(threadId, { ...targetQuery, before: cursor });
+      if (step._tag !== "Ok") break;
+      collected = merge(step.data.messages, collected);
+      cursorHasMore = step.data.hasMore;
+      cursor =
+        step.data.nextBefore !== undefined
+          ? step.data.nextBefore
+          : target === MENTIONS
+            ? null
+            : (step.data.messages[0]?.id ?? null);
+      bridged =
+        step.data.messages.length === 0 ||
+        step.data.messages.some((msg) => knownIds.has(msg.id)) ||
+        byTime(step.data.messages[0]!, newestKnown!) <= 0;
+    }
+    setOlder((current) => {
+      const existing = current[target];
+      const merged = merge(existing?.messages ?? [], baseline, collected);
+      if (existing === undefined) {
+        return {
+          ...current,
+          [target]: {
+            messages: merged,
+            hasMore: cursorHasMore,
+            nextBefore: cursor,
+          },
+        };
+      }
+      return {
+        ...current,
+        [target]: {
+          messages: merged,
+          hasMore: !bridged && cursorHasMore ? true : existing.hasMore,
+          nextBefore: !bridged && cursorHasMore ? cursor : existing.nextBefore,
+        },
+      };
+    });
+  });
+
   const onEvent = useStableCallback((event: AChatStreamEvent) => {
     if (event.type === "ready") {
-      refreshHistory();
+      void reconcileOnReady();
       return;
     }
     if (event.type === "revoked") {
@@ -127,9 +194,6 @@ function AChatTabInner({
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- holds the live SSE connection, an external system
   useEffect(() => openAChatEvents(threadId, onEvent), [threadId, onEvent]);
 
-  const firstPage =
-    history?._tag === "Ok" ? history.data.messages : ([] as ReadonlyArray<AChatMessage>);
-  const raw = merge(older[selected]?.messages ?? [], firstPage, live);
   const shown =
     selected === MENTIONS
       ? raw.filter((message) => isMentionMessage(message, identity))
@@ -156,6 +220,34 @@ function AChatTabInner({
     setPaging(true);
     setPageError(null);
     const result = await loadAChatHistory(threadId, { ...query, before });
+    if (result._tag === "Failed" && selected === MENTIONS && result.code === "cursor_expired") {
+      const knownIds = new Set(raw.map((msg) => msg.id));
+      let fresh = await loadAChatHistory(threadId, { limit: PAGE });
+      let collected: ReadonlyArray<AChatMessage> = [];
+      let hops = 0;
+      while (fresh._tag === "Ok") {
+        collected = merge(collected, fresh.data.messages);
+        const foundNew = fresh.data.messages.some((msg) => !knownIds.has(msg.id));
+        const nextCursor = fresh.data.nextBefore ?? null;
+        if (foundNew || !fresh.data.hasMore || nextCursor === null || hops >= MAX_RECONCILE_PAGES) {
+          setPaging(false);
+          setOlder((current) => ({
+            ...current,
+            [MENTIONS]: {
+              messages: merge(current[MENTIONS]?.messages ?? [], raw, collected),
+              hasMore: fresh._tag === "Ok" ? fresh.data.hasMore : false,
+              nextBefore: fresh._tag === "Ok" ? fresh.data.nextBefore : null,
+            },
+          }));
+          return;
+        }
+        hops += 1;
+        fresh = await loadAChatHistory(threadId, { limit: PAGE, before: nextCursor });
+      }
+      setPaging(false);
+      setPageError(fresh._tag === "Failed" ? fresh.message : "Could not load older messages.");
+      return;
+    }
     setPaging(false);
     if (result._tag !== "Ok") {
       setPageError(result._tag === "Failed" ? result.message : "Could not load older messages.");
@@ -362,13 +454,20 @@ function ChatActionsMenu({
     if (trimmed === "" || busy) return;
     setBusy(true);
     setError(null);
-    const result = await joinAChatChannel(threadId, { channel: trimmed });
+    const result = await joinAChatChannel(threadId, {
+      channel: trimmed,
+      expectedRevision: binding.revision,
+    });
     setBusy(false);
     if (result._tag === "Ok") {
       setChannelInput("");
       setOpen(false);
       onJoined(result.data.channel);
       return;
+    }
+    if (result._tag === "Failed" && result.code === "stale") {
+      onBindingChanged();
+      return setError("The binding changed. Try again.");
     }
     setError(
       result._tag === "Failed" || result._tag === "Forbidden"
@@ -381,12 +480,19 @@ function ChatActionsMenu({
     if (selectedChannel === null || busy) return;
     setBusy(true);
     setError(null);
-    const result = await leaveAChatChannel(threadId, { channel: selectedChannel });
+    const result = await leaveAChatChannel(threadId, {
+      channel: selectedChannel,
+      expectedRevision: binding.revision,
+    });
     setBusy(false);
     if (result._tag === "Ok") {
       setOpen(false);
       onLeft();
       return;
+    }
+    if (result._tag === "Failed" && result.code === "stale") {
+      onBindingChanged();
+      return setError("The binding changed. Try again.");
     }
     setError(
       result._tag === "Failed" || result._tag === "Forbidden"
@@ -411,15 +517,22 @@ function ChatActionsMenu({
         </PopoverTrigger>
         <PopoverPopup align="end" width="sm">
           <div className="flex flex-col gap-2 text-xs">
-            <div className="flex items-center justify-between gap-2">
-              <span>Listen for mentions</span>
-              <Switch
-                size="sm"
-                aria-label="Listen for mentions"
-                disabled={busy}
-                checked={binding.listenerEnabled}
-                onCheckedChange={(checked) => void toggleListener(checked)}
-              />
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center justify-between gap-2">
+                <span>Listen for mentions</span>
+                <Switch
+                  size="sm"
+                  aria-label="Listen for mentions"
+                  disabled={busy}
+                  checked={binding.listenerEnabled}
+                  onCheckedChange={(checked) => void toggleListener(checked)}
+                />
+              </div>
+              <p data-umcode-achat-warning className="text-muted-foreground">
+                Off by default. External CLI or relay listeners are detected on a best-effort basis
+                only. If one runs next to Umcode's built-in listener, a mention may be delivered
+                twice.
+              </p>
             </div>
             <form
               className="flex items-center gap-1.5"

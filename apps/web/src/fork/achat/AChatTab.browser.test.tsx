@@ -549,6 +549,9 @@ describe("revoked binding", () => {
       (page.getByRole("button", { name: "Chat actions" }).element() as HTMLElement).click(),
     );
     await expect.element(page.getByRole("switch", { name: "Listen for mentions" })).toBeVisible();
+    expect(document.querySelector("[data-umcode-achat-warning]")?.textContent).toContain(
+      "delivered twice",
+    );
     await act(async () =>
       (page.getByRole("switch", { name: "Listen for mentions" }).element() as HTMLElement).click(),
     );
@@ -564,7 +567,7 @@ describe("revoked binding", () => {
       (page.getByRole("button", { name: "Join" }).element() as HTMLElement).click(),
     );
     await expect.poll(() => stub.joins.length).toBe(1);
-    expect(stub.joins[0]).toEqual({ channel: "#triage" });
+    expect(stub.joins[0]).toEqual({ channel: "#triage", expectedRevision: 1 });
     await expect.poll(() => channelButton("#triage")).not.toBeNull();
 
     await act(async () =>
@@ -575,7 +578,118 @@ describe("revoked binding", () => {
       (page.getByRole("button", { name: "Leave #triage" }).element() as HTMLElement).click(),
     );
     await expect.poll(() => stub.leaves.length).toBe(1);
-    expect(stub.leaves[0]).toEqual({ channel: "#triage" });
+    expect(stub.leaves[0]).toEqual({ channel: "#triage", expectedRevision: 1 });
     await expect.poll(() => channelButton("#triage")).toBeNull();
+  });
+
+  it("preserves prior messages and backfills gaps on reconnect ready, and recovers from an expired Mentions cursor", async () => {
+    let mentionsLoads = 0;
+    using stub = installStub((url) => {
+      const before = url.searchParams.get("before");
+      if (url.searchParams.get("channel") === "#dev") {
+        if (before === "m-05") {
+          return {
+            messages: [
+              message("m-01", { at: "2026-12-04T10:00:01.000Z", text: "msg 1" }),
+              message("m-02", { at: "2026-12-04T10:00:02.000Z", text: "msg 2" }),
+            ],
+            hasMore: false,
+            nextBefore: null,
+          } as any;
+        }
+        if (before === "m-08") {
+          return {
+            messages: [
+              message("m-06", { at: "2026-12-04T10:00:06.000Z", text: "msg 6" }),
+              message("m-07", { at: "2026-12-04T10:00:07.000Z", text: "msg 7" }),
+            ],
+            hasMore: true,
+            nextBefore: "m-06",
+          } as any;
+        }
+        if (before === "m-06") {
+          return {
+            messages: [
+              message("m-04", { at: "2026-12-04T10:00:04.000Z", text: "msg 4" }),
+              message("m-05", { at: "2026-12-04T10:00:05.000Z", text: "msg 5" }),
+            ],
+            hasMore: false,
+            nextBefore: null,
+          } as any;
+        }
+        const devFreshCalls = stub.historyRequests.filter(
+          (req) => req.searchParams.get("channel") === "#dev" && !req.searchParams.has("before"),
+        ).length;
+        if (devFreshCalls === 1) {
+          return {
+            messages: [
+              message("m-03", { at: "2026-12-04T10:00:03.000Z", text: "msg 3" }),
+              message("m-04", { at: "2026-12-04T10:00:04.000Z", text: "msg 4" }),
+              message("m-05", { at: "2026-12-04T10:00:05.000Z", text: "msg 5" }),
+            ],
+            hasMore: true,
+            nextBefore: "m-05",
+          } as any;
+        }
+        if (devFreshCalls === 2) {
+          return {
+            messages: [
+              message("m-04", { at: "2026-12-04T10:00:04.000Z", text: "msg 4" }),
+              message("m-05", { at: "2026-12-04T10:00:05.000Z", text: "msg 5" }),
+              message("m-05b", { at: "2026-12-04T10:00:05.500Z", text: "msg 5b" }),
+            ],
+            hasMore: true,
+            nextBefore: "m-04",
+          } as any;
+        }
+        return {
+          messages: [
+            message("m-08", { at: "2026-12-04T10:00:08.000Z", text: "msg 8" }),
+            message("m-09", { at: "2026-12-04T10:00:09.000Z", text: "msg 9" }),
+          ],
+          hasMore: true,
+          nextBefore: "m-08",
+        } as any;
+      }
+      if (before === "m1_dead") {
+        return { status: 422, body: { error: "cursor_expired", message: "expired" } };
+      }
+      if (before === "m1_fresh") {
+        return {
+          messages: [message("m-old-recovered", { mentions: [ME], text: "recovered older" })],
+          hasMore: false,
+          nextBefore: null,
+        } as any;
+      }
+      mentionsLoads += 1;
+      return {
+        messages: [message("m-top", { mentions: [ME], text: "top mention" })],
+        hasMore: true,
+        nextBefore: mentionsLoads === 1 ? "m1_dead" : "m1_fresh",
+      } as any;
+    });
+    stub.deferReady = true;
+    await using _screen = await mount();
+    await expect.element(page.getByText("top mention")).toBeVisible();
+    await act(async () =>
+      (page.getByRole("button", { name: "Load older" }).element() as HTMLElement).click(),
+    );
+    await expect.element(page.getByText("recovered older")).toBeVisible();
+
+    await openChannel("#dev");
+    await expect.element(page.getByText("msg 3")).toBeVisible();
+    await act(async () =>
+      (page.getByRole("button", { name: "Load older" }).element() as HTMLElement).click(),
+    );
+    await expect.element(page.getByText("msg 1")).toBeVisible();
+
+    await stub.publish({ type: "ready" });
+    await expect.element(page.getByText("msg 5b")).toBeVisible();
+    await expect.element(page.getByText("msg 3")).toBeVisible();
+
+    await stub.publish({ type: "ready" });
+    await expect.element(page.getByText("msg 9")).toBeVisible();
+    await expect.element(page.getByText("msg 6")).toBeVisible();
+    await expect.element(page.getByText("msg 7")).toBeVisible();
   });
 });
