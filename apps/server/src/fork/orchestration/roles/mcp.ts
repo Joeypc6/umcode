@@ -387,6 +387,7 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
       isolation: rest.isolation,
       clientRequestId: rest.clientRequestId,
       freshReview: fresh !== null,
+      reviewer: { roleSlug: role.slug, excludeModels, runtimeMode: rest.runtimeMode },
       dispatch: (launch) =>
         launch.reuse !== undefined
           ? sendRecheck(service, launch.planScope, {

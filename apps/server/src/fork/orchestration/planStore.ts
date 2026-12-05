@@ -1583,7 +1583,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         client_request_alias = NULL,
         claim_root_head = NULL,
         last_thread_id = COALESCE(thread_id, last_thread_id),
-        last_head = COALESCE(claim_root_head, last_head),
+        last_head = CASE WHEN thread_id IS NOT NULL THEN COALESCE(claim_root_head, last_head) ELSE last_head END,
         thread_id = NULL,
         task_id = NULL,
         worktree_path = NULL,

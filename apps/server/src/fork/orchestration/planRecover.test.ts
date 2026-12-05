@@ -33,6 +33,7 @@ import {
   initPlan,
   launchPlanNode,
   planDelegateNamespace,
+  planReuseSendIds,
   probeReceipt,
   recoverPlanClaim,
   resetPlanRuntimeForTests,
@@ -1551,4 +1552,132 @@ describe("plan claim recovery and server-owned dispatch", () => {
       }).pipe(Effect.provide(env(world, receipts)));
     },
   );
+});
+
+describe("plan re-check claim recovery", () => {
+  const REV = "thread:rec-reviewer";
+  const asked: Array<string> = [];
+  const threadsWith = (taskId: string | null) =>
+    Layer.mock(ThreadManagementService.ThreadManagementService)({
+      getThreadShell: () => Effect.succeed(null),
+      getThreadRecords: (_id, _fields, filter) => {
+        const ids = (filter?.messageIds ?? []) as ReadonlyArray<string>;
+        asked.push(...ids);
+        return Effect.succeed({
+          thread: {},
+          subagents: [],
+          messages: ids.map((id) => ({ id, runId: "run:recheck" })),
+          runs: [
+            taskId === null
+              ? { id: "run:recheck" }
+              : { id: "run:recheck", delegatedTaskId: taskId },
+          ],
+        } as never);
+      },
+    });
+
+  const claimReuse = Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const view = yield* initPlan({
+      rootThreadId: ROOT,
+      callerId: ROOT,
+      title: "Re-check Plan",
+      nodes: [{ nodeId: "rv", title: "Review", kind: "review" }],
+    });
+    const planId = view.plan!.planId;
+    yield* store.plans.claimNode(planId, "rv", {
+      launchAttemptId: "la_1",
+      dispatchCommandId: "cmd-1",
+      clientRequestAlias: null,
+      claimRootHead: null,
+    });
+    yield* store.plans.bindNodeExecution(planId, "rv", {
+      launchAttemptId: "la_1",
+      threadId: REV,
+      taskId: "task-1",
+    });
+    yield* store.plans.transitionNodeToPending(planId, "rv");
+    yield* store.plans.claimNode(planId, "rv", {
+      launchAttemptId: "la_2",
+      dispatchCommandId: `plan-reuse:${planId}:rv:la_2`,
+      clientRequestAlias: null,
+      claimRootHead: null,
+    });
+    return { store, planId, ids: planReuseSendIds(planId, "rv", "la_2") };
+  });
+
+  const layer = (receipts: FakeReceiptStore, taskId: string | null) =>
+    Layer.mergeAll(
+      layerWithRoots([ROOT]),
+      threadsWith(taskId),
+      NodeServices.layer,
+      vcsLayer,
+      receipts.layer,
+    );
+
+  it.effect("names the thread-send ids a plan re-check is recorded under", () =>
+    Effect.sync(() => {
+      expect(planReuseSendIds("plan_1", "rv", "la_2")).toEqual({
+        commandId: "command:mcp:fork-plan%3Aplan_1%3Arv:thread-send:plan%3Aplan_1%3Arv%3Ala_2",
+        messageId: "message:mcp:fork-plan%3Aplan_1%3Arv:thread-send:plan%3Aplan_1%3Arv%3Ala_2",
+      });
+    }),
+  );
+
+  it.effect("binds the reviewer and follow-up task from the committed send", () => {
+    resetPlanRuntimeForTests();
+    asked.length = 0;
+    const receipts = new FakeReceiptStore();
+    return Effect.gen(function* () {
+      const { store, planId, ids } = yield* claimReuse;
+      receipts.put(ids.commandId, "accepted", REV);
+      const out = yield* recoverPlanClaim(ROOT, planId, "rv", "la_2");
+      expect(out).toEqual({ outcome: "bound", threadId: REV, taskId: "task-recheck" });
+      expect(asked).toEqual([ids.messageId]);
+      expect(yield* store.plans.getNode(planId, "rv")).toMatchObject({
+        status: "running",
+        threadId: REV,
+        taskId: "task-recheck",
+        launchCount: 2,
+      });
+    }).pipe(Effect.provide(layer(receipts, "task-recheck")));
+  });
+
+  it.effect("keeps the claim when the send committed but its task is not projected yet", () => {
+    resetPlanRuntimeForTests();
+    const receipts = new FakeReceiptStore();
+    return Effect.gen(function* () {
+      const { store, planId, ids } = yield* claimReuse;
+      receipts.put(ids.commandId, "accepted", REV);
+      const out = yield* recoverPlanClaim(ROOT, planId, "rv", "la_2");
+      expect(out).toEqual({ outcome: "unknown", reason: "child_not_projected" });
+      expect((yield* store.plans.getNode(planId, "rv"))?.status).toBe("running");
+    }).pipe(Effect.provide(layer(receipts, null)));
+  });
+
+  it.effect("resets the claim when the send was rejected", () => {
+    resetPlanRuntimeForTests();
+    const receipts = new FakeReceiptStore();
+    return Effect.gen(function* () {
+      const { store, planId, ids } = yield* claimReuse;
+      receipts.put(ids.commandId, "rejected", REV);
+      expect(yield* recoverPlanClaim(ROOT, planId, "rv", "la_2")).toEqual({
+        outcome: "released",
+      });
+      expect(yield* store.plans.getNode(planId, "rv")).toMatchObject({
+        status: "pending",
+        lastThreadId: REV,
+      });
+    }).pipe(Effect.provide(layer(receipts, null)));
+  });
+
+  it.effect("resets the claim when the send left no receipt", () => {
+    resetPlanRuntimeForTests();
+    const receipts = new FakeReceiptStore();
+    return Effect.gen(function* () {
+      const { store, planId } = yield* claimReuse;
+      expect(yield* recoverPlanClaim(ROOT, planId, "rv", "la_2")).toEqual({ outcome: "released" });
+      expect((yield* store.plans.getNode(planId, "rv"))?.status).toBe("pending");
+    }).pipe(Effect.provide(layer(receipts, null)));
+  });
 });

@@ -6,8 +6,9 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import { linkOf } from "./context.ts";
 import { cachedRootRoles, providerSnapshot } from "./roles/cache.ts";
 import { canonicalModel, sameModel } from "./roles/modelMatch.ts";
+import { excludesTarget } from "./roles/resolve.ts";
 import { roleRow } from "./roles/store.ts";
-import { OrchStore, type MemberRow } from "./store.ts";
+import { OrchStore, type MemberRow, type ReservationRow } from "./store.ts";
 
 export const SUBJECT_MAX = 80;
 export const REASON_MAX = 200;
@@ -66,6 +67,8 @@ export type Assessment =
       readonly member: MemberRow;
       readonly state: ReviewerState;
       readonly model: ModelRef;
+      readonly runtimeMode: string;
+      readonly worktreePath: string | null;
       readonly contextOverflow: boolean;
     }
   | { readonly reusable: false; readonly threadId: string; readonly why: string };
@@ -151,6 +154,7 @@ const assessReviewer = Effect.fn("OrchReview.assess")(function* (
   if (shell === null || shell === undefined || shell.deletedAt != null) {
     return unusable(threadId, "its thread was deleted");
   }
+  if (shell.archivedAt != null) return unusable(threadId, "its thread is archived");
   const taskId = member.taskId;
   const task =
     taskId === null
@@ -183,6 +187,8 @@ const assessReviewer = Effect.fn("OrchReview.assess")(function* (
     member,
     state,
     model,
+    runtimeMode: shell.runtimeMode,
+    worktreePath: shell.worktreePath,
     contextOverflow:
       state === "failed" && CONTEXT_OVERFLOW.test(`${shell.lastError ?? ""} ${task?.result ?? ""}`),
   } satisfies Assessment;
@@ -254,14 +260,21 @@ export const checkReviewLine = Effect.fn("OrchReview.check")(function* (line: Re
     if (found.reusable) return { _tag: "Refuse", message: refusal(line, found) } as Verdict;
     skipped ??= found;
   }
-  const starting = (yield* store.liveReservations(line.rootThreadId)).find(
-    (row) =>
-      row.kind === "local_delegate" &&
-      row.parentThreadId === line.parentThreadId &&
-      row.roleSlug === line.roleSlug &&
-      (row.reviewSubject ?? null) === line.subject &&
-      row.childThreadId === null,
-  );
+  let starting: ReservationRow | undefined;
+  for (const row of yield* store.liveReservations(line.rootThreadId)) {
+    if (
+      row.kind !== "local_delegate" ||
+      row.parentThreadId !== line.parentThreadId ||
+      row.roleSlug !== line.roleSlug ||
+      (row.reviewSubject ?? null) !== line.subject
+    ) {
+      continue;
+    }
+    if (row.childThreadId === null || (yield* store.getMember(row.childThreadId)) === null) {
+      starting = row;
+      break;
+    }
+  }
   if (starting !== undefined) {
     return {
       _tag: "Refuse",
@@ -283,18 +296,74 @@ export type PlanReuse =
   | { readonly _tag: "Reuse"; readonly threadId: string }
   | { readonly _tag: "Fresh"; readonly note: string | null };
 
+/** What the relaunch asks of its reviewer; a field left out is not checked. */
+export interface PlanReuseWants {
+  readonly roleSlug?: string | undefined;
+  readonly subject?: string | undefined;
+  readonly excludeModels?: ReadonlyArray<string> | undefined;
+  readonly isolation?: "shared" | "worktree" | undefined;
+  readonly runtimeMode?: string | undefined;
+}
+
+const planReuseMismatch = Effect.fn("OrchReview.planReuseMismatch")(function* (
+  found: Extract<Assessment, { reusable: true }>,
+  rootThreadId: string,
+  wants: PlanReuseWants,
+) {
+  const { member } = found;
+  if (wants.roleSlug !== undefined && member.roleSlug !== wants.roleSlug) {
+    return `it ran as role ${member.roleSlug ?? "none"}, not ${wants.roleSlug}`;
+  }
+  if (
+    wants.subject !== undefined &&
+    member.reviewSubject !== null &&
+    member.reviewSubject !== wants.subject
+  ) {
+    return "it reviews a different subject";
+  }
+  if (
+    wants.excludeModels !== undefined &&
+    wants.excludeModels.length > 0 &&
+    excludesTarget(
+      wants.excludeModels,
+      { instanceId: found.model.instanceId, model: found.model.model },
+      providerSnapshot(found.model.instanceId),
+    )
+  ) {
+    return `its model ${found.model.instanceId}/${found.model.model} is excluded by excludeModels`;
+  }
+  if (wants.runtimeMode !== undefined && found.runtimeMode !== wants.runtimeMode) {
+    return `it runs in ${found.runtimeMode} mode, not ${wants.runtimeMode}`;
+  }
+  if (wants.isolation === "worktree") {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const parent = yield* threads
+      .getThreadShell(ThreadId.make(rootThreadId))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (found.worktreePath === null || found.worktreePath === (parent?.worktreePath ?? null)) {
+      return "it works in a shared checkout, not an isolated worktree";
+    }
+  }
+  return null;
+});
+
 /** Whether a relaunched `review` node can send its re-check to the reviewer it ran last. */
-export const decidePlanReuse = Effect.fn("OrchReview.planReuse")(function* (input: {
-  readonly rootThreadId: string;
-  readonly lastThreadId: string | null;
-}) {
+export const decidePlanReuse = Effect.fn("OrchReview.planReuse")(function* (
+  input: {
+    readonly rootThreadId: string;
+    readonly lastThreadId: string | null;
+  } & PlanReuseWants,
+) {
   if (input.lastThreadId === null) return { _tag: "Fresh", note: null } as PlanReuse;
   const found = yield* assessReviewer(input.lastThreadId, input.rootThreadId);
-  return found.reusable
+  const why = found.reusable
+    ? yield* planReuseMismatch(found, input.rootThreadId, input)
+    : found.why;
+  return why === null && found.reusable
     ? ({ _tag: "Reuse", threadId: found.threadId } as PlanReuse)
     : ({
         _tag: "Fresh",
-        note: `Previous reviewer ${linkOf(found.threadId)} was not reused: ${found.why}; launched a new one.`,
+        note: `Previous reviewer ${linkOf(found.threadId)} was not reused: ${why}; launched a new one.`,
       } as PlanReuse);
 });
 

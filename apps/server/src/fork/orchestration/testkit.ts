@@ -60,6 +60,8 @@ export interface FakeThread {
   deleted: boolean;
   workflowRunId: string | null;
   tasks: Array<FakeTask>;
+  forkedFromNode?: string | undefined;
+  archived?: boolean | undefined;
 }
 
 /** A tiny mutable thread world behind a mocked ThreadManagementService. */
@@ -95,6 +97,8 @@ export class FakeWorld {
       deleted: over.deleted ?? false,
       workflowRunId: over.workflowRunId ?? null,
       tasks: over.tasks ?? [],
+      forkedFromNode: over.forkedFromNode,
+      archived: over.archived,
     };
     this.threads.set(id, thread);
     return thread;
@@ -117,6 +121,10 @@ export class FakeWorld {
       ...(this.worktrees.has(id) ? { worktreePath: this.worktrees.get(id) } : {}),
       ...(this.lastErrors.has(id) ? { lastError: this.lastErrors.get(id) } : {}),
       deletedAt: thread.deleted ? base.createdAt : null,
+      archivedAt: thread.archived === true ? base.createdAt : null,
+      ...(thread.forkedFromNode === undefined
+        ? {}
+        : { forkedFrom: { type: "node", nodeId: thread.forkedFromNode } }),
       lineage: {
         rootThreadId: ThreadId.make(thread.parent ?? thread.id),
         parentThreadId: thread.parent === null ? null : ThreadId.make(thread.parent),

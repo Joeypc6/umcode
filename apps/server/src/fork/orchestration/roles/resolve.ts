@@ -107,7 +107,7 @@ const excludedBy = (
   );
 
 /** A target matches `excludeModels` by the model as named or by its catalog slug. */
-const excludesTarget = (
+export const excludesTarget = (
   exclude: ReadonlyArray<string>,
   target: { readonly instanceId: string; readonly model: string },
   provider: ServerProvider | undefined,

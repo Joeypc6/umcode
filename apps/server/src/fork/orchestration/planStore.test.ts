@@ -1954,7 +1954,7 @@ it.effect("remembers the thread and head a review node last ran on across resets
         launchAttemptId: "la_2",
         dispatchCommandId: "cmd-2",
         clientRequestAlias: null,
-        claimRootHead: null,
+        claimRootHead: SHA_B,
       });
       const unbound = yield* store.plans.transitionNodeToPending("plan_r", "rv");
       expect(unbound).toMatchObject({

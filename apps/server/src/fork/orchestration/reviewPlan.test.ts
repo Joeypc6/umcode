@@ -31,7 +31,7 @@ import { Phase3World, member, scopeFor } from "./phase3.testkit.ts";
 import { resetLiveRolesForTests } from "./roles/cache.ts";
 import { OrchRolesToolkit, rolesHandlersLayer } from "./roles/mcp.ts";
 import { resetRolesSnapshotForTests, saveRole } from "./roles/store.ts";
-import { OrchStore } from "./store.ts";
+import { OrchStore, type OrchStoreError } from "./store.ts";
 import { layerWithRoots } from "./testkit.ts";
 
 const ROOT = "thread:rp-root";
@@ -93,7 +93,12 @@ const reviewPlan = Effect.gen(function* () {
 
 const launch = (
   dispatch: Dispatch,
-  over: { clientRequestId?: string; freshReview?: boolean } = {},
+  over: {
+    clientRequestId?: string;
+    freshReview?: boolean;
+    isolation?: "shared" | "worktree";
+    reviewer?: { roleSlug: string; excludeModels?: ReadonlyArray<string>; runtimeMode?: string };
+  } = {},
 ) =>
   launchPlanNode({
     scope: makeScope("session-1"),
@@ -229,6 +234,111 @@ describe("a review plan node's relaunch", () => {
       );
     }).pipe(Effect.scoped, Effect.provide(env(world)));
   });
+});
+
+describe("a review plan node's reuse constraints", () => {
+  const relaunch = (
+    world: Phase3World,
+    over: Parameters<typeof launch>[1],
+    setup: Effect.Effect<unknown, OrchStoreError, OrchStore> = Effect.void,
+  ) => {
+    resetPlanRuntimeForTests();
+    return Effect.gen(function* () {
+      const { store, planId } = yield* reviewPlan;
+      yield* setup;
+      const seen: Array<Launch> = [];
+      yield* launch(recorder(seen));
+      yield* store.plans.transitionNodeToPending(planId, "rv");
+      yield* launch(recorder(seen, FRESH, "task-fresh"), over);
+      return seen[1]!;
+    }).pipe(Effect.provide(env(world)));
+  };
+
+  it.effect("reuses the reviewer when every requirement holds", () => {
+    const world = reviewerWorld().idle(REV, { worktreePath: "/wt/rev" } as never);
+    return relaunch(world, {
+      isolation: "worktree",
+      reviewer: {
+        roleSlug: "reviewer",
+        excludeModels: ["other-model"],
+        runtimeMode: "full-access",
+      },
+    }).pipe(
+      Effect.map((second) => {
+        expect(second.reuse).toEqual({ threadId: REV, round: 2 });
+      }),
+    );
+  });
+
+  it.effect("starts a new reviewer when the role differs", () =>
+    relaunch(reviewerWorld(), { reviewer: { roleSlug: "spec-reviewer" } }).pipe(
+      Effect.map((second) => {
+        expect(second.reuse).toBeUndefined();
+        expect(second.note).toContain("was not reused: it ran as role reviewer, not spec-reviewer");
+      }),
+    ),
+  );
+
+  it.effect("starts a new reviewer when its recorded subject is another plan node", () =>
+    relaunch(reviewerWorld(), {}, member(REV, ROOT, ROOT, { reviewSubject: "plan:other:rv" })).pipe(
+      Effect.map((second) => {
+        expect(second.reuse).toBeUndefined();
+        expect(second.note).toContain("it reviews a different subject");
+      }),
+    ),
+  );
+
+  it.effect("starts a new reviewer when its model is excluded", () =>
+    Effect.gen(function* () {
+      for (const excluded of ["gpt-5", "codex/gpt-5"]) {
+        const second = yield* relaunch(reviewerWorld(), {
+          reviewer: { roleSlug: "reviewer", excludeModels: [excluded] },
+        });
+        expect(second.reuse).toBeUndefined();
+        expect(second.note).toContain("is excluded by excludeModels");
+      }
+    }),
+  );
+
+  it.effect("starts a new reviewer when its runtime mode differs from the request", () =>
+    relaunch(reviewerWorld(), {
+      reviewer: { roleSlug: "reviewer", runtimeMode: "approval-required" },
+    }).pipe(
+      Effect.map((second) => {
+        expect(second.reuse).toBeUndefined();
+        expect(second.note).toContain("it runs in full-access mode, not approval-required");
+      }),
+    ),
+  );
+
+  it.effect(
+    "starts a new reviewer when worktree isolation is asked and its checkout is shared",
+    () =>
+      Effect.gen(function* () {
+        const shared = yield* relaunch(reviewerWorld(), { isolation: "worktree" });
+        expect(shared.reuse).toBeUndefined();
+        expect(shared.note).toContain("shared checkout");
+        const sameAsRoot = yield* relaunch(
+          reviewerWorld()
+            .idle(ROOT, { worktreePath: "/wt/root" } as never)
+            .idle(REV, { worktreePath: "/wt/root" } as never),
+          { isolation: "worktree" },
+        );
+        expect(sameAsRoot.reuse).toBeUndefined();
+      }),
+  );
+
+  it.effect("starts a new reviewer when the old one's thread was archived", () =>
+    relaunch(
+      reviewerWorld().idle(REV, { archivedAt: "2026-01-01T00:00:00.000Z" } as never),
+      {},
+    ).pipe(
+      Effect.map((second) => {
+        expect(second.reuse).toBeUndefined();
+        expect(second.note).toContain("was not reused: its thread is archived");
+      }),
+    ),
+  );
 });
 
 const handlerEnv = (world: Phase3World) => {
@@ -497,6 +607,36 @@ describe("t3_orch_delegate reviewer continuity", () => {
       expect(fresh.isFailure).toBe(false);
       expect(delegated).toEqual([REV, FRESH]);
       expect(sent).toHaveLength(1);
+    }).pipe(Effect.provide(layer));
+  });
+  it.effect("never re-checks through a reviewer whose model excludeModels rules out", () => {
+    resetPlanRuntimeForTests();
+    resetRolesSnapshotForTests();
+    resetLiveRolesForTests();
+    const world = new Phase3World().working(ROOT, { projectId: PROJECT_ID } as never);
+    const { delegated, sent, layer } = handlerEnv(world);
+    return Effect.gen(function* () {
+      yield* enableMode;
+      const store = yield* OrchStore;
+      const view = yield* initPlan({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        title: "Plan",
+        nodes: [{ nodeId: "rv", title: "Review", kind: "review" }],
+      });
+      const planId = view.plan!.planId;
+      yield* callDelegate({ role: "reviewer", planNodeId: "rv", task: "Review" });
+      yield* store.plans.transitionNodeToPending(planId, "rv");
+      const second = yield* callDelegate({
+        role: "reviewer",
+        planNodeId: "rv",
+        task: "Re-check",
+        excludeModels: ["gpt-5"],
+      });
+      expect(sent).toHaveLength(0);
+      expect(delegated).toEqual([REV]);
+      expect(second.isFailure).toBe(true);
+      expect(failureOf(second)).toContain("excludeModels");
     }).pipe(Effect.provide(layer));
   });
 });

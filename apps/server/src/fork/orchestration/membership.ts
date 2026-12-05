@@ -1,10 +1,12 @@
 import * as NodeSqlite from "node:sqlite";
 import {
   CommandId,
+  NodeId,
   ProviderInteractionMode,
   RuntimeMode,
   ThreadId,
   type OrchestrationV2StoredEvent,
+  type OrchestrationV2Subagent,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -796,6 +798,39 @@ const STEER_EVENTS: ReadonlySet<string> = new Set([
 ]);
 
 /** The durable writes of one event; publishes and the script cascade are handed to `defer` to run after the commit. */
+const startedMs = (task: { readonly startedAt?: unknown }): number | null =>
+  DateTime.isDateTime(task.startedAt) ? DateTime.toEpochMillis(task.startedAt) : null;
+
+/** A live task outranks a settled one, then the later start wins; a tie goes to `next`. */
+const laterTask = (
+  next: { readonly status: string; readonly startedAt?: unknown },
+  held: { readonly status: string; readonly startedAt?: unknown },
+): boolean => {
+  const live = (task: { readonly status: string }) => !TERMINAL.has(task.status);
+  if (live(next) !== live(held)) return live(next);
+  const nextMs = startedMs(next);
+  const heldMs = startedMs(held);
+  return nextMs === null || heldMs === null || nextMs >= heldMs;
+};
+
+/** Whether `task` is a later round than `currentTaskId`; a live current task is never replaced. */
+const isNewerTask = Effect.fn("OrchMembership.isNewerTask")(function* (
+  task: OrchestrationV2Subagent,
+  currentTaskId: string | null,
+) {
+  if (currentTaskId === null) return true;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const records = yield* threads
+    .getThreadRecords(task.threadId, ["subagents"], { subagentIds: [NodeId.make(currentTaskId)] })
+    .pipe(Effect.orElseSucceed(() => null));
+  const current = records?.subagents.find((candidate) => candidate.id === currentTaskId);
+  if (current === undefined) return true;
+  if (!TERMINAL.has(current.status)) return false;
+  const next = startedMs(task);
+  const previous = startedMs(current);
+  return next === null || previous === null || next > previous;
+});
+
 const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
   stored: OrchestrationV2StoredEvent,
   defer: (effect: Deferred) => void,
@@ -906,7 +941,8 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         member.kind === "subagent" &&
         member.deletedAt === null &&
         member.parentThreadId === task.threadId &&
-        member.taskId !== task.id
+        member.taskId !== task.id &&
+        (yield* isNewerTask(task, member.taskId))
       ) {
         yield* store.upsertMember({
           threadId: member.threadId,
@@ -925,11 +961,15 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
       }
     }
     if (terminal) {
-      if (task.status === "failed" && task.childThreadId !== null) {
-        const child = yield* store.getMember(task.childThreadId);
-        if (child !== null) yield* enqueueFailoverNote(child, task.id, at);
+      const child = task.childThreadId === null ? null : yield* store.getMember(task.childThreadId);
+      const superseded =
+        child?.taskId != null &&
+        child.taskId !== task.id &&
+        !(yield* isNewerTask(task, child.taskId));
+      if (task.status === "failed" && child !== null && !superseded) {
+        yield* enqueueFailoverNote(child, task.id, at);
       }
-      if (task.childThreadId !== null) {
+      if (task.childThreadId !== null && !superseded) {
         yield* store.markEnded(task.childThreadId, at);
         yield* notePlanThreadEnded(store, rootThreadId, publish);
       }
@@ -937,11 +977,16 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
       yield* store.releaseByChild(
         {
           taskId: task.id,
-          ...(task.childThreadId === null ? {} : { threadId: task.childThreadId }),
+          ...(task.childThreadId === null || superseded ? {} : { threadId: task.childThreadId }),
         },
         "terminal",
       );
-      if (task.status === "cancelled" && task.childThreadId !== null && owner !== undefined) {
+      if (
+        task.status === "cancelled" &&
+        task.childThreadId !== null &&
+        owner !== undefined &&
+        !superseded
+      ) {
         const recorded = yield* recordCascadeIntent(store, {
           ownerThreadId: task.threadId,
           childThreadId: task.childThreadId,
@@ -1081,11 +1126,11 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
     const records = yield* threads
       .getThreadRecords(ThreadId.make(next.id), ["subagents"])
       .pipe(Effect.mapError(storeFailure));
-    const statusOf = new Map<string, string>();
+    const latestOf = new Map<string, (typeof records.subagents)[number]>();
     for (const task of records.subagents) {
-      if (task.origin === "app_owned" && task.childThreadId !== null) {
-        statusOf.set(task.childThreadId, task.status);
-      }
+      if (task.origin !== "app_owned" || task.childThreadId === null) continue;
+      const held = latestOf.get(task.childThreadId);
+      if (held === undefined || laterTask(task, held)) latestOf.set(task.childThreadId, task);
     }
     for (const child of children) {
       if (seen.has(child)) continue;
@@ -1102,14 +1147,14 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
             parentThreadId: next.id,
             depth: next.depth + 1,
             kind: "subagent",
-            taskId: facts.nodeId,
+            taskId: latestOf.get(child)?.id ?? facts.nodeId,
             childRunId: null,
             origin: null,
           },
           source,
         ),
       );
-      if (TERMINAL.has(statusOf.get(child) ?? "") && (yield* store.markEnded(child, at))) {
+      if (TERMINAL.has(latestOf.get(child)?.status ?? "") && (yield* store.markEnded(child, at))) {
         endedAny = true;
       }
       queue.push({ id: child, depth: next.depth + 1 });

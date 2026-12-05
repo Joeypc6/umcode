@@ -553,3 +553,58 @@ it.effect("never checks a caller outside Orchestration Mode", () => {
     expect([first.result.taskId, second.result.taskId]).toEqual(["o1", "o2"]);
   }).pipe(Effect.provide(env(fake)));
 });
+
+it.effect("counts a bound reservation whose member is not written yet as covering the line", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.reserve(
+      {
+        id: "bound",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        kind: "local_delegate",
+        requestKey: "k-bound",
+        requestNamespace: "ns",
+        clientRequestId: "k-bound",
+        roleSlug: "reviewer",
+        roleSource: "orch_delegate",
+        reviewSubject: "pr-1",
+      },
+      5,
+    );
+    yield* store.bindReservation("bound", { taskId: "t1", childThreadId: "rev1" });
+    const refused = yield* attemptSpawn(fake, "rev2", "t2", { subject: "pr-1" }).pipe(Effect.flip);
+    expect(refused.message).toContain("is being started");
+
+    yield* store.upsertMember({
+      threadId: "rev1",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      taskId: "t1",
+      roleSlug: "reviewer",
+      roleSource: "orch_delegate",
+      reviewSubject: "pr-1",
+      source: "delegate",
+    });
+    fake.child("root", "rev1", "t1");
+    setTask(fake, "root", "t1", "cancelled");
+    const next = yield* attemptSpawn(fake, "rev2", "t2", { subject: "pr-1" });
+    expect(next.result.taskId).toBe("t2");
+    expect(next.note).toContain("was not reused: its task was cancelled");
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("does not reuse an archived reviewer and says why", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    yield* spawn(fake, "rev1", "t1");
+    setTask(fake, "root", "t1", "completed");
+    fake.threads.get("rev1")!.archived = true;
+    const next = yield* attemptSpawn(fake, "rev2", "t2");
+    expect(next.result.taskId).toBe("t2");
+    expect(next.note).toContain("was not reused: its thread is archived");
+  }).pipe(Effect.provide(env(fake)));
+});

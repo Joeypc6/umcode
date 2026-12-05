@@ -1,4 +1,4 @@
-import { CommandId, ThreadId } from "@t3tools/contracts";
+import { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -19,7 +19,12 @@ import * as Bus from "./bus.ts";
 import { linkOf } from "./context.ts";
 import { MEMBER_TASK_LIMIT } from "./instructions.ts";
 import type { PlanMetadataUpdate } from "./membership.ts";
-import { decidePlanReuse, PLAN_REUSE_PREFIX, planRecheckHeader } from "./reviewContinuity.ts";
+import {
+  decidePlanReuse,
+  PLAN_REUSE_PREFIX,
+  planRecheckHeader,
+  planSubject,
+} from "./reviewContinuity.ts";
 import { renderPlanBrief, renderPlanTree } from "./planBrief.ts";
 import {
   canonicalizeOwnedPatterns,
@@ -641,6 +646,30 @@ export const probeReceipt = Effect.fn("OrchPlan.probeReceipt")(function* (
   return result.success.value.status;
 });
 
+/** The ids `sendToThread` derives for a plan re-check; mirrors stableCommandId and stableOperationMessageId in OrchestratorMcpService. */
+export const planReuseSendIds = (planId: string, nodeId: string, attemptId: string) => {
+  const tail = `${encodeURIComponent(planDelegateNamespace(planId, nodeId))}:thread-send:${encodeURIComponent(`plan:${planId}:${nodeId}:${attemptId}`)}`;
+  return { commandId: `command:mcp:${tail}`, messageId: `message:mcp:${tail}` };
+};
+
+const resolveSentRecheck = Effect.fn("OrchPlan.resolveSentRecheck")(function* (
+  threadId: string,
+  messageId: string,
+) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const records = yield* threads
+    .getThreadRecords(ThreadId.make(threadId), ["runs", "messages"], {
+      messageIds: [MessageId.make(messageId)],
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  const message = records?.messages.find((candidate) => candidate.id === messageId);
+  const run =
+    message?.runId == null
+      ? undefined
+      : records?.runs.find((candidate) => candidate.id === message.runId);
+  return run?.delegatedTaskId == null ? null : { threadId, taskId: run.delegatedTaskId as string };
+});
+
 const resolveChildForAcceptedCommand = Effect.fn("OrchPlan.resolveChildForAcceptedCommand")(
   function* (store: OrchStore["Service"], rootThreadId: string, activeCommandId: string) {
     const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -805,6 +834,7 @@ export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function*
         kind: "probe" as const,
         epoch: node.dispatchEpoch,
         origin: node.dispatchCommandId,
+        lastThreadId: node.lastThreadId,
         ownedFiles: node.ownedFiles,
       };
     }),
@@ -829,14 +859,23 @@ export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function*
     return { outcome: "unknown", reason: "missing_dispatch_command_id" };
   }
 
-  const route = yield* store.getRoute(snapshot.origin);
-  const activeCommandId = route?.activeCommandId ?? snapshot.origin;
+  const sendIds = snapshot.origin.startsWith(PLAN_REUSE_PREFIX)
+    ? planReuseSendIds(planId, nodeId, launchAttemptId)
+    : null;
+  const route = sendIds === null ? yield* store.getRoute(snapshot.origin) : null;
+  const activeCommandId = sendIds?.commandId ?? route?.activeCommandId ?? snapshot.origin;
   const receipt = yield* probeReceipt(activeCommandId);
-  const reservation = yield* store.reservationByKey("local_delegate", activeCommandId);
+  const reservation =
+    sendIds === null ? yield* store.reservationByKey("local_delegate", activeCommandId) : null;
   const dispatchingNow = reservation !== null && isDispatching(reservation.id);
 
   if (receipt === "accepted") {
-    const resolved = yield* resolveChildForAcceptedCommand(store, rootThreadId, activeCommandId);
+    const resolved =
+      sendIds === null
+        ? yield* resolveChildForAcceptedCommand(store, rootThreadId, activeCommandId)
+        : snapshot.lastThreadId === null
+          ? null
+          : yield* resolveSentRecheck(snapshot.lastThreadId, sendIds.messageId);
     if (resolved === null) {
       return { outcome: "unknown", reason: "child_not_projected" };
     }
@@ -3273,6 +3312,13 @@ export interface LaunchPlanNodeArgs<Res, E = never, R = never> {
   readonly isolation?: "shared" | "worktree" | undefined;
   readonly clientRequestId?: string | undefined;
   readonly freshReview?: boolean | undefined;
+  readonly reviewer?:
+    | {
+        readonly roleSlug: string;
+        readonly excludeModels?: ReadonlyArray<string> | undefined;
+        readonly runtimeMode?: string | undefined;
+      }
+    | undefined;
   readonly hooks?:
     | {
         readonly beforeDispatch?: () => Effect.Effect<void>;
@@ -3345,6 +3391,9 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
       ? yield* decidePlanReuse({
           rootThreadId: args.rootThreadId,
           lastThreadId: prelim.node.lastThreadId,
+          subject: planSubject(prelim.plan.planId, prelim.node.nodeId),
+          isolation: effectiveIsolation,
+          ...args.reviewer,
         })
       : null;
   const claimRootHead = isFileOwning

@@ -1876,3 +1876,87 @@ it.effect(
     }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
   },
 );
+
+const subagentUpdate = (sequence: number, id: string, status: string) =>
+  stored(sequence, "subagent.updated", "root", {
+    id,
+    threadId: "root",
+    childThreadId: "c1",
+    origin: "app_owned",
+    status,
+  });
+
+it.effect("keeps a re-check round active when round 1's terminal event arrives late", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  world.child("root", "c1", "task-c1");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* handleStoredEvent(created("c1", "root"));
+    yield* handleStoredEvent(subagentUpdate(5, "task-c1", "completed"));
+    world.threads.get("root")!.tasks.find((task) => task.id === "task-c1")!.status = "completed";
+    world.threads
+      .get("root")!
+      .tasks.push({ id: "task-c1-r2", childThreadId: "c1", status: "running" });
+    yield* handleStoredEvent(subagentUpdate(6, "task-c1-r2", "running"));
+    expect(yield* store.getMember("c1")).toMatchObject({ taskId: "task-c1-r2", endedAt: null });
+
+    yield* handleStoredEvent(subagentUpdate(7, "task-c1", "completed"));
+    expect(yield* store.getMember("c1")).toMatchObject({ taskId: "task-c1-r2", endedAt: null });
+    expect(yield* store.activeCount("root")).toBe(1);
+
+    yield* handleStoredEvent(subagentUpdate(8, "task-c1", "running"));
+    expect((yield* store.getMember("c1"))?.taskId).toBe("task-c1-r2");
+
+    world.threads.get("root")!.tasks.find((task) => task.id === "task-c1-r2")!.status = "completed";
+    yield* handleStoredEvent(subagentUpdate(9, "task-c1-r2", "completed"));
+    expect((yield* store.getMember("c1"))?.endedAt).not.toBeNull();
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+it.effect("ends a member when a newer round finishes before its running event arrives", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  world.child("root", "c1", "task-c1");
+  world.threads.get("root")!.tasks[0]!.status = "completed";
+  world.threads
+    .get("root")!
+    .tasks.push({ id: "task-c1-r2", childThreadId: "c1", status: "completed" });
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* handleStoredEvent(created("c1", "root"));
+    yield* handleStoredEvent(subagentUpdate(5, "task-c1", "completed"));
+    yield* handleStoredEvent(subagentUpdate(6, "task-c1-r2", "completed"));
+    expect((yield* store.getMember("c1"))?.endedAt).not.toBeNull();
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+it.effect("boot scan keeps the follow-up task a reviewer is on instead of the forked one", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  world.child("root", "c1", "task-c1", { forkedFromNode: "task-c1" });
+  world.threads.get("root")!.tasks[0]!.status = "completed";
+  world.threads
+    .get("root")!
+    .tasks.push({ id: "task-c1-r2", childThreadId: "c1", status: "running" });
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.upsertMember({
+      threadId: "c1",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      taskId: "task-c1-r2",
+      source: "follower",
+    });
+    yield* bootScan("boot");
+    expect(yield* store.getMember("c1")).toMatchObject({ taskId: "task-c1-r2", endedAt: null });
+    expect(yield* store.activeCount("root")).toBe(1);
+
+    world.threads.get("root")!.tasks.find((task) => task.id === "task-c1-r2")!.status = "completed";
+    yield* bootScan("boot");
+    expect(yield* store.getMember("c1")).toMatchObject({ taskId: "task-c1-r2" });
+    expect((yield* store.getMember("c1"))?.endedAt).not.toBeNull();
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
