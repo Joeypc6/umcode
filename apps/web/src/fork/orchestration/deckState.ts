@@ -26,9 +26,9 @@ export const DECK_MAX_PANES = 4;
 export const DECK_PORTRAIT_MIN_WIDTH = 980;
 export const DECK_WIDE_PORTRAIT_WIDTH = 1060;
 export const DECK_MOBILE_MAX_WIDTH = 640;
-export const OPS_MIN_WIDTH = 380;
+const OPS_MIN_WIDTH = 380;
 export const COORD_MIN_WIDTH = 380;
-export const COORD_MIN_HEIGHT = 220;
+const COORD_MIN_HEIGHT = 220;
 
 const OrientationSchema = Schema.Literals(DECK_ORIENTATION_MODES);
 const OpsTabSchema = Schema.Literals(OPS_PANE_TABS);
@@ -129,11 +129,7 @@ export function formatRelativeTime(iso: string | null, nowMs = Date.now()): stri
 }
 
 /** A member the server tree omits (it caps at 200 nodes) still opens as a live pane. */
-export function untrackedMemberNode(
-  threadId: string,
-  rootThreadId: string,
-  title: string,
-): TreeNode {
+function untrackedMemberNode(threadId: string, rootThreadId: string, title: string): TreeNode {
   return {
     threadId: threadId as ThreadId,
     taskId: null,
@@ -156,6 +152,70 @@ export function untrackedMemberNode(
     startedAt: null,
     endedAt: null,
   };
+}
+
+/** Adds a pane for every focused or pinned member the server tree omits, so none vanishes. */
+export function withUntrackedMembers(
+  tree: ReadonlyArray<TreeNode>,
+  rootThreadId: string,
+  ids: ReadonlyArray<string | null>,
+  titleFor: (threadId: string) => string,
+): ReadonlyArray<TreeNode> {
+  const known = new Set(tree.map((node) => node.threadId as string));
+  const missing = new Set<string>();
+  for (const id of ids) {
+    if (id !== null && id !== rootThreadId && !known.has(id)) missing.add(id);
+  }
+  if (missing.size === 0) return tree;
+  return [
+    ...tree,
+    ...[...missing].map((id) => untrackedMemberNode(id, rootThreadId, titleFor(id))),
+  ];
+}
+
+const OPS_MIN_HEIGHT = 240;
+const SPLITTER_THICKNESS = { horizontal: 4, vertical: 8 } as const;
+const SPLITTER_RANGE = {
+  horizontal: { min: 0.28, max: 0.64 },
+  vertical: { min: 0.28, max: 0.65 },
+} as const;
+
+export interface SplitterBounds {
+  readonly min: number;
+  readonly max: number;
+}
+
+/** Ratio limits of the measured split area that keep both panes at their minimum size. */
+export function splitterBounds(
+  orientation: "horizontal" | "vertical",
+  stage: { readonly width: number; readonly height: number },
+): SplitterBounds {
+  const portrait = orientation === "vertical";
+  const total = Math.max(1, portrait ? stage.height : stage.width);
+  const range = SPLITTER_RANGE[orientation];
+  const firstMin = portrait ? COORD_MIN_HEIGHT : OPS_MIN_WIDTH;
+  const otherMin = portrait ? OPS_MIN_HEIGHT : COORD_MIN_WIDTH;
+  const min = Math.min(1, Math.max(range.min, Math.ceil((firstMin / total) * 1000) / 1000));
+  const room = Math.floor(((total - SPLITTER_THICKNESS[orientation] - otherMin) / total) * 1000);
+  return { min, max: Math.max(min, Math.min(range.max, room / 1000)) };
+}
+
+export const clampSplitterRatio = (value: number, bounds: SplitterBounds): number =>
+  Math.min(bounds.max, Math.max(bounds.min, value));
+
+const DIFF_HANDOFF_TTL_MS = 10_000;
+let pendingDiffHandoff: { readonly threadKey: string; readonly expiresAt: number } | null = null;
+
+/** Remembers that the next workspace showing this thread should open its diff drawer. */
+export function requestDiffHandoff(threadKey: string, now = Date.now()): void {
+  pendingDiffHandoff = { threadKey, expiresAt: now + DIFF_HANDOFF_TTL_MS };
+}
+
+export function takeDiffHandoff(threadKey: string, now = Date.now()): boolean {
+  const pending = pendingDiffHandoff;
+  if (pending === null || pending.threadKey !== threadKey) return false;
+  pendingDiffHandoff = null;
+  return pending.expiresAt >= now;
 }
 
 export function pinLatest(pinnedIds: ReadonlyArray<string>, threadId: string): Array<string> {

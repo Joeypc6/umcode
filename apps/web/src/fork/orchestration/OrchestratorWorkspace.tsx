@@ -55,20 +55,21 @@ import { useScriptRunsSummary } from "../workflows/ScriptRunsPanel";
 import { opsAtomFamily, rootEntryAtomFamily, saveModeOnceAtom } from "./clientAtoms";
 import { CrewRail } from "./CrewRail";
 import {
-  COORD_MIN_HEIGHT,
+  clampSplitterRatio,
   COORD_MIN_WIDTH,
   DECK_MOBILE_MAX_WIDTH,
   DECK_WIDE_PORTRAIT_WIDTH,
   type DeckOrientationMode,
   type DeckPrefs,
-  OPS_MIN_WIDTH,
   OPS_PANE_TABS,
   type OpsPaneTab,
   pinLatest,
   readDeckPrefs,
   resolveDeckOrientation,
   selectDeckPanes,
-  untrackedMemberNode,
+  splitterBounds,
+  takeDiffHandoff,
+  withUntrackedMembers,
   writeDeckPrefs,
 } from "./deckState";
 import { EmbeddedPaneChat } from "./EmbeddedPaneChat";
@@ -79,12 +80,7 @@ import { formatTokens } from "./tree";
 import type { Mode } from "./wire";
 import { WorkspaceDiffDrawer, WorkspaceTerminalDrawer } from "./WorkspaceDrawers";
 
-const OPS_RATIO_RANGE = { min: 0.28, max: 0.64 } as const;
-const COORD_RATIO_RANGE = { min: 0.28, max: 0.65 } as const;
 const SPLITTER_STEP = 0.05;
-
-const clampRatio = (value: number, range: { readonly min: number; readonly max: number }) =>
-  Math.min(range.max, Math.max(range.min, value));
 
 const NEXT_ORIENTATION: Record<DeckOrientationMode, DeckOrientationMode> = {
   auto: "horizontal",
@@ -143,8 +139,9 @@ export function OrchestratorWorkspace({
     initialFocusThreadId !== null ? "ops" : "coord",
   );
   const [size, setSize] = useState({ width: 1600, height: 960 });
+  const [stageSize, setStageSize] = useState({ width: 1300, height: 960 });
   const [dragging, setDragging] = useState(false);
-  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const drawerNonce = useRef(0);
 
   if (seenFocusThreadId !== initialFocusThreadId) {
@@ -152,14 +149,28 @@ export function OrchestratorWorkspace({
     setFocusedPaneId(initialFocusThreadId);
     if (initialFocusThreadId !== null) {
       setPrefsState((current) => ({ ...current, opsTab: "agents" }));
+      setCoordExpanded(false);
       setMobileView("ops");
     }
   }
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- consumes a one-shot diff request, kept in module state, left by a member navigation that remounted this workspace
+  useEffect(() => {
+    // oxlint-disable-next-line react/set-state-in-effect -- the request lives outside React, so render cannot read it purely
+    if (takeDiffHandoff(threadKey(shown))) setActiveDrawer({ kind: "diff", threadRef: shown });
+  }, [shown]);
+
   const attachBody = useStableCallback((node: HTMLDivElement | null) => {
-    bodyRef.current = node;
     if (node === null) return undefined;
     const measure = () => setSize({ width: node.clientWidth, height: node.clientHeight });
+    measure();
+    return observeResize(node, measure);
+  });
+
+  const attachStage = useStableCallback((node: HTMLDivElement | null) => {
+    stageRef.current = node;
+    if (node === null) return undefined;
+    const measure = () => setStageSize({ width: node.clientWidth, height: node.clientHeight });
     measure();
     return observeResize(node, measure);
   });
@@ -225,13 +236,12 @@ export function OrchestratorWorkspace({
   const focusedShell = useQuietThreadShell(
     focusedPaneId === null ? null : scopeThreadRef(root.environmentId, focusedPaneId as ThreadId),
   );
-  const focusedUntracked =
-    focusedPaneId !== null &&
-    focusedPaneId !== root.threadId &&
-    !tree.some((node) => node.threadId === focusedPaneId);
-  const deckTree = focusedUntracked
-    ? [...tree, untrackedMemberNode(focusedPaneId, root.threadId, focusedShell?.title ?? "Agent")]
-    : tree;
+  const deckTree = withUntrackedMembers(
+    tree,
+    root.threadId,
+    [focusedPaneId, ...prefs.pinnedIds],
+    (threadId) => (threadId === focusedPaneId ? focusedShell?.title : undefined) ?? "Agent",
+  );
   const selection = selectDeckPanes(deckTree, root.threadId, prefs, focusedPaneId);
   const pinnedSet = new Set(prefs.pinnedIds);
   const openPaneIds = new Set(selection.panes.map((pane) => pane.threadId));
@@ -343,48 +353,46 @@ export function OrchestratorWorkspace({
     setDragging(true);
   };
 
+  const bounds = splitterBounds(orientation, stageSize);
+  const splitterRatio = clampSplitterRatio(
+    portrait ? prefs.coordHeightRatio : prefs.opsRatio,
+    bounds,
+  );
+
+  const saveSplitterRatio = (next: number) => {
+    const ratio = Number(clampSplitterRatio(next, bounds).toFixed(3));
+    updatePrefs(portrait ? { ...prefs, coordHeightRatio: ratio } : { ...prefs, opsRatio: ratio });
+  };
+
   const onSplitterKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    const range = portrait ? COORD_RATIO_RANGE : OPS_RATIO_RANGE;
-    const current = clampRatio(portrait ? prefs.coordHeightRatio : prefs.opsRatio, range);
     const grow = portrait ? "ArrowUp" : "ArrowLeft";
     const shrink = portrait ? "ArrowDown" : "ArrowRight";
     const next =
       event.key === grow
-        ? current + SPLITTER_STEP
+        ? splitterRatio + SPLITTER_STEP
         : event.key === shrink
-          ? current - SPLITTER_STEP
+          ? splitterRatio - SPLITTER_STEP
           : event.key === "Home"
-            ? range.min
+            ? bounds.min
             : event.key === "End"
-              ? range.max
+              ? bounds.max
               : null;
     if (next === null) return;
     event.preventDefault();
-    const ratio = Number(clampRatio(next, range).toFixed(3));
-    updatePrefs(portrait ? { ...prefs, coordHeightRatio: ratio } : { ...prefs, opsRatio: ratio });
+    saveSplitterRatio(next);
   };
 
   const onSplitterMove = (event: PointerEvent<HTMLDivElement>) => {
-    if (!event.currentTarget.hasPointerCapture(event.pointerId) || bodyRef.current === null) return;
-    const rect = bodyRef.current.getBoundingClientRect();
-    if (portrait) {
-      const clampedH = Math.max(
-        COORD_MIN_HEIGHT,
-        Math.min(rect.height - 240, rect.bottom - event.clientY),
-      );
-      updatePrefs({
-        ...prefs,
-        coordHeightRatio: Number((clampedH / Math.max(1, rect.height)).toFixed(3)),
-      });
-    } else {
-      const railOffset = showInlineRail ? 280 : 0;
-      const availableW = Math.max(1, rect.width - railOffset);
-      const clampedOpsW = Math.max(
-        OPS_MIN_WIDTH,
-        Math.min(availableW - COORD_MIN_WIDTH, rect.right - event.clientX),
-      );
-      updatePrefs({ ...prefs, opsRatio: Number((clampedOpsW / availableW).toFixed(3)) });
+    if (!event.currentTarget.hasPointerCapture(event.pointerId) || stageRef.current === null) {
+      return;
     }
+    const rect = stageRef.current.getBoundingClientRect();
+    const measured = splitterBounds(orientation, rect);
+    const pointerRatio = portrait
+      ? (rect.bottom - event.clientY) / Math.max(1, rect.height)
+      : (rect.right - event.clientX) / Math.max(1, rect.width);
+    const ratio = Number(clampSplitterRatio(pointerRatio, measured).toFixed(3));
+    updatePrefs(portrait ? { ...prefs, coordHeightRatio: ratio } : { ...prefs, opsRatio: ratio });
   };
 
   const onSplitterUp = () => setDragging(false);
@@ -408,14 +416,14 @@ export function OrchestratorWorkspace({
       ? { flex: "1 1 auto", width: "100%", height: "100%" }
       : portrait
         ? { flex: "1 1 0%", minHeight: "240px", width: "100%" }
-        : { width: `${Math.round(clampRatio(prefs.opsRatio, OPS_RATIO_RANGE) * 100)}%` };
+        : { width: `${(splitterRatio * 100).toFixed(2)}%` };
 
   const coordStyle: CSSProperties | undefined =
     coordMaximized || isMobile
       ? { flex: "1 1 auto", width: "100%", height: "100%" }
       : portrait
         ? {
-            height: `${Math.round(clampRatio(prefs.coordHeightRatio, COORD_RATIO_RANGE) * 100)}%`,
+            height: `${(splitterRatio * 100).toFixed(2)}%`,
             width: "100%",
           }
         : { flex: "1 1 0%", minWidth: `${COORD_MIN_WIDTH}px` };
@@ -686,6 +694,7 @@ export function OrchestratorWorkspace({
           ) : null}
 
           <div
+            ref={attachStage}
             className={cn(
               "flex min-h-0 min-w-0 flex-1 overflow-hidden",
               portrait ? "flex-col-reverse" : "flex-row",
@@ -782,18 +791,9 @@ export function OrchestratorWorkspace({
                 role="separator"
                 aria-orientation={portrait ? "horizontal" : "vertical"}
                 aria-label="Resize coordinator and operations panes"
-                aria-valuemin={Math.round(
-                  (portrait ? COORD_RATIO_RANGE : OPS_RATIO_RANGE).min * 100,
-                )}
-                aria-valuemax={Math.round(
-                  (portrait ? COORD_RATIO_RANGE : OPS_RATIO_RANGE).max * 100,
-                )}
-                aria-valuenow={Math.round(
-                  clampRatio(
-                    portrait ? prefs.coordHeightRatio : prefs.opsRatio,
-                    portrait ? COORD_RATIO_RANGE : OPS_RATIO_RANGE,
-                  ) * 100,
-                )}
+                aria-valuemin={Math.round(bounds.min * 100)}
+                aria-valuemax={Math.round(bounds.max * 100)}
+                aria-valuenow={Math.round(splitterRatio * 100)}
                 tabIndex={0}
                 onPointerDown={onSplitterDown}
                 onPointerMove={onSplitterMove}

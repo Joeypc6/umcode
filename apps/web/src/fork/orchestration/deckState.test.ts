@@ -2,6 +2,7 @@ import type { ThreadId } from "@t3tools/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  clampSplitterRatio,
   compareNodesNewest,
   DECK_MAX_PANES,
   DECK_PORTRAIT_MIN_WIDTH,
@@ -10,8 +11,12 @@ import {
   formatRelativeTime,
   pinLatest,
   readDeckPrefs,
+  requestDiffHandoff,
   resolveDeckOrientation,
   selectDeckPanes,
+  splitterBounds,
+  takeDiffHandoff,
+  withUntrackedMembers,
   writeDeckPrefs,
 } from "./deckState";
 import type { TreeNode } from "./wire";
@@ -42,6 +47,47 @@ const node = (id: string, over: Partial<TreeNode> = {}): TreeNode => ({
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe("splitterBounds", () => {
+  it("keeps both panes at their minimum size at the extremes", () => {
+    const wide = splitterBounds("horizontal", { width: 1000, height: 700 });
+    expect(wide.min).toBeGreaterThanOrEqual(380 / 1000);
+    expect(1000 * wide.max).toBeLessThanOrEqual(1000 - 4 - 380);
+    const tall = splitterBounds("vertical", { width: 800, height: 900 });
+    expect(900 * tall.min).toBeGreaterThanOrEqual(220);
+    expect(900 * tall.max).toBeLessThanOrEqual(900 - 8 - 240);
+  });
+
+  it("never inverts when the area is too small for both minimums", () => {
+    const tiny = splitterBounds("horizontal", { width: 500, height: 500 });
+    expect(tiny.max).toBeGreaterThanOrEqual(tiny.min);
+    expect(clampSplitterRatio(0.99, tiny)).toBe(tiny.max);
+    expect(clampSplitterRatio(0, tiny)).toBe(tiny.min);
+  });
+});
+
+describe("withUntrackedMembers", () => {
+  it("adds one pane per focused or pinned id outside the tree and skips the root", () => {
+    const tree = [node("known")];
+    const next = withUntrackedMembers(tree, "root", ["far", "known", "root", null, "far"], (id) =>
+      id === "far" ? "Far agent" : "Agent",
+    );
+    expect(next.map((entry) => entry.threadId)).toEqual(["known", "far"]);
+    expect(next[1]?.title).toBe("Far agent");
+    expect(withUntrackedMembers(tree, "root", ["known"], () => "x")).toBe(tree);
+  });
+});
+
+describe("diff handoff", () => {
+  it("is consumed once, only by its thread, and only before it expires", () => {
+    requestDiffHandoff("env:a", 1_000);
+    expect(takeDiffHandoff("env:b", 1_001)).toBe(false);
+    expect(takeDiffHandoff("env:a", 1_001)).toBe(true);
+    expect(takeDiffHandoff("env:a", 1_002)).toBe(false);
+    requestDiffHandoff("env:a", 1_000);
+    expect(takeDiffHandoff("env:a", 1_000 + 60_000)).toBe(false);
+  });
 });
 
 describe("resolveDeckOrientation", () => {

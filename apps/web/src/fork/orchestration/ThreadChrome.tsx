@@ -4,6 +4,11 @@ import { threadKey } from "@t3tools/client-runtime/state/entities";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import type { ReactNode } from "react";
 
+import {
+  useAnyEnvironmentHiding,
+  useHiddenThreadKeys,
+  useQuietThreadShell,
+} from "~/state/entities";
 import { usePrimaryEnvironmentId } from "~/state/environments";
 import type { ThreadRouteTarget } from "~/threadRoutes";
 import {
@@ -49,6 +54,16 @@ function ChromeForThread({
   const member = useAtomValue(
     shown === null ? NO_MEMBER_ATOM : memberRoleAtomFamily(threadKey(shown)),
   );
+  const shell = useQuietThreadShell(shown);
+  const hiddenKeys = useHiddenThreadKeys();
+  const hidingAnywhere = useAnyEnvironmentHiding();
+  // ThreadRouteView owns redirects for hidden, deleted and off-shell threads, so those get its children.
+  const unavailable =
+    shown !== null &&
+    (hiddenKeys.has(threadKey(shown)) ||
+      shell?.deletedAt != null ||
+      (shell === null && hidingAnywhere));
+  if (unavailable) return <>{children}</>;
   if (shown !== null && root !== undefined) {
     return (
       <OrchestratorWorkspace

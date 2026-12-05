@@ -1,4 +1,5 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { threadKey } from "@t3tools/client-runtime/state/entities";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -10,6 +11,7 @@ import { act, render } from "../../../test/render";
 import { SidebarProvider } from "~/components/ui/sidebar";
 import type { DraftId } from "~/composerDraftStore";
 import type { ThreadRouteTarget } from "~/threadRoutes";
+import { requestDiffHandoff } from "./deckState";
 import { OrchestratorWorkspace } from "./OrchestratorWorkspace";
 import { ForkThreadChrome } from "./ThreadChrome";
 
@@ -20,7 +22,26 @@ const state = vi.hoisted(() => ({
   primary: "environment-workspace" as string | null,
   operate: true,
   configure: false,
+  hiddenKeys: new Set<string>() as ReadonlySet<string>,
+  hiding: false,
+  deletedIds: new Set<string>() as ReadonlySet<string>,
 }));
+
+vi.mock("~/state/entities", async (importOriginal) => {
+  const original = await importOriginal<typeof import("~/state/entities")>();
+  return {
+    ...original,
+    useHiddenThreadKeys: () => state.hiddenKeys,
+    useAnyEnvironmentHiding: () => state.hiding,
+    useQuietThreadShell: (...args: Parameters<typeof original.useQuietThreadShell>) => {
+      const shell = original.useQuietThreadShell(...args);
+      const threadId = args[0]?.threadId;
+      return threadId !== undefined && state.deletedIds.has(threadId)
+        ? ({ deletedAt: "2026-01-01T00:00:00.000Z" } as never)
+        : shell;
+    },
+  };
+});
 
 vi.mock("~/state/environments", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/state/environments")>()),
@@ -172,6 +193,9 @@ function installStub(rootId: string): Stub & Disposable {
   state.primary = ENVIRONMENT;
   state.operate = true;
   state.configure = false;
+  state.hiddenKeys = new Set();
+  state.hiding = false;
+  state.deletedIds = new Set();
   const disposable = Object.assign(stub, {
     [Symbol.dispose]: () => {
       globalThis.fetch = originalFetch;
@@ -512,10 +536,134 @@ describe("OrchestratorWorkspace", () => {
     const before = Number(splitter.element().getAttribute("aria-valuenow"));
     await userEvent.keyboard("{ArrowLeft}");
     expect(Number(splitter.element().getAttribute("aria-valuenow"))).toBe(before + 5);
+    const max = Number(splitter.element().getAttribute("aria-valuemax"));
+    const min = Number(splitter.element().getAttribute("aria-valuemin"));
     await userEvent.keyboard("{End}");
-    expect(Number(splitter.element().getAttribute("aria-valuenow"))).toBe(64);
+    expect(Number(splitter.element().getAttribute("aria-valuenow"))).toBe(max);
     await userEvent.keyboard("{Home}");
-    expect(Number(splitter.element().getAttribute("aria-valuenow"))).toBe(28);
+    expect(Number(splitter.element().getAttribute("aria-valuenow"))).toBe(min);
+  });
+
+  it("keeps both panes at their minimum width at the keyboard limits of a 1000px viewport", async () => {
+    const rootId = nextRootId();
+    using _stub = installStub(rootId);
+    localStorage.clear();
+    await page.viewport(1000, 700);
+    await using _screen = await render(workspace(rootId));
+
+    const splitter = page.getByRole("separator", { name: /Resize coordinator/ });
+    await expect.element(splitter).toBeVisible();
+    (splitter.element() as HTMLElement).focus();
+    const coord = () => document.querySelector('[data-umcode-pane="coordinator"]')!;
+    const ops = () =>
+      document.querySelector('[aria-label="Operations and live agents"]')!.parentElement!;
+    const stage = () => coord().parentElement!.getBoundingClientRect();
+
+    await userEvent.keyboard("{End}");
+    expect(Number(splitter.element().getAttribute("aria-valuenow"))).toBeLessThan(64);
+    expect(coord().getBoundingClientRect().width).toBeGreaterThanOrEqual(379);
+    expect(ops().getBoundingClientRect().right).toBeLessThanOrEqual(stage().right + 1);
+
+    await userEvent.keyboard("{Home}");
+    expect(ops().getBoundingClientRect().width).toBeGreaterThanOrEqual(379);
+    expect(coord().getBoundingClientRect().left).toBeGreaterThanOrEqual(stage().left - 1);
+  });
+
+  it("lets a member route un-maximize the coordinator so the focused member shows", async () => {
+    const rootId = nextRootId();
+    using _stub = installStub(rootId);
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using screen = await render(workspace(rootId));
+
+    await userEvent.click(page.getByRole("button", { name: "Maximize coordinator" }));
+    expect(document.querySelector('[aria-label="Operations and live agents"]')).toBeNull();
+
+    await screen.rerender(workspace(rootId, `${rootId}-lead-2`));
+    await expect
+      .element(page.getByRole("region", { name: "Operations and live agents" }))
+      .toBeVisible();
+    await expect
+      .poll(() => document.querySelector(`[data-umcode-agent-pane="${rootId}-lead-2"]`))
+      .not.toBeNull();
+    await expect.element(page.getByRole("button", { name: "Maximize coordinator" })).toBeVisible();
+  });
+
+  it("keeps a pinned member the 200-node tree omits after Back to grid", async () => {
+    const rootId = nextRootId();
+    const outsideId = `${rootId}-outside-tree`;
+    using _stub = installStub(rootId);
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId, outsideId));
+
+    await expect
+      .poll(() => document.querySelector(`[data-umcode-agent-pane="${outsideId}"]`))
+      .not.toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Pin Agent" }));
+    await userEvent.click(page.getByRole("button", { name: /Back to grid/ }));
+    await expect
+      .poll(() => document.querySelector(`[data-umcode-agent-pane="${outsideId}"]`))
+      .not.toBeNull();
+    expect(page.getByRole("button", { name: /Back to grid/ }).elements()).toHaveLength(0);
+  });
+
+  it("opens the diff drawer for a pending handoff once and only for its thread", async () => {
+    const rootId = nextRootId();
+    using _stub = installStub(rootId);
+    localStorage.clear();
+    await page.viewport(1440, 900);
+
+    requestDiffHandoff(threadKey(ref(`${rootId}-other`)));
+    await using other = await render(workspace(rootId));
+    await expect.element(page.getByText("Workspace Diff")).not.toBeInTheDocument();
+    await other.unmount();
+
+    requestDiffHandoff(threadKey(ref(rootId)));
+    await using first = await render(workspace(rootId));
+    await expect.element(page.getByText("Workspace Diff")).toBeVisible();
+    await expect.poll(() => document.querySelector("[data-umcode-workspace-diff]")).not.toBeNull();
+    await first.unmount();
+
+    await using _second = await render(workspace(rootId));
+    await expect.element(page.getByText("Workspace Diff")).not.toBeInTheDocument();
+  });
+
+  it("falls through to children when the thread is hidden, deleted, or blocked off-shell", async () => {
+    const rootId = nextRootId();
+    const memberId = `${rootId}-lead-2`;
+    using stub = installStub(rootId);
+    stub.modes.members = [{ threadId: memberId, rootThreadId: rootId, roleSlug: "reviewer" }];
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    const chrome = () => (
+      <SidebarProvider>
+        <ForkThreadChrome target={target(memberId)} hidden={false}>
+          <div data-testid="member-fallback">Fallback</div>
+        </ForkThreadChrome>
+      </SidebarProvider>
+    );
+
+    state.hiddenKeys = new Set([threadKey(ref(memberId))]);
+    await using screen = await render(chrome());
+    await act(async () => stub.pushModes({ type: "changed", threadId: rootId, enabled: true }));
+    await expect.element(page.getByTestId("member-fallback")).toBeVisible();
+
+    state.hiddenKeys = new Set();
+    state.deletedIds = new Set([memberId]);
+    await screen.rerender(chrome());
+    await expect.element(page.getByTestId("member-fallback")).toBeVisible();
+
+    state.deletedIds = new Set();
+    state.hiding = true;
+    await screen.rerender(chrome());
+    await expect.element(page.getByTestId("member-fallback")).toBeVisible();
+
+    state.hiding = false;
+    await screen.rerender(chrome());
+    await expect
+      .poll(() => screen.container.querySelector('[data-umcode-orch-workspace="root"]'))
+      .not.toBeNull();
   });
 
   it("sends only changed settings with the loaded revision and rejects out-of-range values", async () => {
