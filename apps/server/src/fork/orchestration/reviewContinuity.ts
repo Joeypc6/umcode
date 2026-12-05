@@ -68,7 +68,9 @@ export type Assessment =
       readonly state: ReviewerState;
       readonly model: ModelRef;
       readonly runtimeMode: string;
+      readonly interactionMode: string;
       readonly worktreePath: string | null;
+      readonly originalSettled: boolean;
       readonly contextOverflow: boolean;
     }
   | { readonly reusable: false; readonly threadId: string; readonly why: string };
@@ -156,17 +158,27 @@ const assessReviewer = Effect.fn("OrchReview.assess")(function* (
   }
   if (shell.archivedAt != null) return unusable(threadId, "its thread is archived");
   const taskId = member.taskId;
-  const task =
-    taskId === null
-      ? undefined
+  const originalTaskId = shell.forkedFrom?.type === "node" ? shell.forkedFrom.nodeId : null;
+  const wantedIds = [
+    ...(taskId === null ? [] : [NodeId.make(taskId)]),
+    ...(originalTaskId === null || originalTaskId === taskId ? [] : [NodeId.make(originalTaskId)]),
+  ];
+  const subagents =
+    wantedIds.length === 0
+      ? []
       : yield* threads
           .getThreadRecords(ThreadId.make(parentThreadId), ["subagents"], {
-            subagentIds: [NodeId.make(taskId)],
+            subagentIds: wantedIds,
           })
           .pipe(
-            Effect.map((records) => records.subagents.find((candidate) => candidate.id === taskId)),
-            Effect.orElseSucceed(() => undefined),
+            Effect.map((records) => records.subagents),
+            Effect.orElseSucceed(() => []),
           );
+  const task = taskId === null ? undefined : subagents.find((candidate) => candidate.id === taskId);
+  const originalTask =
+    originalTaskId === null
+      ? undefined
+      : subagents.find((candidate) => candidate.id === originalTaskId);
   if (task?.remoteChild !== undefined) return unusable(threadId, "it runs remotely");
   const state: TaskState =
     task !== undefined
@@ -188,7 +200,10 @@ const assessReviewer = Effect.fn("OrchReview.assess")(function* (
     state,
     model,
     runtimeMode: shell.runtimeMode,
+    interactionMode: shell.interactionMode,
     worktreePath: shell.worktreePath,
+    originalSettled:
+      originalTaskId === null ? true : originalTask !== undefined && originalTask.result !== null,
     contextOverflow:
       state === "failed" && CONTEXT_OVERFLOW.test(`${shell.lastError ?? ""} ${task?.result ?? ""}`),
   } satisfies Assessment;
@@ -254,6 +269,7 @@ export const checkReviewLine = Effect.fn("OrchReview.check")(function* (line: Re
     .map((row, index) => ({ row, index }))
     .toSorted((a, b) => b.row.createdAt.localeCompare(a.row.createdAt) || b.index - a.index)
     .map(({ row }) => row);
+  const seenMembers = new Set(members.map((member) => member.threadId));
   let skipped: Extract<Assessment, { reusable: false }> | undefined;
   for (const member of members) {
     const found = yield* assessReviewer(member.threadId, line.parentThreadId);
@@ -270,9 +286,21 @@ export const checkReviewLine = Effect.fn("OrchReview.check")(function* (line: Re
     ) {
       continue;
     }
-    if (row.childThreadId === null || (yield* store.getMember(row.childThreadId)) === null) {
+    if (row.childThreadId === null) {
       starting = row;
       break;
+    }
+    if (seenMembers.has(row.childThreadId)) continue;
+    seenMembers.add(row.childThreadId);
+    const lateMember = yield* store.getMember(row.childThreadId);
+    if (lateMember === null) {
+      starting = row;
+      break;
+    }
+    if (lateMember.deletedAt === null) {
+      const found = yield* assessReviewer(lateMember.threadId, line.parentThreadId);
+      if (found.reusable) return { _tag: "Refuse", message: refusal(line, found) } as Verdict;
+      skipped ??= found;
     }
   }
   if (starting !== undefined) {
@@ -303,6 +331,7 @@ export interface PlanReuseWants {
   readonly excludeModels?: ReadonlyArray<string> | undefined;
   readonly isolation?: "shared" | "worktree" | undefined;
   readonly runtimeMode?: string | undefined;
+  readonly interactionMode?: string | undefined;
 }
 
 const planReuseMismatch = Effect.fn("OrchReview.planReuseMismatch")(function* (
@@ -311,6 +340,8 @@ const planReuseMismatch = Effect.fn("OrchReview.planReuseMismatch")(function* (
   wants: PlanReuseWants,
 ) {
   const { member } = found;
+  if (found.state === "running" || found.state === "waiting") return "it is still active";
+  if (!found.originalSettled) return "its previous result has not reached the parent yet";
   if (wants.roleSlug !== undefined && member.roleSlug !== wants.roleSlug) {
     return `it ran as role ${member.roleSlug ?? "none"}, not ${wants.roleSlug}`;
   }
@@ -334,6 +365,13 @@ const planReuseMismatch = Effect.fn("OrchReview.planReuseMismatch")(function* (
   }
   if (wants.runtimeMode !== undefined && found.runtimeMode !== wants.runtimeMode) {
     return `it runs in ${found.runtimeMode} mode, not ${wants.runtimeMode}`;
+  }
+  if (
+    wants.interactionMode !== undefined &&
+    wants.interactionMode !== "inherit" &&
+    found.interactionMode !== wants.interactionMode
+  ) {
+    return `it runs in ${found.interactionMode} interaction mode, not ${wants.interactionMode}`;
   }
   if (wants.isolation === "worktree") {
     const threads = yield* ThreadManagementService.ThreadManagementService;

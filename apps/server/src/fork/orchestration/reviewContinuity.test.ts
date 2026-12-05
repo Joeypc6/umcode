@@ -608,3 +608,67 @@ it.effect("does not reuse an archived reviewer and says why", () => {
     expect(next.note).toContain("was not reused: its thread is archived");
   }).pipe(Effect.provide(env(fake)));
 });
+
+it.effect("refuses a duplicate when a bound reservation's member appears mid-check", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.reserve(
+      {
+        id: "bound-mid",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        kind: "local_delegate",
+        requestKey: "k-bound-mid",
+        requestNamespace: "ns",
+        clientRequestId: "k-bound-mid",
+        roleSlug: "reviewer",
+        roleSource: "orch_delegate",
+        reviewSubject: "pr-race",
+      },
+      5,
+    );
+    yield* store.bindReservation("bound-mid", { taskId: "t1", childThreadId: "rev1" });
+    fake.child("root", "rev1", "t1");
+    setTask(fake, "root", "t1", "completed");
+
+    const origMembersByParent = store.membersByParent;
+    const origGetMember = store.getMember;
+    let firstLookup = true;
+    const patched = {
+      ...store,
+      membersByParent: (parentId: string) =>
+        origMembersByParent(parentId).pipe(
+          Effect.tap(() =>
+            firstLookup
+              ? Effect.sync(() => {
+                  firstLookup = false;
+                }).pipe(
+                  Effect.andThen(
+                    store.upsertMember({
+                      threadId: "rev1",
+                      rootThreadId: "root",
+                      parentThreadId: "root",
+                      depth: 1,
+                      kind: "subagent",
+                      taskId: "t1",
+                      roleSlug: "reviewer",
+                      roleSource: "orch_delegate",
+                      reviewSubject: "pr-race",
+                      source: "follower",
+                    }),
+                  ),
+                )
+              : Effect.void,
+          ),
+        ),
+      getMember: origGetMember,
+    };
+    const err = yield* attemptSpawn(fake, "rev2", "t2", { subject: "pr-race" }).pipe(
+      Effect.provideService(OrchStore, patched),
+      Effect.flip,
+    );
+    expect(err.message).toContain("rev1");
+    expect(err.message).toContain("t3_thread_send");
+  }).pipe(Effect.provide(env(fake)));
+});

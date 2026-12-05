@@ -30,7 +30,7 @@ import {
   SUBJECT_MAX,
   type ReviewOptions,
 } from "../reviewContinuity.ts";
-import { OrchStore, type OrchStoreError } from "../store.ts";
+import { OrchStore } from "../store.ts";
 import { orchestrationMembersOnly } from "../visibility.ts";
 import {
   EXCLUDE_MODELS_LIMIT,
@@ -282,24 +282,22 @@ const sendRecheck = Effect.fn("orchestration.planRecheck")(function* (
   },
 ): Effect.fn.Return<
   { readonly childThreadId: string; readonly taskId: string; readonly raw: OrchDelegateOut },
-  OrchestratorMcpFailure | OrchStoreError,
-  OrchStore | ThreadManagementService.ThreadManagementService
+  OrchestratorMcpFailure,
+  ThreadManagementService.ThreadManagementService
 > {
-  const store = yield* OrchStore;
   const sent = yield* service.sendToThread(planScope, {
     threadId: ThreadId.make(input.threadId),
     message: input.message,
     mode: "queue",
     clientRequestId: input.clientRequestId as never,
   });
-  const taskId = sent.taskId ?? (yield* store.getMember(input.threadId))?.taskId ?? null;
-  if (taskId === null) {
+  if (sent.taskId == null) {
     return yield* new OrchestratorMcpFailure({
       code: "orchestration_error",
-      message: `The re-check reached ${input.threadId} but its task could not be read.`,
+      message: `The re-check reached ${input.threadId} but did not create a follow-up task.`,
     });
   }
-  const status = yield* service.taskStatus(planScope, NodeId.make(taskId));
+  const status = yield* service.taskStatus(planScope, NodeId.make(sent.taskId));
   return {
     childThreadId: ThreadId.make(input.threadId),
     taskId: status.taskId,
@@ -387,7 +385,12 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
       isolation: rest.isolation,
       clientRequestId: rest.clientRequestId,
       freshReview: fresh !== null,
-      reviewer: { roleSlug: role.slug, excludeModels, runtimeMode: rest.runtimeMode },
+      reviewer: {
+        roleSlug: role.slug,
+        excludeModels,
+        runtimeMode: rest.runtimeMode,
+        interactionMode: rest.interactionMode,
+      },
       dispatch: (launch) =>
         launch.reuse !== undefined
           ? sendRecheck(service, launch.planScope, {

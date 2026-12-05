@@ -131,7 +131,7 @@ export type RecoverOutcome =
   | { readonly outcome: "noop" }
   | { readonly outcome: "live" }
   | { readonly outcome: "already_bound"; readonly threadId: string }
-  | { readonly outcome: "bound"; readonly threadId: string; readonly taskId: string }
+  | { readonly outcome: "bound"; readonly threadId: string; readonly taskId: string | null }
   | { readonly outcome: "released" }
   | { readonly outcome: "unknown"; readonly reason: string };
 
@@ -667,7 +667,9 @@ const resolveSentRecheck = Effect.fn("OrchPlan.resolveSentRecheck")(function* (
     message?.runId == null
       ? undefined
       : records?.runs.find((candidate) => candidate.id === message.runId);
-  return run?.delegatedTaskId == null ? null : { threadId, taskId: run.delegatedTaskId as string };
+  return run === undefined
+    ? null
+    : { threadId, taskId: (run.delegatedTaskId ?? null) as string | null };
 });
 
 const resolveChildForAcceptedCommand = Effect.fn("OrchPlan.resolveChildForAcceptedCommand")(
@@ -3317,6 +3319,7 @@ export interface LaunchPlanNodeArgs<Res, E = never, R = never> {
         readonly roleSlug: string;
         readonly excludeModels?: ReadonlyArray<string> | undefined;
         readonly runtimeMode?: string | undefined;
+        readonly interactionMode?: string | undefined;
       }
     | undefined;
   readonly hooks?:

@@ -1960,3 +1960,30 @@ it.effect("boot scan keeps the follow-up task a reviewer is on instead of the fo
     expect((yield* store.getMember("c1"))?.endedAt).not.toBeNull();
   }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
 });
+
+it.effect(
+  "propagates projection read failures instead of letting a stale event end round 2",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.child("root", "c1", "task-c1");
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* handleStoredEvent(created("c1", "root"));
+      yield* handleStoredEvent(subagentUpdate(5, "task-c1", "completed"));
+      world.threads.get("root")!.tasks.find((task) => task.id === "task-c1")!.status = "completed";
+      world.threads
+        .get("root")!
+        .tasks.push({ id: "task-c1-r2", childThreadId: "c1", status: "running" });
+      yield* handleStoredEvent(subagentUpdate(6, "task-c1-r2", "running"));
+      expect(yield* store.getMember("c1")).toMatchObject({ taskId: "task-c1-r2", endedAt: null });
+
+      world.failing.add("getThreadRecords:root");
+      const err = yield* handleStoredEvent(subagentUpdate(7, "task-c1", "completed")).pipe(
+        Effect.flip,
+      );
+      expect(err._tag).toBe("OrchStoreError");
+      expect(yield* store.getMember("c1")).toMatchObject({ taskId: "task-c1-r2", endedAt: null });
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+  },
+);

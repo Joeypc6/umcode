@@ -822,7 +822,19 @@ const isNewerTask = Effect.fn("OrchMembership.isNewerTask")(function* (
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const records = yield* threads
     .getThreadRecords(task.threadId, ["subagents"], { subagentIds: [NodeId.make(currentTaskId)] })
-    .pipe(Effect.orElseSucceed(() => null));
+    .pipe(
+      Effect.catch((error: unknown) =>
+        typeof error === "object" &&
+        error !== null &&
+        "cause" in error &&
+        typeof error.cause === "object" &&
+        error.cause !== null &&
+        "_tag" in error.cause &&
+        error.cause._tag === "ProjectionStoreThreadNotFoundError"
+          ? Effect.succeed(null)
+          : Effect.fail(storeFailure(error)),
+      ),
+    );
   const current = records?.subagents.find((candidate) => candidate.id === currentTaskId);
   if (current === undefined) return true;
   if (!TERMINAL.has(current.status)) return false;

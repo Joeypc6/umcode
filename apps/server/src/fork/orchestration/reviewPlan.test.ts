@@ -97,7 +97,12 @@ const launch = (
     clientRequestId?: string;
     freshReview?: boolean;
     isolation?: "shared" | "worktree";
-    reviewer?: { roleSlug: string; excludeModels?: ReadonlyArray<string>; runtimeMode?: string };
+    reviewer?: {
+      roleSlug: string;
+      excludeModels?: ReadonlyArray<string>;
+      runtimeMode?: string;
+      interactionMode?: string;
+    };
   } = {},
 ) =>
   launchPlanNode({
@@ -639,4 +644,60 @@ describe("t3_orch_delegate reviewer continuity", () => {
       expect(failureOf(second)).toContain("excludeModels");
     }).pipe(Effect.provide(layer));
   });
+
+  it.effect(
+    "falls back to fresh when interactionMode differs or the prior review result is unsettled",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World()
+        .idle(ROOT)
+        .idle(REV, {
+          interactionMode: "default",
+          forkedFrom: { type: "node", nodeId: NodeId.make("task-rev") },
+        } as never)
+        .idle(FRESH)
+        .task(ROOT, {
+          id: "task-rev",
+          childThreadId: REV,
+          status: "completed",
+          result: "approved",
+        });
+      return Effect.gen(function* () {
+        const { store, planId } = yield* reviewPlan;
+        const seen: Array<Launch> = [];
+        yield* launch(recorder(seen), { reviewer: { roleSlug: "reviewer" } });
+        yield* store.plans.transitionNodeToPending(planId, "rv");
+        yield* launch(recorder(seen, FRESH, "task-plan-mode"), {
+          reviewer: { roleSlug: "reviewer", interactionMode: "plan" },
+        });
+        expect(seen[1]!.reuse).toBeUndefined();
+        expect(seen[1]!.note).toContain("interaction mode");
+
+        world.task(ROOT, {
+          id: "task-rev",
+          childThreadId: REV,
+          status: "completed",
+          result: null,
+        });
+        yield* store.plans.transitionNodeToPending(planId, "rv");
+        yield* store.plans.claimNode(planId, "rv", {
+          launchAttemptId: "la_set_last",
+          dispatchCommandId: "cmd-last",
+          clientRequestAlias: null,
+          claimRootHead: null,
+        });
+        yield* store.plans.bindNodeExecution(planId, "rv", {
+          launchAttemptId: "la_set_last",
+          threadId: REV,
+          taskId: "task-rev",
+        });
+        yield* store.plans.transitionNodeToPending(planId, "rv");
+        yield* launch(recorder(seen, FRESH, "task-unsettled"), {
+          reviewer: { roleSlug: "reviewer" },
+        });
+        expect(seen[2]!.reuse).toBeUndefined();
+        expect(seen[2]!.note).toContain("previous result has not reached the parent");
+      }).pipe(Effect.provide(env(world)));
+    },
+  );
 });
