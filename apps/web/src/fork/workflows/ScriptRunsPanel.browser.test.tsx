@@ -8,7 +8,7 @@ import { getClientSettings } from "~/hooks/useSettings";
 import { rightPanelHostRef, useRightPanelStore } from "~/rightPanelStore";
 import type { ThreadRouteTarget } from "~/threadRoutes";
 import { SidebarProvider } from "~/components/ui/sidebar";
-import { OrchestrationDock } from "../orchestration/OrchestrationDock";
+import { OrchestratorWorkspace } from "../orchestration/OrchestratorWorkspace";
 import { ForkThreadChrome } from "../orchestration/ThreadChrome";
 
 const ENVIRONMENT = "environment-scripts" as EnvironmentId;
@@ -394,7 +394,13 @@ describe("Scripts tab", () => {
     const shown = scopeThreadRef(ENVIRONMENT, threadId as ThreadId);
     return (
       <SidebarProvider>
-        <OrchestrationDock key={threadId} variant="root" shown={shown} root={shown} />
+        <OrchestratorWorkspace
+          key={threadId}
+          shown={shown}
+          root={shown}
+          initialFocusThreadId={null}
+          background={false}
+        />
       </SidebarProvider>
     );
   };
@@ -424,14 +430,23 @@ describe("Scripts tab", () => {
     expect(stub.streamsOpened).toBe(0);
   });
 
-  it("renders no dock while hidden or for another environment", async () => {
+  it("renders no workspace while for another environment and marks hidden as inert", async () => {
     using _stub = installStub();
-    await using hidden = await render(<ForkThreadChrome target={target(THREAD)} hidden />);
-    expect(hidden.container.querySelector("aside")).toBeNull();
+    await using hidden = await render(
+      <SidebarProvider>
+        <ForkThreadChrome target={target(THREAD)} hidden />
+      </SidebarProvider>,
+    );
+    expect(
+      hidden.container.querySelector("[data-umcode-orch-workspace]")?.closest("[inert]"),
+    ).not.toBeNull();
     state.primary = "environment-elsewhere";
-    await using other = await render(<ForkThreadChrome target={target(THREAD)} hidden={false} />);
-    expect(other.container.querySelector("aside")).toBeNull();
-    expect(document.querySelector("[data-umcode-orch-dock]")).toBeNull();
+    await using other = await render(
+      <SidebarProvider>
+        <ForkThreadChrome target={target(THREAD)} hidden={false} />
+      </SidebarProvider>,
+    );
+    expect(other.container.querySelector("[data-umcode-orch-workspace]")).toBeNull();
   });
 
   it("shows the script's phases, agents, budget and live log lines, and offers Stop", async () => {
@@ -606,10 +621,10 @@ describe("Scripts tab", () => {
 
   it("closes the stream on leaving the Scripts tab, on unmount and on a thread switch", async () => {
     using stub = installStub();
-    const screen = await mount();
+    await using screen = await mount();
     await selectTab(/^Scripts 1$/);
     await expect.poll(() => stub.streamsOpened).toBe(1);
-    await selectTab(/^Tree/);
+    await selectTab(/^Agents/);
     await expect.poll(() => stub.streamsCancelled).toBe(1);
     await selectTab(/^Scripts 1$/);
     await expect.poll(() => stub.streamsOpened).toBe(2);
@@ -619,10 +634,10 @@ describe("Scripts tab", () => {
     expect(THREAD).not.toBe(first);
     await screen.rerender(dock());
     await expect.poll(() => stub.streamsCancelled).toBe(2);
+    await selectTab(/^Scripts 1$/);
     await expect.poll(() => stub.streamsOpened).toBe(3);
     await screen.unmount();
     await expect.poll(() => stub.streamsCancelled).toBe(3);
-    await screen[Symbol.asyncDispose]();
   });
 
   it("keeps the script and open tab alive when a fork run-list refresh hits 503", async () => {

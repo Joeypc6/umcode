@@ -440,6 +440,24 @@ const modeRoute = (services: Services) =>
             fail(422, "not_top_level", "Only a top-level thread can run in orchestration mode."),
           );
         }
+        const existing = yield* store
+          .getMode(threadId)
+          .pipe(Effect.mapError(internal("Could not read the mode.")));
+        if (existing !== null && existing.deletedAt === null && existing.enabled && !body.enabled) {
+          if (body.expectedRevision !== existing.revision) {
+            return yield* Effect.fail(
+              fail(409, "stale", "This mode changed since you opened it.", existing.revision),
+            );
+          }
+          return yield* Effect.fail(
+            fail(
+              409,
+              "irreversible_mode",
+              "Orchestration mode is one-way and cannot be switched back to standard chat.",
+              existing.revision,
+            ),
+          );
+        }
         const mode = yield* store
           .putMode(
             threadId,

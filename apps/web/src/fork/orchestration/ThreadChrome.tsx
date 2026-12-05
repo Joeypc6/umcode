@@ -2,36 +2,62 @@ import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ReactNode } from "react";
 
 import { usePrimaryEnvironmentId } from "~/state/environments";
 import type { ThreadRouteTarget } from "~/threadRoutes";
 import { memberRoleAtomFamily, rootEntryAtomFamily } from "./clientAtoms";
-import { OrchestrationDock } from "./OrchestrationDock";
+import { OrchestratorWorkspace } from "./OrchestratorWorkspace";
 
-/** The dock for a coordinator root or one of its members; nothing, and no button, on any other thread. */
 export function ForkThreadChrome({
   target,
   hidden,
+  children,
 }: {
   readonly target: ThreadRouteTarget | null;
   readonly hidden: boolean;
+  readonly children?: ReactNode;
 }) {
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  if (hidden || target?.kind !== "server") return null;
-  if (target.threadRef.environmentId !== primaryEnvironmentId) return null;
-  return <ChromeForThread key={threadKey(target.threadRef)} shown={target.threadRef} />;
+  if (target?.kind !== "server") return <>{children}</>;
+  if (target.threadRef.environmentId !== primaryEnvironmentId) return <>{children}</>;
+  return (
+    <ChromeForThread key={threadKey(target.threadRef)} shown={target.threadRef} background={hidden}>
+      {children}
+    </ChromeForThread>
+  );
 }
 
-function ChromeForThread({ shown }: { readonly shown: ScopedThreadRef }) {
+function ChromeForThread({
+  shown,
+  background,
+  children,
+}: {
+  readonly shown: ScopedThreadRef;
+  readonly background: boolean;
+  readonly children?: ReactNode;
+}) {
   const root = useAtomValue(rootEntryAtomFamily(shown.threadId));
   const member = useAtomValue(memberRoleAtomFamily(threadKey(shown)));
-  if (root !== undefined) return <OrchestrationDock variant="root" shown={shown} root={shown} />;
-  if (member === undefined) return null;
-  return (
-    <OrchestrationDock
-      variant="member"
-      shown={shown}
-      root={scopeThreadRef(shown.environmentId, member.rootThreadId)}
-    />
-  );
+  if (root !== undefined) {
+    return (
+      <OrchestratorWorkspace
+        shown={shown}
+        root={shown}
+        initialFocusThreadId={null}
+        background={background}
+      />
+    );
+  }
+  if (member !== undefined) {
+    return (
+      <OrchestratorWorkspace
+        shown={shown}
+        root={scopeThreadRef(shown.environmentId, member.rootThreadId)}
+        initialFocusThreadId={shown.threadId}
+        background={background}
+      />
+    );
+  }
+  return <>{children}</>;
 }

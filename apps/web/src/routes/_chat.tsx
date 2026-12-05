@@ -19,7 +19,9 @@ function ChatRouteLayout() {
         <ThreadLinkPrompt threadRef={shownTarget.threadRef} />
       ) : null}
       {shownTarget ? (
-        <ThreadRouteView target={shownTarget} background={modalOpen} />
+        <ForkThreadChrome target={shownTarget} hidden={modalOpen}>
+          <ThreadRouteView target={shownTarget} background={modalOpen} />
+        </ForkThreadChrome>
       ) : modalOpen ? (
         <SidebarInset className="h-dvh" />
       ) : (
@@ -27,7 +29,6 @@ function ChatRouteLayout() {
       )}
       {modalOpen ? <Outlet /> : null}
       <GlobalVoiceInputIndicator hidden={modalOpen} />
-      <ForkThreadChrome target={shownTarget} hidden={modalOpen} />
     </>
   );
 }

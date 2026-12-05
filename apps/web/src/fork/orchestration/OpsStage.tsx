@@ -1,0 +1,424 @@
+/* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import type { ScopedThreadRef, ThreadId } from "@t3tools/contracts";
+import {
+  GaugeIcon,
+  LayoutGridIcon,
+  ListTodoIcon,
+  type LucideIcon,
+  Maximize2Icon,
+  Minimize2Icon,
+  PanelRightIcon,
+  PinIcon,
+  WaypointsIcon,
+  WorkflowIcon,
+  XIcon,
+} from "lucide-react";
+
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
+import type { ToolCallDiffTarget } from "~/diffPanelStore";
+import { cn } from "~/lib/utils";
+import { FrontsList } from "../fronts/FrontsDrawer";
+import { ScriptRunsList, type useScriptRunsSummary } from "../workflows/ScriptRunsPanel";
+import { type DeckSelection, needsAttentionTreeNode, type OpsPaneTab } from "./deckState";
+import { EmbeddedPaneChat } from "./EmbeddedPaneChat";
+import { PlanTab } from "./PlanTab";
+import { ROLE_TINT_COLOR, RoleGlyph, statusDotClass } from "./roles/RoleGlyph";
+import { SideChatFronts } from "./SideChatFronts";
+import { TodosHoldsTab } from "./TodosHoldsTab";
+import { formatTokens } from "./tree";
+import { UsageTab } from "./UsageTab";
+import type { OpsResponse, TreeNode } from "./wire";
+
+const OPS_TABS: ReadonlyArray<{
+  readonly id: OpsPaneTab;
+  readonly label: string;
+  readonly Icon: LucideIcon;
+}> = [
+  { id: "agents", label: "Agents", Icon: LayoutGridIcon },
+  { id: "plan", label: "Plan", Icon: WaypointsIcon },
+  { id: "todos", label: "Todos", Icon: ListTodoIcon },
+  { id: "scripts", label: "Scripts", Icon: WorkflowIcon },
+  { id: "usage", label: "Roles & Limits", Icon: GaugeIcon },
+];
+
+const STATUS_TEXT: Record<TreeNode["status"], string> = {
+  starting: "Starting",
+  working: "Working",
+  waiting: "Waiting",
+  input: "Needs input",
+  idle: "Idle",
+  completed: "Done",
+  failed: "Failed",
+  cancelled: "Stopped",
+  interrupted: "Interrupted",
+};
+
+export function OpsStage({
+  shown,
+  root,
+  ops,
+  selection,
+  activeTab,
+  tabCounts,
+  pinnedSet,
+  focusedPaneId,
+  opsExpanded,
+  portrait,
+  widePortrait,
+  live,
+  scripts,
+  onSelectTab,
+  onToggleExpand,
+  onTogglePin,
+  onFocusPane,
+  onDismissPane,
+  onSwapInPane,
+  onRefreshOps,
+  onOpenToolDiff,
+  onRunShellCommand,
+  onOpenUtilityDrawer,
+}: {
+  readonly shown: ScopedThreadRef;
+  readonly root: ScopedThreadRef;
+  readonly ops: OpsResponse | undefined;
+  readonly selection: DeckSelection;
+  readonly activeTab: OpsPaneTab;
+  readonly tabCounts: Record<OpsPaneTab, number>;
+  readonly pinnedSet: ReadonlySet<string>;
+  readonly focusedPaneId: string | null;
+  readonly opsExpanded: boolean;
+  readonly portrait: boolean;
+  readonly widePortrait: boolean;
+  readonly live: Parameters<typeof FrontsList>[0]["live"];
+  readonly scripts: ReturnType<typeof useScriptRunsSummary>;
+  readonly onSelectTab: (tab: OpsPaneTab) => void;
+  readonly onToggleExpand: () => void;
+  readonly onTogglePin: (threadId: string) => void;
+  readonly onFocusPane: (threadId: string | null) => void;
+  readonly onDismissPane: (threadId: string) => void;
+  readonly onSwapInPane: (threadId: string) => void;
+  readonly onRefreshOps: () => void;
+  readonly onOpenToolDiff: (target: ToolCallDiffTarget, threadRef: ScopedThreadRef) => void;
+  readonly onRunShellCommand: (command: string, threadRef: ScopedThreadRef) => void;
+  readonly onOpenUtilityDrawer: (threadRef: ScopedThreadRef) => void;
+}) {
+  const visiblePanes =
+    focusedPaneId !== null
+      ? selection.panes.filter((pane) => pane.threadId === focusedPaneId)
+      : selection.panes;
+  const openFlags = ops?.flags ?? [];
+  const tree = ops?.tree ?? [];
+
+  return (
+    <section
+      aria-label="Operations and live agents"
+      className="flex min-h-0 min-w-0 flex-1 flex-col bg-background"
+    >
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/70 px-2.5">
+        <div
+          role="tablist"
+          aria-label="Operations stage"
+          className="flex min-w-0 items-center gap-1 overflow-x-auto"
+        >
+          {OPS_TABS.map(({ id, label, Icon }) => {
+            const selected = activeTab === id;
+            const count = tabCounts[id];
+            const warn = (id === "plan" || id === "usage") && count > 0;
+            return (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-label={count > 0 ? `${label} ${count}` : label}
+                className={cn(
+                  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition-colors duration-150",
+                  selected
+                    ? "border-border bg-secondary text-foreground"
+                    : "border-transparent text-muted-foreground hover:bg-secondary/40 hover:text-foreground",
+                )}
+                onClick={() => onSelectTab(id)}
+              >
+                <Icon aria-hidden className="size-3.5 shrink-0" />
+                <span>{label}</span>
+                {count > 0 ? (
+                  <span
+                    data-umcode-tab-badge={id}
+                    className={cn(
+                      "rounded-full px-1.5 py-0.5 font-mono text-3xs leading-none tabular-nums",
+                      warn
+                        ? "bg-warning/20 text-warning"
+                        : selected
+                          ? "bg-background/70 text-foreground"
+                          : "bg-secondary text-muted-foreground",
+                    )}
+                  >
+                    {count}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+
+        <SharedTooltipTrigger
+          render={
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              aria-label={opsExpanded ? "Restore split workspace" : "Expand operations stage"}
+              onClick={onToggleExpand}
+            />
+          }
+          side="bottom"
+          label={opsExpanded ? "Restore split" : "Expand stage"}
+        >
+          {opsExpanded ? (
+            <Minimize2Icon className="size-3.5" />
+          ) : (
+            <Maximize2Icon className="size-3.5" />
+          )}
+        </SharedTooltipTrigger>
+      </div>
+
+      {activeTab === "agents" ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {selection.overflowActive.length > 0 || focusedPaneId !== null ? (
+            <div className="flex h-8 shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border/60 px-2.5 text-2xs text-muted-foreground">
+              {focusedPaneId === null ? null : (
+                <button
+                  type="button"
+                  className="shrink-0 rounded-md border border-border bg-secondary px-2 py-0.5 font-medium text-foreground hover:bg-accent"
+                  onClick={() => onFocusPane(null)}
+                >
+                  Back to grid ({selection.panes.length})
+                </button>
+              )}
+              {selection.overflowActive.map((extra) => (
+                <button
+                  key={extra.threadId}
+                  type="button"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-dashed border-border px-2 py-0.5 text-foreground hover:border-solid hover:bg-secondary"
+                  onClick={() => onSwapInPane(extra.threadId)}
+                >
+                  <span className={cn("size-1.5 rounded-full", statusDotClass(extra.status))} />+
+                  {extra.role?.label ?? extra.title}
+                </button>
+              ))}
+            </div>
+          ) : null}
+
+          {visiblePanes.length === 0 ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs text-muted-foreground">
+              <p className="font-medium text-foreground">No delegated agents yet</p>
+              <p className="max-w-sm">
+                Ask the Coordinator to delegate work or create a Plan. Live agent streams will dock
+                here automatically.
+              </p>
+            </div>
+          ) : (
+            <div
+              className={cn(
+                "grid min-h-0 flex-1 gap-2 p-2",
+                portrait ? "overflow-y-auto" : "overflow-hidden",
+                visiblePanes.length <= 1 || (portrait && !widePortrait)
+                  ? "grid-cols-1"
+                  : "grid-cols-2",
+                portrait ? "auto-rows-[minmax(280px,1fr)]" : "auto-rows-[minmax(0,1fr)]",
+              )}
+            >
+              {visiblePanes.map((pane) => (
+                <AgentPaneCard
+                  key={pane.threadId}
+                  pane={pane}
+                  root={root}
+                  pinned={pinnedSet.has(pane.threadId)}
+                  focused={focusedPaneId === pane.threadId}
+                  autoPreview={selection.autoSelectedIdle}
+                  canDismiss={!selection.autoSelectedIdle}
+                  onTogglePin={() => onTogglePin(pane.threadId)}
+                  onToggleFocus={() =>
+                    onFocusPane(focusedPaneId === pane.threadId ? null : pane.threadId)
+                  }
+                  onDismiss={() => onDismissPane(pane.threadId)}
+                  onOpenToolDiff={onOpenToolDiff}
+                  onRunShellCommand={onRunShellCommand}
+                  onOpenUtilityDrawer={onOpenUtilityDrawer}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      ) : activeTab === "plan" ? (
+        <div className="min-h-0 flex-1 overflow-y-auto p-4">
+          <PlanTab shown={shown} panelRef={root} root={root} onOpsChanged={onRefreshOps} />
+        </div>
+      ) : activeTab === "todos" ? (
+        <div className="min-h-0 flex-1 overflow-y-auto p-4">
+          <div className="flex flex-col gap-5">
+            {ops?.todos === undefined ? (
+              <FrontsList threadRef={root} live={live} />
+            ) : (
+              <TodosHoldsTab
+                shown={root}
+                panelRef={root}
+                todos={ops.todos}
+                undelivered={ops.undelivered ?? []}
+                holds={ops.holds}
+                flags={openFlags}
+                threadTitles={new Map(tree.map((node) => [node.threadId, node.title]))}
+                onOpenScripts={() => onSelectTab("scripts")}
+                onOpenPlan={() => onSelectTab("plan")}
+                onChanged={onRefreshOps}
+              />
+            )}
+            <SideChatFronts root={root} />
+          </div>
+        </div>
+      ) : activeTab === "scripts" ? (
+        <div className="min-h-0 flex-1 overflow-y-auto p-4">
+          <ScriptRunsList threadRef={root} scripts={scripts} />
+        </div>
+      ) : (
+        <div className="min-h-0 flex-1 overflow-y-auto p-4">
+          <UsageTab shown={root} root={root} />
+        </div>
+      )}
+    </section>
+  );
+}
+
+function AgentPaneCard({
+  pane,
+  root,
+  pinned,
+  focused,
+  autoPreview,
+  canDismiss,
+  onTogglePin,
+  onToggleFocus,
+  onDismiss,
+  onOpenToolDiff,
+  onRunShellCommand,
+  onOpenUtilityDrawer,
+}: {
+  readonly pane: TreeNode;
+  readonly root: ScopedThreadRef;
+  readonly pinned: boolean;
+  readonly focused: boolean;
+  readonly autoPreview: boolean;
+  readonly canDismiss: boolean;
+  readonly onTogglePin: () => void;
+  readonly onToggleFocus: () => void;
+  readonly onDismiss: () => void;
+  readonly onOpenToolDiff: (target: ToolCallDiffTarget, threadRef: ScopedThreadRef) => void;
+  readonly onRunShellCommand: (command: string, threadRef: ScopedThreadRef) => void;
+  readonly onOpenUtilityDrawer: (threadRef: ScopedThreadRef) => void;
+}) {
+  const paneRef = scopeThreadRef(root.environmentId, pane.threadId as ThreadId);
+  const accent = pane.role === null ? "var(--border)" : ROLE_TINT_COLOR[pane.role.tint];
+  const attention = needsAttentionTreeNode(pane);
+
+  return (
+    <article
+      data-umcode-agent-pane={pane.threadId}
+      className={cn(
+        "@container flex min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border border-border/70 bg-background",
+        attention && "border-warning/60",
+      )}
+    >
+      <div className="h-0.5 w-full shrink-0" style={{ background: accent }} />
+      <header className="flex h-8 shrink-0 items-center gap-1.5 border-b border-border/60 px-2.5">
+        <RoleGlyph role={pane.role} status={pane.status} />
+        <span className="min-w-0 flex-1 truncate font-medium text-xs">{pane.title}</span>
+        {autoPreview ? (
+          <span className="hidden shrink-0 text-3xs text-muted-foreground @[360px]:inline">
+            Latest
+          </span>
+        ) : null}
+        {pane.role === null ? null : (
+          <span className="hidden shrink-0 @[320px]:inline">
+            <Badge size="sm" variant="outline">
+              {pane.role.label}
+            </Badge>
+          </span>
+        )}
+        <span className="hidden shrink-0 font-mono text-2xs text-muted-foreground tabular-nums @[240px]:inline">
+          {pane.tokens.total > 0 ? formatTokens(pane.tokens) : STATUS_TEXT[pane.status]}
+        </span>
+        <SharedTooltipTrigger
+          render={
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              aria-label={`Diffs and terminal for ${pane.title}`}
+              onClick={() => onOpenUtilityDrawer(paneRef)}
+            />
+          }
+          side="bottom"
+          label="Diffs & terminal"
+        >
+          <PanelRightIcon className="size-3.5" />
+        </SharedTooltipTrigger>
+        <SharedTooltipTrigger
+          render={
+            <Button
+              size="icon-xs"
+              variant={pinned ? "secondary" : "ghost"}
+              aria-label={pinned ? `Unpin ${pane.title}` : `Pin ${pane.title}`}
+              onClick={onTogglePin}
+            />
+          }
+          side="bottom"
+          label={pinned ? "Unpin" : "Pin in split"}
+        >
+          <PinIcon className="size-3.5" />
+        </SharedTooltipTrigger>
+        <SharedTooltipTrigger
+          render={
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              aria-label={focused ? `Restore grid from ${pane.title}` : `Focus ${pane.title}`}
+              onClick={onToggleFocus}
+            />
+          }
+          side="bottom"
+          label={focused ? "Restore grid" : "Focus pane"}
+        >
+          {focused ? (
+            <Minimize2Icon className="size-3.5" />
+          ) : (
+            <Maximize2Icon className="size-3.5" />
+          )}
+        </SharedTooltipTrigger>
+        {canDismiss ? (
+          <SharedTooltipTrigger
+            render={
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                aria-label={`Close ${pane.title} pane`}
+                onClick={onDismiss}
+              />
+            }
+            side="bottom"
+            label="Close pane"
+          >
+            <XIcon className="size-3.5" />
+          </SharedTooltipTrigger>
+        ) : null}
+      </header>
+      <EmbeddedPaneChat
+        threadRef={paneRef}
+        hostRef={root}
+        background={!focused}
+        onOpenToolDiff={onOpenToolDiff}
+        onRunShellCommand={onRunShellCommand}
+      />
+    </article>
+  );
+}

@@ -281,6 +281,14 @@ describe("route text", () => {
     expect(routeSummary(undefined, nameOf)).toBeNull();
   });
 
+  it("reads an unconfigured role with no models as inheriting, not as a failure", () => {
+    const unconfigured: RoleRoute = { ...base, via: "unconfigured", target: null, skipped: [] };
+    expect(routeSummary(unconfigured, nameOf)).toEqual({
+      ok: true,
+      text: "Inherits orchestrator model",
+    });
+  });
+
   it("lists every skip reason when nothing is usable", () => {
     const none: RoleRoute = {
       ...base,

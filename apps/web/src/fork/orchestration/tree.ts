@@ -2,8 +2,6 @@ import type { TreeNode } from "./wire";
 
 export type TreeFocus = "root" | "leads" | "all";
 
-export const TREE_FOCUSES: ReadonlyArray<TreeFocus> = ["root", "leads", "all"];
-
 export type ForestNode =
   | {
       readonly kind: "thread";

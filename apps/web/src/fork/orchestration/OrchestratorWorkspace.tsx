@@ -1,0 +1,965 @@
+/* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import { useAtomRefresh, useAtomSet, useAtomValue } from "@effect/atom-react";
+import { threadKey } from "@t3tools/client-runtime/state/entities";
+import {
+  AuthOrchestrationOperateScope,
+  AuthRelayConfigureScope,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
+import * as Option from "effect/Option";
+import { AsyncResult } from "effect/reactivity";
+import {
+  AlertTriangleIcon,
+  Columns2Icon,
+  Maximize2Icon,
+  Minimize2Icon,
+  NetworkIcon,
+  PanelLeftIcon,
+  PanelRightIcon,
+  Rows2Icon,
+  Settings2Icon,
+  UsersIcon,
+} from "lucide-react";
+import { type CSSProperties, type PointerEvent, useEffect, useRef, useState } from "react";
+
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import { Input } from "~/components/ui/input";
+import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
+import { Sheet, SheetHeader, SheetPopup, SheetTitle } from "~/components/ui/sheet";
+import { SidebarInset } from "~/components/ui/sidebar";
+import { Switch } from "~/components/ui/switch";
+import type { ToolCallDiffTarget } from "~/diffPanelStore";
+import { useStableCallback } from "~/hooks/useStableCallback";
+import { isEditableFocused } from "~/lib/editableFocus";
+import { observeResize } from "~/lib/observeResize";
+import { cn } from "~/lib/utils";
+import { useQuietThreadShell } from "~/state/entities";
+import { useEnvironmentScope } from "~/state/session";
+import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "~/workspaceTitlebar";
+import { AChatTab } from "../achat/AChatTab";
+import { BindingDialog } from "../achat/BindingDialog";
+import { useFrontsBadgeCount } from "../fronts/FrontsDrawer";
+import { frontsLiveAtomFamily } from "../fronts/liveAtom";
+import { useScriptRunsSummary } from "../workflows/ScriptRunsPanel";
+import { opsAtomFamily, rootEntryAtomFamily, setModeAtom } from "./clientAtoms";
+import { CrewRail } from "./CrewRail";
+import {
+  COORD_MIN_HEIGHT,
+  COORD_MIN_WIDTH,
+  DECK_MOBILE_MAX_WIDTH,
+  DECK_WIDE_PORTRAIT_WIDTH,
+  type DeckOrientationMode,
+  type DeckPrefs,
+  OPS_MIN_WIDTH,
+  OPS_PANE_TABS,
+  type OpsPaneTab,
+  readDeckPrefs,
+  resolveDeckOrientation,
+  selectDeckPanes,
+  writeDeckPrefs,
+} from "./deckState";
+import { EmbeddedPaneChat } from "./EmbeddedPaneChat";
+import { planBadgeCount, todosBadgeCount } from "./holds";
+import { OpsStage } from "./OpsStage";
+import { OrchestrationAccent } from "./OrchestrationAccent";
+import { formatTokens } from "./tree";
+import type { Mode } from "./wire";
+
+const NEXT_ORIENTATION: Record<DeckOrientationMode, DeckOrientationMode> = {
+  auto: "horizontal",
+  horizontal: "vertical",
+  vertical: "auto",
+};
+
+const ORIENTATION_LABEL: Record<DeckOrientationMode, string> = {
+  auto: "Layout: Auto (click for Horizontal)",
+  horizontal: "Layout: Horizontal (click for Vertical)",
+  vertical: "Layout: Vertical (click for Auto)",
+};
+
+const minutesOf = (mode: Mode) => Math.round(mode.quietAfterMs / 60_000);
+
+type ActiveDrawer =
+  | { readonly kind: "crew" }
+  | { readonly kind: "settings" }
+  | {
+      readonly kind: "diff";
+      readonly threadRef: ScopedThreadRef;
+      readonly target?: ToolCallDiffTarget;
+    }
+  | { readonly kind: "shell"; readonly threadRef: ScopedThreadRef; readonly command: string }
+  | null;
+
+export function OrchestratorWorkspace({
+  shown,
+  root,
+  initialFocusThreadId,
+  background,
+}: {
+  readonly shown: ScopedThreadRef;
+  readonly root: ScopedThreadRef;
+  readonly initialFocusThreadId: string | null;
+  readonly background: boolean;
+}) {
+  const [prefs, setPrefsState] = useState<DeckPrefs>(() => {
+    const stored = readDeckPrefs(root.threadId);
+    return initialFocusThreadId !== null ? { ...stored, opsTab: "agents" } : stored;
+  });
+  const [focusedPaneId, setFocusedPaneId] = useState<string | null>(initialFocusThreadId);
+  const [opsExpanded, setOpsExpanded] = useState(false);
+  const [coordExpanded, setCoordExpanded] = useState(false);
+  const [activeDrawer, setActiveDrawer] = useState<ActiveDrawer>(null);
+  const [mobileView, setMobileView] = useState<"coord" | "ops">("coord");
+  const [size, setSize] = useState({ width: 1600, height: 960 });
+  const [dragging, setDragging] = useState(false);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+
+  const attachBody = useStableCallback((node: HTMLDivElement | null) => {
+    bodyRef.current = node;
+    if (node === null) return undefined;
+    const measure = () => setSize({ width: node.clientWidth, height: node.clientHeight });
+    measure();
+    return observeResize(node, measure);
+  });
+
+  const updatePrefs = useStableCallback((next: DeckPrefs) => {
+    setPrefsState(next);
+    writeDeckPrefs(root.threadId, next);
+  });
+
+  const selectOpsTab = useStableCallback((tab: OpsPaneTab) => {
+    setCoordExpanded(false);
+    updatePrefs({ ...prefs, opsTab: tab });
+    if (size.width <= DECK_MOBILE_MAX_WIDTH) setMobileView("ops");
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- workspace stage and escape shortcuts held while mounted
+  useEffect(() => {
+    if (background) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) {
+        return;
+      }
+      if (event.key === "Escape") {
+        setActiveDrawer(null);
+        setFocusedPaneId(null);
+        setOpsExpanded(false);
+        setCoordExpanded(false);
+        return;
+      }
+      if (isEditableFocused(event.target)) return;
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey) {
+        if (event.key.toLowerCase() === "y") {
+          event.preventDefault();
+          selectOpsTab("todos");
+        }
+        return;
+      }
+      if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey) {
+        const index = Number(event.key) - 1;
+        const targetTab = OPS_PANE_TABS[index];
+        if (targetTab !== undefined) {
+          event.preventDefault();
+          selectOpsTab(targetTab);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [background, selectOpsTab]);
+
+  const opsAtom = opsAtomFamily(threadKey(root));
+  const opsResult = Option.getOrUndefined(AsyncResult.value(useAtomValue(opsAtom)));
+  const refreshOps = useAtomRefresh(opsAtom);
+  const ops = opsResult?._tag === "Ok" ? opsResult.data : undefined;
+
+  const entry = useAtomValue(rootEntryAtomFamily(root.threadId));
+  const rootShell = useQuietThreadShell(root);
+  const live = useAtomValue(frontsLiveAtomFamily(threadKey(root)));
+  const todoFallback = useFrontsBadgeCount(root, live);
+  const scripts = useScriptRunsSummary(root);
+
+  const tree = ops?.tree ?? [];
+  const selection = selectDeckPanes(tree, root.threadId, prefs, focusedPaneId);
+  const pinnedSet = new Set(prefs.pinnedIds);
+  const openPaneIds = new Set(selection.panes.map((pane) => pane.threadId));
+
+  const rootNode = tree.find((node) => node.threadId === root.threadId);
+  const decisionCount = planBadgeCount(ops?.holds);
+  const openFlags = ops?.flags ?? [];
+  const waitingInput = selection.sortedMembers.filter(
+    (node) => node.status === "input" || node.pendingQuestion,
+  );
+  const attentionCount = decisionCount + waitingInput.length + openFlags.length;
+  const cooldownCount = ops?.roles?.cooldowns.length ?? 0;
+
+  const plan = ops?.plan?.plan ?? null;
+  const planNodes = ops?.plan?.nodes ?? [];
+  const planDone = planNodes.filter((node) => node.status === "done").length;
+
+  const tabCounts: Record<OpsPaneTab, number> = {
+    agents: selection.activeCount > 0 ? selection.activeCount : selection.panes.length,
+    plan: decisionCount,
+    todos:
+      ops?.todos === undefined
+        ? todoFallback
+        : todosBadgeCount(ops.todos, openFlags, root.threadId),
+    scripts: scripts.running,
+    usage: cooldownCount,
+  };
+
+  const orientation = resolveDeckOrientation(prefs.orientation, size.width, size.height);
+  const portrait = orientation === "vertical";
+  const isMobile = size.width > 0 && size.width <= DECK_MOBILE_MAX_WIDTH;
+  const canShowInlineRail = !portrait && size.width >= 1220;
+  const showInlineRail = canShowInlineRail && prefs.crewRailOpen && !opsExpanded && !coordExpanded;
+
+  const selectAgent = (threadId: string) => {
+    setCoordExpanded(false);
+    setFocusedPaneId(null);
+    updatePrefs({
+      ...prefs,
+      opsTab: "agents",
+      pinnedIds: [threadId],
+      dismissedIds: prefs.dismissedIds.filter((id) => id !== threadId),
+    });
+    setActiveDrawer(null);
+    if (isMobile) setMobileView("ops");
+  };
+
+  const addSplitAgent = (threadId: string) => {
+    setCoordExpanded(false);
+    setFocusedPaneId(null);
+    const base = selection.autoSelectedIdle
+      ? selection.panes.map((pane) => pane.threadId)
+      : prefs.pinnedIds;
+    const nextPinned = [...base.filter((id) => id !== threadId), threadId];
+    updatePrefs({
+      ...prefs,
+      opsTab: "agents",
+      pinnedIds: nextPinned,
+      dismissedIds: prefs.dismissedIds.filter((id) => id !== threadId),
+    });
+    setActiveDrawer(null);
+    if (isMobile) setMobileView("ops");
+  };
+
+  const togglePin = (threadId: string) => {
+    const nextPinned = pinnedSet.has(threadId)
+      ? prefs.pinnedIds.filter((id) => id !== threadId)
+      : [...prefs.pinnedIds, threadId];
+    updatePrefs({
+      ...prefs,
+      pinnedIds: nextPinned,
+      dismissedIds: prefs.dismissedIds.filter((id) => id !== threadId),
+    });
+  };
+
+  const dismissPane = (threadId: string) => {
+    if (focusedPaneId === threadId) setFocusedPaneId(null);
+    updatePrefs({
+      ...prefs,
+      pinnedIds: prefs.pinnedIds.filter((id) => id !== threadId),
+      dismissedIds: prefs.dismissedIds.includes(threadId)
+        ? prefs.dismissedIds
+        : [...prefs.dismissedIds, threadId],
+    });
+  };
+
+  const openToolDiff = (target: ToolCallDiffTarget, threadRef: ScopedThreadRef) =>
+    setActiveDrawer({ kind: "diff", threadRef, target });
+  const runShellCommand = (command: string, threadRef: ScopedThreadRef) =>
+    setActiveDrawer({ kind: "shell", threadRef, command });
+
+  const onSplitterDown = (event: PointerEvent<HTMLDivElement>) => {
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setDragging(true);
+  };
+
+  const onSplitterMove = (event: PointerEvent<HTMLDivElement>) => {
+    if (!dragging || bodyRef.current === null) return;
+    const rect = bodyRef.current.getBoundingClientRect();
+    if (portrait) {
+      const clampedH = Math.max(
+        COORD_MIN_HEIGHT,
+        Math.min(rect.height - 240, rect.bottom - event.clientY),
+      );
+      updatePrefs({
+        ...prefs,
+        coordHeightRatio: Number((clampedH / Math.max(1, rect.height)).toFixed(3)),
+      });
+    } else {
+      const railOffset = showInlineRail ? 280 : 0;
+      const availableW = Math.max(1, rect.width - railOffset);
+      const clampedOpsW = Math.max(
+        OPS_MIN_WIDTH,
+        Math.min(availableW - COORD_MIN_WIDTH, rect.right - event.clientX),
+      );
+      updatePrefs({ ...prefs, opsRatio: Number((clampedOpsW / availableW).toFixed(3)) });
+    }
+  };
+
+  const onSplitterUp = () => setDragging(false);
+
+  const openDecisions = (ops?.holds?.waiting ?? []).filter((item) => item.kind === "plan_decision");
+  const firstDecision = openDecisions[0];
+  const firstInput = waitingInput[0];
+  const firstFlag = openFlags[0];
+
+  const showCoord = !opsExpanded && (!isMobile || mobileView === "coord");
+  const showOps = !coordExpanded && (!isMobile || mobileView === "ops");
+
+  const opsStyle: CSSProperties | undefined =
+    opsExpanded || isMobile
+      ? { flex: "1 1 auto", width: "100%", height: "100%" }
+      : portrait
+        ? { flex: "1 1 0%", minHeight: "240px", width: "100%" }
+        : { width: `${Math.round(Math.min(0.64, Math.max(0.28, prefs.opsRatio)) * 100)}%` };
+
+  const coordStyle: CSSProperties | undefined =
+    coordExpanded || isMobile
+      ? { flex: "1 1 auto", width: "100%", height: "100%" }
+      : portrait
+        ? {
+            height: `${Math.round(Math.min(0.65, Math.max(0.28, prefs.coordHeightRatio)) * 100)}%`,
+            width: "100%",
+          }
+        : { flex: "1 1 0%", minWidth: `${COORD_MIN_WIDTH}px` };
+
+  return (
+    <SidebarInset
+      className="h-svh min-h-0 overflow-hidden overscroll-y-none md:h-dvh"
+      inert={background}
+    >
+      <OrchestrationAccent />
+      <div
+        data-umcode-orch-workspace="root"
+        data-umcode-deck-orientation={orientation}
+        className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground"
+      >
+        <header
+          className={cn(
+            "drag-region flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center gap-3 border-b border-border/70 bg-background pl-(--workspace-gutter-start) pr-(--workspace-gutter-end) wco:pr-(--workspace-native-controls-inset)",
+            COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
+          )}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden [-webkit-app-region:no-drag]">
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  size="icon-xs"
+                  variant={showInlineRail || activeDrawer?.kind === "crew" ? "secondary" : "ghost"}
+                  aria-label="Toggle crew and roles rail"
+                  onClick={() => {
+                    if (canShowInlineRail) {
+                      updatePrefs({ ...prefs, crewRailOpen: !prefs.crewRailOpen });
+                    } else {
+                      setActiveDrawer((current) =>
+                        current?.kind === "crew" ? null : { kind: "crew" },
+                      );
+                    }
+                  }}
+                />
+              }
+              side="bottom"
+              label={canShowInlineRail ? "Toggle Crew rail" : "Open Crew & Roles"}
+            >
+              {canShowInlineRail ? (
+                <PanelLeftIcon className="size-3.5" />
+              ) : (
+                <UsersIcon className="size-3.5" />
+              )}
+            </SharedTooltipTrigger>
+
+            <NetworkIcon
+              aria-hidden
+              className="size-4 shrink-0"
+              style={{ color: "var(--umcode-orch-accent)" }}
+            />
+            <span className="truncate font-medium text-sm">
+              {rootShell?.title ?? rootNode?.title ?? "Orchestrator Workspace"}
+            </span>
+          </div>
+
+          <div className="hidden shrink-0 items-center gap-1 rounded-lg border border-border/70 bg-secondary/25 px-1.5 py-1 text-2xs font-mono tabular-nums lg:flex [-webkit-app-region:no-drag]">
+            <button
+              type="button"
+              onClick={() => selectOpsTab("agents")}
+              className="inline-flex items-center gap-1.5 rounded px-2 py-0.5 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+            >
+              <span
+                className={cn(
+                  "size-1.5 rounded-full",
+                  selection.activeCount > 0 ? "bg-success" : "bg-muted-foreground/50",
+                )}
+              />
+              <span>
+                {selection.activeCount > 0
+                  ? `${selection.activeCount} live`
+                  : `${selection.sortedMembers.length} runs`}
+              </span>
+            </button>
+
+            <span aria-hidden className="text-border">
+              /
+            </span>
+
+            <button
+              type="button"
+              onClick={() => selectOpsTab("plan")}
+              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+            >
+              <span>{plan === null ? "Plan" : `${planDone}/${planNodes.length} plan`}</span>
+              {decisionCount > 0 ? (
+                <span className="text-warning">· {decisionCount} hold</span>
+              ) : null}
+            </button>
+
+            <span aria-hidden className="text-border">
+              /
+            </span>
+
+            <button
+              type="button"
+              onClick={() => selectOpsTab("todos")}
+              className="rounded px-2 py-0.5 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+            >
+              {tabCounts.todos} todos
+            </button>
+
+            <span aria-hidden className="text-border">
+              /
+            </span>
+
+            <button
+              type="button"
+              onClick={() => selectOpsTab("usage")}
+              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+            >
+              <span>{rootNode === undefined ? "Usage" : formatTokens(rootNode.tokens)}</span>
+              {cooldownCount > 0 ? (
+                <span className="text-warning">· {cooldownCount} cd</span>
+              ) : null}
+            </button>
+          </div>
+
+          <div className="flex min-w-0 flex-1 items-center justify-end gap-1.5 [-webkit-app-region:no-drag]">
+            {entry === undefined ? null : (
+              <span className="hidden font-mono text-2xs text-muted-foreground xl:inline">
+                d{entry.maxDepth} · max {entry.maxActive}
+              </span>
+            )}
+
+            {attentionCount > 0 ? (
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => selectOpsTab(decisionCount > 0 ? "plan" : "todos")}
+              >
+                <AlertTriangleIcon className="size-3.5 text-warning" />
+                <span>
+                  {attentionCount} {attentionCount === 1 ? "hold" : "holds"}
+                </span>
+              </Button>
+            ) : null}
+
+            {isMobile ? (
+              <div className="flex items-center gap-0.5 rounded-md border border-border/70 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setMobileView("coord")}
+                  className={cn(
+                    "rounded px-2 py-0.5 text-2xs font-medium",
+                    mobileView === "coord"
+                      ? "bg-secondary text-foreground"
+                      : "text-muted-foreground",
+                  )}
+                >
+                  Coord
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMobileView("ops")}
+                  className={cn(
+                    "rounded px-2 py-0.5 text-2xs font-medium",
+                    mobileView === "ops" ? "bg-secondary text-foreground" : "text-muted-foreground",
+                  )}
+                >
+                  Ops
+                </button>
+              </div>
+            ) : (
+              <SharedTooltipTrigger
+                render={
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={ORIENTATION_LABEL[prefs.orientation]}
+                    onClick={() =>
+                      updatePrefs({
+                        ...prefs,
+                        orientation: NEXT_ORIENTATION[prefs.orientation],
+                      })
+                    }
+                  />
+                }
+                side="bottom"
+                label={ORIENTATION_LABEL[prefs.orientation]}
+              >
+                {portrait ? (
+                  <Rows2Icon className="size-3.5" />
+                ) : (
+                  <Columns2Icon className="size-3.5" />
+                )}
+              </SharedTooltipTrigger>
+            )}
+
+            <Button
+              size="icon-xs"
+              variant={activeDrawer?.kind === "settings" ? "secondary" : "ghost"}
+              aria-label="Orchestrator settings"
+              onClick={() =>
+                setActiveDrawer((current) =>
+                  current?.kind === "settings" ? null : { kind: "settings" },
+                )
+              }
+            >
+              <Settings2Icon className="size-3.5" />
+            </Button>
+          </div>
+        </header>
+
+        {firstDecision !== undefined || firstInput !== undefined || firstFlag !== undefined ? (
+          <div
+            role="status"
+            data-umcode-action-strip
+            className="flex shrink-0 items-center justify-between gap-3 border-b border-warning/30 bg-warning/10 px-3.5 py-1.5 text-xs"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <Badge size="sm" variant="warning">
+                {firstDecision !== undefined
+                  ? "Decision"
+                  : firstInput !== undefined
+                    ? "Needs input"
+                    : "Flag"}
+              </Badge>
+              <span className="truncate">
+                {firstDecision !== undefined
+                  ? firstDecision.title
+                  : firstInput !== undefined
+                    ? `${firstInput.title} is waiting for your input`
+                    : `${firstFlag?.kind ?? "Alert"} needs attention`}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {firstDecision !== undefined ? (
+                <Button size="xs" variant="outline" onClick={() => selectOpsTab("plan")}>
+                  Resolve in Plan
+                </Button>
+              ) : firstInput !== undefined ? (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => {
+                    selectAgent(firstInput.threadId);
+                    setFocusedPaneId(firstInput.threadId);
+                  }}
+                >
+                  Focus agent
+                </Button>
+              ) : (
+                <Button size="xs" variant="outline" onClick={() => selectOpsTab("todos")}>
+                  Inspect in Todos
+                </Button>
+              )}
+            </div>
+          </div>
+        ) : null}
+
+        <div ref={attachBody} className="flex min-h-0 flex-1 overflow-hidden">
+          {showInlineRail ? (
+            <CrewRail
+              rootThreadId={root.threadId}
+              tree={tree}
+              members={selection.sortedMembers}
+              openPaneIds={openPaneIds}
+              ops={ops}
+              onSelectAgent={selectAgent}
+              onAddSplitAgent={addSplitAgent}
+              onOpenScripts={() => selectOpsTab("scripts")}
+              onOpenRoles={() => selectOpsTab("usage")}
+            />
+          ) : null}
+
+          <div
+            className={cn(
+              "flex min-h-0 min-w-0 flex-1 overflow-hidden",
+              portrait ? "flex-col-reverse" : "flex-row",
+            )}
+          >
+            {showCoord ? (
+              <section
+                aria-label="Coordinator"
+                data-umcode-pane="coordinator"
+                className="flex min-h-0 min-w-0 shrink-0 flex-col bg-background"
+                style={coordStyle}
+              >
+                <div
+                  className="h-0.5 w-full shrink-0"
+                  style={{ background: "var(--umcode-orch-accent)" }}
+                />
+                <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3">
+                  <span className="flex items-center gap-1.5 text-2xs font-medium uppercase tracking-wider text-muted-foreground">
+                    <span
+                      aria-hidden
+                      className="size-1.5 rounded-full"
+                      style={{ background: "var(--umcode-orch-accent)" }}
+                    />
+                    Coordinator
+                  </span>
+                  <div className="flex items-center gap-0.5">
+                    <SharedTooltipTrigger
+                      render={
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label="Open diffs and terminal drawer"
+                          onClick={() => setActiveDrawer({ kind: "diff", threadRef: root })}
+                        />
+                      }
+                      side="bottom"
+                      label="Diffs & terminal"
+                    >
+                      <PanelRightIcon className="size-3.5" />
+                    </SharedTooltipTrigger>
+                    <SharedTooltipTrigger
+                      render={
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label={
+                            coordExpanded ? "Restore 3-zone workspace" : "Maximize coordinator"
+                          }
+                          onClick={() => {
+                            setOpsExpanded(false);
+                            setCoordExpanded((current) => !current);
+                          }}
+                        />
+                      }
+                      side="bottom"
+                      label={coordExpanded ? "Restore workspace" : "Maximize coordinator"}
+                    >
+                      {coordExpanded ? (
+                        <Minimize2Icon className="size-3.5" />
+                      ) : (
+                        <Maximize2Icon className="size-3.5" />
+                      )}
+                    </SharedTooltipTrigger>
+                  </div>
+                </div>
+                <EmbeddedPaneChat
+                  threadRef={root}
+                  hostRef={root}
+                  background={false}
+                  onOpenToolDiff={openToolDiff}
+                  onRunShellCommand={runShellCommand}
+                />
+              </section>
+            ) : null}
+
+            {showCoord && showOps && !isMobile ? (
+              <div
+                role="separator"
+                aria-orientation={portrait ? "horizontal" : "vertical"}
+                aria-label="Resize coordinator and operations panes"
+                onPointerDown={onSplitterDown}
+                onPointerMove={onSplitterMove}
+                onPointerUp={onSplitterUp}
+                onPointerCancel={onSplitterUp}
+                className={cn(
+                  "shrink-0 select-none transition-colors",
+                  portrait
+                    ? "flex h-2 w-full cursor-row-resize items-center justify-center border-y border-border/70 bg-background"
+                    : "w-1 cursor-col-resize bg-border/70",
+                  dragging ? "bg-primary/50" : "hover:bg-primary/35",
+                )}
+              >
+                {portrait ? (
+                  <span className="h-0.5 w-10 rounded-full bg-muted-foreground/35" />
+                ) : null}
+              </div>
+            ) : null}
+
+            {showOps ? (
+              <div
+                className="flex min-h-0 min-w-0 shrink-0 flex-col overflow-hidden"
+                style={opsStyle}
+              >
+                <OpsStage
+                  shown={shown}
+                  root={root}
+                  ops={ops}
+                  selection={selection}
+                  activeTab={prefs.opsTab}
+                  tabCounts={tabCounts}
+                  pinnedSet={pinnedSet}
+                  focusedPaneId={focusedPaneId}
+                  opsExpanded={opsExpanded}
+                  portrait={portrait}
+                  widePortrait={portrait && size.width >= DECK_WIDE_PORTRAIT_WIDTH}
+                  live={live}
+                  scripts={scripts}
+                  onSelectTab={selectOpsTab}
+                  onToggleExpand={() => {
+                    setCoordExpanded(false);
+                    setOpsExpanded((current) => !current);
+                  }}
+                  onTogglePin={togglePin}
+                  onFocusPane={setFocusedPaneId}
+                  onDismissPane={dismissPane}
+                  onSwapInPane={addSplitAgent}
+                  onRefreshOps={refreshOps}
+                  onOpenToolDiff={openToolDiff}
+                  onRunShellCommand={runShellCommand}
+                  onOpenUtilityDrawer={(threadRef) => setActiveDrawer({ kind: "diff", threadRef })}
+                />
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </div>
+
+      <Sheet
+        open={activeDrawer !== null}
+        onOpenChange={(open) => {
+          if (!open) setActiveDrawer(null);
+        }}
+      >
+        <SheetPopup side={activeDrawer?.kind === "crew" ? "left" : "right"}>
+          <SheetHeader>
+            <SheetTitle>
+              {activeDrawer?.kind === "crew"
+                ? "Crew & Roles"
+                : activeDrawer?.kind === "settings"
+                  ? "Orchestrator Settings"
+                  : activeDrawer?.kind === "shell"
+                    ? "Shell Command"
+                    : "Workspace Diff"}
+            </SheetTitle>
+          </SheetHeader>
+          {activeDrawer?.kind === "crew" ? (
+            <div className="flex min-h-0 flex-1 overflow-hidden">
+              <CrewRail
+                rootThreadId={root.threadId}
+                tree={tree}
+                members={selection.sortedMembers}
+                openPaneIds={openPaneIds}
+                ops={ops}
+                onSelectAgent={selectAgent}
+                onAddSplitAgent={addSplitAgent}
+                onOpenScripts={() => {
+                  setActiveDrawer(null);
+                  selectOpsTab("scripts");
+                }}
+                onOpenRoles={() => {
+                  setActiveDrawer(null);
+                  selectOpsTab("usage");
+                }}
+              />
+            </div>
+          ) : activeDrawer?.kind === "settings" ? (
+            <div className="min-h-0 flex-1 overflow-y-auto p-4">
+              <WorkspaceSettingsBody root={root} mode={ops?.mode} onChanged={refreshOps} />
+            </div>
+          ) : activeDrawer?.kind === "shell" ? (
+            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4 text-xs text-muted-foreground">
+              <pre className="overflow-x-auto rounded-md border bg-card p-3 font-mono text-foreground">
+                {activeDrawer.command}
+              </pre>
+            </div>
+          ) : activeDrawer?.kind === "diff" ? (
+            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4 text-xs text-muted-foreground">
+              <p>
+                Tool diffs and shell outputs from embedded panes open here without spawning a
+                permanent extra column.
+              </p>
+            </div>
+          ) : null}
+        </SheetPopup>
+      </Sheet>
+    </SidebarInset>
+  );
+}
+
+function WorkspaceSettingsBody({
+  root,
+  mode,
+  onChanged,
+}: {
+  readonly root: ScopedThreadRef;
+  readonly mode: Mode | undefined;
+  readonly onChanged: () => void;
+}) {
+  const canOperate = useEnvironmentScope(root.environmentId, AuthOrchestrationOperateScope);
+  const canConfigureChat = useEnvironmentScope(root.environmentId, AuthRelayConfigureScope);
+  const save = useAtomSet(setModeAtom, { mode: "promiseExit" });
+  const opsResult = Option.getOrUndefined(
+    AsyncResult.value(useAtomValue(opsAtomFamily(threadKey(root)))),
+  );
+  const binding = opsResult?._tag === "Ok" ? (opsResult.data.achat ?? null) : null;
+
+  const [depth, setDepth] = useState(() => String(mode?.maxDepth ?? 3));
+  const [active, setActive] = useState(() => String(mode?.maxActive ?? 24));
+  const [quiet, setQuiet] = useState(() => String(mode ? minutesOf(mode) : 9));
+  const [scripts, setScripts] = useState(() => mode?.scriptsForLeads ?? true);
+  const [message, setMessage] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+
+  const submit = async () => {
+    if (mode === undefined) return;
+    const nextDepth = Number(depth);
+    const nextActive = Number(active);
+    const nextQuiet = Number(quiet);
+    if (!Number.isInteger(nextDepth) || nextDepth < 1 || nextDepth > 6) {
+      setMessage("Max depth must be a whole number from 1 to 6.");
+      return;
+    }
+    if (!Number.isInteger(nextActive) || nextActive < 1 || nextActive > 64) {
+      setMessage("Max active agents must be a whole number from 1 to 64.");
+      return;
+    }
+    if (!Number.isInteger(nextQuiet) || nextQuiet < 1 || nextQuiet > 60) {
+      setMessage("Quiet threshold must be a whole number from 1 to 60 minutes.");
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    const exit = await save({
+      threadId: root.threadId,
+      request: {
+        enabled: true,
+        maxDepth: nextDepth,
+        maxActive: nextActive,
+        quietAfterMs: nextQuiet * 60_000,
+        scriptsForLeads: scripts,
+        expectedRevision: mode.revision,
+      },
+    });
+    setBusy(false);
+    if (exit._tag === "Failure") {
+      setMessage("Could not save settings.");
+      return;
+    }
+    if (exit.value._tag === "Done") {
+      setMessage("Settings saved.");
+      onChanged();
+      return;
+    }
+    setMessage(
+      exit.value._tag === "Stale"
+        ? "Settings changed in another window. Close and reopen to edit."
+        : exit.value.message,
+    );
+  };
+
+  return (
+    <div className="flex flex-col gap-5 text-sm">
+      <div className="rounded-lg border bg-card p-3">
+        <div className="font-medium text-xs">One-way Orchestrator Mode</div>
+        <p className="mt-1 text-xs text-muted-foreground">
+          This thread runs permanently as an Orchestrator Workspace. Runtime limits below stay
+          editable.
+        </p>
+      </div>
+
+      <div className="flex flex-col gap-3">
+        <label className="flex flex-col gap-1 text-xs">
+          <span>Max depth (1–6)</span>
+          <Input
+            size="sm"
+            inputMode="numeric"
+            value={depth}
+            disabled={!canOperate || mode === undefined}
+            onChange={(event) => setDepth(event.target.value)}
+          />
+        </label>
+        <label className="flex flex-col gap-1 text-xs">
+          <span>Max active agents (1–64)</span>
+          <Input
+            size="sm"
+            inputMode="numeric"
+            value={active}
+            disabled={!canOperate || mode === undefined}
+            onChange={(event) => setActive(event.target.value)}
+          />
+        </label>
+        <label className="flex flex-col gap-1 text-xs">
+          <span>Quiet watchdog (minutes, 1–60)</span>
+          <Input
+            size="sm"
+            inputMode="numeric"
+            value={quiet}
+            disabled={!canOperate || mode === undefined}
+            onChange={(event) => setQuiet(event.target.value)}
+          />
+        </label>
+        <label className="flex items-center justify-between gap-2 text-xs">
+          <span>Allow scripts for leads</span>
+          <Switch
+            checked={scripts}
+            disabled={!canOperate || mode === undefined}
+            onCheckedChange={setScripts}
+          />
+        </label>
+        {message === null ? null : <p className="text-xs text-muted-foreground">{message}</p>}
+        <Button
+          size="sm"
+          disabled={busy || !canOperate || mode === undefined}
+          onClick={() => void submit()}
+        >
+          {busy ? "Saving…" : "Save settings"}
+        </Button>
+      </div>
+
+      <div className="border-t pt-4">
+        {binding !== null ? (
+          <AChatTab
+            threadId={root.threadId}
+            binding={binding}
+            canConfigure={canConfigureChat && canOperate}
+            onBindingChanged={onChanged}
+            onBindingRevoked={onChanged}
+          />
+        ) : (
+          <div className="flex flex-col gap-2">
+            <div className="font-medium text-xs">Agent Chat Relay</div>
+            <p className="text-xs text-muted-foreground">
+              No Agent Chat channel bound to this workspace.
+            </p>
+            <div>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={!canConfigureChat || !canOperate}
+                onClick={() => setChatOpen(true)}
+              >
+                Bind Agent Chat…
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <BindingDialog
+        open={chatOpen}
+        onOpenChange={setChatOpen}
+        environmentId={root.environmentId}
+        threadId={root.threadId}
+        binding={binding}
+        onSaved={onChanged}
+      />
+    </div>
+  );
+}

@@ -137,8 +137,8 @@ export function RolesView({
   );
 
   return (
-    <div className="flex flex-col gap-3">
-      <div role="group" aria-label="Role scope" className="flex gap-1">
+    <div className="flex min-w-0 flex-col gap-3 overflow-x-hidden">
+      <div role="group" aria-label="Role scope" className="flex flex-wrap gap-1">
         {SCOPES.map((option) => (
           <button
             key={option.id}
@@ -169,8 +169,8 @@ export function RolesView({
           {message}
         </p>
       )}
-      <div className="flex flex-col gap-2">{core.map(card)}</div>
-      <div className="flex flex-col gap-2">
+      <div className="flex min-w-0 flex-col gap-2">{core.map(card)}</div>
+      <div className="flex min-w-0 flex-col gap-2">
         <button
           type="button"
           aria-expanded={otherOpen}

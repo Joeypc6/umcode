@@ -567,6 +567,7 @@ export const OrchErrorCode = Schema.Literals([
   "member_not_found",
   "not_top_level",
   "stale",
+  "irreversible_mode",
   "limit_reached",
   "not_found",
   "bad_request",

@@ -1,6 +1,14 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
 import type { EnvironmentId, ProviderInstanceId, ServerProvider } from "@t3tools/contracts";
-import { ArrowDownIcon, ArrowUpIcon, EllipsisIcon, GripVerticalIcon, LockIcon } from "lucide-react";
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  ChevronRightIcon,
+  EllipsisIcon,
+  GripVerticalIcon,
+  LockIcon,
+  SlidersHorizontalIcon,
+} from "lucide-react";
 import { type KeyboardEvent, type PointerEvent, useRef, useState } from "react";
 
 import { EffortGlyph, resolveEffortGlyph } from "~/components/chat/EffortGlyph";
@@ -213,8 +221,8 @@ function LimitFields({
     });
   };
   return (
-    <div className="flex flex-wrap items-end gap-2 text-xs">
-      <label className="flex flex-col gap-0.5">
+    <div className="flex min-w-0 flex-wrap items-end gap-2 text-xs">
+      <label className="flex min-w-0 flex-col gap-0.5">
         Max concurrent
         <Input
           size="compact"
@@ -222,7 +230,7 @@ function LimitFields({
           min={1}
           max={64}
           placeholder="Unlimited"
-          className="w-24"
+          className="w-24 max-w-full min-w-0"
           disabled={disabled}
           aria-invalid={!parsedCap.ok}
           value={cap}
@@ -230,11 +238,11 @@ function LimitFields({
           onBlur={commit}
         />
       </label>
-      <label className="flex flex-col gap-0.5">
+      <label className="flex min-w-0 flex-col gap-0.5">
         Pool name
         <Input
           size="compact"
-          className="w-28"
+          className="w-28 max-w-full min-w-0"
           placeholder="None"
           maxLength={32}
           disabled={disabled}
@@ -258,6 +266,7 @@ export function RoleCard(props: CardProps) {
   } | null>(null);
   const [drag, setDrag] = useState<{ readonly from: number; readonly over: number } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [limitsOpen, setLimitsOpen] = useState<boolean | null>(null);
   const listRef = useRef<HTMLOListElement>(null);
 
   const editable =
@@ -325,13 +334,16 @@ export function RoleCard(props: CardProps) {
   };
 
   const hasLimit = role.maxConcurrent !== null || role.poolName !== null;
+  const hasModels = rows.length > 0 || view.inherited.length > 0;
+  const canShowLimits = scope === "global" && (props.canEdit || hasLimit);
+  const showLimits = limitsOpen ?? hasLimit;
   return (
     <article
       aria-label={role.label}
       data-umcode-role={role.slug}
-      className="flex flex-col gap-2 rounded-lg border bg-background p-3"
+      className="flex min-w-0 flex-col gap-2 overflow-x-hidden rounded-lg border bg-background p-3"
     >
-      <header className="flex flex-wrap items-center gap-x-2 gap-y-1">
+      <header className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
         <RoleGlyph role={role} />
         <h3 className="min-w-0 flex-1 truncate font-medium text-sm">{role.label}</h3>
         {inherits === null ? null : (
@@ -374,7 +386,7 @@ export function RoleCard(props: CardProps) {
         <p
           data-umcode-route={summary.ok ? "ok" : "none"}
           className={cn(
-            "text-xs",
+            "min-w-0 break-words text-xs",
             summary.ok ? "text-muted-foreground" : "text-destructive-foreground",
           )}
         >
@@ -393,110 +405,133 @@ export function RoleCard(props: CardProps) {
           Override for this root
         </label>
       ) : null}
-      {rows.length === 0 && view.inherited.length === 0 ? (
+      {!hasModels && summary === null ? (
         <p className="text-muted-foreground text-xs">No models yet.</p>
       ) : null}
-      <ol ref={listRef} className="flex flex-col gap-1">
-        {rows.map((entry, index) => {
-          const provider = providers.find(
-            (candidate) => candidate.instanceId === entry.providerInstanceId,
-          );
-          const instance = entries.find(
-            (candidate) => candidate.instanceId === entry.providerInstanceId,
-          );
-          const missing =
-            providers.length > 0 &&
-            (provider === undefined ||
-              !provider.models.some((model) => model.slug === entry.model));
-          const state = entryState({ entry, route, cooldowns, now, missing });
-          const cooling =
-            cooldownFor(cooldowns, entry.providerInstanceId, entry.model, now) !== undefined;
-          return (
-            <li
-              key={keys[index]}
-              data-chain-row={index}
-              className={cn(
-                "flex items-center gap-1.5 rounded-md border px-1.5 py-1",
-                drag?.over === index && drag.from !== index && "border-primary",
-                entry.disabled === true && "opacity-60",
-              )}
-            >
-              {canEditChain ? (
-                <button
-                  type="button"
-                  aria-label={`Reorder ${rowLabel(index)}`}
-                  className="inline-flex size-5 shrink-0 cursor-grab touch-none items-center justify-center rounded-sm text-muted-foreground hover:bg-accent/50"
-                  onPointerDown={(event) => onPointerDown(event, index)}
-                  onPointerMove={onPointerMove}
-                  onPointerUp={onPointerUp}
-                  onPointerCancel={() => setDrag(null)}
-                  onKeyDown={(event) => onHandleKey(event, index)}
-                >
-                  <GripVerticalIcon aria-hidden className="size-3.5" />
-                </button>
-              ) : (
-                <LockIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
-              )}
-              <span className="w-16 shrink-0 text-2xs text-muted-foreground">
-                {rowLabel(index)}
-              </span>
-              <EntryIdentity entry={entry} provider={provider} instance={instance} />
-              <SharedTooltipTrigger
-                render={<Badge size="sm" variant={CHIP_VARIANT[state.tone]} tabIndex={0} />}
-                label={state.detail ?? state.text}
+      {hasModels ? (
+        <ol ref={listRef} className="flex min-w-0 flex-col gap-1">
+          {rows.map((entry, index) => {
+            const provider = providers.find(
+              (candidate) => candidate.instanceId === entry.providerInstanceId,
+            );
+            const instance = entries.find(
+              (candidate) => candidate.instanceId === entry.providerInstanceId,
+            );
+            const missing =
+              providers.length > 0 &&
+              (provider === undefined ||
+                !provider.models.some((model) => model.slug === entry.model));
+            const state = entryState({ entry, route, cooldowns, now, missing });
+            const cooling =
+              cooldownFor(cooldowns, entry.providerInstanceId, entry.model, now) !== undefined;
+            return (
+              <li
+                key={keys[index]}
+                data-chain-row={index}
+                className={cn(
+                  "flex min-w-0 items-center gap-1.5 rounded-md border px-1.5 py-1",
+                  drag?.over === index && drag.from !== index && "border-primary",
+                  entry.disabled === true && "opacity-60",
+                )}
               >
-                {state.text}
-              </SharedTooltipTrigger>
-              <RowMenu
-                entry={entry}
-                index={index}
-                cooling={cooling}
-                canEdit={canEditChain}
-                canCool={props.canCool}
-                onToggle={() => void commit({ kind: "toggleEntry", entry, index })}
-                onRemove={() => void commit({ kind: "removeEntry", entry, index })}
-                actions={actions}
-              />
-            </li>
-          );
-        })}
-        {view.inherited.map(({ entry, from }, index) => {
-          const inheritedKey = inheritedKeys[index];
-          const provider = providers.find(
-            (candidate) => candidate.instanceId === entry.providerInstanceId,
-          );
-          const instance = entries.find(
-            (candidate) => candidate.instanceId === entry.providerInstanceId,
-          );
-          return (
-            <li
-              key={`inherited:${from}:${inheritedKey}`}
-              data-chain-inherited={from}
-              className="flex items-center gap-1.5 rounded-md border border-dashed px-1.5 py-1 opacity-70"
-            >
-              <LockIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
-              <span className="w-16 shrink-0 text-2xs text-muted-foreground">
-                {rowLabel(rows.length + index)}
-              </span>
-              <EntryIdentity entry={entry} provider={provider} instance={instance} />
-              <Badge size="sm" variant="outline">
-                from {roles.find((candidate) => candidate.slug === from)?.label ?? from}
-              </Badge>
-            </li>
-          );
-        })}
-      </ol>
-      {canEditChain ? (
-        <AddFallback
-          environmentId={props.environmentId}
-          providers={providers}
-          entries={entries}
-          modelOptions={props.modelOptions}
-          label={role.label}
-          onAdd={(entry) => void commit({ kind: "addEntry", entry })}
-        />
+                {canEditChain ? (
+                  <button
+                    type="button"
+                    aria-label={`Reorder ${rowLabel(index)}`}
+                    className="inline-flex size-5 shrink-0 cursor-grab touch-none items-center justify-center rounded-sm text-muted-foreground hover:bg-accent/50"
+                    onPointerDown={(event) => onPointerDown(event, index)}
+                    onPointerMove={onPointerMove}
+                    onPointerUp={onPointerUp}
+                    onPointerCancel={() => setDrag(null)}
+                    onKeyDown={(event) => onHandleKey(event, index)}
+                  >
+                    <GripVerticalIcon aria-hidden className="size-3.5" />
+                  </button>
+                ) : (
+                  <LockIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+                )}
+                <span className="w-16 shrink-0 text-2xs text-muted-foreground">
+                  {rowLabel(index)}
+                </span>
+                <EntryIdentity entry={entry} provider={provider} instance={instance} />
+                <SharedTooltipTrigger
+                  render={<Badge size="sm" variant={CHIP_VARIANT[state.tone]} tabIndex={0} />}
+                  label={state.detail ?? state.text}
+                >
+                  {state.text}
+                </SharedTooltipTrigger>
+                <RowMenu
+                  entry={entry}
+                  index={index}
+                  cooling={cooling}
+                  canEdit={canEditChain}
+                  canCool={props.canCool}
+                  onToggle={() => void commit({ kind: "toggleEntry", entry, index })}
+                  onRemove={() => void commit({ kind: "removeEntry", entry, index })}
+                  actions={actions}
+                />
+              </li>
+            );
+          })}
+          {view.inherited.map(({ entry, from }, index) => {
+            const inheritedKey = inheritedKeys[index];
+            const provider = providers.find(
+              (candidate) => candidate.instanceId === entry.providerInstanceId,
+            );
+            const instance = entries.find(
+              (candidate) => candidate.instanceId === entry.providerInstanceId,
+            );
+            return (
+              <li
+                key={`inherited:${from}:${inheritedKey}`}
+                data-chain-inherited={from}
+                className="flex min-w-0 items-center gap-1.5 rounded-md border border-dashed px-1.5 py-1 opacity-70"
+              >
+                <LockIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+                <span className="w-16 shrink-0 text-2xs text-muted-foreground">
+                  {rowLabel(rows.length + index)}
+                </span>
+                <EntryIdentity entry={entry} provider={provider} instance={instance} />
+                <Badge size="sm" variant="outline">
+                  from {roles.find((candidate) => candidate.slug === from)?.label ?? from}
+                </Badge>
+              </li>
+            );
+          })}
+        </ol>
       ) : null}
-      {scope === "global" && (props.canEdit || hasLimit) ? (
+      {canEditChain || canShowLimits ? (
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          {canEditChain ? (
+            <AddFallback
+              environmentId={props.environmentId}
+              providers={providers}
+              entries={entries}
+              modelOptions={props.modelOptions}
+              label={role.label}
+              hasModels={hasModels}
+              onAdd={(entry) => void commit({ kind: "addEntry", entry })}
+            />
+          ) : null}
+          {canShowLimits ? (
+            <Button
+              size="compact"
+              variant="ghost-muted"
+              aria-expanded={showLimits}
+              aria-label={`Limits for ${role.label}`}
+              onClick={() => setLimitsOpen(!showLimits)}
+            >
+              <SlidersHorizontalIcon aria-hidden />
+              Limits
+              <ChevronRightIcon
+                aria-hidden
+                className={cn("size-3 transition-transform", showLimits && "rotate-90")}
+              />
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      {canShowLimits && showLimits ? (
         <LimitFields
           key={role.revision}
           role={role}

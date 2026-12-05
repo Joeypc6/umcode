@@ -6,7 +6,7 @@ import { page } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
 import { SidebarProvider } from "~/components/ui/sidebar";
-import { OrchestrationDock } from "../orchestration/OrchestrationDock";
+import { OrchestratorWorkspace } from "../orchestration/OrchestratorWorkspace";
 
 let sequence = 0;
 // Atoms are keyed by thread and outlive a test, so each test reads its own thread.
@@ -150,7 +150,13 @@ const mutation = (id: string, revision: number, notify?: unknown) => ({
 describe("Todos tab (fronts)", () => {
   const dock = () => (
     <SidebarProvider>
-      <OrchestrationDock key={THREAD} variant="root" shown={ref} root={ref} />
+      <OrchestratorWorkspace
+        key={THREAD}
+        shown={ref}
+        root={ref}
+        initialFocusThreadId={null}
+        background={false}
+      />
     </SidebarProvider>
   );
   const mount = async () => {
@@ -232,7 +238,7 @@ describe("Todos tab (fronts)", () => {
     expect(stub.posts).toHaveLength(2);
   });
 
-  it("keeps Retry after switching tabs and after the dock collapses to the rail", async () => {
+  it("keeps Retry after switching tabs and after the workspace flips to vertical", async () => {
     using stub = installStub();
     stub.items = [item("a", "needs_owner", 3)];
     stub.postResponse = {
@@ -263,11 +269,10 @@ describe("Todos tab (fronts)", () => {
     await expect
       .poll(() =>
         document
-          .querySelector("[data-umcode-orch-dock-layout]")
-          ?.getAttribute("data-umcode-orch-dock-layout"),
+          .querySelector("[data-umcode-deck-orientation]")
+          ?.getAttribute("data-umcode-deck-orientation"),
       )
-      .toBe("rail");
-    await press("Todos 1");
+      .toBe("vertical");
     await expect.element(page.getByText("Not yet told the agent")).toBeVisible();
     stub.postResponse = { status: 200, body: mutation("a", 3, { state: "sent" }) };
     await press("Retry");
@@ -333,19 +338,13 @@ describe("Todos tab (fronts)", () => {
       await expect.poll(todosSelected).toBe("true");
     });
 
-    it("opens the sheet on the Todos tab from the rail", async () => {
+    it("switches mobile view to Ops on the Todos tab", async () => {
       using _stub = installStub();
-      await page.viewport(700, 900);
+      localStorage.clear();
+      await page.viewport(390, 844);
       await using _screen = await render(dock());
-      await expect
-        .poll(() =>
-          document
-            .querySelector("[data-umcode-orch-dock-layout]")
-            ?.getAttribute("data-umcode-orch-dock-layout"),
-        )
-        .toBe("rail");
+      await expect.element(page.getByRole("button", { name: "Ops", exact: true })).toBeVisible();
       await act(async () => void expect(chord(document.body)).toBe(true));
-      await expect.poll(dialogOpen).toBe(true);
       await expect.element(page.getByRole("tab", { name: /^Todos/, selected: true })).toBeVisible();
     });
 

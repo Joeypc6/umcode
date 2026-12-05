@@ -54,8 +54,8 @@ export function UsageTab({
   };
   const roles = ops?._tag === "Ok" ? ops.data.roles : undefined;
   return (
-    <div className="flex min-h-0 flex-col gap-3">
-      <div role="group" aria-label="Usage view" className="flex gap-1">
+    <div className="flex min-h-0 min-w-0 flex-col gap-3 overflow-x-hidden">
+      <div role="group" aria-label="Usage view" className="flex flex-wrap gap-1">
         {USAGE_VIEWS.map((option) => (
           <button
             key={option}

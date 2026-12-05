@@ -17,7 +17,6 @@ import {
   CircleSlashIcon,
   SquareCheckIcon,
   SquareIcon,
-  XIcon,
 } from "lucide-react";
 import { useState } from "react";
 
@@ -563,33 +562,6 @@ function HoldsSections({
         </section>
       ))}
     </section>
-  );
-}
-
-/** A compact owner dismiss for one open flag; nothing without operate access. */
-export function FlagDismissButton({
-  environmentId,
-  flag,
-  label,
-}: {
-  readonly environmentId: ScopedThreadRef["environmentId"];
-  readonly flag: FlagView;
-  readonly label: string;
-}) {
-  const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
-  const dismiss = useAtomSet(flagDismissAtom, { mode: "promiseExit" });
-  if (!canOperate) return null;
-  return (
-    <button
-      type="button"
-      aria-label={label}
-      className="inline-flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent/50"
-      onClick={() =>
-        void dismiss({ threadId: flag.threadId, kind: flag.kind, episode: flag.episode })
-      }
-    >
-      <XIcon aria-hidden className="size-3" />
-    </button>
   );
 }
 

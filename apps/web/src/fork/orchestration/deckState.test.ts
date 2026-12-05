@@ -1,0 +1,295 @@
+import type { ThreadId } from "@t3tools/contracts";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+
+import {
+  compareNodesNewest,
+  DECK_MAX_PANES,
+  DECK_PORTRAIT_MIN_WIDTH,
+  type DeckPrefs,
+  DEFAULT_DECK_PREFS,
+  formatRelativeTime,
+  readDeckPrefs,
+  resolveDeckOrientation,
+  selectDeckPanes,
+  writeDeckPrefs,
+} from "./deckState";
+import type { TreeNode } from "./wire";
+
+const node = (id: string, over: Partial<TreeNode> = {}): TreeNode => ({
+  threadId: id as ThreadId,
+  taskId: null,
+  parentThreadId: "root" as ThreadId,
+  depth: 1,
+  kind: "subagent",
+  title: id,
+  link: `/env/${id}`,
+  status: "working",
+  providerInstanceId: "codex",
+  model: "gpt-5",
+  effort: null,
+  tokens: { total: 0, unknown: true },
+  role: null,
+  failedOver: false,
+  todo: null,
+  flags: [],
+  activeBackground: 0,
+  pendingQuestion: false,
+  startedAt: "2026-01-01T00:00:00.000Z",
+  endedAt: null,
+  ...over,
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("resolveDeckOrientation", () => {
+  it("resolves auto to horizontal on wide landscape and vertical on portrait or narrow viewports", () => {
+    expect(resolveDeckOrientation("auto", 1440, 900)).toBe("horizontal");
+    expect(resolveDeckOrientation("auto", DECK_PORTRAIT_MIN_WIDTH, 900)).toBe("horizontal");
+    expect(resolveDeckOrientation("auto", DECK_PORTRAIT_MIN_WIDTH - 1, 900)).toBe("vertical");
+    expect(resolveDeckOrientation("auto", 1000, 1200)).toBe("vertical");
+  });
+
+  it("honors explicit horizontal and vertical overrides regardless of dimensions", () => {
+    expect(resolveDeckOrientation("horizontal", 600, 1400)).toBe("horizontal");
+    expect(resolveDeckOrientation("vertical", 1800, 900)).toBe("vertical");
+  });
+
+  it("falls back to horizontal when width or height is zero or negative", () => {
+    expect(resolveDeckOrientation("auto", 0, 900)).toBe("horizontal");
+    expect(resolveDeckOrientation("auto", 1440, 0)).toBe("horizontal");
+    expect(resolveDeckOrientation("auto", -10, 500)).toBe("horizontal");
+  });
+});
+
+describe("compareNodesNewest", () => {
+  it("sorts by startedAt descending even when endedAt is bulk-stamped identically", () => {
+    const older = node("a", {
+      startedAt: "2026-01-01T01:00:00.000Z",
+      endedAt: "2026-01-01T05:00:00.000Z",
+      tokens: { total: 9_000, unknown: false },
+    });
+    const newer = node("b", {
+      startedAt: "2026-01-01T02:00:00.000Z",
+      endedAt: "2026-01-01T05:00:00.000Z",
+      tokens: { total: 100, unknown: false },
+    });
+    expect([older, newer].toSorted(compareNodesNewest).map((entry) => entry.threadId)).toEqual([
+      "b",
+      "a",
+    ]);
+  });
+
+  it("breaks equal startedAt ties by endedAt desc, then tokens.total desc, then threadId desc", () => {
+    const base = { startedAt: "2026-01-01T01:00:00.000Z" };
+    const endLater = node("a", { ...base, endedAt: "2026-01-01T03:00:00.000Z" });
+    const moreTokens = node("b", {
+      ...base,
+      endedAt: "2026-01-01T02:00:00.000Z",
+      tokens: { total: 500, unknown: false },
+    });
+    const tieHigh = node("z", {
+      ...base,
+      endedAt: "2026-01-01T02:00:00.000Z",
+      tokens: { total: 100, unknown: false },
+    });
+    const tieLow = node("c", {
+      ...base,
+      endedAt: "2026-01-01T02:00:00.000Z",
+      tokens: { total: 100, unknown: false },
+    });
+    expect(
+      [tieLow, tieHigh, moreTokens, endLater]
+        .toSorted(compareNodesNewest)
+        .map((entry) => entry.threadId),
+    ).toEqual(["a", "b", "z", "c"]);
+  });
+});
+
+describe("formatRelativeTime", () => {
+  const now = Date.parse("2026-01-02T12:00:00.000Z");
+
+  it("returns null for null or invalid timestamps", () => {
+    expect(formatRelativeTime(null, now)).toBeNull();
+    expect(formatRelativeTime("not-a-date", now)).toBeNull();
+  });
+
+  it("formats seconds, minutes, hours, and days compactly", () => {
+    expect(formatRelativeTime("2026-01-02T11:59:30.000Z", now)).toBe("now");
+    expect(formatRelativeTime("2026-01-02T12:05:00.000Z", now)).toBe("now");
+    expect(formatRelativeTime("2026-01-02T11:45:00.000Z", now)).toBe("15m");
+    expect(formatRelativeTime("2026-01-02T09:00:00.000Z", now)).toBe("3h");
+    expect(formatRelativeTime("2025-12-31T12:00:00.000Z", now)).toBe("2d");
+  });
+});
+
+describe("selectDeckPanes", () => {
+  const root = node("root", { parentThreadId: null, depth: 0, kind: "root" });
+
+  it("excludes the root, caps panes at DECK_MAX_PANES, prioritizes focused/attention/pinned, and fills overflowActive", () => {
+    const focused = node("focused", {
+      status: "completed",
+      startedAt: "2026-01-01T00:01:00.000Z",
+    });
+    const needsInput = node("attn", {
+      status: "input",
+      startedAt: "2026-01-01T00:02:00.000Z",
+    });
+    const pinnedActive = node("pinned", {
+      status: "working",
+      startedAt: "2026-01-01T00:03:00.000Z",
+    });
+    const newestActive = node("newest", {
+      status: "working",
+      startedAt: "2026-01-01T00:06:00.000Z",
+    });
+    const overflow = node("overflow", {
+      status: "waiting",
+      startedAt: "2026-01-01T00:04:00.000Z",
+    });
+    const dismissed = node("dismissed", {
+      status: "working",
+      startedAt: "2026-01-01T00:07:00.000Z",
+    });
+
+    const result = selectDeckPanes(
+      [root, focused, needsInput, pinnedActive, newestActive, overflow, dismissed],
+      "root",
+      { pinnedIds: ["pinned"], dismissedIds: ["dismissed"] },
+      "focused",
+    );
+
+    expect(result.panes).toHaveLength(DECK_MAX_PANES);
+    expect(result.panes.map((entry) => entry.threadId)).toEqual([
+      "focused",
+      "attn",
+      "pinned",
+      "newest",
+    ]);
+    expect(result.overflowActive.map((entry) => entry.threadId)).toEqual(["dismissed", "overflow"]);
+    expect(result.activeCount).toBe(5);
+    expect(result.settledCount).toBe(1);
+    expect(result.autoSelectedIdle).toBe(false);
+    expect(result.sortedMembers.some((entry) => entry.threadId === "root")).toBe(false);
+  });
+
+  it("keeps a dismissed active agent visible when it is also pinned", () => {
+    const both = node("pinned-dismissed", { status: "working" });
+    const result = selectDeckPanes(
+      [root, both],
+      "root",
+      { pinnedIds: ["pinned-dismissed"], dismissedIds: ["pinned-dismissed"] },
+      null,
+    );
+    expect(result.panes.map((entry) => entry.threadId)).toEqual(["pinned-dismissed"]);
+    expect(result.overflowActive).toEqual([]);
+  });
+
+  it("auto-selects the latest substantive settled agent when idle with nothing pinned", () => {
+    const emptyNewest = node("empty-new", {
+      status: "completed",
+      startedAt: "2026-01-01T00:05:00.000Z",
+      tokens: { total: 0, unknown: true },
+    });
+    const substantive = node("work-done", {
+      status: "completed",
+      startedAt: "2026-01-01T00:04:00.000Z",
+      tokens: { total: 1200, unknown: false },
+    });
+    const olderSubstantive = node("older-work", {
+      status: "completed",
+      startedAt: "2026-01-01T00:02:00.000Z",
+      tokens: { total: 9000, unknown: false },
+    });
+
+    const result = selectDeckPanes(
+      [root, emptyNewest, substantive, olderSubstantive],
+      "root",
+      { pinnedIds: [], dismissedIds: [] },
+      null,
+    );
+
+    expect(result.panes.map((entry) => entry.threadId)).toEqual(["work-done"]);
+    expect(result.autoSelectedIdle).toBe(true);
+    expect(result.activeCount).toBe(0);
+    expect(result.settledCount).toBe(3);
+  });
+
+  it("falls back to the newest settled agent when none have token counts", () => {
+    const newest = node("s2", { status: "completed", startedAt: "2026-01-01T00:05:00.000Z" });
+    const older = node("s1", { status: "completed", startedAt: "2026-01-01T00:01:00.000Z" });
+    const result = selectDeckPanes(
+      [root, older, newest],
+      "root",
+      { pinnedIds: [], dismissedIds: [] },
+      null,
+    );
+    expect(result.panes.map((entry) => entry.threadId)).toEqual(["s2"]);
+    expect(result.autoSelectedIdle).toBe(true);
+  });
+});
+
+describe("readDeckPrefs and writeDeckPrefs", () => {
+  const memoryStorage = () => {
+    const map = new Map<string, string>();
+    return {
+      map,
+      storage: {
+        clear: () => map.clear(),
+        getItem: (key: string) => map.get(key) ?? null,
+        key: (index: number) => [...map.keys()][index] ?? null,
+        get length() {
+          return map.size;
+        },
+        removeItem: (key: string) => {
+          map.delete(key);
+        },
+        setItem: (key: string, value: string) => {
+          map.set(key, value);
+        },
+      } satisfies Storage,
+    };
+  };
+
+  it("round-trips valid preferences", () => {
+    const { storage } = memoryStorage();
+    vi.stubGlobal("window", { localStorage: storage });
+    const custom: DeckPrefs = {
+      pinnedIds: ["a", "b"],
+      dismissedIds: ["c"],
+      orientation: "vertical",
+      opsTab: "plan",
+      opsRatio: 0.52,
+      coordHeightRatio: 0.4,
+      crewRailOpen: false,
+    };
+    writeDeckPrefs("root-1", custom);
+    expect(readDeckPrefs("root-1")).toEqual(custom);
+  });
+
+  it("falls back to DEFAULT_DECK_PREFS on corrupt JSON, schema mismatch, or storage errors", () => {
+    const { map, storage } = memoryStorage();
+    vi.stubGlobal("window", { localStorage: storage });
+
+    map.set("umcode:orch:deck-v3:bad-json", "{corrupt");
+    expect(readDeckPrefs("bad-json")).toEqual(DEFAULT_DECK_PREFS);
+
+    map.set("umcode:orch:deck-v3:bad-schema", JSON.stringify({ opsTab: "unknown" }));
+    expect(readDeckPrefs("bad-schema")).toEqual(DEFAULT_DECK_PREFS);
+
+    vi.stubGlobal("window", {
+      localStorage: {
+        ...storage,
+        getItem: () => {
+          throw new Error("blocked");
+        },
+        setItem: () => {
+          throw new Error("blocked");
+        },
+      },
+    });
+    expect(() => writeDeckPrefs("blocked", DEFAULT_DECK_PREFS)).not.toThrow();
+    expect(readDeckPrefs("blocked")).toEqual(DEFAULT_DECK_PREFS);
+  });
+});

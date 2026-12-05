@@ -9,7 +9,7 @@ import {
   type MenuThread,
   orchestrationMenuApi,
   orchestrationMenuState,
-  switchOffMessage,
+  PROMOTE_CONFIRM_MESSAGE,
   withOrchestrationMenu,
 } from "./threadMenu";
 import type { ModesResponse } from "./wire";
@@ -33,16 +33,16 @@ const PRIMARY = "env-primary" as EnvironmentId;
 
 const thread = (over: Partial<MenuThread> = {}): MenuThread => ({
   environmentId: PRIMARY,
-  id: "thread-1" as ThreadId,
+  id: "thread-9" as ThreadId,
   lineage: {
     parentThreadId: null,
     relationshipToParent: null,
-    rootThreadId: "thread-1" as ThreadId,
+    rootThreadId: (over.id ?? "thread-9") as ThreadId,
   },
   ...over,
 });
 
-const response = (active: number, activeScripts: number, holds?: number): ModesResponse => ({
+const response = (): ModesResponse => ({
   version: 1,
   roots: [
     {
@@ -50,7 +50,7 @@ const response = (active: number, activeScripts: number, holds?: number): ModesR
       maxDepth: 3,
       maxActive: 24,
       revision: 6,
-      summary: { active, activeScripts, ...(holds === undefined ? {} : { holds }) },
+      summary: { active: 0, activeScripts: 0 },
     },
   ],
   members: [],
@@ -66,9 +66,9 @@ const UPSTREAM: ReadonlyArray<ContextMenuItem<"copy" | "archive" | "delete">> = 
   { id: "delete", label: "Delete", destructive: true },
 ];
 
-const fakeApi = (clicked: string | null) => {
+const fakeApi = (clicked: string | null, confirmed = true) => {
   const show = vi.fn(async () => clicked);
-  const confirm = vi.fn(async () => true);
+  const confirm = vi.fn(async () => confirmed);
   const api = {
     contextMenu: { show, close: vi.fn() },
     dialogs: { confirm },
@@ -84,22 +84,22 @@ beforeEach(() => {
   mocks.operate = true;
   mocks.setMode.mockReset().mockResolvedValue({ _tag: "Done" });
   mocks.toast.mockReset();
-  setModes(readyModes(response(0, 0), null));
+  setModes(readyModes(response(), null));
 });
 
 afterEach(() => setModes(null));
 
 describe("isOrchestrationMenuAction", () => {
-  it("accepts exactly the two fork ids", () => {
+  it("accepts only umcode:orchestration:on", () => {
     expect(isOrchestrationMenuAction("umcode:orchestration:on")).toBe(true);
-    expect(isOrchestrationMenuAction("umcode:orchestration:off")).toBe(true);
+    expect(isOrchestrationMenuAction("umcode:orchestration:off")).toBe(false);
     expect(isOrchestrationMenuAction("archive")).toBe(false);
     expect(isOrchestrationMenuAction(null)).toBe(false);
   });
 });
 
 describe("withOrchestrationMenu", () => {
-  it("adds the item before the archive and delete group, leaving upstream's items alone", () => {
+  it("inserts Promote to Orchestrator before archive/delete, leaving upstream items intact", () => {
     const items = withOrchestrationMenu(UPSTREAM, {
       action: "umcode:orchestration:on",
       disabled: false,
@@ -111,65 +111,42 @@ describe("withOrchestrationMenu", () => {
       "delete",
     ]);
     expect(items.filter((item) => item.id !== "umcode:orchestration:on")).toEqual(UPSTREAM);
-    expect(items[1]).toMatchObject({ label: "Switch to orchestration", icon: "network" });
+    expect(items[1]).toMatchObject({
+      label: "Promote to Orchestrator",
+      icon: "network",
+      disabled: false,
+      separatorBefore: true,
+    });
   });
 
-  it("offers the way back on a root, and disables the item without the operate scope", () => {
+  it("appends at the end when there is no archive or destructive item and honors disabled", () => {
     const [item] = withOrchestrationMenu([], {
-      action: "umcode:orchestration:off",
+      action: "umcode:orchestration:on",
       disabled: true,
     });
     expect(item).toMatchObject({
-      id: "umcode:orchestration:off",
-      label: "Switch to standard chat",
-      icon: "message-square",
+      id: "umcode:orchestration:on",
+      label: "Promote to Orchestrator",
+      icon: "network",
       disabled: true,
     });
-  });
-});
-
-describe("switchOffMessage", () => {
-  it("is null when nothing runs", () => {
-    expect(switchOffMessage({ active: 0, activeScripts: 0 })).toBeNull();
-  });
-
-  it("names the running agents and scripts and nothing this build does not report", () => {
-    const message = switchOffMessage({ active: 3, activeScripts: 2 });
-    expect(message).toContain("3 agents and 2 scripts keep running");
-    expect(message).not.toMatch(/hold|listener/i);
-    expect(switchOffMessage({ active: 1, activeScripts: 0 })).toContain("1 agent keeps running");
-    expect(switchOffMessage({ active: 0, activeScripts: 1 })).toContain("1 script keeps running");
-  });
-
-  it("names the holds and says that todos, fronts, flags and role overrides stay stored", () => {
-    const message = switchOffMessage({ active: 2, activeScripts: 0, holds: 3 });
-    expect(message).toContain("2 agents keep running");
-    expect(message).toContain("3 holds stay open");
-    expect(message).toContain("Open todos, fronts, flags and role overrides stay stored");
-    expect(switchOffMessage({ active: 0, activeScripts: 0, holds: 1 })).toMatch(
-      /^1 hold stays open/,
-    );
-  });
-
-  it("treats zero holds as no holds", () => {
-    expect(switchOffMessage({ active: 0, activeScripts: 0, holds: 0 })).toBeNull();
-    expect(switchOffMessage({ active: 1, activeScripts: 0, holds: 0 })).not.toMatch(/hold/i);
   });
 });
 
 describe("orchestrationMenuState", () => {
-  it("offers Switch on for a top-level thread and Switch off for a root", () => {
-    expect(orchestrationMenuState(thread({ id: "thread-9" as ThreadId }))?.action).toBe(
-      "umcode:orchestration:on",
-    );
-    expect(orchestrationMenuState(thread())?.action).toBe("umcode:orchestration:off");
+  it("offers promotion for a top-level non-root thread and returns null for already-promoted roots", () => {
+    expect(orchestrationMenuState(thread({ id: "thread-9" as ThreadId }))).toEqual({
+      action: "umcode:orchestration:on",
+      disabled: false,
+    });
+    expect(orchestrationMenuState(thread({ id: "thread-1" as ThreadId }))).toBeNull();
   });
 
-  it("offers nothing off the primary environment", () => {
+  it("returns null for threads off the primary environment", () => {
     expect(orchestrationMenuState(thread({ environmentId: "other" as EnvironmentId }))).toBeNull();
   });
 
-  it("offers nothing for a subagent, a side chat or a workflow step", () => {
+  it("returns null for subagents, side chats, and workflow steps", () => {
     const lineage = (over: object) => ({
       parentThreadId: "p" as ThreadId,
       relationshipToParent: null,
@@ -185,21 +162,24 @@ describe("orchestrationMenuState", () => {
     }
   });
 
-  it("offers nothing until the server has answered, or on a server without the routes", () => {
+  it("returns null when modes is null or UNSUPPORTED_STATE", () => {
     setModes(null);
     expect(orchestrationMenuState(thread())).toBeNull();
     setModes(UNSUPPORTED_STATE);
     expect(orchestrationMenuState(thread())).toBeNull();
   });
 
-  it("is disabled without the operate scope", () => {
+  it("disables the menu item without operate scope", () => {
     mocks.operate = false;
-    expect(orchestrationMenuState(thread())?.disabled).toBe(true);
+    expect(orchestrationMenuState(thread())).toEqual({
+      action: "umcode:orchestration:on",
+      disabled: true,
+    });
   });
 });
 
 describe("orchestrationMenuApi", () => {
-  it("passes straight through when the item does not apply", async () => {
+  it("passes straight through when menu state does not apply", async () => {
     setModes(UNSUPPORTED_STATE);
     const { api, show } = fakeApi("archive");
     const clicked = await orchestrationMenuApi(api, thread()).contextMenu.show(UPSTREAM);
@@ -207,7 +187,17 @@ describe("orchestrationMenuApi", () => {
     expect(show).toHaveBeenCalledWith(UPSTREAM, undefined, undefined);
   });
 
-  it("hands upstream's own id back untouched", async () => {
+  it("passes straight through for an already-promoted root", async () => {
+    const { api, show } = fakeApi("copy");
+    const clicked = await orchestrationMenuApi(
+      api,
+      thread({ id: "thread-1" as ThreadId }),
+    ).contextMenu.show(UPSTREAM);
+    expect(clicked).toBe("copy");
+    expect(show).toHaveBeenCalledWith(UPSTREAM, undefined, undefined);
+  });
+
+  it("hands upstream ids back untouched while injecting the promote item", async () => {
     const { api, show } = fakeApi("archive");
     const clicked = await orchestrationMenuApi(api, thread()).contextMenu.show(
       UPSTREAM,
@@ -215,74 +205,61 @@ describe("orchestrationMenuApi", () => {
       "keyboard" as never,
     );
     expect(clicked).toBe("archive");
-    expect(shownIds(show)).toContain("umcode:orchestration:off");
+    expect(shownIds(show)).toContain("umcode:orchestration:on");
     expect(show.mock.calls[0]?.slice(1)).toEqual([{ x: 1, y: 2 }, "keyboard"]);
     expect(mocks.setMode).not.toHaveBeenCalled();
   });
 
   it("returns null for a dismissed menu", async () => {
-    const { api } = fakeApi(null);
+    const { api, confirm } = fakeApi(null);
     expect(await orchestrationMenuApi(api, thread()).contextMenu.show(UPSTREAM)).toBeNull();
+    expect(confirm).not.toHaveBeenCalled();
   });
 
-  it("runs the switch itself and resolves null, so upstream's code never sees the fork id", async () => {
-    const { api, confirm } = fakeApi("umcode:orchestration:on");
+  it("confirms with PROMOTE_CONFIRM_MESSAGE and aborts on Cancel", async () => {
+    const { api, confirm } = fakeApi("umcode:orchestration:on", false);
+    const clicked = await orchestrationMenuApi(api, thread()).contextMenu.show(UPSTREAM);
+    expect(clicked).toBeNull();
+    expect(confirm).toHaveBeenCalledWith(PROMOTE_CONFIRM_MESSAGE);
+    expect(mocks.setMode).not.toHaveBeenCalled();
+    expect(mocks.toast).not.toHaveBeenCalled();
+  });
+
+  it("promotes on confirm and toasts success", async () => {
+    const { api, confirm } = fakeApi("umcode:orchestration:on", true);
     const clicked = await orchestrationMenuApi(
       api,
       thread({ id: "thread-9" as ThreadId }),
     ).contextMenu.show(UPSTREAM);
     expect(clicked).toBeNull();
+    expect(confirm).toHaveBeenCalledWith(PROMOTE_CONFIRM_MESSAGE);
     expect(mocks.setMode).toHaveBeenCalledWith({
       threadId: "thread-9",
       request: { enabled: true, expectedRevision: 0 },
     });
-    expect(confirm).not.toHaveBeenCalled();
-    expect(mocks.toast).toHaveBeenCalledWith(expect.objectContaining({ type: "success" }));
-  });
-
-  it("switches off without asking when nothing runs, with the root's revision", async () => {
-    const { api, confirm } = fakeApi("umcode:orchestration:off");
-    await orchestrationMenuApi(api, thread()).contextMenu.show(UPSTREAM);
-    expect(confirm).not.toHaveBeenCalled();
-    expect(mocks.setMode).toHaveBeenCalledWith({
-      threadId: "thread-1",
-      request: { enabled: false, expectedRevision: 6 },
+    expect(mocks.toast).toHaveBeenCalledWith({
+      type: "success",
+      title: "Promoted to Orchestrator Workspace",
     });
   });
 
-  it("asks first, naming the live active agents and scripts, and stops on Cancel", async () => {
-    setModes(readyModes(response(4, 1), null));
-    const { api, confirm } = fakeApi("umcode:orchestration:off");
-    confirm.mockResolvedValueOnce(false);
+  it("toasts error on failure and stale responses", async () => {
+    mocks.setMode.mockResolvedValueOnce({ _tag: "Failed", message: "Only top-level threads." });
+    const { api } = fakeApi("umcode:orchestration:on", true);
     await orchestrationMenuApi(api, thread()).contextMenu.show(UPSTREAM);
-    expect(confirm).toHaveBeenCalledWith(
-      expect.stringContaining("4 agents and 1 script keep running"),
-    );
-    expect(mocks.setMode).not.toHaveBeenCalled();
-    confirm.mockResolvedValueOnce(true);
-    await orchestrationMenuApi(api, thread()).contextMenu.show(UPSTREAM);
-    expect(mocks.setMode).toHaveBeenCalledTimes(1);
-  });
+    expect(mocks.toast).toHaveBeenCalledWith({
+      type: "error",
+      title: "Could not switch the thread",
+      description: "Only top-level threads.",
+    });
 
-  it("asks even when only holds remain, naming them and what stays stored", async () => {
-    setModes(readyModes(response(0, 0, 3), null));
-    const { api, confirm } = fakeApi("umcode:orchestration:off");
+    mocks.toast.mockReset();
+    mocks.setMode.mockResolvedValueOnce({ _tag: "Stale", currentRevision: 2 });
     await orchestrationMenuApi(api, thread()).contextMenu.show(UPSTREAM);
-    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("3 holds stay open"));
-    expect(confirm).toHaveBeenCalledWith(
-      expect.stringContaining("Open todos, fronts, flags and role overrides stay stored"),
-    );
-    expect(mocks.setMode).toHaveBeenCalledTimes(1);
-  });
-
-  it("explains a refusal", async () => {
-    mocks.setMode.mockResolvedValue({ _tag: "Failed", message: "Only top-level threads." });
-    const { api } = fakeApi("umcode:orchestration:on");
-    await orchestrationMenuApi(api, thread({ id: "thread-9" as ThreadId })).contextMenu.show(
-      UPSTREAM,
-    );
-    expect(mocks.toast).toHaveBeenCalledWith(
-      expect.objectContaining({ type: "error", description: "Only top-level threads." }),
-    );
+    expect(mocks.toast).toHaveBeenCalledWith({
+      type: "error",
+      title: "Could not switch the thread",
+      description: "The thread changed. Try again.",
+    });
   });
 });

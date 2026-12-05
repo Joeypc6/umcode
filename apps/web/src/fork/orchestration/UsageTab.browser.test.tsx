@@ -556,6 +556,36 @@ describe("roles view", () => {
     expect(reviewer.textContent).toContain("limit reached · resets");
   });
 
+  it("reads an empty role as inheriting and collapses its limits behind a disclosure", async () => {
+    const { stub, screen } = await openRoles({
+      routes: {
+        speccer: {
+          roleSlug: "speccer",
+          via: "unconfigured",
+          entryIndex: -1,
+          target: null,
+          skipped: [],
+        },
+      },
+    });
+    using _s = stub;
+    await using _m = screen;
+    const speccer = document.querySelector<HTMLElement>("[data-umcode-role='speccer']")!;
+    await expect
+      .poll(() => speccer.querySelector("[data-umcode-route='ok']")?.textContent)
+      .toBe("Inherits orchestrator model");
+    expect(speccer.textContent).not.toContain("No models yet.");
+    expect(speccer.querySelector("[data-umcode-route='none']")).toBeNull();
+    await expect.element(page.getByRole("button", { name: "Add model to Speccer" })).toBeVisible();
+    expect(speccer.textContent).not.toContain("Max concurrent");
+    await clickButton("Limits for Speccer");
+    await expect.element(card("Speccer").getByLabelText("Max concurrent")).toBeVisible();
+    await expect.element(card("Speccer").getByLabelText("Pool name")).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Add fallback to Reviewer" }))
+      .toBeVisible();
+  });
+
   it("reorders a chain with Alt+Arrow on the handle and saves with the role revision", async () => {
     const { stub, screen } = await openRoles();
     using _s = stub;
@@ -605,29 +635,35 @@ describe("roles view", () => {
     });
   });
 
-  const addFallback = async (roleLabel: string, providerName: string) => {
-    await clickButton(`Add fallback to ${roleLabel}`);
+  const overlaps = (a: DOMRect, b: DOMRect) =>
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+
+  const addFallback = async (actionLabel: string, roleLabel: string, providerName: string) => {
+    await userEvent.click(page.getByRole("button", { name: `${actionLabel} to ${roleLabel}` }));
     const picker = page.getByRole("dialog");
     await expect.element(picker).toBeVisible();
-    await act(() =>
-      (picker.getByRole("button", { name: providerName }).element() as HTMLElement).click(),
-    );
+    await userEvent.click(picker.getByRole("button", { name: providerName }));
     const option = picker.getByRole("option", { name: /^GPT 6\.2 Sol/ });
     await expect.element(option).toBeVisible();
-    await act(() => (option.element() as HTMLElement).click());
-    await expect.element(page.getByRole("combobox", { name: "Reasoning effort" })).toBeVisible();
-    await act(() =>
-      (page.getByRole("combobox", { name: "Reasoning effort" }).element() as HTMLElement).click(),
-    );
-    await act(() => (page.getByRole("option", { name: "High" }).element() as HTMLElement).click());
-    await clickButton("Add");
+    await userEvent.click(option);
+    const effort = picker.getByRole("radiogroup", { name: "Reasoning effort" });
+    await expect.element(effort).toBeVisible();
+    await userEvent.click(effort.getByRole("radio", { name: "High" }));
+    const add = picker.getByRole("button", { name: "Add", exact: true });
+    const dialogRect = picker.element().getBoundingClientRect();
+    const addRect = add.element().getBoundingClientRect();
+    const content = picker.element().querySelector("[data-model-picker-content]")!;
+    expect(overlaps(addRect, content.getBoundingClientRect())).toBe(false);
+    expect(addRect.bottom).toBeLessThanOrEqual(dialogRect.bottom);
+    expect(addRect.right).toBeLessThanOrEqual(dialogRect.right);
+    await userEvent.click(add);
   };
 
   it("adds a fallback from the model picker with a reasoning effort", async () => {
     const { stub, screen } = await openRoles();
     using _s = stub;
     await using _m = screen;
-    await addFallback("Reviewer", "Codex");
+    await addFallback("Add fallback", "Reviewer", "Codex");
     await expect.poll(() => lastCall(stub)?.path).toBe("/roles/reviewer");
     const body = lastCall(stub)?.body as {
       chain: Array<Record<string, unknown>>;
@@ -638,6 +674,45 @@ describe("roles view", () => {
     expect(body.chain[1]).toMatchObject({
       model: "gpt-6.2-sol",
       options: [{ id: "effort", value: "high" }],
+    });
+  });
+
+  it("adds the first model to an unconfigured role", async () => {
+    const { stub, screen } = await openRoles();
+    using _s = stub;
+    await using _m = screen;
+    await addFallback("Add model", "Speccer", "Codex");
+    await expect.poll(() => lastCall(stub)?.path).toBe("/roles/speccer");
+    expect(lastCall(stub)?.body).toMatchObject({
+      chain: [
+        {
+          providerInstanceId: "codex",
+          model: "gpt-6.2-sol",
+          options: [{ id: "effort", value: "high" }],
+        },
+      ],
+      expectedRevision: 7,
+    });
+  });
+
+  it("adds a model to an overridden role in This root", async () => {
+    const overridden = role("speccer", "Speccer", {
+      glyph: "pencil-ruler",
+      tint: "violet",
+      overridden: true,
+      rootChain: [],
+    });
+    const { stub, screen } = await openRoles({ roles: [IMPLEMENTER, overridden, REVIEWER] });
+    using _s = stub;
+    await using _m = screen;
+    await userEvent.click(page.getByRole("button", { name: "This root", exact: true }));
+    await addFallback("Add model", "Speccer", "Codex");
+    await expect
+      .poll(() => lastCall(stub)?.path)
+      .toMatch(/^\/threads\/root-usage-\d+\/roles\/speccer$/);
+    expect(lastCall(stub)?.body).toMatchObject({
+      chain: [{ providerInstanceId: "codex", model: "gpt-6.2-sol" }],
+      expectedRevision: 3,
     });
   });
 
@@ -732,6 +807,7 @@ describe("roles view", () => {
     using _s = stub;
     await using _m = screen;
     const reviewer = page.getByRole("article", { name: "Reviewer" });
+    await clickButton("Limits for Reviewer");
     await userEvent.fill(reviewer.getByLabelText("Max concurrent"), "4");
     await userEvent.tab();
     await expect.poll(() => lastCall(stub)?.path).toBe("/roles/reviewer");
@@ -784,6 +860,7 @@ describe("roles view", () => {
     );
     stub.responses.push(STALE);
     const reviewer = page.getByRole("article", { name: "Reviewer" });
+    await clickButton("Limits for Reviewer");
     await userEvent.fill(reviewer.getByLabelText("Max concurrent"), "4");
     await userEvent.tab();
     await expect.poll(() => stub.calls.length).toBe(2);
@@ -851,7 +928,7 @@ describe("roles view", () => {
       reviewerWith({ chain: [entry("cursor"), entry("claude")], revision: 9 }),
     );
     stub.responses.push(STALE);
-    await addFallback("Reviewer", "Codex");
+    await addFallback("Add fallback", "Reviewer", "Codex");
     await expect.poll(() => stub.calls.length).toBe(2);
     expect(stub.calls[1]?.path).toBe("/roles/reviewer");
     expect(stub.calls[1]?.body).toEqual({
@@ -887,7 +964,7 @@ describe("roles view", () => {
     );
     stub.responses.push(STALE);
     await clickButton("This root");
-    await addFallback("Reviewer", "Codex");
+    await addFallback("Add fallback", "Reviewer", "Codex");
     await expect.poll(() => stub.calls.length).toBe(2);
     expect(stub.calls[1]?.path).toMatch(/^\/threads\/root-usage-\d+\/roles\/reviewer$/);
     expect(stub.calls[1]?.body).toEqual({

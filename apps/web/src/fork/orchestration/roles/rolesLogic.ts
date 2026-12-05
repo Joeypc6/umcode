@@ -257,6 +257,9 @@ export function routeSummary(
 ): RouteSummary | null {
   if (route === undefined) return null;
   if (route.target === null) {
+    if (route.via === "unconfigured" && route.skipped.length === 0) {
+      return { ok: true, text: "Inherits orchestrator model" };
+    }
     const reasons = route.skipped.map(
       (skip) =>
         `${nameOf(skip.entry.providerInstanceId)} ${skip.entry.model}: ${SKIP_REASON_TEXT[skip.reason]}`,

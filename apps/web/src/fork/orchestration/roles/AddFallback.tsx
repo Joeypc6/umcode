@@ -7,13 +7,7 @@ import { ModelPickerContent } from "~/components/chat/ModelPickerContent";
 import type { ModelEsque } from "~/components/chat/providerIconUtils";
 import { Button } from "~/components/ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
-import {
-  Select,
-  SelectItem,
-  SelectPopup,
-  SelectTrigger,
-  SelectValue,
-} from "~/components/ui/select";
+import { cn } from "~/lib/utils";
 import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "~/providerInstances";
 import type { RoleChainEntry } from "../wire";
 import { newEntry, reasoningDescriptor, withEffort } from "./rolesLogic";
@@ -26,6 +20,7 @@ export function AddFallback({
   entries,
   modelOptions,
   label,
+  hasModels,
   onAdd,
 }: {
   readonly environmentId: EnvironmentId;
@@ -33,6 +28,7 @@ export function AddFallback({
   readonly entries: ReadonlyArray<ProviderInstanceEntry>;
   readonly modelOptions: ReadonlyMap<ProviderInstanceId, ReadonlyArray<ModelEsque>>;
   readonly label: string;
+  readonly hasModels: boolean;
   readonly onAdd: (entry: RoleChainEntry) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -64,6 +60,8 @@ export function AddFallback({
     close(false);
   };
 
+  const actionLabel = hasModels ? "Add fallback" : "Add model";
+
   return (
     <Popover open={open} onOpenChange={close}>
       <PopoverTrigger
@@ -72,20 +70,21 @@ export function AddFallback({
             size="compact"
             variant="outline"
             className="self-start"
-            aria-label={`Add fallback to ${label}`}
+            aria-label={`${actionLabel} to ${label}`}
           />
         }
       >
         <PlusIcon aria-hidden />
-        Add fallback
+        {actionLabel}
       </PopoverTrigger>
       <PopoverPopup align="start" padding="none" initialFocus={searchInputRef}>
-        <div className="flex max-h-(--available-height) w-80 max-w-full flex-col">
-          <div className="flex h-72 min-h-0 flex-col">
+        <div className="flex max-h-(--available-height) w-[360px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden">
+          <div className="flex h-72 min-h-0 overflow-hidden">
             {active === undefined ? (
               <p className="p-3 text-muted-foreground text-sm">No provider instances available.</p>
             ) : (
               <ModelPickerContent
+                docked
                 environmentId={environmentId}
                 activeInstanceId={active}
                 model={picked?.model ?? ""}
@@ -101,44 +100,47 @@ export function AddFallback({
               />
             )}
           </div>
-          <div className="flex items-center gap-2 border-t p-2 text-xs">
-            <span className="min-w-0 flex-1 truncate" data-umcode-picked>
+          <div className="flex shrink-0 flex-col gap-2 border-t p-2 text-xs">
+            <span className="min-w-0 truncate" data-umcode-picked>
               {picked === null
                 ? "Pick a model"
                 : `${pickedEntry?.displayName ?? picked.instanceId} · ${picked.model}`}
             </span>
-            {descriptor === null ? null : (
-              <Select
-                value={effort}
-                onValueChange={(value) => setEffort(value ?? DEFAULT_EFFORT)}
-                items={[
-                  { value: DEFAULT_EFFORT, label: "Default effort" },
-                  ...descriptor.options.map((option) => ({
-                    value: option.id,
-                    label: option.label,
-                  })),
-                ]}
-              >
-                <SelectTrigger
-                  size="compact"
+            <div className="flex items-center gap-2">
+              {descriptor === null ? (
+                <span className="flex-1" />
+              ) : (
+                <div
+                  role="radiogroup"
                   aria-label="Reasoning effort"
-                  className="w-32 min-w-0"
+                  className="flex min-w-0 flex-1 flex-wrap gap-1"
                 >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectPopup>
-                  <SelectItem value={DEFAULT_EFFORT}>Default effort</SelectItem>
-                  {descriptor.options.map((option) => (
-                    <SelectItem key={option.id} value={option.id}>
+                  {[
+                    { id: DEFAULT_EFFORT, label: "Default" },
+                    ...descriptor.options.map(({ id, label }) => ({ id, label })),
+                  ].map((option) => (
+                    <button
+                      key={option.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={effort === option.id}
+                      className={cn(
+                        "rounded-md border px-2 py-0.5 text-xs",
+                        effort === option.id
+                          ? "border-primary bg-accent text-accent-foreground"
+                          : "text-muted-foreground hover:bg-accent/50",
+                      )}
+                      onClick={() => setEffort(option.id)}
+                    >
                       {option.label}
-                    </SelectItem>
+                    </button>
                   ))}
-                </SelectPopup>
-              </Select>
-            )}
-            <Button size="compact" disabled={picked === null} onClick={add}>
-              Add
-            </Button>
+                </div>
+              )}
+              <Button size="compact" disabled={picked === null} onClick={add}>
+                Add
+              </Button>
+            </div>
           </div>
         </div>
       </PopoverPopup>

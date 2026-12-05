@@ -187,7 +187,19 @@ it.live(
         });
         expect(wrongType.status).toBe(415);
         const off = yield* put("thread-plain", { enabled: false, expectedRevision: 1 });
-        expect(((yield* off.json) as any).mode.enabled).toBe(false);
+        expect(off.status).toBe(409);
+        expect(yield* off.json).toMatchObject({ error: "irreversible_mode", currentRevision: 1 });
+        const tuned = yield* put("thread-plain", {
+          enabled: true,
+          expectedRevision: 1,
+          maxDepth: 3,
+        });
+        expect(tuned.status).toBe(200);
+        expect(((yield* tuned.json) as any).mode).toMatchObject({
+          enabled: true,
+          maxDepth: 3,
+          revision: 2,
+        });
       }),
     );
   },
