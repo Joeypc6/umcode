@@ -765,24 +765,37 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
   );
   if (ownTask !== undefined) {
     const ownChild = ownTask.childThreadId;
-    const stopped =
-      ownChild !== null && input.clientRequestId !== undefined
-        ? yield* withCommandLock(
-            cancelCommandId(caller.requestNamespace, input.clientRequestId),
-            assertNoReceiptCollision(
-              services,
-              cancelCommandId(caller.requestNamespace, input.clientRequestId),
-              ownChild,
-              input.clientRequestId,
-            ).pipe(Effect.andThen(() => run(scope, input))),
-          )
-        : yield* run(scope, input);
-    if (ownChild !== null) {
-      yield* provided(closeSubtree(ownChild, [], QUESTIONS_CANCELLED)).pipe(
-        Effect.catch(warnQuestions),
-      );
+    const directToken = ownChild === null ? null : yield* newId;
+    if (ownChild !== null && directToken !== null) {
+      raiseBarrier([ownChild], directToken);
+      yield* services.store.withThreadLock(ownChild, Effect.void);
     }
-    return stopped;
+    return yield* Effect.gen(function* () {
+      const stopped =
+        ownChild !== null && input.clientRequestId !== undefined
+          ? yield* withCommandLock(
+              cancelCommandId(caller.requestNamespace, input.clientRequestId),
+              assertNoReceiptCollision(
+                services,
+                cancelCommandId(caller.requestNamespace, input.clientRequestId),
+                ownChild,
+                input.clientRequestId,
+              ).pipe(Effect.andThen(() => run(scope, input))),
+            )
+          : yield* run(scope, input);
+      if (ownChild !== null) {
+        yield* provided(closeSubtree(ownChild, [], QUESTIONS_CANCELLED)).pipe(
+          Effect.catch(warnQuestions),
+        );
+      }
+      return stopped;
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (ownChild !== null && directToken !== null) lowerBarrier([ownChild], directToken);
+        }),
+      ),
+    );
   }
   if (membership === null) return yield* run(scope, input);
   const target = yield* services.store.memberByTask(input.taskId).pipe(Effect.mapError(unexpected));
@@ -847,6 +860,9 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
     stopCommandId,
     Effect.gen(function* () {
       raiseBarrier(barrierIds, token);
+      for (const id of [...barrierIds].toSorted()) {
+        yield* services.store.withThreadLock(id, Effect.void);
+      }
       return yield* services.store.withRootLock(
         membership.rootThreadId,
         Effect.gen(function* () {

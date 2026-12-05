@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../../serverActivation.ts";
+import { barrierOver } from "./admission.ts";
 import { retargetQuestion } from "./questionNotes.ts";
 import { QUESTION_CLOSED, type QuestionRow } from "./questionStore.ts";
 import { hasWaiter } from "./questionWaiters.ts";
@@ -67,9 +68,6 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
     );
   const abandon = () => store.markOutbox(row.commandId, { _tag: "Abandoned", reason: GONE });
   const isQuestionNote = row.kind === "parent_question" || row.kind === "question_answer";
-  const question: QuestionRow | null =
-    isQuestionNote && row.subjectId !== null ? yield* store.questions.get(row.subjectId) : null;
-  const questionMode = question === null ? null : yield* store.getMode(question.rootThreadId);
   const bindingHolds = Effect.gen(function* () {
     if (row.kind !== "achat") return true;
     const binding = yield* store.getAChatBinding(row.threadId);
@@ -91,9 +89,9 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
       decision !== null && decision.status === "resolved" && decision.revision === row.fromRevision
     );
   });
-  const questionHolds = (): boolean => {
+  const questionHolds = (question: QuestionRow | null, enabled: boolean): boolean => {
     if (!isQuestionNote) return true;
-    if (question === null || questionMode?.enabled !== true) return false;
+    if (question === null || !enabled) return false;
     if (row.kind === "parent_question") {
       return question.status === "open" && question.targetThreadId === row.threadId;
     }
@@ -101,14 +99,14 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
     if (row.title === "escalated" || row.title === "retargeted") return question.status === "open";
     return question.status === "answered";
   };
+  let followUpNotes: ReadonlyArray<OutboxRow> = [];
   // A parent_question whose target is gone moves once to the next live ancestor, then closes as unanswerable.
-  const targetGone = Effect.gen(function* () {
+  const targetGone = Effect.fn("OrchOutbox.targetGone")(function* (question: QuestionRow | null) {
     const abandoned = yield* abandon();
     if (row.kind !== "parent_question" || question === null || question.status !== "open") {
       return abandoned;
     }
-    const notes = yield* retargetQuestion(question);
-    for (const note of notes) yield* deliver(note).pipe(Effect.ignore);
+    followUpNotes = yield* retargetQuestion(question);
     return abandoned;
   });
   const critical = Effect.gen(function* () {
@@ -126,14 +124,20 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
         reason: PLAN_DECISION_SUPERSEDED,
       });
     }
-    if (!questionHolds()) {
+    const question: QuestionRow | null =
+      isQuestionNote && row.subjectId !== null ? yield* store.questions.get(row.subjectId) : null;
+    const questionMode = question === null ? null : yield* store.getMode(question.rootThreadId);
+    if (!questionHolds(question, questionMode?.enabled === true)) {
       return yield* store.markOutbox(row.commandId, { _tag: "Abandoned", reason: QUESTION_CLOSED });
     }
+    if (row.kind === "question_answer" && barrierOver(row.threadId)) return current;
     if (row.kind === "question_answer" && row.title === null && hasWaiter(row.subjectId!)) {
       return current;
     }
     if (shell._tag === "Failure") return yield* failed(shell.failure);
-    if (shell.success === null || shell.success.deletedAt !== null) return yield* targetGone;
+    if (shell.success === null || shell.success.deletedAt !== null) {
+      return yield* targetGone(question);
+    }
     const sent = yield* threads
       .sendToThread({
         projectId: shell.success.projectId,
@@ -158,7 +162,7 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
       sent.failure !== null &&
       "_tag" in sent.failure &&
       sent.failure._tag === "ThreadManagementThreadNotFoundError";
-    return yield* gone ? targetGone : failed(sent.failure);
+    return yield* gone ? targetGone(question) : failed(sent.failure);
   });
   // Todo writes that supersede an unpark note take this lock, so check, send and record are one step for them.
   if (row.kind === "unpark" && row.subjectId !== null) {
@@ -167,6 +171,12 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
   // Plan reopen/archive/replace take the root's thread lock before abandoning, so re-check and send stay serialized.
   if (row.kind === "plan_decision") {
     return yield* planRoot === null ? critical : store.withThreadLock(planRoot, critical);
+  }
+  // Question notes serialize with inline claim and subtree cancel on the target thread lock.
+  if (isQuestionNote) {
+    const out = yield* store.withThreadLock(row.threadId, critical);
+    for (const note of followUpNotes) yield* deliver(note).pipe(Effect.ignore);
+    return out;
   }
   // Binding changes take the root's thread lock, so none can commit between the re-check and the send.
   return yield* row.kind === "achat" ? store.withThreadLock(row.threadId, critical) : critical;

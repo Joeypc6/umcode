@@ -350,7 +350,6 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
   const admit = Effect.fn("OrchQuestions.admit")(function* (
     rootThreadId: string,
     askerThreadId: string,
-    escalated: boolean,
   ) {
     const [mode] = yield* sql<{
       readonly n: number;
@@ -360,8 +359,7 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
     const [own] = yield* sql<{
       readonly n: number;
     }>`SELECT count(*) AS n FROM fork_orch_questions
-      WHERE asker_thread_id = ${askerThreadId} AND status = 'open'
-        AND (escalated_from IS NOT NULL) = ${escalated ? 1 : 0}`;
+      WHERE asker_thread_id = ${askerThreadId} AND status = 'open'`;
     if ((own?.n ?? 0) >= QUESTION_OPEN_PER_ASKER) return "AskerCap" as const;
     const [total] = yield* sql<{
       readonly n: number;
@@ -390,7 +388,7 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
             const same = open.find((row) => normalizeQuestion(row.question) === wanted);
             if (same !== undefined) return { _tag: "Replayed", row: toQuestion(same) } as const;
           }
-          const refused = yield* admit(input.rootThreadId, input.askerThreadId, false);
+          const refused = yield* admit(input.rootThreadId, input.askerThreadId);
           if (refused !== null) return { _tag: refused } as const;
           yield* sql`INSERT INTO fork_orch_questions (
               question_id, root_thread_id, asker_thread_id, asker_depth, target_thread_id, escalated_from,
@@ -525,7 +523,7 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
           if (origin.status !== "open") return { _tag: "Closed", row: origin } as const;
           if (origin.escalatedAs !== null)
             return { _tag: "AlreadyEscalated", row: origin } as const;
-          const refused = yield* admit(origin.rootThreadId, input.by, true);
+          const refused = yield* admit(origin.rootThreadId, input.by);
           if (refused !== null) return { _tag: refused } as const;
           const at = yield* now;
           const built = input.build(origin);

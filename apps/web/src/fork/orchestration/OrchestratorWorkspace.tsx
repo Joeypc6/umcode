@@ -667,6 +667,7 @@ export function OrchestratorWorkspace({
                   variant="outline"
                   onClick={() => {
                     if (firstInput.threadId === root.threadId) {
+                      setOpsExpanded(false);
                       setCoordExpanded(false);
                       if (isMobile) setMobileView("coord");
                       return;

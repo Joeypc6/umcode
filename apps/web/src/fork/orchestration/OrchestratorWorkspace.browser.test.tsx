@@ -1004,6 +1004,11 @@ describe("OrchestratorWorkspace", () => {
       await expect.poll(strip).not.toBeNull();
       expect(strip()?.textContent).toContain("Workspace Root is waiting for your input");
       await expect.element(page.getByRole("button", { name: "1 hold" })).toBeVisible();
+
+      await userEvent.click(page.getByRole("button", { name: "Expand operations stage" }));
+      expect(document.querySelector('[data-umcode-pane="coordinator"]')).toBeNull();
+      await userEvent.click(page.getByRole("button", { name: "Open chat" }));
+      await expect.element(page.getByRole("region", { name: "Coordinator" })).toBeVisible();
     });
 
     it("shows a muted ? on the asker and a count chip on the target that focuses the asker", async () => {

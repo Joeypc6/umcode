@@ -1212,9 +1212,15 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
           source,
         ),
       );
-      if ((yield* workerTerminal(worker)) && (yield* store.markEnded(threadId, at))) {
-        endedAny = true;
-        yield* store.questions.cancelAsked([threadId], "asker settled", "non_blocking");
+      if (yield* workerTerminal(worker)) {
+        const flipped = yield* store.transaction(
+          Effect.gen(function* () {
+            const marked = yield* store.markEnded(threadId, at);
+            yield* store.questions.cancelAsked([threadId], "asker settled", "non_blocking");
+            return marked;
+          }),
+        );
+        if (flipped) endedAny = true;
       }
       queue.push({ id: threadId, depth: next.depth + 1 });
     }

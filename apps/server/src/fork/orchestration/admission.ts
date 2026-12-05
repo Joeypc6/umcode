@@ -267,10 +267,16 @@ const endWorkerOf = Effect.fn("OrchAdmission.endWorker")(function* (childRunId: 
   if (childRunId === null) return;
   const store = yield* OrchStore;
   const member = yield* store.memberByChildRun(childRunId);
-  if (member === null || member.endedAt !== null) return;
+  if (member === null) return;
   const at = DateTime.formatIso(yield* DateTime.now);
-  if (yield* store.markEnded(member.threadId, at)) {
-    yield* store.questions.cancelAsked([member.threadId], "asker settled", "non_blocking");
+  const ended = yield* store.transaction(
+    Effect.gen(function* () {
+      const flipped = member.endedAt === null ? yield* store.markEnded(member.threadId, at) : false;
+      yield* store.questions.cancelAsked([member.threadId], "asker settled", "non_blocking");
+      return flipped;
+    }),
+  );
+  if (ended) {
     publishSummary(member.rootThreadId);
     Bus.publish({ type: "ops", rootThreadId: member.rootThreadId, sections: ["tree"] });
     if (

@@ -170,13 +170,24 @@ const awaitClosed = Effect.fn("OrchQuestions.awaitClosed")(function* (
   );
 });
 
-/** The inline answer is consumed here, so the note that would repeat it by message is closed as sent. */
+/** Claims inline delivery on the asker's thread lock; returns false if the answer already went out by message. */
 const consumeInline = Effect.fn("OrchQuestions.consumeInline")(function* (row: QuestionRow) {
   const store = yield* OrchStore;
-  if (row.status !== "answered") return;
-  yield* store
-    .markOutbox(answerCommandId(row.questionId), { _tag: "Sent", delivery: "inline" })
-    .pipe(Effect.ignore);
+  if (row.status !== "answered") return true;
+  return yield* store
+    .withThreadLock(
+      row.askerThreadId,
+      Effect.gen(function* () {
+        const outbox = yield* store.getOutbox(answerCommandId(row.questionId));
+        if (outbox === null) return true;
+        if (outbox.state === "pending") {
+          yield* store.markOutbox(outbox.commandId, { _tag: "Sent", delivery: "inline" });
+          return true;
+        }
+        return outbox.state === "sent" && outbox.delivery === "inline";
+      }),
+    )
+    .pipe(Effect.orElseSucceed(() => false));
 });
 
 export const askParent = Effect.fn("OrchQuestions.askParent")(function* (
@@ -260,7 +271,9 @@ export const askParent = Effect.fn("OrchQuestions.askParent")(function* (
     if (waiter.claimed === "timeout" && after.status === "answered") {
       return resultOf(caller, { ...after, status: "open" });
     }
-    yield* consumeInline(after);
+    if (after.status === "answered" && !(yield* consumeInline(after))) {
+      return resultOf(caller, { ...after, status: "open" });
+    }
     return resultOf(caller, after);
   }).pipe(
     Effect.ensuring(
@@ -426,6 +439,13 @@ const closeAskedBy = Effect.fn("OrchQuestions.closeAskedBy")(function* (
 
 const SUBTREE_LIMIT = 2_000;
 
+const withThreadLocks = <A, E, R>(
+  store: OrchStore["Service"],
+  ids: ReadonlyArray<string>,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  ids.reduceRight((inner, id) => store.withThreadLock(id, inner), effect);
+
 /** Closes every question asked by `start`, its descendants and `extra`; a cancel is the one close that takes blocking questions too. */
 export const closeSubtree = Effect.fn("OrchQuestions.closeSubtree")(function* (
   start: string,
@@ -442,7 +462,8 @@ export const closeSubtree = Effect.fn("OrchQuestions.closeSubtree")(function* (
       queue.push(child.threadId);
     }
   }
-  return yield* closeAskedBy([...found], reason, "all");
+  const sorted = [...found].toSorted();
+  return yield* withThreadLocks(store, sorted, closeAskedBy(sorted, reason, "all"));
 });
 
 /** A deleted thread no longer answers: each open question asked of it moves to the next live ancestor, or closes. */

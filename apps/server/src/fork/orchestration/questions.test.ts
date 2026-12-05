@@ -16,6 +16,7 @@ import {
   retargetQuestionsOf,
   type QuestionCaller,
 } from "./questions.ts";
+import { answerCommandId } from "./questionStore.ts";
 import { hasWaiter, resetWaitersForTests } from "./questionWaiters.ts";
 import { layerMemory, OrchStore } from "./store.ts";
 import { layerWithRoots } from "./testkit.ts";
@@ -58,8 +59,11 @@ const openFor = (threadId: string) =>
     return yield* store.questions.openFor(threadId);
   });
 
-const ask = (threadId: string, question: string, extra: { blocking?: boolean } = {}) =>
-  askParent(caller(threadId), { action: "ask_parent", question, ...extra } as never);
+const ask = (
+  threadId: string,
+  question: string,
+  extra: { blocking?: boolean; clientRequestId?: string } = {},
+) => askParent(caller(threadId), { action: "ask_parent", question, ...extra } as never);
 
 it.effect("refuses the root and a thread that is not in the tree", () => {
   const world = worldOf();
@@ -546,5 +550,81 @@ it.effect("returns unanswerable at once when nobody above is left", () => {
       questionId: "none",
       status: "unanswerable",
     });
+  }).pipe(provide(world));
+});
+
+it.effect("counts direct and escalated questions together toward the per-asker cap", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    for (const q of ["Direct 1", "Direct 2"]) {
+      const f = yield* Effect.forkChild(ask(L2, q, { blocking: false }));
+      yield* settle;
+      yield* TestClock.adjust("41 seconds");
+      yield* Fiber.join(f);
+    }
+    const c1 = yield* Effect.forkChild(ask(L3, "Child 1", { blocking: false }));
+    const c2 = yield* Effect.forkChild(ask(L3, "Child 2", { blocking: false }));
+    yield* settle;
+    yield* TestClock.adjust("41 seconds");
+    yield* Fiber.join(c1);
+    yield* Fiber.join(c2);
+    const [firstChild, secondChild] = yield* openFor(L2);
+    yield* escalateQuestion(caller(L2), {
+      action: "escalate",
+      questionId: firstChild!.questionId,
+    } as never);
+    const over = yield* escalateQuestion(caller(L2), {
+      action: "escalate",
+      questionId: secondChild!.questionId,
+    } as never).pipe(Effect.flip);
+    expect(over).toMatchObject({ code: "invalid_request" });
+    expect(String((over as { message: string }).message)).toMatch(/open (questions|escalations)/);
+  }).pipe(provide(world));
+});
+
+it.effect("never delivers an answer both by message and inline when a replay races a send", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    const store = yield* OrchStore;
+    const first = yield* Effect.forkChild(
+      ask(L2, "Paused answer race", { clientRequestId: "race-1" }),
+    );
+    yield* settle;
+    yield* TestClock.adjust("41 seconds");
+    const pending = yield* Fiber.join(first);
+    expect(pending).toMatchObject({ status: "pending" });
+    const questionId = "questionId" in pending ? pending.questionId : "";
+
+    const reached = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    world.beforeSend = (input) =>
+      input.threadId === L2
+        ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(release)))
+        : Effect.void;
+
+    const answering = yield* Effect.forkChild(
+      answerQuestion(caller(L1), {
+        action: "answer",
+        questionId,
+        answer: "once only",
+      } as never),
+    );
+    yield* Deferred.await(reached);
+
+    const replay = yield* Effect.forkChild(
+      ask(L2, "Paused answer race", { clientRequestId: "race-1" }),
+    );
+    yield* settle;
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(answering);
+    const replayed = yield* Fiber.join(replay);
+
+    expect(world.sent.filter((note) => note.threadId === L2)).toHaveLength(1);
+    expect(replayed).toMatchObject({ status: "pending" });
+    const outbox = yield* store.getOutbox(answerCommandId(questionId));
+    expect(outbox).toMatchObject({ state: "sent" });
+    expect(outbox?.delivery).not.toBe("inline");
   }).pipe(provide(world));
 });
