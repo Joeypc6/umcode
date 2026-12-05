@@ -14,6 +14,7 @@ import {
   fetchMemberAt,
   fetchModesAt,
   fetchPlanAt,
+  fetchRoleGuidelinesPreviewAt,
   mergeOps,
   modesStreamAt,
   type ModesState,
@@ -24,9 +25,11 @@ import {
   putModeAt,
   postFlagDismissAt,
   postTodoActionAt,
+  putGlobalRoleGuidelinesAt,
   putModeWithRetry,
   putRoleAt,
   putRootOverrideAt,
+  putRootRoleGuidelinesAt,
   readyModes,
   type ReadyModes,
   reopenPlanDecisionAt,
@@ -739,7 +742,10 @@ const ROLE_CONFIG = {
   poolName: null,
   sortKey: 0,
   revision: 3,
+  guidelines: { bytes: 0, sources: [] },
 };
+
+const SHARED = { global: { bytes: 0, revision: 0 }, root: { bytes: 0, revision: 0 } };
 
 const ROUTE = {
   roleSlug: "reviewer",
@@ -766,7 +772,12 @@ const COOLDOWN = {
   until: "2026-12-04T15:00:00.000Z",
 };
 
-const ROOT_ROLES = { roles: [ROLE_CONFIG], routes: { reviewer: ROUTE }, cooldowns: [COOLDOWN] };
+const ROOT_ROLES = {
+  roles: [ROLE_CONFIG],
+  routes: { reviewer: ROUTE },
+  cooldowns: [COOLDOWN],
+  shared: SHARED,
+};
 
 const BURN = {
   version: 1,
@@ -987,6 +998,7 @@ describe("role mutations", () => {
         roles: [{ ...ROLE_CONFIG, chain, revision: 9 }],
         routes: {},
         cooldowns: [],
+        shared: SHARED,
       },
     });
 
@@ -1832,5 +1844,121 @@ describe("plan owner mutations", () => {
           expect(resolved.value.notified).toEqual([longThreadId]);
         }
       }),
+  );
+});
+
+describe("role guidelines", () => {
+  const SECTION = {
+    layer: "global",
+    applies: "*",
+    inherited: false,
+    path: null,
+    status: "ok",
+    bytes: 12,
+    text: "Be concise.",
+    revision: 2,
+  };
+  const PREVIEW = {
+    slug: "tester",
+    checkoutRoot: "/work/repo",
+    sections: [SECTION],
+    rendered: "<role_guidelines>",
+    bytes: 120,
+    approxTokens: 30,
+    budget: 12288,
+  };
+
+  const request = (status: number, body: unknown) => {
+    const seen: Array<{ method: string; url: string; body: string }> = [];
+    const client = HttpClient.make((req) =>
+      Effect.sync(() => {
+        const text = req.body._tag === "Uint8Array" ? new TextDecoder().decode(req.body.body) : "";
+        seen.push({ method: req.method, url: req.url, body: text });
+        return HttpClientResponse.fromWeb(
+          req,
+          new Response(JSON.stringify(body), {
+            status,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }),
+    );
+    return { seen, client };
+  };
+
+  it.effect("reads the preview of one role for a root", () =>
+    Effect.gen(function* () {
+      const { seen, client } = request(200, { version: 1, preview: PREVIEW });
+      const url = "http://x/roles/tester/guidelines?threadId=root-1";
+      const result = yield* fetchRoleGuidelinesPreviewAt(url).pipe(
+        Effect.provideService(HttpClient.HttpClient, client),
+      );
+      expect(result).toEqual({ _tag: "Ok", data: { version: 1, preview: PREVIEW } });
+      expect(seen[0]).toMatchObject({ method: "GET", url });
+    }),
+  );
+
+  it.effect("reports an unknown role as NotFound and a stock server as Unsupported", () =>
+    Effect.gen(function* () {
+      const missing = request(404, { error: "not_found", message: "There is no role ghost." });
+      expect(
+        yield* fetchRoleGuidelinesPreviewAt("http://x/roles/ghost/guidelines").pipe(
+          Effect.provideService(HttpClient.HttpClient, missing.client),
+        ),
+      ).toEqual({ _tag: "NotFound" });
+      const bare = request(404, "nope");
+      expect(
+        (yield* fetchRoleGuidelinesPreviewAt("http://x/roles/tester/guidelines").pipe(
+          Effect.provideService(HttpClient.HttpClient, bare.client),
+        ))._tag,
+      ).toBe("Unsupported");
+    }),
+  );
+
+  it.effect("puts the global text with the revision and decodes the saved size", () =>
+    Effect.gen(function* () {
+      const { seen, client } = request(200, { version: 1, revision: 3, bytes: 11 });
+      const result = yield* putGlobalRoleGuidelinesAt("http://x/roles/_all/guidelines", {
+        text: "Be concise.",
+        expectedRevision: 2,
+      }).pipe(Effect.provideService(HttpClient.HttpClient, client));
+      expect(result).toEqual({ _tag: "Done", value: { version: 1, revision: 3, bytes: 11 } });
+      expect(seen[0]?.method).toBe("PUT");
+      expect(JSON.parse(seen[0]!.body)).toEqual({ text: "Be concise.", expectedRevision: 2 });
+    }),
+  );
+
+  it.effect("sends empty text to delete a root row and reads back revision 0", () =>
+    Effect.gen(function* () {
+      const { seen, client } = request(200, { version: 1, revision: 0, bytes: 0 });
+      const result = yield* putRootRoleGuidelinesAt("http://x/threads/t/roles/tester/guidelines", {
+        text: "",
+        expectedRevision: 4,
+      }).pipe(Effect.provideService(HttpClient.HttpClient, client));
+      expect(result).toEqual({ _tag: "Done", value: { version: 1, revision: 0, bytes: 0 } });
+      expect(JSON.parse(seen[0]!.body)).toEqual({ text: "", expectedRevision: 4 });
+    }),
+  );
+
+  it.effect("reads the current revision from a 409 and keeps a 422 message", () =>
+    Effect.gen(function* () {
+      const stale = request(409, { error: "stale", message: "Stale.", currentRevision: 5 });
+      expect(
+        yield* putGlobalRoleGuidelinesAt("http://x/roles/tester/guidelines", {
+          text: "x",
+          expectedRevision: 2,
+        }).pipe(Effect.provideService(HttpClient.HttpClient, stale.client)),
+      ).toEqual({ _tag: "Stale", currentRevision: 5 });
+      const big = request(422, {
+        error: "bad_request",
+        message: "Guidelines are at most 4096 bytes.",
+      });
+      expect(
+        yield* putRootRoleGuidelinesAt("http://x/threads/t/roles/tester/guidelines", {
+          text: "x",
+          expectedRevision: 0,
+        }).pipe(Effect.provideService(HttpClient.HttpClient, big.client)),
+      ).toEqual({ _tag: "Failed", message: "Guidelines are at most 4096 bytes." });
+    }),
   );
 });

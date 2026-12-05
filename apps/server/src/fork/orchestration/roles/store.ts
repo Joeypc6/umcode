@@ -11,12 +11,21 @@ import {
   ROLE_OPTION_LIMIT,
   RoleChainEntry,
   type RoleConfigView,
+  type RoleGuidelinesSaveRequest,
   type RoleSaveRequest,
   UPSTREAM_ROLES,
 } from "../wire.ts";
 import { ROLE_CATALOG, ROLE_GLYPH_KEYS, ROLE_TINT_KEYS, type RoleView } from "./catalog.ts";
+import {
+  ALL_ROLES,
+  checkGuidelineText,
+  EMPTY_SUMMARY,
+  guidelineSummaries,
+  ROLE_SLUG_PATTERN,
+  type GuidelineSummaries,
+} from "./guidelines.ts";
 
-export const ROLE_SLUG_PATTERN = /^[a-z][a-z0-9-]{1,39}$/;
+export { ROLE_SLUG_PATTERN };
 const POOL_PATTERN = /^[a-z0-9_-]{1,32}$/;
 const MODEL_LIMIT = 200;
 
@@ -177,8 +186,15 @@ const roleConfigViews = (
       poolName: row.poolName,
       sortKey: row.sortKey,
       revision: row.revision,
+      guidelines: EMPTY_SUMMARY,
     };
   });
+
+export const withGuidelines = (
+  views: ReadonlyArray<RoleConfigView>,
+  summaries: GuidelineSummaries,
+): ReadonlyArray<RoleConfigView> =>
+  views.map((view) => ({ ...view, guidelines: summaries.bySlug.get(view.slug) ?? EMPTY_SUMMARY }));
 
 export const publishRoles = (rootThreadId?: string): void => {
   Bus.publish(rootThreadId === undefined ? { type: "roles" } : { type: "roles", rootThreadId });
@@ -301,7 +317,13 @@ export const saveRole = Effect.fn("OrchRoles.save")(function* (
   const chain = yield* validateChain(body.chain);
   const write = yield* roleWrite(slug, body, current, chain);
   yield* store.putRole(write, body.expectedRevision);
-  const views = roleConfigViews(yield* loadRoles(), NO_OVERRIDES);
+  const saved = yield* loadRoles();
+  const summaries = yield* guidelineSummaries({
+    root: null,
+    cwd: null,
+    roles: saved.map((row) => ({ slug: row.slug, base: row.inheritsFrom })),
+  });
+  const views = withGuidelines(roleConfigViews(saved, NO_OVERRIDES), summaries);
   publishRoles();
   return views.find((view) => view.slug === slug)!;
 });
@@ -330,6 +352,31 @@ export const reorderRoles = Effect.fn("OrchRoles.reorder")(function* (
   yield* store.reorderRoles(slugs);
   yield* loadRoles();
   publishRoles();
+});
+
+/** Saves one role's (or every role's, `*`) guideline text at global scope or for one root; empty text removes it. */
+export const saveRoleGuideline = Effect.fn("OrchRoles.saveGuideline")(function* (
+  rootThreadId: string | null,
+  slug: string,
+  body: RoleGuidelinesSaveRequest,
+) {
+  const store = yield* OrchStore;
+  if (slug !== ALL_ROLES && !(yield* loadRoles()).some((role) => role.slug === slug)) {
+    return yield* new RoleNotFound({ slug });
+  }
+  const checked = checkGuidelineText(body.text);
+  if (!checked.ok) return yield* invalid("text", checked.message);
+  const saved = yield* store.putRoleGuideline(
+    rootThreadId ?? "global",
+    slug,
+    checked.text,
+    body.expectedRevision,
+  );
+  publishRoles(rootThreadId ?? undefined);
+  return {
+    revision: saved?.revision ?? 0,
+    bytes: saved === null ? 0 : new TextEncoder().encode(saved.text).length,
+  };
 });
 
 export const setRootOverride = Effect.fn("OrchRoles.override")(function* (

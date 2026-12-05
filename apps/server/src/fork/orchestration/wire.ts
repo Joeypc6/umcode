@@ -420,6 +420,85 @@ export const UPSTREAM_ROLES = [
 ] as const;
 export type UpstreamRole = (typeof UPSTREAM_ROLES)[number];
 
+export const GuidelineLayer = Schema.Literals(["repo", "global", "root"]);
+export type GuidelineLayer = typeof GuidelineLayer.Type;
+
+export const GuidelineStatus = Schema.Literals([
+  "ok",
+  "missing",
+  "too_large",
+  "symlink",
+  "outside_root",
+  "unreadable",
+  "not_utf8",
+  "remote",
+  "no_checkout",
+  "duplicate",
+  "dropped",
+  "truncated",
+]);
+export type GuidelineStatus = typeof GuidelineStatus.Type;
+
+export const GuidelinesSummary = Schema.Struct({
+  bytes: Schema.Int,
+  sources: Schema.Array(GuidelineLayer),
+});
+export type GuidelinesSummary = typeof GuidelinesSummary.Type;
+
+/** What a delegation attached; `skipped` lists layers that were left out for a reason other than being absent. */
+export const GuidelinesDelivery = Schema.Struct({
+  ...GuidelinesSummary.fields,
+  skipped: Schema.optionalKey(
+    Schema.Array(Schema.Struct({ source: GuidelineLayer, status: GuidelineStatus })),
+  ),
+});
+export type GuidelinesDelivery = typeof GuidelinesDelivery.Type;
+
+export const GuidelineSection = Schema.Struct({
+  layer: GuidelineLayer,
+  applies: Schema.String,
+  inherited: Schema.Boolean,
+  path: Schema.NullOr(Schema.String),
+  status: GuidelineStatus,
+  bytes: Schema.Int,
+  text: Schema.NullOr(Schema.String),
+  revision: Schema.Int,
+});
+export type GuidelineSection = typeof GuidelineSection.Type;
+
+export const RoleGuidelinesPreview = Schema.Struct({
+  slug: Schema.String,
+  checkoutRoot: Schema.NullOr(Schema.String),
+  sections: Schema.Array(GuidelineSection),
+  rendered: Schema.String,
+  bytes: Schema.Int,
+  approxTokens: Schema.Int,
+  budget: Schema.Int,
+});
+export type RoleGuidelinesPreview = typeof RoleGuidelinesPreview.Type;
+
+export const RoleGuidelinesSaveRequest = Schema.Struct({
+  text: Schema.String,
+  expectedRevision: Schema.Int,
+});
+export type RoleGuidelinesSaveRequest = typeof RoleGuidelinesSaveRequest.Type;
+
+export const RoleGuidelinesPreviewResponse = Schema.Struct({
+  version: Schema.Literal(1),
+  preview: RoleGuidelinesPreview,
+});
+export type RoleGuidelinesPreviewResponse = typeof RoleGuidelinesPreviewResponse.Type;
+
+export const RoleGuidelinesSaveResponse = Schema.Struct({
+  version: Schema.Literal(1),
+  revision: Schema.Int,
+  bytes: Schema.Int,
+});
+export type RoleGuidelinesSaveResponse = typeof RoleGuidelinesSaveResponse.Type;
+
+export const SharedGuideline = Schema.Struct({ bytes: Schema.Int, revision: Schema.Int });
+export type SharedGuideline = typeof SharedGuideline.Type;
+
 export const RoleConfigView = Schema.Struct({
   slug: Schema.String,
   label: Schema.String,
@@ -437,6 +516,7 @@ export const RoleConfigView = Schema.Struct({
   poolName: Schema.NullOr(Schema.String),
   sortKey: Schema.Number,
   revision: Schema.Int,
+  guidelines: GuidelinesSummary,
 });
 export type RoleConfigView = typeof RoleConfigView.Type;
 
@@ -458,6 +538,7 @@ export const RootRoles = Schema.Struct({
   roles: Schema.Array(RoleConfigView),
   routes: Schema.Record(Schema.String, RoleRoute),
   cooldowns: Schema.Array(CooldownView),
+  shared: Schema.Struct({ global: SharedGuideline, root: SharedGuideline }),
 });
 export type RootRoles = typeof RootRoles.Type;
 

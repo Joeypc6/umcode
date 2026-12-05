@@ -1,3 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off -- temp checkout fixture for the repo layer.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
@@ -298,7 +303,7 @@ describe("t3_orch_delegate through the real OrchestratorMcpService", () => {
   });
 });
 
-const replayHarness = () => {
+const replayHarness = (workspaceRoot = "/work") => {
   const commands: Array<Record<string, unknown>> = [];
   const receipts = new Set<string>();
   const tasks = new Map<string, Record<string, unknown>>();
@@ -407,7 +412,7 @@ const replayHarness = () => {
       get: (instanceId) => Effect.succeed({ instanceId } as never),
     }),
     Layer.mock(ProjectService.ProjectService)({
-      getById: () => Effect.succeedSome({ id: projectId, workspaceRoot: "/work" } as never),
+      getById: () => Effect.succeedSome({ id: projectId, workspaceRoot } as never),
       workspaceScanDirectory: (cwd) => Effect.succeed(cwd),
     }),
     Layer.mock(SecretRequests.SecretRequests)({}),
@@ -485,6 +490,59 @@ const commitFallbackThenStrand = (h: ReturnType<typeof replayHarness>) =>
 
 const launches = (h: ReturnType<typeof replayHarness>) =>
   h.commands.filter((command) => command.type === "delegated_task.request").length;
+
+describe("role guidelines through the real OrchestratorMcpService", () => {
+  it.effect(
+    "sends one byte-identical block on every failover attempt, reading the caller's checkout",
+    () => {
+      const checkout = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "mcp-guidelines-"));
+      NodeFS.mkdirSync(NodePath.join(checkout, ".umcode", "roles"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(checkout, ".umcode", "roles", "reviewer.md"), "REPO-RULE");
+      const h = replayHarness(checkout);
+      return Effect.gen(function* () {
+        resetRolesSnapshotForTests();
+        resetLiveRolesForTests();
+        yield* saveRole("reviewer", {
+          chain: [
+            { providerInstanceId: "claudeAgent", model: "claude-opus-4" },
+            { providerInstanceId: "antigravity", model: "gemini-3-pro" },
+          ] as never,
+          expectedRevision: 1,
+        });
+        const store = yield* OrchStore;
+        yield* store.putRoleGuideline("global", "*", "GLOBAL-RULE", 0);
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const tasks: Array<string> = [];
+        const run = (next: OrchestratorMcpDelegateTaskInput) => {
+          tasks.push(next.task);
+          return next.target?.providerInstanceId === "claudeAgent"
+            ? Effect.fail(
+                new OrchestratorMcpFailure({ code: "provider_unavailable", message: "busy" }),
+              )
+            : service.delegateTask(scope, next);
+        };
+        const delegated = yield* delegateRouted(scope, request as never, run, {
+          roleSlug: "reviewer",
+        });
+        expect(delegated.result.providerInstanceId).toBe("antigravity");
+        expect(tasks).toHaveLength(2);
+        expect(tasks[1]).toBe(tasks[0]);
+        expect(tasks[0]!.match(/<role_guidelines /g)).toHaveLength(1);
+        expect(tasks[0]!.indexOf("REPO-RULE")).toBeLessThan(tasks[0]!.indexOf("GLOBAL-RULE"));
+        expect(tasks[0]!.indexOf("GLOBAL-RULE")).toBeLessThan(
+          tasks[0]!.indexOf("Review the change."),
+        );
+        expect(delegated.guidelines).toMatchObject({ sources: ["repo", "global"] });
+        expect(delegated.guidelines?.skipped).toBeUndefined();
+      }).pipe(
+        Effect.provide(h.layer),
+        Effect.ensuring(
+          Effect.sync(() => NodeFS.rmSync(checkout, { recursive: true, force: true })),
+        ),
+      );
+    },
+  );
+});
 
 describe("a committed replay through the real OrchestratorMcpService", () => {
   it.effect("returns the committed fallback task although its provider and slot are gone", () => {
@@ -634,11 +692,11 @@ describe("a committed replay through the real OrchestratorMcpService", () => {
 describe("tool schemas", () => {
   const tools = OrchRolesToolkit.tools;
 
-  it("narrows the task to the brief-line budget, caps excludeModels and has no target", () => {
+  it("narrows the task to the brief-line and guidelines budget, caps excludeModels and has no target", () => {
     const parameters = tools.t3_orch_delegate.parametersSchema;
     const decode = Schema.decodeUnknownExit(parameters as never);
-    expect(decode({ role: "reviewer", task: "x".repeat(119_744) })._tag).toBe("Success");
-    expect(decode({ role: "reviewer", task: "x".repeat(119_745) })._tag).toBe("Failure");
+    expect(decode({ role: "reviewer", task: "x".repeat(107_456) })._tag).toBe("Success");
+    expect(decode({ role: "reviewer", task: "x".repeat(107_457) })._tag).toBe("Failure");
     expect(decode({ role: "Reviewer!", task: "x" })._tag).toBe("Failure");
     expect(
       decode({ role: "reviewer", task: "x", excludeModels: Array.from({ length: 9 }, () => "m") })
@@ -646,6 +704,34 @@ describe("tool schemas", () => {
     ).toBe("Failure");
     expect(Object.keys((parameters as unknown as { fields: object }).fields)).not.toContain(
       "target",
+    );
+  });
+
+  it("reports guidelines in both results and tells the caller not to restate them", () => {
+    const decodeRoles = Schema.decodeUnknownExit(tools.t3_orch_roles.successSchema as never);
+    const role = {
+      slug: "tester",
+      label: "Tester",
+      kind: "preset",
+      base: "implementer",
+      upstreamRole: "test",
+      chain: [],
+      overridden: false,
+      route: { target: null, via: "unconfigured", skipped: [] },
+    };
+    const result = (extra: object) => ({
+      rootThreadId: "thread:x",
+      roles: [{ ...role, ...extra }],
+    });
+    expect(decodeRoles(result({ guidelines: { bytes: 10, sources: ["global"] } }))._tag).toBe(
+      "Success",
+    );
+    expect(decodeRoles(result({}))._tag).toBe("Failure");
+    expect(
+      Object.keys((tools.t3_orch_delegate.successSchema as unknown as { fields: object }).fields),
+    ).toContain("guidelines");
+    expect(tools.t3_orch_delegate.description).toContain(
+      "Role guidelines are attached to the task for you; don't restate them.",
     );
   });
 

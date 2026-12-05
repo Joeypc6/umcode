@@ -4,6 +4,9 @@ import type { ProviderOptionDescriptor, ServerProvider } from "@t3tools/contract
 import { cooldownFor, formatRemaining } from "../usage/limits";
 import type {
   CooldownView,
+  GuidelineSection,
+  GuidelinesSummary,
+  GuidelineStatus,
   RoleChainEntry,
   RoleConfigView,
   RoleOption,
@@ -11,6 +14,7 @@ import type {
   RoleSaveRequest,
   RoleSkip,
   RootOverrideRequest,
+  RootRoles,
   SkipReason,
 } from "../wire";
 
@@ -208,6 +212,13 @@ const SKIP_REASON_TEXT: Record<SkipReason, string> = {
 
 export type ChipTone = "ok" | "warn" | "bad" | "muted";
 
+export const CHIP_VARIANT = {
+  ok: "success",
+  warn: "warning",
+  bad: "error",
+  muted: "outline",
+} as const satisfies Record<ChipTone, string>;
+
 export interface EntryState {
   readonly text: string;
   readonly tone: ChipTone;
@@ -352,4 +363,84 @@ export function routeDetail(
     return `skipped ${nameOf(skip.entry.providerInstanceId)} ${skip.entry.model}: ${SKIP_REASON_TEXT[skip.reason]}${until}`;
   });
   return [`${via}${target}`.trim(), ...skipped].join("; ");
+}
+
+export const GUIDELINE_ROW_MAX_BYTES = 4096;
+
+export const approxTokens = (bytes: number) => Math.ceil(bytes / 4);
+
+const ENCODER = new TextEncoder();
+
+const utf8Bytes = (text: string) => ENCODER.encode(text).length;
+
+/** The collapsed header's count, or null when nothing is attached. */
+export function guidelinesBadge(summary: GuidelinesSummary): string | null {
+  if (summary.bytes === 0) return null;
+  const count = summary.sources.length;
+  return `${count} ${count === 1 ? "source" : "sources"} · ~${approxTokens(summary.bytes)} tok`;
+}
+
+export type GuidelineDraft =
+  | { readonly ok: true; readonly bytes: number }
+  | { readonly ok: false; readonly bytes: number; readonly reason: string };
+
+/** Mirrors the server's write check, so Save is refused before a round trip. */
+export function checkGuidelineDraft(text: string): GuidelineDraft {
+  const bytes = utf8Bytes(text.trimEnd());
+  if (text.includes("\u0000"))
+    return { ok: false, bytes, reason: "Guidelines cannot contain NUL." };
+  if (bytes > GUIDELINE_ROW_MAX_BYTES) {
+    return { ok: false, bytes, reason: `At most ${GUIDELINE_ROW_MAX_BYTES} bytes.` };
+  }
+  return { ok: true, bytes };
+}
+
+export interface SectionStatusView {
+  readonly label: string;
+  readonly tone: ChipTone;
+  /** The one-line reason a section did not make it in, or null when it did or is simply absent. */
+  readonly reason: string | null;
+}
+
+const SECTION_STATUS: Record<GuidelineStatus, SectionStatusView> = {
+  ok: { label: "loaded", tone: "ok", reason: null },
+  missing: { label: "missing", tone: "muted", reason: null },
+  too_large: { label: "skipped", tone: "warn", reason: "File is over 8 KiB." },
+  symlink: { label: "skipped", tone: "warn", reason: "Symlinks are never read." },
+  outside_root: { label: "skipped", tone: "warn", reason: "Resolves outside the checkout." },
+  unreadable: { label: "skipped", tone: "warn", reason: "The file could not be read." },
+  not_utf8: { label: "skipped", tone: "warn", reason: "Not valid UTF-8 text." },
+  remote: { label: "skipped", tone: "muted", reason: "Remote checkouts are not read." },
+  no_checkout: { label: "skipped", tone: "muted", reason: "No checkout to read from." },
+  duplicate: { label: "duplicate", tone: "muted", reason: "Same text as an earlier section." },
+  dropped: { label: "over budget", tone: "warn", reason: "Left out to fit the budget." },
+  truncated: { label: "over budget", tone: "warn", reason: "Cut to fit the budget." },
+};
+
+export const sectionStatus = (status: GuidelineStatus): SectionStatusView => SECTION_STATUS[status];
+
+/** The role a section applies to: its label, or "all roles" for the shared row. */
+export function sectionTarget(
+  section: GuidelineSection,
+  roles: ReadonlyArray<RoleConfigView>,
+): string {
+  if (section.applies === "*") return "all roles";
+  return roles.find((role) => role.slug === section.applies)?.label ?? section.applies;
+}
+
+/** An all-absent preview reads as the empty state rather than a list of missing rows. */
+export const hasNothingToShow = (sections: ReadonlyArray<GuidelineSection>) =>
+  sections.every((section) => section.status === "missing");
+
+/** Changes whenever either shared row does, so an open panel reads its preview again. */
+export const sharedStamp = (shared: RootRoles["shared"]) =>
+  `${shared.global.bytes}.${shared.global.revision}|${shared.root.bytes}.${shared.root.revision}`;
+
+/** The All roles header: what each layer of the shared row holds, or null when both are empty. */
+export function sharedBadge(shared: RootRoles["shared"]): string | null {
+  const parts = [
+    shared.global.bytes === 0 ? null : `global ~${approxTokens(shared.global.bytes)} tok`,
+    shared.root.bytes === 0 ? null : `root ~${approxTokens(shared.root.bytes)} tok`,
+  ].filter((part) => part !== null);
+  return parts.length === 0 ? null : parts.join(" · ");
 }

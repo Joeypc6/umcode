@@ -25,6 +25,8 @@ import { OrchStore } from "../store.ts";
 import { orchestrationMembersOnly } from "../visibility.ts";
 import {
   EXCLUDE_MODELS_LIMIT,
+  GuidelinesDelivery,
+  GuidelinesSummary,
   RoleRoute,
   SkipReason,
   UPSTREAM_ROLES,
@@ -57,6 +59,7 @@ const OrchRolesResult = Schema.Struct({
         }),
       ),
       overridden: Schema.Boolean,
+      guidelines: GuidelinesSummary,
       route: Schema.Struct({
         target: Schema.NullOr(RouteTargetView),
         via: Schema.String,
@@ -116,6 +119,7 @@ type OrchDelegateInput = typeof OrchDelegateInput.Type;
 const OrchDelegateResult = Schema.Struct({
   ...OrchestratorMcpDelegateTaskResult.fields,
   route: RoleRoute,
+  guidelines: Schema.NullOr(GuidelinesDelivery),
 });
 
 const routingDependencies = [
@@ -144,7 +148,7 @@ const OrchRolesTool = Tool.make("t3_orch_roles", {
 
 const OrchDelegateTool = Tool.make("t3_orch_delegate", {
   description:
-    "Start one child agent by role: the owner's model chain for that role picks the provider and model, skipping limited ones. Same task rules as delegate_task; keep `taskId` for task_status and task_cancel. No secrets in `task`. `planNodeId` launches a ready plan node in its own worktree with its brief.",
+    "Start one child agent by role: the owner's model chain for that role picks the provider and model, skipping limited ones. Same task rules as delegate_task; keep `taskId` for task_status and task_cancel. No secrets in `task`. Role guidelines are attached to the task for you; don't restate them. `planNodeId` launches a ready plan node in its own worktree with its brief.",
   parameters: OrchDelegateInput,
   success: OrchDelegateResult,
   failure: OrchestratorMcpFailure,
@@ -209,6 +213,7 @@ const handleRoles = Effect.fn("orchestration.roles")(function* () {
           ...(entry.disabled === true ? { disabled: true as const } : {}),
         })),
         overridden: role.overridden,
+        guidelines: role.guidelines,
         route: {
           target:
             route?.target == null
@@ -249,6 +254,7 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
   const upstreamRole = UPSTREAM_ROLES.find((candidate) => candidate === role.upstreamRole);
   const formatDelegated = (delegated: Effect.Success<ReturnType<typeof delegateRouted>>) => ({
     ...delegated.result,
+    guidelines: delegated.guidelines,
     route: delegated.route ?? {
       roleSlug: role.slug,
       via: "unconfigured" as const,

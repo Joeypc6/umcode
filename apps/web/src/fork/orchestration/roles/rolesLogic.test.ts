@@ -1,13 +1,25 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import type { CooldownView, RoleChainEntry, RoleConfigView, RoleRoute } from "../wire";
+import type {
+  CooldownView,
+  GuidelineSection,
+  RoleChainEntry,
+  RoleConfigView,
+  RoleRoute,
+} from "../wire";
 import {
   applyRoleEdit,
+  checkGuidelineDraft,
   entryState,
+  guidelinesBadge,
+  hasNothingToShow,
   moveEntry,
   parseConcurrency,
   routeDetail,
   routeSummary,
+  sectionStatus,
+  sectionTarget,
+  sharedBadge,
   toggleDisabled,
   validateSlug,
 } from "./rolesLogic";
@@ -81,6 +93,7 @@ describe("applyRoleEdit", () => {
     poolName: null,
     sortKey: 0,
     revision: 7,
+    guidelines: { bytes: 0, sources: [] },
     ...over,
   });
   const chainOf = (write: ReturnType<typeof applyRoleEdit>) => write?.request.chain;
@@ -331,5 +344,71 @@ describe("route text", () => {
       "Not configured",
     );
     expect(routeDetail(null, nameOf)).toBeNull();
+  });
+});
+
+describe("guideline helpers", () => {
+  it("labels the collapsed header from bytes and sources, or nothing when empty", () => {
+    expect(guidelinesBadge({ bytes: 0, sources: [] })).toBeNull();
+    expect(guidelinesBadge({ bytes: 561, sources: ["global", "root"] })).toBe(
+      "2 sources · ~141 tok",
+    );
+    expect(guidelinesBadge({ bytes: 40, sources: ["repo"] })).toBe("1 source · ~10 tok");
+  });
+
+  it("counts UTF-8 bytes without trailing whitespace and refuses over the cap or NUL", () => {
+    expect(checkGuidelineDraft("héllo  \n")).toEqual({ ok: true, bytes: 6 });
+    expect(checkGuidelineDraft("a".repeat(4096)).ok).toBe(true);
+    expect(checkGuidelineDraft("a".repeat(4097))).toMatchObject({ ok: false, bytes: 4097 });
+    expect(checkGuidelineDraft("é".repeat(2049))).toMatchObject({ ok: false, bytes: 4098 });
+    expect(checkGuidelineDraft("a\u0000b")).toMatchObject({ ok: false });
+  });
+
+  it("gives every skip status a reason and keeps loaded and missing quiet", () => {
+    expect(sectionStatus("ok")).toMatchObject({ label: "loaded", reason: null });
+    expect(sectionStatus("missing")).toMatchObject({ tone: "muted", reason: null });
+    for (const status of [
+      "too_large",
+      "symlink",
+      "outside_root",
+      "unreadable",
+      "not_utf8",
+    ] as const) {
+      expect(sectionStatus(status)).toMatchObject({ label: "skipped", tone: "warn" });
+      expect(sectionStatus(status).reason).not.toBeNull();
+    }
+    expect(sectionStatus("dropped").label).toBe("over budget");
+  });
+
+  it("summarises the shared row per layer", () => {
+    const empty = { bytes: 0, revision: 0 };
+    expect(sharedBadge({ global: empty, root: empty })).toBeNull();
+    expect(sharedBadge({ global: { bytes: 80, revision: 1 }, root: empty })).toBe("global ~20 tok");
+    expect(
+      sharedBadge({ global: { bytes: 80, revision: 1 }, root: { bytes: 9, revision: 2 } }),
+    ).toBe("global ~20 tok · root ~3 tok");
+  });
+
+  const section = (over: Partial<GuidelineSection>): GuidelineSection => ({
+    layer: "global",
+    applies: "*",
+    inherited: false,
+    path: null,
+    status: "missing",
+    bytes: 0,
+    text: null,
+    revision: 0,
+    ...over,
+  });
+
+  it("names the applying role, and reads an all-missing preview as empty", () => {
+    const roles = [
+      { slug: "reviewer", label: "Reviewer" },
+    ] as unknown as ReadonlyArray<RoleConfigView>;
+    expect(sectionTarget(section({}), roles)).toBe("all roles");
+    expect(sectionTarget(section({ applies: "reviewer" }), roles)).toBe("Reviewer");
+    expect(sectionTarget(section({ applies: "ghost" }), roles)).toBe("ghost");
+    expect(hasNothingToShow([section({}), section({ layer: "root" })])).toBe(true);
+    expect(hasNothingToShow([section({}), section({ status: "ok" })])).toBe(false);
   });
 });

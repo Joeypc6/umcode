@@ -320,6 +320,15 @@ export interface RootRoleRow {
   readonly revision: number;
 }
 
+/** `scope` is `global` or a root thread id; `slug` is a role slug or `*` for every role. */
+export interface RoleGuidelineRow {
+  readonly scope: string;
+  readonly slug: string;
+  readonly text: string;
+  readonly revision: number;
+  readonly updatedAt: string;
+}
+
 export interface CooldownRow {
   readonly providerInstanceId: string;
   readonly model: string;
@@ -479,6 +488,16 @@ export class OrchStore extends Context.Service<
       chainJson: string | null,
       expectedRevision: number,
     ) => Effect.Effect<RootRoleRow | null, OrchStoreError | OrchStale>;
+    readonly listRoleGuidelines: (
+      scopes: ReadonlyArray<string>,
+    ) => StoreResult<ReadonlyArray<RoleGuidelineRow>>;
+    /** Revision-checked write where 0 means absent; null or empty text deletes the row and returns null. */
+    readonly putRoleGuideline: (
+      scope: string,
+      slug: string,
+      text: string | null,
+      expectedRevision: number,
+    ) => Effect.Effect<RoleGuidelineRow | null, OrchStoreError | OrchStale>;
     readonly listCooldowns: (nowIso: string) => StoreResult<ReadonlyArray<CooldownRow>>;
     /** Extends an existing row to the later `untilAt`; returns the stored row. */
     readonly putCooldown: (row: CooldownRow) => StoreResult<CooldownRow>;
@@ -733,6 +752,19 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
     ],
   ],
   [5, PLAN_MIGRATION],
+  [
+    6,
+    [
+      `CREATE TABLE fork_orch_role_guidelines (
+        scope      TEXT NOT NULL CHECK (scope = 'global' OR length(scope) BETWEEN 1 AND 128),
+        slug       TEXT NOT NULL CHECK (slug = '*' OR (length(slug) BETWEEN 2 AND 40 AND slug GLOB '[a-z]*' AND slug NOT GLOB '*[^a-z0-9-]*')),
+        text       TEXT NOT NULL CHECK (length(CAST(text AS BLOB)) BETWEEN 1 AND 4096 AND instr(CAST(text AS BLOB), x'00') = 0),
+        revision   INTEGER NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (scope, slug)
+      )`,
+    ],
+  ],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
@@ -1859,6 +1891,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
           }>`DELETE FROM fork_orch_roles WHERE slug = ${slug} AND kind = 'custom' RETURNING slug`;
           if (rows.length === 0) return false;
           yield* sql`DELETE FROM fork_orch_root_roles WHERE slug = ${slug}`;
+          yield* sql`DELETE FROM fork_orch_role_guidelines WHERE slug = ${slug}`;
           return true;
         }),
       ),
@@ -1925,6 +1958,65 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
             ON CONFLICT (root_thread_id, slug) DO UPDATE SET chain_json = excluded.chain_json,
               revision = excluded.revision, updated_at = excluded.updated_at`;
           return yield* readRootRole(rootThreadId, slug);
+        }),
+      ),
+    );
+
+  const listRoleGuidelines: OrchStore["Service"]["listRoleGuidelines"] = (scopes) =>
+    scopes.length === 0
+      ? Effect.succeed([])
+      : query(
+          "Could not list role guidelines.",
+          sql<{
+            readonly scope: string;
+            readonly slug: string;
+            readonly text: string;
+            readonly revision: number;
+            readonly updated_at: string;
+          }>`SELECT scope, slug, text, revision, updated_at FROM fork_orch_role_guidelines
+            WHERE scope IN (SELECT value FROM json_each(${slugList(scopes)}))
+            ORDER BY scope, slug`.pipe(
+            Effect.map((rows) =>
+              rows.map((row) => ({
+                scope: row.scope,
+                slug: row.slug,
+                text: row.text,
+                revision: row.revision,
+                updatedAt: row.updated_at,
+              })),
+            ),
+          ),
+        );
+
+  const putRoleGuideline: OrchStore["Service"]["putRoleGuideline"] = (
+    scope,
+    slug,
+    text,
+    expectedRevision,
+  ) =>
+    guard(
+      "Could not save the role guideline.",
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const [current] = yield* sql<{
+            readonly revision: number;
+          }>`SELECT revision FROM fork_orch_role_guidelines WHERE scope = ${scope} AND slug = ${slug}`;
+          const revision = current?.revision ?? 0;
+          if (revision !== expectedRevision) {
+            return yield* new OrchStale({ currentRevision: revision });
+          }
+          if (text === null || text === "") {
+            if (current !== undefined) {
+              yield* sql`DELETE FROM fork_orch_role_guidelines WHERE scope = ${scope} AND slug = ${slug}`;
+            }
+            return null;
+          }
+          const at = yield* now;
+          yield* sql`INSERT INTO fork_orch_role_guidelines (scope, slug, text, revision, updated_at)
+            VALUES (${scope}, ${slug}, ${text}, ${revision + 1}, ${at})
+            ON CONFLICT (scope, slug) DO UPDATE SET text = excluded.text,
+              revision = excluded.revision, updated_at = excluded.updated_at`;
+          return { scope, slug, text, revision: revision + 1, updatedAt: at };
         }),
       ),
     );
@@ -2355,6 +2447,8 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     reorderRoles,
     listRootRoles,
     putRootRole,
+    listRoleGuidelines,
+    putRoleGuideline,
     listCooldowns,
     putCooldown,
     deleteCooldown,

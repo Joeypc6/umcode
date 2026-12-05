@@ -37,6 +37,9 @@ import {
   type OpsSection,
   OrchestrationErrorResponse,
   RoleDeleteResponse,
+  type RoleGuidelinesSaveRequest,
+  RoleGuidelinesPreviewResponse,
+  RoleGuidelinesSaveResponse,
   RoleOrderResponse,
   type RoleSaveRequest,
   RoleSaveResponse,
@@ -562,6 +565,15 @@ export const putRoleOrderAt = (url: string, slugs: ReadonlyArray<string>) =>
 
 export const putRootOverrideAt = (url: string, body: RootOverrideRequest) =>
   mutateAt(withBody(HttpClientRequest.put(url), body), RootOverrideResponse);
+
+export const fetchRoleGuidelinesPreviewAt = (url: string) =>
+  fetchJsonAt(url, RoleGuidelinesPreviewResponse);
+
+export const putGlobalRoleGuidelinesAt = (url: string, body: RoleGuidelinesSaveRequest) =>
+  mutateAt(withBody(HttpClientRequest.put(url), body), RoleGuidelinesSaveResponse);
+
+export const putRootRoleGuidelinesAt = (url: string, body: RoleGuidelinesSaveRequest) =>
+  mutateAt(withBody(HttpClientRequest.put(url), body), RoleGuidelinesSaveResponse);
 
 export const putCooldownAt = (url: string, body: CooldownRequest) =>
   mutateAt(withBody(HttpClientRequest.put(url), body), CooldownResponse);

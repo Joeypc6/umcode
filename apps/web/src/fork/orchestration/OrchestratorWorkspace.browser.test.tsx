@@ -243,7 +243,12 @@ function installStub(rootId: string): Stub & Disposable {
         mode: modeFor(threadId),
         summary: { active: 1, activeScripts: 0 },
         tree: active.tree,
-        roles: { roles: [], routes: {}, cooldowns: [] },
+        roles: {
+          roles: [],
+          routes: {},
+          cooldowns: [],
+          shared: { global: { bytes: 0, revision: 0 }, root: { bytes: 0, revision: 0 } },
+        },
         todos: active.todos,
         undelivered: [],
         holds: { total: 0, running: [], waiting: [] },

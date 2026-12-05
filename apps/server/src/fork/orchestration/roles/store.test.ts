@@ -11,6 +11,7 @@ import {
   roleRow,
   rootRoleViews,
   saveRole,
+  saveRoleGuideline,
   setRootOverride,
 } from "./store.ts";
 
@@ -275,6 +276,85 @@ it.effect("extends a cooldown to the later until, replaces an expired one and pr
       expect(yield* store.pruneCooldowns("2026-12-04T13:30:00.000Z")).toBe(1);
       expect(yield* store.deleteCooldown("claudeAgent", "*")).toBe(true);
       expect(yield* store.deleteCooldown("claudeAgent", "*")).toBe(false);
+    }),
+  ),
+);
+
+it.effect(
+  "saves guidelines at global and root scope with checks, and deleteRole removes a role's rows",
+  () =>
+    inMemory(
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* saveRole("db-expert", { label: "DB expert", chain: [], expectedRevision: 0 });
+        expect(
+          yield* saveRoleGuideline(null, "db-expert", {
+            text: "Use indexes.  \n",
+            expectedRevision: 0,
+          }),
+        ).toEqual({
+          revision: 1,
+          bytes: 12,
+        });
+        yield* saveRoleGuideline(null, "*", { text: "All hands.", expectedRevision: 0 });
+        yield* saveRoleGuideline("root-1", "db-expert", {
+          text: "Root only.",
+          expectedRevision: 0,
+        });
+        expect(
+          (yield* store.listRoleGuidelines(["global", "root-1"])).map(
+            (row) => `${row.scope}:${row.slug}:${row.text}`,
+          ),
+        ).toEqual([
+          "global:*:All hands.",
+          "global:db-expert:Use indexes.",
+          "root-1:db-expert:Root only.",
+        ]);
+        expect(
+          yield* Effect.flip(saveRoleGuideline(null, "nobody", { text: "x", expectedRevision: 0 })),
+        ).toMatchObject({ _tag: "RoleNotFound" });
+        expect(
+          yield* Effect.flip(
+            saveRoleGuideline(null, "db-expert", { text: "x".repeat(4097), expectedRevision: 1 }),
+          ),
+        ).toMatchObject({ _tag: "RoleInvalid", field: "text" });
+        expect(
+          yield* Effect.flip(
+            saveRoleGuideline(null, "db-expert", { text: "a\u0000", expectedRevision: 1 }),
+          ),
+        ).toMatchObject({ _tag: "RoleInvalid", field: "text" });
+        expect(
+          yield* Effect.flip(
+            saveRoleGuideline(null, "db-expert", { text: "y", expectedRevision: 0 }),
+          ),
+        ).toBeInstanceOf(OrchStale);
+        expect(
+          yield* saveRoleGuideline(null, "db-expert", { text: "   ", expectedRevision: 1 }),
+        ).toEqual({ revision: 0, bytes: 0 });
+        yield* saveRoleGuideline(null, "db-expert", { text: "again", expectedRevision: 0 });
+        expect(yield* deleteRole("db-expert")).toBe(true);
+        expect(
+          (yield* store.listRoleGuidelines(["global", "root-1"])).map(
+            (row) => `${row.scope}:${row.slug}`,
+          ),
+        ).toEqual(["global:*"]);
+      }),
+    ),
+);
+
+it.effect("shows global guideline sizes on the saved role and per-root sizes on the views", () =>
+  inMemory(
+    Effect.gen(function* () {
+      yield* saveRoleGuideline(null, "*", { text: "All hands.", expectedRevision: 0 });
+      const saved = yield* saveRole("db-expert", {
+        label: "DB expert",
+        chain: [],
+        expectedRevision: 0,
+      });
+      expect(saved.guidelines.sources).toEqual(["global"]);
+      expect(saved.guidelines.bytes).toBeGreaterThan(0);
+      const views = yield* rootRoleViews("root-1");
+      expect(views.every((view) => view.guidelines.bytes === 0)).toBe(true);
     }),
   ),
 );

@@ -44,7 +44,7 @@ const tempFile = Effect.gen(function* () {
   return path.join(directory, "orchestration.sqlite");
 });
 
-it.effect("migrates a fresh file to version 5 and reopens it", () =>
+it.effect("migrates a fresh file to version 6 and reopens it", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
@@ -60,7 +60,7 @@ it.effect("migrates a fresh file to version 5 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(5);
+    expect(KNOWN_VERSION).toBe(6);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -320,13 +320,14 @@ const achatNote = (key: string, over: Partial<OutboxInput> = {}): OutboxInput =>
   ...over,
 });
 
-it.effect("migrates a version 3 file to version 5 and keeps its notes", () =>
+it.effect("migrates a version 3 file to version 6 and keeps its notes", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       for (const statement of [
+        "DROP TABLE fork_orch_role_guidelines",
         "DROP TABLE fork_orch_plan_findings",
         "DROP TABLE fork_orch_plan_decisions",
         "DROP TABLE fork_orch_plan_edges",
@@ -359,7 +360,7 @@ it.effect("migrates a version 3 file to version 5 and keeps its notes", () =>
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(5);
+    expect(seen.version).toBe(6);
     expect(seen.old).toMatchObject({ kind: "quiet", bindingRevision: null });
     expect(seen.bindings).toEqual([]);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
@@ -718,4 +719,102 @@ it.effect(
         expect((yield* store.getOutbox(otherNote.commandId))?.state).toBe("pending");
       }),
     ),
+);
+
+it.effect("adds the role guidelines table at migration 6 and keeps an older file's data", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+    }).pipe(Effect.provide(layerFile(filename)));
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql.unsafe("DROP TABLE fork_orch_role_guidelines");
+      yield* sql.unsafe("PRAGMA user_version = 5");
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
+    const seen = yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const store = yield* OrchStore;
+      yield* store.putRoleGuideline("global", "*", "Be brief.", 0);
+      const [version] = yield* sql.unsafe<{ readonly user_version: number }>("PRAGMA user_version");
+      return {
+        version: version?.user_version,
+        mode: yield* store.getMode("root"),
+        rows: yield* store.listRoleGuidelines(["global"]),
+      };
+    }).pipe(
+      Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
+    );
+    expect(seen.version).toBe(6);
+    expect(seen.mode).toMatchObject({ enabled: true });
+    expect(seen.rows).toMatchObject([
+      { scope: "global", slug: "*", text: "Be brief.", revision: 1 },
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("enforces the role guideline CHECKs", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+    const insert = (scope: string, slug: string, text: string) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql
+          .unsafe(
+            `INSERT INTO fork_orch_role_guidelines (scope, slug, text, revision, updated_at) VALUES (?, ?, ?, 1, 'x')`,
+            [scope, slug, text],
+          )
+          .pipe(Effect.result);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
+    const results = yield* Effect.all([
+      insert("global", "*", "a".repeat(4097)),
+      insert("global", "*", "é".repeat(2049)),
+      insert("global", "*", "a\u0000b"),
+      insert("global", "*", ""),
+      insert("", "tester", "x"),
+      insert("root", "Tester", "x"),
+      insert("root", "t", "x"),
+      insert("root", "a_b", "x"),
+    ]);
+    expect(results.map((result) => result._tag)).toEqual(Array(8).fill("Failure"));
+    const ok = yield* Effect.all([
+      insert("global", "*", "a".repeat(4096)),
+      insert("root-1", "tester", "é".repeat(2048)),
+    ]);
+    expect(ok.map((result) => result._tag)).toEqual(["Success", "Success"]);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("checks the guideline revision, deletes on empty text and scopes its reads", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const created = yield* store.putRoleGuideline("global", "tester", "one", 0);
+      expect(created).toMatchObject({ revision: 1, text: "one" });
+      const updated = yield* store.putRoleGuideline("global", "tester", "two", 1);
+      expect(updated).toMatchObject({ revision: 2, text: "two" });
+      const stale = yield* Effect.flip(store.putRoleGuideline("global", "tester", "three", 1));
+      expect(stale).toBeInstanceOf(OrchStale);
+      expect(stale).toMatchObject({ currentRevision: 2 });
+      const staleCreate = yield* Effect.flip(store.putRoleGuideline("root-1", "tester", "x", 3));
+      expect(staleCreate).toMatchObject({ currentRevision: 0 });
+      yield* store.putRoleGuideline("root-1", "*", "mine", 0);
+      yield* store.putRoleGuideline("root-2", "*", "theirs", 0);
+      expect(
+        (yield* store.listRoleGuidelines(["global", "root-1"])).map(
+          (row) => `${row.scope}:${row.slug}`,
+        ),
+      ).toEqual(["global:tester", "root-1:*"]);
+      expect(yield* store.listRoleGuidelines([])).toEqual([]);
+      expect(yield* store.putRoleGuideline("global", "tester", null, 2)).toBeNull();
+      expect(yield* store.listRoleGuidelines(["global"])).toEqual([]);
+      expect(yield* store.putRoleGuideline("global", "tester", "", 0)).toBeNull();
+      expect(yield* store.putRoleGuideline("root-1", "*", "", 1)).toBeNull();
+      expect(yield* store.listRoleGuidelines(["root-1"])).toEqual([]);
+      const reborn = yield* store.putRoleGuideline("global", "tester", "again", 0);
+      expect(reborn).toMatchObject({ revision: 1 });
+    }),
+  ),
 );

@@ -18,7 +18,8 @@ import type { RoleRoute, RootRoles } from "../wire.ts";
 import { cacheRootRoles, keepRoots, setProviders } from "./cache.ts";
 import { cooldownView } from "./cooldowns.ts";
 import { resolveRoleTarget } from "./resolve.ts";
-import { loadRoles, rootRoleViews } from "./store.ts";
+import { guidelineSummaries } from "./guidelines.ts";
+import { loadRoles, rootRoleViews, withGuidelines } from "./store.ts";
 
 const COALESCE = Duration.seconds(1);
 
@@ -53,7 +54,12 @@ export const rootLaunchOf = Effect.fn("OrchRoles.rootLaunch")(function* (rootThr
 export const computeRootRoles = Effect.fn("OrchRoles.rootRoles")(function* (rootThreadId: string) {
   const store = yield* OrchStore;
   const launch = yield* rootLaunchOf(rootThreadId);
-  const roles = yield* rootRoleViews(rootThreadId);
+  const summaries = yield* guidelineSummaries({
+    root: rootThreadId,
+    cwd: launch.cwd,
+    roles: (yield* loadRoles()).map((row) => ({ slug: row.slug, base: row.inheritsFrom })),
+  });
+  const roles = withGuidelines(yield* rootRoleViews(rootThreadId), summaries);
   const routes: Record<string, RoleRoute> = {};
   for (const role of roles) {
     routes[role.slug] = yield* resolveRoleTarget(rootThreadId, role.slug, {
@@ -65,7 +71,7 @@ export const computeRootRoles = Effect.fn("OrchRoles.rootRoles")(function* (root
   }
   const now = DateTime.formatIso(yield* DateTime.now);
   const cooldowns = (yield* store.listCooldowns(now)).map(cooldownView);
-  return { roles, routes, cooldowns } satisfies RootRoles;
+  return { roles, routes, cooldowns, shared: summaries.shared } satisfies RootRoles;
 });
 
 const earliestUntil = (roles: RootRoles, now: number): number | undefined => {

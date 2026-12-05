@@ -71,8 +71,15 @@ export const hasBriefLine = (task: string): boolean => task.includes(BRIEF_PREFI
 
 /** Reserved from the contract's 120,000-character task limit for the brief line. */
 export const BRIEF_LINE_BUDGET = 256;
+/** Reserved for the `<role_guidelines>` block `forkDelegate` prepends; UTF-8 bytes bound characters. */
+export const ROLE_GUIDELINES_BUDGET = 12_288;
 const TASK_LIMIT = 120_000;
-export const MEMBER_TASK_LIMIT = TASK_LIMIT - BRIEF_LINE_BUDGET;
+export const MEMBER_TASK_LIMIT = TASK_LIMIT - BRIEF_LINE_BUDGET - ROLE_GUIDELINES_BUDGET;
+export const TASK_RESERVE_TEXT = `Orchestration reserves ${(BRIEF_LINE_BUDGET + ROLE_GUIDELINES_BUDGET).toLocaleString("en-US")} characters of the ${TASK_LIMIT.toLocaleString("en-US")}-character task limit for role guidelines and its brief line; shorten the task.`;
+
+const GUIDELINES_PREFIX = "<role_guidelines ";
+
+export const hasRoleGuidelines = (task: string): boolean => task.includes(GUIDELINES_PREFIX);
 
 export interface RolesNoteLine {
   readonly slug: string;
@@ -83,11 +90,35 @@ export interface RolesNoteLine {
 
 const ROLES_NOTE_TAIL =
   "Delegate by role with t3_orch_delegate; t3_orch_roles shows the full chains.";
+const GUIDELINES_NOTE_HEAD = "Guidelines attach automatically for: ";
+const GUIDELINES_NOTE_END = ". Brief only the task; don't restate them.";
+const GUIDELINES_NOTE_MAX_BYTES = 240;
 const encoder = new TextEncoder();
 
-/** One line per routable role, cut to fit 1,200 bytes with the closing line kept. */
-export const rolesNote = (lines: ReadonlyArray<RolesNoteLine>): string => {
-  const budget = ROLES_NOTE_MAX_BYTES - encoder.encode(`\n${ROLES_NOTE_TAIL}`).length;
+/** The roles-note line naming roles whose guidelines attach on their own; whole slugs, then `+N`. */
+const guidelinesLine = (slugs: ReadonlyArray<string>): string | null => {
+  if (slugs.length === 0) return null;
+  const fixed = encoder.encode(`${GUIDELINES_NOTE_HEAD}${GUIDELINES_NOTE_END}\n`).length;
+  for (let count = slugs.length; count > 0; count--) {
+    const left = slugs.length - count;
+    const body = `${slugs.slice(0, count).join(", ")}${left === 0 ? "" : `, +${left}`}`;
+    if (fixed + encoder.encode(body).length <= GUIDELINES_NOTE_MAX_BYTES) {
+      return `${GUIDELINES_NOTE_HEAD}${body}${GUIDELINES_NOTE_END}`;
+    }
+  }
+  return `${GUIDELINES_NOTE_HEAD}+${slugs.length}${GUIDELINES_NOTE_END}`;
+};
+
+/** One line per routable role, cut to fit 1,200 bytes with the guidelines and closing lines kept. */
+export const rolesNote = (
+  lines: ReadonlyArray<RolesNoteLine>,
+  guidelined: ReadonlyArray<string> = [],
+): string => {
+  const guidelines = guidelinesLine(guidelined);
+  const budget =
+    ROLES_NOTE_MAX_BYTES -
+    encoder.encode(`\n${ROLES_NOTE_TAIL}`).length -
+    (guidelines === null ? 0 : encoder.encode(`${guidelines}\n`).length);
   const kept: Array<string> = [];
   let used = 0;
   for (const line of lines) {
@@ -99,7 +130,7 @@ export const rolesNote = (lines: ReadonlyArray<RolesNoteLine>): string => {
   }
   if (kept.length === 0)
     kept.push("No role has a model chain yet; t3_orch_delegate keeps your own model.");
-  return [...kept, ROLES_NOTE_TAIL].join("\n");
+  return [...kept, ...(guidelines === null ? [] : [guidelines]), ROLES_NOTE_TAIL].join("\n");
 };
 
 /** Status lines in priority order, cut to 1,500 bytes; a cut keeps whole lines and says how many were left out. */

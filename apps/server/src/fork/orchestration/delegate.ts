@@ -33,14 +33,22 @@ import {
   whileDispatching,
 } from "./admission.ts";
 import { linkOf } from "./context.ts";
-import { BRIEF_LINE_BUDGET, briefLine, hasBriefLine, MEMBER_TASK_LIMIT } from "./instructions.ts";
+import {
+  briefLine,
+  hasBriefLine,
+  hasRoleGuidelines,
+  MEMBER_TASK_LIMIT,
+  TASK_RESERVE_TEXT,
+} from "./instructions.ts";
 import { resolveMembership } from "./membership.ts";
 import { cachedMembership, putMember, rootModeOf } from "./membershipCache.ts";
 import { roleSlugFromUpstream } from "./roles/catalog.ts";
 import { routeOf } from "./roles/intake.ts";
 import { rootLaunchOf } from "./roles/live.ts";
 import { providerSnapshot } from "./roles/cache.ts";
+import { roleGuidelinesOrNull } from "./roles/guidelines.ts";
 import { canonicalModel } from "./roles/modelMatch.ts";
+import { roleRow } from "./roles/store.ts";
 import {
   type FailedTarget,
   inheritedExclusionText,
@@ -50,7 +58,7 @@ import {
 } from "./roles/resolve.ts";
 import { replayCommitted } from "./replay.ts";
 import { OrchStore, type RequestRoute, type ReservationRow, type RoleSource } from "./store.ts";
-import { RoleTarget, SkipReason, type RoleRoute } from "./wire.ts";
+import { RoleTarget, SkipReason, type GuidelinesDelivery, type RoleRoute } from "./wire.ts";
 
 export { forkCancelTask } from "./cancel.ts";
 
@@ -187,6 +195,7 @@ export interface DelegateRole {
 export interface Delegated {
   readonly result: OrchestratorMcpDelegateTaskResult;
   readonly route: RoleRoute | null;
+  readonly guidelines: GuidelinesDelivery | null;
 }
 
 type Run = (
@@ -287,7 +296,7 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
   const plain = (next: OrchestratorMcpDelegateTaskInput) =>
     run(next).pipe(
       Effect.flatMap((result) => withOpenFronts(scope, result)),
-      Effect.map((result): Delegated => ({ result, route: null })),
+      Effect.map((result): Delegated => ({ result, route: null, guidelines: null })),
     );
   const store = yield* Effect.serviceOption(OrchStore);
   const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
@@ -318,10 +327,6 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
   }) {
     const root = at.root;
     const childDepth = at.depth + 1;
-    const task =
-      at.maxDepth === undefined || hasBriefLine(input.task)
-        ? input.task
-        : `${input.task}${briefLine({ childDepth, maxDepth: at.maxDepth })}`;
     const roleSlug =
       role?.roleSlug ??
       roleSlugFromUpstream(input.role) ??
@@ -329,6 +334,33 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
     const roleSource: RoleSource | null =
       role !== undefined ? "orch_delegate" : roleSlug === null ? null : "delegate_role";
     const routing = yield* routingServices;
+    const guidelines =
+      roleSlug === null || hasRoleGuidelines(input.task)
+        ? null
+        : yield* Effect.gen(function* () {
+            const cwd =
+              remote || routing === undefined
+                ? null
+                : yield* rootLaunchOf(callerId).pipe(
+                    (effect) => routing(effect),
+                    Effect.map((launch) => launch.cwd),
+                    Effect.orElseSucceed(() => null),
+                  );
+            return yield* roleGuidelinesOrNull({
+              root,
+              cwd,
+              remote,
+              role: { slug: roleSlug, base: roleRow(roleSlug)?.inheritsFrom ?? null },
+            });
+          }).pipe(services);
+    const body =
+      guidelines === null || guidelines.text === ""
+        ? input.task
+        : `${guidelines.text}\n\n${input.task}`;
+    const task =
+      at.maxDepth === undefined || hasBriefLine(body)
+        ? body
+        : `${body}${briefLine({ childDepth, maxDepth: at.maxDepth })}`;
     const routed =
       at.recorded !== null ||
       (roleSlug !== null && !remote && !explicitTarget(input) && routing !== undefined);
@@ -511,9 +543,13 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
       }
       return yield* Effect.failCause(exit.cause);
     });
-    const finish = (delegated: Delegated) =>
+    const finish = (delegated: Pick<Delegated, "result" | "route">) =>
       withOpenFronts(scope, delegated.result).pipe(
-        Effect.map((result): Delegated => ({ result, route: delegated.route })),
+        Effect.map((result): Delegated => ({
+          result,
+          route: delegated.route,
+          guidelines: guidelines?.delivery ?? null,
+        })),
       );
     // An unconfigured role keeps the inherited target, which excludeModels must pass; the launch pins the target it checked.
     const inherited = Effect.fn("OrchDelegate.inherited")(function* (route: RoleRoute | null) {
@@ -622,9 +658,7 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
         );
       }
       if (input.task.length > MEMBER_TASK_LIMIT) {
-        return yield* refuse(
-          `Orchestration needs ${BRIEF_LINE_BUDGET} characters of the 120,000-character task limit for its brief line; shorten the task.`,
-        );
+        return yield* refuse(TASK_RESERVE_TEXT);
       }
     }
     return yield* dispatch({

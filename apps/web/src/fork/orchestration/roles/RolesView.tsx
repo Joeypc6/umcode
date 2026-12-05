@@ -24,13 +24,16 @@ import {
   roleCreateAtom,
   roleDeleteAtom,
   roleEditAtom,
+  roleGuidelinesSaveAtom,
   roleOrderAtom,
 } from "../clientAtoms";
 import type { Mutated } from "../client";
 import type { RoleChainEntry, RoleConfigView, RootRoles } from "../wire";
 import { AddRoleForm, type NewRole } from "./AddRoleForm";
+import { AllRolesCard } from "./AllRolesCard";
+import type { GuidelinesSaveOutcome } from "./GuidelinesPanel";
 import { RoleCard, type RoleCardActions } from "./RoleCard";
-import { type ChainScope, splitRoles } from "./rolesLogic";
+import { type ChainScope, sharedStamp, splitRoles } from "./rolesLogic";
 
 const NO_PROVIDERS: ReadonlyArray<never> = [];
 const CHANGED_ELSEWHERE = "Changed elsewhere; reloaded.";
@@ -65,6 +68,7 @@ export function RolesView({
   const createRole = useAtomSet(roleCreateAtom, { mode: "promiseExit" });
   const editRole = useAtomSet(roleEditAtom, { mode: "promiseExit" });
   const deleteRole = useAtomSet(roleDeleteAtom, { mode: "promiseExit" });
+  const saveGuidelines = useAtomSet(roleGuidelinesSaveAtom, { mode: "promiseExit" });
   const orderRoles = useAtomSet(roleOrderAtom, { mode: "promiseExit" });
   const setCooldown = useAtomSet(cooldownSetAtom, { mode: "promiseExit" });
   const clearCooldown = useAtomSet(cooldownClearAtom, { mode: "promiseExit" });
@@ -113,6 +117,17 @@ export function RolesView({
         providerInstanceId: entry.providerInstanceId,
         model: entry.model,
       }).then(settle),
+    saveGuidelines: async ({ slug, text, expectedRevision }): Promise<GuidelinesSaveOutcome> => {
+      const exit = await saveGuidelines({
+        threadId: root.threadId,
+        slug,
+        scope,
+        request: { text, expectedRevision },
+      });
+      const done = settle(exit);
+      if (done) return "done";
+      return exit._tag === "Success" && exit.value._tag === "Stale" ? "stale" : "failed";
+    },
   };
 
   const create = async ({ slug, request }: NewRole) => settle(await createRole({ slug, request }));
@@ -127,6 +142,8 @@ export function RolesView({
       cooldowns={data.cooldowns}
       now={now}
       environmentId={environmentId}
+      threadId={root.threadId}
+      sharedStamp={sharedStamp(data.shared)}
       providers={providers}
       entries={entries}
       modelOptions={modelOptions}
@@ -169,7 +186,17 @@ export function RolesView({
           {message}
         </p>
       )}
-      <div className="flex min-w-0 flex-col gap-2">{core.map(card)}</div>
+      <div className="flex min-w-0 flex-col gap-2">
+        <AllRolesCard
+          threadId={root.threadId}
+          scope={scope}
+          canEdit={canEdit}
+          shared={data.shared}
+          roles={data.roles}
+          onSave={actions.saveGuidelines}
+        />
+        {core.map(card)}
+      </div>
       <div className="flex min-w-0 flex-col gap-2">
         <button
           type="button"

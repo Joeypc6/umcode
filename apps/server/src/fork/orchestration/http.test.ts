@@ -1210,3 +1210,198 @@ it.live("emits a single plan-only ops/events SSE frame when only plan changes", 
     }),
   );
 });
+
+const G = "/api/fork/orchestration";
+
+it.live("saves global and per-root guidelines behind their own scopes with revision checks", () => {
+  const fake = world();
+  const save = (
+    client: HttpClient.HttpClient,
+    path: string,
+    text: string,
+    expectedRevision: number,
+  ) => client.put(`${G}${path}`, { body: json({ text, expectedRevision }) });
+  return run(
+    fake,
+    (client) =>
+      Effect.gen(function* () {
+        const created = yield* save(client, "/roles/reviewer/guidelines", "Check the diff.", 0);
+        expect(created.status).toBe(200);
+        expect(yield* created.json).toEqual({ version: 1, revision: 1, bytes: 15 });
+        const shared = yield* save(client, "/roles/_all/guidelines", "Be brief.", 0);
+        expect(yield* shared.json).toEqual({ version: 1, revision: 1, bytes: 9 });
+        const mine = yield* save(
+          client,
+          `/threads/${ROOT}/roles/reviewer/guidelines`,
+          "Root note.",
+          0,
+        );
+        expect(yield* mine.json).toEqual({ version: 1, revision: 1, bytes: 10 });
+        const viaMember = yield* save(
+          client,
+          "/threads/thread-kid/roles/_all/guidelines",
+          "Mine.",
+          0,
+        );
+        expect(yield* viaMember.json).toEqual({ version: 1, revision: 1, bytes: 5 });
+
+        const stale = yield* save(client, "/roles/reviewer/guidelines", "x", 0);
+        expect(stale.status).toBe(409);
+        expect(yield* stale.json).toMatchObject({ error: "stale", currentRevision: 1 });
+        expect((yield* save(client, "/roles/nobody/guidelines", "x", 0)).status).toBe(404);
+        expect((yield* save(client, "/roles/all/guidelines", "x", 0)).status).toBe(404);
+        const tooLong = yield* save(client, "/roles/reviewer/guidelines", "x".repeat(4097), 1);
+        expect(tooLong.status).toBe(422);
+        const nul = yield* save(client, "/roles/reviewer/guidelines", "a\u0000b", 1);
+        expect(nul.status).toBe(422);
+        const malformed = yield* client.put(`${G}/roles/reviewer/guidelines`, {
+          body: json({ text: 5 }),
+        });
+        expect(malformed.status).toBe(400);
+        expect(
+          (yield* save(client, "/threads/thread-plain/roles/reviewer/guidelines", "x", 0)).status,
+        ).toBe(404);
+
+        const ops = (yield* (yield* client.get(`${G}/threads/${ROOT}/ops?sections=roles`))
+          .json) as any;
+        const reviewer = ops.roles.roles.find((role: any) => role.slug === "reviewer");
+        expect(reviewer.guidelines.sources).toEqual(["global", "root"]);
+        expect(reviewer.guidelines.bytes).toBeGreaterThan(0);
+        expect(ops.roles.shared).toEqual({
+          global: { bytes: 9, revision: 1 },
+          root: { bytes: 5, revision: 1 },
+        });
+        const encoded = JSON.stringify(ops.roles);
+        expect(encoded).not.toContain("Check the diff.");
+        expect(encoded).not.toContain("Root note.");
+        expect(JSON.stringify(Object.keys(reviewer.guidelines))).toBe('["bytes","sources"]');
+
+        const cleared = yield* save(client, "/roles/reviewer/guidelines", "  \n", 1);
+        expect(yield* cleared.json).toEqual({ version: 1, revision: 0, bytes: 0 });
+        const again = (yield* (yield* client.get(`${G}/threads/${ROOT}/ops?sections=roles`))
+          .json) as any;
+        expect(
+          again.roles.roles.find((role: any) => role.slug === "reviewer").guidelines.sources,
+        ).toEqual(["global", "root"]);
+      }),
+    OWNER,
+  );
+});
+
+it.live("needs the settings scope for global guidelines and the operate scope for a root's", () => {
+  const fake = world();
+  const put = (client: HttpClient.HttpClient, path: string) =>
+    client.put(`${G}${path}`, { body: json({ text: "x", expectedRevision: 0 }) });
+  return Effect.gen(function* () {
+    yield* run(
+      fake,
+      (client) =>
+        Effect.gen(function* () {
+          expect((yield* put(client, "/roles/reviewer/guidelines")).status).toBe(403);
+          expect((yield* put(client, `/threads/${ROOT}/roles/reviewer/guidelines`)).status).toBe(
+            200,
+          );
+          expect((yield* client.get(`${G}/roles/reviewer/guidelines`)).status).toBe(200);
+        }),
+      [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+    );
+    yield* run(
+      fake,
+      (client) =>
+        Effect.gen(function* () {
+          expect((yield* put(client, "/roles/reviewer/guidelines")).status).toBe(200);
+          expect((yield* put(client, `/threads/${ROOT}/roles/reviewer/guidelines`)).status).toBe(
+            403,
+          );
+        }),
+      [AuthOrchestrationReadScope, AuthSettingsWriteScope],
+    );
+    yield* run(
+      fake,
+      (client) =>
+        Effect.gen(function* () {
+          expect((yield* client.get(`${G}/roles/reviewer/guidelines`)).status).toBe(403);
+          expect(
+            (yield* client.get(`${G}/roles/reviewer/guidelines?threadId=${ROOT}`)).status,
+          ).toBe(403);
+        }),
+      [AuthOrchestrationOperateScope, AuthSettingsWriteScope],
+    );
+  });
+});
+
+it.live("previews what a child would receive, with and without a root and its checkout", () => {
+  const fake = world();
+  const checkout = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "http-guidelines-"));
+  NodeFS.mkdirSync(NodePath.join(checkout, ".umcode", "roles"), { recursive: true });
+  NodeFS.writeFileSync(NodePath.join(checkout, ".umcode", "roles", "reviewer.md"), "REPO-RULE");
+  NodeFS.writeFileSync(
+    NodePath.join(checkout, ".umcode", "roles", "implementer.md"),
+    "x".repeat(9000),
+  );
+  fake.worktrees.set(ROOT, checkout);
+  const preview = (client: HttpClient.HttpClient, path: string) =>
+    client.get(`${G}${path}`).pipe(
+      Effect.flatMap((response) => response.json),
+      Effect.orDie,
+    ) as Effect.Effect<any>;
+  return run(fake, (client) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putRoleGuideline("global", "*", "GLOBAL-RULE", 0);
+      yield* store.putRoleGuideline(ROOT, "reviewer", "ROOT-RULE", 0);
+
+      const bare = (yield* preview(client, "/roles/reviewer/guidelines")).preview;
+      expect(bare).toMatchObject({ slug: "reviewer", checkoutRoot: null, budget: 12288 });
+      expect(bare.rendered).toContain("GLOBAL-RULE");
+      expect(bare.rendered).not.toContain("ROOT-RULE");
+      expect(bare.rendered).not.toContain("REPO-RULE");
+      expect(bare.sections.find((section: any) => section.layer === "repo").status).toBe(
+        "no_checkout",
+      );
+
+      const full = yield* preview(client, `/roles/reviewer/guidelines?threadId=${ROOT}`);
+      expect(full.version).toBe(1);
+      expect(full.preview.checkoutRoot).toBe(checkout);
+      const text: string = full.preview.rendered;
+      expect(text.indexOf("REPO-RULE")).toBeLessThan(text.indexOf("GLOBAL-RULE"));
+      expect(text.indexOf("GLOBAL-RULE")).toBeLessThan(text.indexOf("ROOT-RULE"));
+      expect(full.preview.bytes).toBe(new TextEncoder().encode(text).length);
+      expect(full.preview.approxTokens).toBe(Math.ceil(full.preview.bytes / 4));
+      expect(full.preview.sections).toHaveLength(5);
+      expect(
+        full.preview.sections.filter((section: any) => section.layer === "repo"),
+      ).toMatchObject([
+        { applies: "reviewer", status: "ok", path: ".umcode/roles/reviewer.md", text: "REPO-RULE" },
+      ]);
+
+      const viaMember = yield* preview(client, "/roles/reviewer/guidelines?threadId=thread-kid");
+      expect(viaMember.preview.rendered).toBe(text);
+
+      const oversize = (yield* preview(client, `/roles/implementer/guidelines?threadId=${ROOT}`))
+        .preview;
+      expect(oversize.sections.find((section: any) => section.layer === "repo")).toMatchObject({
+        status: "too_large",
+        text: null,
+      });
+      expect(oversize.rendered).not.toContain("xxxx");
+
+      const all = (yield* preview(client, `/roles/_all/guidelines?threadId=${ROOT}`)).preview;
+      expect(all.slug).toBe("*");
+      expect(all.sections.map((section: any) => `${section.layer}:${section.applies}`)).toEqual([
+        "global:*",
+        "root:*",
+      ]);
+
+      expect((yield* client.get(`${G}/roles/nobody/guidelines`)).status).toBe(404);
+      expect((yield* client.get(`${G}/roles/reviewer/guidelines?threadId=outsider`)).status).toBe(
+        404,
+      );
+      expect(
+        (yield* client.get(`${G}/roles/reviewer/guidelines?threadId=thread-plain`)).status,
+      ).toBe(404);
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(checkout, { recursive: true, force: true }))),
+    ),
+  );
+});

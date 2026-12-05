@@ -14,7 +14,14 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { delegateRequestKey } from "./admission.ts";
 import { planDelegateNamespace } from "./plan.ts";
 import { PLAN_LIMITS, PlanView, PlanViewId } from "./planWire.ts";
-import { layerFile, layerFromSql, layerMemory, OrchStore, OrchStoreError } from "./store.ts";
+import {
+  KNOWN_VERSION,
+  layerFile,
+  layerFromSql,
+  layerMemory,
+  OrchStore,
+  OrchStoreError,
+} from "./store.ts";
 
 const SHA_A = "a".repeat(40);
 const SHA_B = "b".repeat(40);
@@ -69,6 +76,7 @@ const downgradeFileToV4 = (filename: string) => {
   try {
     db.exec("PRAGMA foreign_keys = OFF;");
     for (const statement of [
+      "DROP TABLE fork_orch_role_guidelines",
       "DROP TABLE fork_orch_plan_findings",
       "DROP TABLE fork_orch_plan_decisions",
       "DROP TABLE fork_orch_plan_edges",
@@ -288,7 +296,7 @@ it.effect(
       try {
         expect(
           (v5Db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
-        ).toBe(5);
+        ).toBe(KNOWN_VERSION);
 
         const actualAfter = v5Db
           .prepare("SELECT * FROM fork_orch_outbox ORDER BY command_id")
@@ -343,7 +351,7 @@ it.effect(
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
-it.effect("rolls back v4 to v5 migration cleanly on failure and refuses a v6 database", () =>
+it.effect("rolls back v4 to v5 migration cleanly on failure and refuses a newer database", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
@@ -372,7 +380,7 @@ it.effect("rolls back v4 to v5 migration cleanly on failure and refuses a v6 dat
         .prepare("SELECT command_id FROM fork_orch_outbox WHERE command_id = 'keep-me'")
         .get() as { command_id: string } | undefined;
       expect(row?.command_id).toBe("keep-me");
-      check.exec("PRAGMA user_version = 6");
+      check.exec(`PRAGMA user_version = ${KNOWN_VERSION + 1}`);
     } finally {
       check.close();
     }

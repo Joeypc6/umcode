@@ -7,6 +7,7 @@ import {
   EllipsisIcon,
   GripVerticalIcon,
   LockIcon,
+  ScrollTextIcon,
   SlidersHorizontalIcon,
 } from "lucide-react";
 import { type KeyboardEvent, type PointerEvent, useRef, useState } from "react";
@@ -31,14 +32,20 @@ import type {
   RoleRoute,
 } from "../wire";
 import { AddFallback } from "./AddFallback";
+import {
+  GuidelinesPanel,
+  type GuidelinesSaveInput,
+  type GuidelinesSaveOutcome,
+} from "./GuidelinesPanel";
 import { RoleGlyph } from "./RoleGlyph";
 import {
   applyRoleEdit,
   type ChainScope,
-  type ChipTone,
+  CHIP_VARIANT,
   chainView,
   effortOf,
   entryState,
+  guidelinesBadge,
   inheritsLabel,
   parseConcurrency,
   POOL_PATTERN,
@@ -49,19 +56,13 @@ import {
   rowLabel,
 } from "./rolesLogic";
 
-const CHIP_VARIANT = {
-  ok: "success",
-  warn: "warning",
-  bad: "error",
-  muted: "outline",
-} as const satisfies Record<ChipTone, string>;
-
 export interface RoleCardActions {
   readonly edit: (role: RoleConfigView, edit: RoleEdit) => Promise<boolean>;
   readonly remove: (role: RoleConfigView) => Promise<boolean>;
   readonly move: (role: RoleConfigView, direction: -1 | 1) => void;
   readonly cooldown: (entry: RoleChainEntry, duration: CooldownDuration) => void;
   readonly clearCooldown: (entry: RoleChainEntry) => void;
+  readonly saveGuidelines: (input: GuidelinesSaveInput) => Promise<GuidelinesSaveOutcome>;
 }
 
 interface CardProps {
@@ -72,6 +73,8 @@ interface CardProps {
   readonly cooldowns: ReadonlyArray<CooldownView>;
   readonly now: number;
   readonly environmentId: EnvironmentId;
+  readonly threadId: string;
+  readonly sharedStamp: string;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly entries: ReadonlyArray<ProviderInstanceEntry>;
   readonly modelOptions: ReadonlyMap<ProviderInstanceId, ReadonlyArray<ModelEsque>>;
@@ -267,6 +270,7 @@ export function RoleCard(props: CardProps) {
   const [drag, setDrag] = useState<{ readonly from: number; readonly over: number } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [limitsOpen, setLimitsOpen] = useState<boolean | null>(null);
+  const [guidelinesOpen, setGuidelinesOpen] = useState(false);
   const listRef = useRef<HTMLOListElement>(null);
 
   const editable =
@@ -337,6 +341,7 @@ export function RoleCard(props: CardProps) {
   const hasModels = rows.length > 0 || view.inherited.length > 0;
   const canShowLimits = scope === "global" && (props.canEdit || hasLimit);
   const showLimits = limitsOpen ?? hasLimit;
+  const guidelinesCount = guidelinesBadge(role.guidelines);
   return (
     <article
       aria-label={role.label}
@@ -500,43 +505,74 @@ export function RoleCard(props: CardProps) {
           })}
         </ol>
       ) : null}
-      {canEditChain || canShowLimits ? (
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          {canEditChain ? (
-            <AddFallback
-              environmentId={props.environmentId}
-              providers={providers}
-              entries={entries}
-              modelOptions={props.modelOptions}
-              label={role.label}
-              hasModels={hasModels}
-              onAdd={(entry) => void commit({ kind: "addEntry", entry })}
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        {canEditChain ? (
+          <AddFallback
+            environmentId={props.environmentId}
+            providers={providers}
+            entries={entries}
+            modelOptions={props.modelOptions}
+            label={role.label}
+            hasModels={hasModels}
+            onAdd={(entry) => void commit({ kind: "addEntry", entry })}
+          />
+        ) : null}
+        {canShowLimits ? (
+          <Button
+            size="compact"
+            variant="ghost-muted"
+            aria-expanded={showLimits}
+            aria-label={`Limits for ${role.label}`}
+            onClick={() => setLimitsOpen(!showLimits)}
+          >
+            <SlidersHorizontalIcon aria-hidden />
+            Limits
+            <ChevronRightIcon
+              aria-hidden
+              className={cn("size-3 transition-transform", showLimits && "rotate-90")}
             />
-          ) : null}
-          {canShowLimits ? (
-            <Button
-              size="compact"
-              variant="ghost-muted"
-              aria-expanded={showLimits}
-              aria-label={`Limits for ${role.label}`}
-              onClick={() => setLimitsOpen(!showLimits)}
-            >
-              <SlidersHorizontalIcon aria-hidden />
-              Limits
-              <ChevronRightIcon
-                aria-hidden
-                className={cn("size-3 transition-transform", showLimits && "rotate-90")}
-              />
-            </Button>
-          ) : null}
-        </div>
-      ) : null}
+          </Button>
+        ) : null}
+        <Button
+          size="compact"
+          variant="ghost-muted"
+          className="min-w-0"
+          aria-expanded={guidelinesOpen}
+          aria-label={`Guidelines for ${role.label}`}
+          onClick={() => setGuidelinesOpen((open) => !open)}
+        >
+          <ScrollTextIcon aria-hidden />
+          Guidelines
+          {guidelinesCount === null ? null : (
+            <span className="min-w-0 truncate font-normal text-muted-foreground">
+              · {guidelinesCount}
+            </span>
+          )}
+          <ChevronRightIcon
+            aria-hidden
+            className={cn("size-3 shrink-0 transition-transform", guidelinesOpen && "rotate-90")}
+          />
+        </Button>
+      </div>
       {canShowLimits && showLimits ? (
         <LimitFields
           key={role.revision}
           role={role}
           disabled={!props.canEdit}
           onSave={(limits) => actions.edit(role, { kind: "setLimits", limits })}
+        />
+      ) : null}
+      {guidelinesOpen ? (
+        <GuidelinesPanel
+          key={scope}
+          slug={role.slug}
+          label={role.label}
+          threadId={props.threadId}
+          scope={scope}
+          canEdit={props.canEdit}
+          stamp={`${role.guidelines.bytes}|${role.guidelines.sources.join(",")}|${props.sharedStamp}`}
+          roles={roles}
+          onSave={actions.saveGuidelines}
         />
       ) : null}
       {role.kind === "custom" && scope === "global" && props.canEdit ? (

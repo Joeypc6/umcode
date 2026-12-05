@@ -11,12 +11,12 @@ import * as TestClock from "effect/testing/TestClock";
 
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import { lowerBarrier, raiseBarrier, sweep } from "./admission.ts";
-import { forkDelegate } from "./delegate.ts";
-import { MEMBER_TASK_LIMIT } from "./instructions.ts";
+import { delegateRouted, forkDelegate } from "./delegate.ts";
+import { hasRoleGuidelines, MEMBER_TASK_LIMIT } from "./instructions.ts";
 import { applyMode } from "./membership.ts";
 import { putMember } from "./membershipCache.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
-import { layerMemory, OrchStore } from "./store.ts";
+import { layerMemory, OrchStore, OrchStoreError } from "./store.ts";
 
 const scopeOf = (threadId: string, namespace = "ns"): McpInvocationContext.McpInvocationScope =>
   ({
@@ -139,7 +139,7 @@ it.effect("refuses at the depth cap and over the task budget, reserving nothing"
       input({ task: "x".repeat(MEMBER_TASK_LIMIT + 1) }),
       () => Effect.succeed(resultOf("t", "c")),
     ).pipe(Effect.flip);
-    expect(long.message).toContain("256 characters");
+    expect(long.message).toContain("12,544 characters");
     expect(yield* store.liveReservations("root")).toHaveLength(0);
   }).pipe(Effect.provide(env(fake)));
 });
@@ -471,5 +471,103 @@ it.effect("dates a revived reservation from its revival, so a sweep judges the n
     yield* store.reserve(request, 1);
     yield* sweep();
     expect(yield* store.getReservation("r")).toMatchObject({ state: "reserved" });
+  }).pipe(Effect.provide(env(fake)));
+});
+
+const runWith =
+  (seen: Array<OrchestratorMcpDelegateTaskInput>) => (next: OrchestratorMcpDelegateTaskInput) => {
+    seen.push(next);
+    return Effect.succeed(resultOf("task-1", "child-1"));
+  };
+
+it.effect("prepends the role's guidelines before the task and keeps the brief line last", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.putRoleGuideline("global", "*", "GLOBAL-ALL", 0);
+    yield* store.putRoleGuideline("global", "reviewer", "GLOBAL-REVIEWER", 0);
+    yield* store.putRoleGuideline("root", "reviewer", "ROOT-REVIEWER", 0);
+    yield* store.putRoleGuideline("other", "reviewer", "OTHER-ROOT", 0);
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    const delegated = yield* delegateRouted(
+      scopeOf("root"),
+      input({ role: "review" }),
+      runWith(seen),
+    );
+    const task = seen[0]!.task;
+    const at = (text: string) => task.indexOf(text);
+    expect(task.startsWith('<role_guidelines role="reviewer" bytes="')).toBe(true);
+    expect(at("GLOBAL-ALL")).toBeLessThan(at("GLOBAL-REVIEWER"));
+    expect(at("GLOBAL-REVIEWER")).toBeLessThan(at("ROOT-REVIEWER"));
+    expect(task).not.toContain("OTHER-ROOT");
+    expect(at("</role_guidelines>\n\nDo the thing")).toBeGreaterThan(0);
+    expect(at("[Umcode orchestration: you are depth 1 of 3.")).toBeGreaterThan(at("Do the thing"));
+    expect(task.endsWith("delegate sub-tasks.]")).toBe(true);
+    expect(delegated.guidelines).toEqual({
+      bytes: new TextEncoder().encode(task.slice(0, task.indexOf("</role_guidelines>") + 18))
+        .length,
+      sources: ["global", "root"],
+      skipped: [{ source: "repo", status: "no_checkout" }],
+    });
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("leaves non-members, role-less and general delegations without guidelines", () => {
+  const fake = world();
+  fake.add("outsider");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.putRoleGuideline("global", "*", "GLOBAL-ALL", 0);
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    yield* forkDelegate(scopeOf("outsider"), input({ role: "review" }), runWith(seen));
+    yield* forkDelegate(scopeOf("root"), input(), runWith(seen));
+    yield* forkDelegate(scopeOf("root"), input({ role: "general" }), runWith(seen));
+    expect(seen.map((sent) => hasRoleGuidelines(sent.task))).toEqual([false, false, false]);
+    expect(seen[0]!.task).toBe("Do the thing");
+    const noRole = yield* delegateRouted(scopeOf("root"), input(), runWith(seen));
+    expect(noRole.guidelines).toBeNull();
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("does not add a second block when the task already carries one", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.putRoleGuideline("global", "*", "GLOBAL-ALL", 0);
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    yield* forkDelegate(scopeOf("root"), input({ role: "review" }), runWith(seen));
+    const first = seen[0]!;
+    const again = yield* delegateRouted(
+      scopeOf("root"),
+      input({ role: "review", task: first.task, clientRequestId: first.clientRequestId! }),
+      runWith(seen),
+    );
+    expect(seen[1]!.task).toBe(first.task);
+    expect(seen[1]!.task.match(/<role_guidelines /g)).toHaveLength(1);
+    expect(again.guidelines).toBeNull();
+    const pasted = '<role_guidelines role="reviewer" bytes="1">own</role_guidelines>\n\nTask';
+    yield* forkDelegate(scopeOf("root"), input({ role: "review", task: pasted }), runWith(seen));
+    expect(seen[2]!.task.startsWith(pasted)).toBe(true);
+    expect(seen[2]!.task.match(/<role_guidelines /g)).toHaveLength(1);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("delegates without guidelines when the guideline read fails", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const broken = {
+      ...store,
+      listRoleGuidelines: () => Effect.fail(new OrchStoreError({ message: "disk gone" })),
+    } as typeof store;
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    const delegated = yield* delegateRouted(
+      scopeOf("root"),
+      input({ role: "review" }),
+      runWith(seen),
+    ).pipe(Effect.provideService(OrchStore, broken));
+    expect(delegated.result.taskId).toBe("task-1");
+    expect(delegated.guidelines).toBeNull();
+    expect(seen[0]!.task.startsWith("Do the thing")).toBe(true);
   }).pipe(Effect.provide(env(fake)));
 });

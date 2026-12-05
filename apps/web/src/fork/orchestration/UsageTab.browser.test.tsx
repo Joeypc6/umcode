@@ -131,6 +131,7 @@ const role = (slug: string, label: string, over: Record<string, unknown> = {}) =
     poolName: null,
     sortKey: 0,
     revision: 7,
+    guidelines: { bytes: 0, sources: [] },
     ...over,
   };
 };
@@ -164,6 +165,40 @@ const TESTER = role("tester", "Tester", {
 
 const NOW = Date.parse("2026-12-04T12:00:00.000Z");
 
+const slot = (layer: string, applies: string, over: Record<string, unknown> = {}) => ({
+  layer,
+  applies,
+  inherited: false,
+  path: null,
+  status: "missing",
+  bytes: 0,
+  text: null,
+  revision: 0,
+  ...over,
+});
+
+const previewOf = (slug: string, sections: ReadonlyArray<object>, over: object = {}) => ({
+  slug,
+  checkoutRoot: "/work/repo",
+  sections,
+  rendered: "",
+  bytes: 0,
+  approxTokens: 0,
+  budget: 12288,
+  ...over,
+});
+
+const emptyPreview = (slug: string) =>
+  slug === "_all"
+    ? previewOf("*", [slot("global", "*"), slot("root", "*")])
+    : previewOf(slug, [
+        slot("repo", slug, { path: `.umcode/roles/${slug}.md` }),
+        slot("global", "*"),
+        slot("global", slug),
+        slot("root", "*"),
+        slot("root", slug),
+      ]);
+
 const cooldown = (providerInstanceId: string, model: string, reason: string, minutes: number) => ({
   providerInstanceId,
   model,
@@ -185,6 +220,12 @@ interface Stub {
   routes: Record<string, object>;
   cooldowns: ReadonlyArray<object>;
   burn: object | undefined;
+  shared: {
+    global: { bytes: number; revision: number };
+    root: { bytes: number; revision: number };
+  };
+  previews: Record<string, object>;
+  reads: Array<string>;
   calls: Array<Call>;
   responses: Array<{ status: number; body: unknown }>;
 }
@@ -223,6 +264,9 @@ function install(over: Partial<Stub> = {}): Stub & Disposable {
     routes: {},
     cooldowns: [],
     burn: undefined,
+    shared: { global: { bytes: 0, revision: 0 }, root: { bytes: 0, revision: 0 } },
+    previews: {},
+    reads: [],
     calls: [],
     responses: [],
     ...over,
@@ -252,8 +296,22 @@ function install(over: Partial<Stub> = {}): Stub & Disposable {
           mode: mode(decodeURIComponent(ops[1]!)),
           summary: { active: 0, activeScripts: 0 },
           tree: [],
-          roles: { roles: active.roles, routes: active.routes, cooldowns: active.cooldowns },
+          roles: {
+            roles: active.roles,
+            routes: active.routes,
+            cooldowns: active.cooldowns,
+            shared: active.shared,
+          },
           ...(active.burn === undefined ? {} : { burn: active.burn }),
+        });
+      }
+      const guideline = /^\/(?:threads\/[^/]+\/)?roles\/([^/]+)\/guidelines$/.exec(path);
+      if (guideline !== null && request.method === "GET") {
+        active.reads.push(`${path}${url.search}`);
+        const slug = guideline[1]!;
+        return json(200, {
+          version: 1,
+          preview: active.previews[slug] ?? emptyPreview(slug),
         });
       }
       const text = request.method === "GET" ? "" : await request.text();
@@ -264,6 +322,10 @@ function install(over: Partial<Stub> = {}): Stub & Disposable {
       });
       const queued = active.responses.shift();
       if (queued !== undefined) return json(queued.status, queued.body);
+      if (guideline !== null && request.method === "PUT") {
+        const saved = String(active.calls.at(-1)?.body?.text ?? "");
+        return json(200, { version: 1, revision: saved === "" ? 0 : 9, bytes: saved.length });
+      }
       if (request.method === "DELETE" && path.startsWith("/cooldowns/")) {
         return json(200, { version: 1, deleted: true });
       }
@@ -1082,5 +1144,249 @@ describe("roles view", () => {
       .element(page.getByRole("switch", { name: "Override for this root, Reviewer" }))
       .toBeVisible();
     expect(page.getByRole("note").elements()).toHaveLength(0);
+  });
+});
+
+describe("role guidelines", () => {
+  const openRoles = async (over: Partial<Stub> = {}) => {
+    const stub = install(over);
+    const screen = await mount();
+    await clickButton("Roles");
+    await expect.element(page.getByRole("article", { name: "All roles" })).toBeVisible();
+    return { stub, screen };
+  };
+
+  const CHANGED = "Changed elsewhere; reloaded.";
+  const field = (name: string) => page.getByRole("textbox", { name });
+  const save = () => page.getByRole("button", { name: "Save", exact: true });
+  const clear = () => page.getByRole("button", { name: "Clear", exact: true });
+  const textOf = (slug: string) =>
+    document.querySelector(`[data-umcode-role='${slug}']`)?.textContent ?? "";
+  const puts = (stub: Stub) => stub.calls.filter((call) => call.method === "PUT");
+
+  it("puts the All roles row first and fetches nothing until it opens", async () => {
+    const { stub, screen } = await openRoles();
+    using _s = stub;
+    await using _m = screen;
+    const articles = [...document.querySelectorAll("article[data-umcode-role]")];
+    expect(articles[0]?.getAttribute("data-umcode-role")).toBe("all");
+    expect(articles[0]?.textContent).toContain("Applies to every delegated agent");
+    expect(articles[0]?.textContent).toContain("None");
+    expect(stub.reads).toEqual([]);
+    await clickButton("Guidelines for All roles");
+    await expect.poll(() => stub.reads).toHaveLength(1);
+    expect(stub.reads[0]).toMatch(/^\/roles\/_all\/guidelines\?threadId=root-usage-\d+$/);
+    await expect
+      .element(
+        page.getByText("No guidelines. Add text above to attach it to every delegated agent."),
+      )
+      .toBeVisible();
+  });
+
+  it("saves All roles text globally, then edits and clears this root's row", async () => {
+    const { stub, screen } = await openRoles({
+      shared: { global: { bytes: 80, revision: 2 }, root: { bytes: 13, revision: 4 } },
+    });
+    using _s = stub;
+    await using _m = screen;
+    stub.previews._all = previewOf(
+      "*",
+      [
+        slot("global", "*", { status: "ok", bytes: 11, text: "Never push.", revision: 2 }),
+        slot("root", "*", { status: "ok", bytes: 13, text: "Session only.", revision: 4 }),
+      ],
+      { bytes: 200, approxTokens: 50, rendered: "<role_guidelines>" },
+    );
+    await expect.poll(() => textOf("all")).toContain("global ~20 tok · root ~4 tok");
+    await clickButton("Guidelines for All roles");
+    const global = field("All roles guidelines, global defaults");
+    await expect.element(global).toHaveValue("Never push.");
+    await expect.element(page.getByText("11 / 4,096 B")).toBeVisible();
+    await expect.element(save()).toBeDisabled();
+    await userEvent.fill(global, "Never push or force-push.");
+    await expect.element(page.getByText("25 / 4,096 B")).toBeVisible();
+    await act(() => (save().element() as HTMLElement).click());
+    await expect.poll(() => puts(stub)).toHaveLength(1);
+    expect(puts(stub)[0]).toEqual({
+      method: "PUT",
+      path: "/roles/_all/guidelines",
+      body: { text: "Never push or force-push.", expectedRevision: 2 },
+    });
+    await expect.poll(() => stub.reads.length).toBeGreaterThan(1);
+
+    await clickButton("This root");
+    const root = field("All roles guidelines, this root");
+    await expect.element(root).toHaveValue("Session only.");
+    await userEvent.fill(root, "Session only, edited.");
+    await act(() => (save().element() as HTMLElement).click());
+    await expect.poll(() => puts(stub)).toHaveLength(2);
+    expect(puts(stub)[1]?.path).toMatch(/^\/threads\/root-usage-\d+\/roles\/_all\/guidelines$/);
+    expect(puts(stub)[1]?.body).toEqual({ text: "Session only, edited.", expectedRevision: 4 });
+    await expect.element(root).toHaveValue("Session only.");
+    await act(() => (clear().element() as HTMLElement).click());
+    await expect.poll(() => puts(stub)).toHaveLength(3);
+    expect(puts(stub)[2]?.body).toEqual({ text: "", expectedRevision: 4 });
+  });
+
+  const GUIDED = role("spec-reviewer", "Spec Reviewer", {
+    kind: "preset",
+    glyph: "file-search",
+    tint: "orange",
+    inheritsFrom: "reviewer",
+    upstreamRole: "review",
+    sortKey: 1,
+    effectiveChain: effective([entry("cursor")], "reviewer", true),
+    guidelines: { bytes: 561, sources: ["repo", "global"] },
+  });
+
+  const GUIDED_PREVIEW = previewOf(
+    "spec-reviewer",
+    [
+      slot("repo", "reviewer", {
+        inherited: true,
+        path: ".umcode/roles/reviewer.md",
+        status: "ok",
+        bytes: 120,
+        text: "Review carefully.",
+      }),
+      slot("repo", "spec-reviewer", {
+        path: ".umcode/roles/spec-reviewer.md",
+        status: "too_large",
+      }),
+      slot("global", "*", { status: "ok", bytes: 40, text: "Never push.", revision: 2 }),
+      slot("global", "reviewer"),
+      slot("global", "spec-reviewer", {
+        status: "ok",
+        bytes: 15,
+        text: "Cite file:line.",
+        revision: 5,
+      }),
+      slot("root", "*"),
+      slot("root", "reviewer"),
+      slot("root", "spec-reviewer"),
+    ],
+    { bytes: 561, approxTokens: 141, rendered: '<role_guidelines role="spec-reviewer">' },
+  );
+
+  const openGuided = async () => {
+    const opened = await openRoles({
+      roles: [IMPLEMENTER, SPECCER, REVIEWER, GUIDED, TESTER],
+      previews: { "spec-reviewer": GUIDED_PREVIEW },
+    });
+    await clickButton(/^Specialized & custom roles/);
+    await expect.element(page.getByRole("article", { name: "Spec Reviewer" })).toBeVisible();
+    return opened;
+  };
+
+  it("loads a role's preview on demand and saves with the row's revision", async () => {
+    const { stub, screen } = await openGuided();
+    using _s = stub;
+    await using _m = screen;
+    const card = document.querySelector<HTMLElement>("[data-umcode-role='spec-reviewer']")!;
+    expect(card.textContent).toContain("2 sources · ~141 tok");
+    expect(stub.reads).toEqual([]);
+    await clickButton("Guidelines for Spec Reviewer");
+    await expect.poll(() => stub.reads).toHaveLength(1);
+    expect(stub.reads[0]).toMatch(/^\/roles\/spec-reviewer\/guidelines\?threadId=root-usage-\d+$/);
+    await expect.poll(() => textOf("spec-reviewer")).toContain(".umcode/roles/reviewer.md");
+    const shown = textOf("spec-reviewer");
+    expect(shown).toContain(".umcode/roles/spec-reviewer.md");
+    expect(shown).toContain("File is over 8 KiB.");
+    expect(shown).toContain("120 B · ~30 tok");
+    expect(shown).toContain("≈ 141 tokens · 561 / 12,288 bytes");
+    expect(card.querySelectorAll("[data-guideline-layer]")).toHaveLength(8);
+    expect(card.querySelector("[data-guideline-status='too_large']")?.textContent).toContain(
+      "skipped",
+    );
+    expect(card.querySelector("[data-guideline-layer='repo']")?.textContent).toContain(
+      "from Reviewer",
+    );
+    expect(document.querySelector("[data-umcode-guidelines-empty]")).toBeNull();
+    expect(card.querySelector("details pre")?.textContent).toContain("<role_guidelines");
+    const text = field("Spec Reviewer guidelines, global defaults");
+    await expect.element(text).toHaveValue("Cite file:line.");
+    await userEvent.fill(text, "Cite file:line and quote it.");
+    await act(() => (save().element() as HTMLElement).click());
+    await expect.poll(() => puts(stub)).toHaveLength(1);
+    expect(puts(stub)[0]).toEqual({
+      method: "PUT",
+      path: "/roles/spec-reviewer/guidelines",
+      body: { text: "Cite file:line and quote it.", expectedRevision: 5 },
+    });
+    await expect.poll(() => stub.reads.length).toBeGreaterThan(1);
+    await expect.element(text).toHaveValue("Cite file:line.");
+  });
+
+  it("says it reloaded and drops the draft when the save is stale", async () => {
+    const { stub, screen } = await openGuided();
+    using _s = stub;
+    await using _m = screen;
+    await clickButton("Guidelines for Spec Reviewer");
+    const text = field("Spec Reviewer guidelines, global defaults");
+    await expect.element(text).toHaveValue("Cite file:line.");
+    stub.responses.push({
+      status: 409,
+      body: { error: "stale", message: "Stale.", currentRevision: 6 },
+    });
+    await userEvent.fill(text, "Mine.");
+    const reads = stub.reads.length;
+    await act(() => (save().element() as HTMLElement).click());
+    await expect.element(page.getByText(CHANGED)).toBeVisible();
+    await expect.element(text).toHaveValue("Cite file:line.");
+    await expect.poll(() => stub.reads.length).toBeGreaterThan(reads);
+    expect(puts(stub)).toHaveLength(1);
+  });
+
+  it("keeps the draft and shows the server's message when the save is refused", async () => {
+    const { stub, screen } = await openGuided();
+    using _s = stub;
+    await using _m = screen;
+    await clickButton("Guidelines for Spec Reviewer");
+    const text = field("Spec Reviewer guidelines, global defaults");
+    await expect.element(text).toHaveValue("Cite file:line.");
+    stub.responses.push({
+      status: 422,
+      body: { error: "bad_request", message: "Guidelines cannot contain NUL." },
+    });
+    await userEvent.fill(text, "Mine.");
+    await act(() => (save().element() as HTMLElement).click());
+    await expect.element(page.getByText("Guidelines cannot contain NUL.")).toBeVisible();
+    await expect.element(text).toHaveValue("Mine.");
+  });
+
+  it("refuses text over 4,096 bytes before sending", async () => {
+    const { stub, screen } = await openRoles();
+    using _s = stub;
+    await using _m = screen;
+    await clickButton("Guidelines for All roles");
+    const text = field("All roles guidelines, global defaults");
+    await userEvent.fill(text, "a".repeat(4097));
+    await expect.element(page.getByText("4,097 / 4,096 B")).toBeVisible();
+    await expect.element(page.getByText("At most 4096 bytes.")).toBeVisible();
+    await expect.element(save()).toBeDisabled();
+    expect(puts(stub)).toHaveLength(0);
+  });
+
+  it("is read-only without the scope of the selected layer", async () => {
+    const stub = install({
+      previews: {
+        _all: previewOf("*", [
+          slot("global", "*", { status: "ok", bytes: 11, text: "Never push.", revision: 2 }),
+          slot("root", "*"),
+        ]),
+      },
+    });
+    state.scopes = new Set(["orchestration:operate"]);
+    await using _m = await mount();
+    using _s = stub;
+    await clickButton("Roles");
+    await clickButton("Guidelines for All roles");
+    const text = field("All roles guidelines, global defaults");
+    await expect.element(text).toHaveValue("Never push.");
+    await expect.element(text).toBeDisabled();
+    await expect.element(save()).toBeDisabled();
+    await expect.element(clear()).toBeDisabled();
+    await clickButton("This root");
+    await expect.element(field("All roles guidelines, this root")).toBeEnabled();
   });
 });

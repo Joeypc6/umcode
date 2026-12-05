@@ -660,6 +660,7 @@ describe("t3_orch_plan MCP tool", () => {
 
           // Task + brief over MEMBER_TASK_LIMIT rolls back claim to pending!
           const store = yield* OrchStore;
+          yield* store.putRoleGuideline("global", "*", "PLAN-RULE", 0);
           const oversize = yield* callDelegate(ROOT, {
             role: "reviewer",
             planNodeId: "rev-1",
@@ -749,6 +750,12 @@ describe("t3_orch_plan MCP tool", () => {
           expect(laneACall.clientRequestId).toMatch(new RegExp(`^plan:${planId}:lane-a:la_`));
           expect(laneACall.task).toContain("## Plan Scope: lane-a (Lane A)");
           expect(laneACall.task).toContain("Implement A");
+          const at = (text: string) => laneACall.task.indexOf(text);
+          expect(at('<role_guidelines role="reviewer"')).toBe(0);
+          expect(at("PLAN-RULE")).toBeGreaterThan(0);
+          expect(at("## Plan Scope: lane-a")).toBeGreaterThan(at("</role_guidelines>"));
+          expect(at("Implement A")).toBeGreaterThan(at("## Plan Scope: lane-a"));
+          expect(at("[Umcode orchestration: you are depth")).toBeGreaterThan(at("Implement A"));
 
           const nodeRow = (yield* store.plans.getNode(planId, "lane-a"))!;
           expect(nodeRow.clientRequestAlias).toBe("caller-alias-1");

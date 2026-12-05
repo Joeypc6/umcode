@@ -12,6 +12,7 @@ import {
   PHASE_TOOLS,
   ROLES_NOTE_KEY,
   ROLES_NOTE_MAX_BYTES,
+  rolesNote,
   rootNote,
 } from "./instructions.ts";
 import { putMember, putRoot, resetForTests, setBoundRoot } from "./membershipCache.ts";
@@ -75,11 +76,18 @@ it.effect("adds one note for a root and a member, none for anyone else", () =>
   }),
 );
 
-const routedRoles = (count: number, cooldowns: ReadonlyArray<object> = []): RootRoles =>
+const routedRoles = (
+  count: number,
+  cooldowns: ReadonlyArray<object> = [],
+  guidelined: ReadonlyArray<number> = [],
+): RootRoles =>
   ({
     roles: Array.from({ length: count }, (_, index) => ({
       slug: `role-${index}`,
       label: `Role ${index}`,
+      guidelines: guidelined.includes(index)
+        ? { bytes: 500, sources: ["global"] }
+        : { bytes: 0, sources: [] },
     })),
     routes: Object.fromEntries(
       Array.from({ length: count }, (_, index) => [
@@ -146,5 +154,58 @@ it.effect("tells only a bound root about t3_achat, as untrusted data", () =>
     expect(new TextEncoder().encode(bound!.text).length).toBeLessThan(NOTE_MAX_BYTES);
     const [kid] = yield* forkOrchestrationNotes("kid");
     expect(kid!.text).not.toContain("t3_achat");
+  }),
+);
+
+const noteLines = (count: number) =>
+  Array.from({ length: count }, (_, index) => ({
+    slug: `role-${index}`,
+    label: `Role ${index}`,
+    next: `${"m".repeat(60)} (high)`,
+    skipped: null,
+  }));
+
+it("names the roles whose guidelines attach, before the closing line, within the cap", () => {
+  const text = rolesNote(noteLines(8), ["role-1", "role-3"]);
+  const lines = text.split("\n");
+  expect(lines.at(-2)).toBe(
+    "Guidelines attach automatically for: role-1, role-3. Brief only the task; don't restate them.",
+  );
+  expect(lines.at(-1)).toBe(
+    "Delegate by role with t3_orch_delegate; t3_orch_roles shows the full chains.",
+  );
+  expect(new TextEncoder().encode(text).length).toBeLessThanOrEqual(ROLES_NOTE_MAX_BYTES);
+  expect(rolesNote(noteLines(8))).not.toContain("Guidelines attach");
+  expect(rolesNote(noteLines(8), [])).toBe(rolesNote(noteLines(8)));
+});
+
+it("cuts a long guidelines list to whole slugs plus a count and still fits 1,200 bytes", () => {
+  const slugs = Array.from({ length: 40 }, (_, index) => `custom-role-${index}`);
+  const text = rolesNote(noteLines(30), slugs);
+  const line = text.split("\n").find((entry) => entry.startsWith("Guidelines attach"))!;
+  expect(new TextEncoder().encode(line).length).toBeLessThanOrEqual(240);
+  const listed = /for: (.*)\. Brief/.exec(line)![1]!.split(", ");
+  expect(listed.at(-1)).toMatch(/^\+\d+$/);
+  const names = listed.slice(0, -1);
+  expect(names.length).toBeGreaterThan(0);
+  expect(names.every((name) => slugs.includes(name))).toBe(true);
+  expect(Number(listed.at(-1)!.slice(1))).toBe(slugs.length - names.length);
+  expect(new TextEncoder().encode(text).length).toBeLessThanOrEqual(ROLES_NOTE_MAX_BYTES);
+  expect(text.endsWith("t3_orch_roles shows the full chains.")).toBe(true);
+});
+
+it.effect("lists only roles with guidelines bytes in the live roles note", () =>
+  Effect.gen(function* () {
+    resetForTests();
+    resetLiveRolesForTests();
+    putRoot("root", mode);
+    cacheRootRoles("root", routedRoles(5, [], [1, 3]));
+    const [, roles] = yield* forkOrchestrationNotes("root");
+    expect(roles!.text).toContain(
+      "Guidelines attach automatically for: role-1, role-3. Brief only the task; don't restate them.",
+    );
+    cacheRootRoles("root", routedRoles(5));
+    const [, plain] = yield* forkOrchestrationNotes("root");
+    expect(plain!.text).not.toContain("Guidelines attach");
   }),
 );

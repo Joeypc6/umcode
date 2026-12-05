@@ -42,12 +42,14 @@ import { cachedMembership, isTopLevel } from "./membershipCache.ts";
 import { planRoutesLayer } from "./planHttp.ts";
 import { clearCooldown, cooldownView, ownerCooldown, putCooldown } from "./roles/cooldowns.ts";
 import { providerSnapshot } from "./roles/cache.ts";
-import { computeRootRoles, liveRolesLayer } from "./roles/live.ts";
+import { ALL_ROLES, roleGuidelinesPreview } from "./roles/guidelines.ts";
+import { computeRootRoles, liveRolesLayer, rootLaunchOf } from "./roles/live.ts";
 import {
   deleteRole,
   liveRoleView,
   loadRoles,
   reorderRoles,
+  saveRoleGuideline,
   roleViewOf,
   saveRole,
   setRootOverride,
@@ -76,6 +78,7 @@ import {
   PutAChatBindingRequest,
   type PutAChatBindingResponse,
   RoleOrderRequest,
+  RoleGuidelinesSaveRequest,
   RoleSaveRequest,
   RootOverrideRequest,
   SetModeRequest,
@@ -93,6 +96,8 @@ import {
   type OpsResponse,
   type OrchErrorResponse,
   type RoleConfigView,
+  type RoleGuidelinesPreviewResponse,
+  type RoleGuidelinesSaveResponse,
   type NotifyStatus,
   type Summary,
   type TodoActionResponse,
@@ -127,6 +132,8 @@ type Ok =
   | { readonly version: 1; readonly ok: true }
   | { readonly version: 1; readonly overridden: boolean; readonly revision: number }
   | { readonly version: 1; readonly cooldown: CooldownView }
+  | RoleGuidelinesPreviewResponse
+  | RoleGuidelinesSaveResponse
   | TodoActionResponse
   | FlagDismissResponse
   | PutAChatBindingResponse;
@@ -980,6 +987,82 @@ const rootOverrideRoute = (services: Services) =>
     ),
   );
 
+const guidelineSlug = (param: string): string => (param === "_all" ? ALL_ROLES : param);
+
+const roleGuidelinesPreviewRoute = (services: Services) =>
+  HttpRouter.add(
+    "GET",
+    `${ORCH_ROUTE}/roles/:slug/guidelines`,
+    guarded(services)(
+      Effect.gen(function* () {
+        yield* authorize(AuthOrchestrationReadScope);
+        const slug = guidelineSlug(yield* pathParam("slug"));
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const rawThread = new URL(request.url, "http://localhost").searchParams.get("threadId");
+        const roles = yield* loadRoles().pipe(
+          Effect.mapError(internal("Could not read the roles.")),
+        );
+        const role = roles.find((candidate) => candidate.slug === slug);
+        if (slug !== ALL_ROLES && role === undefined) {
+          return yield* Effect.fail(fail(404, "not_found", `There is no role ${slug}.`));
+        }
+        let root: string | null = null;
+        let cwd: string | null = null;
+        if (rawThread !== null) {
+          const threadId = yield* decodeThreadId(rawThread).pipe(
+            Effect.mapError(() => fail(400, "bad_request", "threadId is not valid.")),
+          );
+          root = (yield* rootOf(threadId)).rootThreadId;
+          cwd = (yield* rootLaunchOf(root).pipe(
+            Effect.mapError(internal("Could not read the checkout.")),
+          )).cwd;
+        }
+        const preview = yield* roleGuidelinesPreview({
+          root,
+          cwd,
+          role: { slug, base: role?.inheritsFrom ?? null },
+        }).pipe(Effect.mapError(internal("Could not read the guidelines.")));
+        return ok({ version: ORCH_API_VERSION, preview });
+      }),
+    ),
+  );
+
+const roleGuidelinesSaveRoute = (services: Services) =>
+  HttpRouter.add(
+    "PUT",
+    `${ORCH_ROUTE}/roles/:slug/guidelines`,
+    guarded(services)(
+      Effect.gen(function* () {
+        yield* authorize(AuthSettingsWriteScope);
+        const slug = guidelineSlug(yield* pathParam("slug"));
+        const body = yield* decodedBody(RoleGuidelinesSaveRequest);
+        const saved = yield* saveRoleGuideline(null, slug, body).pipe(
+          Effect.mapError(roleFailure("save the guidelines")),
+        );
+        return ok({ version: ORCH_API_VERSION, ...saved });
+      }),
+    ),
+  );
+
+const rootGuidelinesSaveRoute = (services: Services) =>
+  HttpRouter.add(
+    "PUT",
+    `${ORCH_ROUTE}/threads/:threadId/roles/:slug/guidelines`,
+    guarded(services)(
+      Effect.gen(function* () {
+        yield* authorize(AuthOrchestrationOperateScope);
+        const threadId = yield* pathThreadId();
+        const slug = guidelineSlug(yield* pathParam("slug"));
+        const body = yield* decodedBody(RoleGuidelinesSaveRequest);
+        const membership = yield* rootOf(threadId);
+        const saved = yield* saveRoleGuideline(membership.rootThreadId, slug, body).pipe(
+          Effect.mapError(roleFailure("save the guidelines")),
+        );
+        return ok({ version: ORCH_API_VERSION, ...saved });
+      }),
+    ),
+  );
+
 const cooldownSetRoute = (services: Services) =>
   HttpRouter.add(
     "PUT",
@@ -1186,6 +1269,9 @@ export const routesLayer = Layer.unwrap(
       roleSaveRoute(services),
       roleDeleteRoute(services),
       rootOverrideRoute(services),
+      roleGuidelinesPreviewRoute(services),
+      roleGuidelinesSaveRoute(services),
+      rootGuidelinesSaveRoute(services),
       cooldownSetRoute(services),
       cooldownClearRoute(services),
       achatBindingRoute(services),

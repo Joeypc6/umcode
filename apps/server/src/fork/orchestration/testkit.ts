@@ -75,6 +75,8 @@ export class FakeWorld {
   readonly events: Array<{ readonly sequence: number }> = [];
   /** Lookups that fail, as `method:threadId`. */
   readonly failing = new Set<string>();
+  /** Checkout folders by thread id, as the thread shell's `worktreePath`. */
+  readonly worktrees = new Map<string, string>();
   sendFailures = 0;
 
   add(
@@ -110,6 +112,7 @@ export class FakeWorld {
     });
     return {
       ...base,
+      ...(this.worktrees.has(id) ? { worktreePath: this.worktrees.get(id) } : {}),
       deletedAt: thread.deleted ? base.createdAt : null,
       lineage: {
         rootThreadId: ThreadId.make(thread.parent ?? thread.id),

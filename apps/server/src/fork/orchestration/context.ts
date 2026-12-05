@@ -65,7 +65,10 @@ const rolesNoteOf = (roles: RootRoles, enabledAt: string): ContextNote => {
   ].filter((at) => at !== "");
   return {
     key: ROLES_NOTE_KEY,
-    text: rolesNote(lines),
+    text: rolesNote(
+      lines,
+      roles.roles.filter((role) => role.guidelines.bytes > 0).map((role) => role.slug),
+    ),
     updatedAt: times.reduce((latest, at) => (at > latest ? at : latest), enabledAt),
   };
 };

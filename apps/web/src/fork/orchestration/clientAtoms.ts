@@ -16,6 +16,7 @@ import {
   deleteRoleAt,
   DOCK_SECTIONS,
   fetchMemberAt,
+  fetchRoleGuidelinesPreviewAt,
   type Mutated,
   type ModeMutation,
   modesStreamAt,
@@ -26,11 +27,13 @@ import {
   postFlagDismissAt,
   postTodoActionAt,
   putCooldownAt,
+  putGlobalRoleGuidelinesAt,
   putModeAt,
   putModeWithRetry,
   putRoleAt,
   putRoleOrderAt,
   putRootOverrideAt,
+  putRootRoleGuidelinesAt,
   reopenPlanDecisionAt,
   resolvePlanDecisionAt,
   saveRebased,
@@ -47,6 +50,7 @@ import type {
   ModeRequest,
   OpsSection,
   RoleConfigView,
+  RoleGuidelinesSaveRequest,
   RoleSaveRequest,
   RoleView,
   RootEntry,
@@ -311,6 +315,58 @@ export const roleEditAtom = orchestrationRuntime.fn<RoleEditInput>()(({
       }),
   );
 });
+
+/** `_all` is the wire name of the every-role row. */
+export const ALL_ROLES_SLUG = "_all";
+
+const guidelinesPath = (slug: string) => `roles/${encodeURIComponent(slug)}/guidelines`;
+
+export interface GuidelinesPreviewKey {
+  readonly threadId: string;
+  readonly slug: string;
+  /** Anything that should read the preview again: summaries, revisions, a local save. */
+  readonly stamp: string;
+}
+
+/** On demand: only a mounted Guidelines panel subscribes, so a closed card costs no fetch. */
+export const roleGuidelinesPreviewAtomFamily = Atom.family((key: string) => {
+  const { threadId, slug }: GuidelinesPreviewKey = JSON.parse(key);
+  return orchestrationRuntime
+    .atom(
+      Effect.try({
+        try: () =>
+          `${resolvePrimaryEnvironmentHttpUrl(`${API}/${guidelinesPath(slug)}`)}?threadId=${encodeURIComponent(threadId)}`,
+        catch: () => NOT_FOUND_URL,
+      }).pipe(
+        Effect.flatMap(fetchRoleGuidelinesPreviewAt),
+        Effect.orElseSucceed(() => ({ _tag: "Unsupported" }) as const),
+      ),
+    )
+    .pipe(Atom.withLabel(`fork-orchestration:guidelines-preview:${key}`));
+});
+
+export const guidelinesPreviewKey = (key: GuidelinesPreviewKey) => JSON.stringify(key);
+
+export interface RoleGuidelinesSaveInput {
+  readonly threadId: string;
+  readonly slug: string;
+  readonly scope: ChainScope;
+  readonly request: RoleGuidelinesSaveRequest;
+}
+
+/** Empty text deletes the row; a stale revision is never replayed. */
+export const roleGuidelinesSaveAtom = orchestrationRuntime.fn<RoleGuidelinesSaveInput>()(
+  ({ threadId, slug, scope, request }) =>
+    scope === "global"
+      ? urlOrOff(
+          () => resolvePrimaryEnvironmentHttpUrl(`${API}/${guidelinesPath(slug)}`),
+          (url) => putGlobalRoleGuidelinesAt(url, request),
+        )
+      : urlOrOff(
+          () => threadUrl(threadId, guidelinesPath(slug)),
+          (url) => putRootRoleGuidelinesAt(url, request),
+        ),
+);
 
 export const roleDeleteAtom = orchestrationRuntime.fn<string>()((slug) =>
   urlOrOff(() => roleUrl(slug), deleteRoleAt),
