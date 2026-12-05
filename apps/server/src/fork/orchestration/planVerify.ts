@@ -706,48 +706,42 @@ interface TextCandidate {
   readonly needsAddedLines: boolean;
 }
 
-const runFinalRecheck = Effect.fn("PlanVerify.runFinalRecheck")(function* (
-  fs: FileSystem.FileSystem,
-  input: VerifyCheckoutDiffInput,
-  realWorktree: string,
-  expectedHead: PlanCommitSha,
-  state: MutableVerifyState,
-) {
-  const currentReal = yield* safeRealpath(fs, input.worktreePath);
-  if (currentReal === null || currentReal !== realWorktree) {
-    state.policyErrors.push({
-      code: "checkout_changed",
-      detail: "Worktree realpath changed during verification.",
-    });
-    return;
+type WorktreeFreshnessResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly detail: string; readonly dirty?: ReadonlyArray<string> };
+
+export const verifyWorktreeFreshness = Effect.fn("PlanVerify.verifyWorktreeFreshness")(function* (
+  worktreePath: string,
+  expectedHead: string,
+  expectedRealWorktree: string = worktreePath,
+): Effect.fn.Return<WorktreeFreshnessResult, never, VcsProcess.VcsProcess | FileSystem.FileSystem> {
+  const fs = yield* FileSystem.FileSystem;
+  const currentReal = yield* safeRealpath(fs, worktreePath);
+  if (currentReal === null || currentReal !== expectedRealWorktree) {
+    return { ok: false, detail: "Worktree realpath changed during verification." };
   }
 
   const headCheck = yield* runRawGit({
     operation: "PlanVerify.finalCheck.head",
-    cwd: realWorktree,
+    cwd: expectedRealWorktree,
     args: ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
     maxOutputBytes: SMALL_GIT_OUTPUT_BYTES,
   }).pipe(Effect.orElseSucceed(() => null));
 
   if (headCheck === null || headCheck.exitCode !== 0) {
-    state.policyErrors.push({
-      code: "checkout_changed",
-      detail: "Failed to re-verify HEAD after verification.",
-    });
-    return;
+    return { ok: false, detail: "Failed to re-verify HEAD after verification." };
   }
   const currentHead = headCheck.stdout.toString("ascii").trim();
   if (currentHead !== expectedHead) {
-    state.policyErrors.push({
-      code: "checkout_changed",
+    return {
+      ok: false,
       detail: `HEAD moved during verification (${expectedHead} -> ${currentHead}).`,
-    });
-    return;
+    };
   }
 
   const statusCheck = yield* runRawGit({
     operation: "PlanVerify.finalCheck.status",
-    cwd: realWorktree,
+    cwd: expectedRealWorktree,
     args: [
       "status",
       "--porcelain=v1",
@@ -760,18 +754,33 @@ const runFinalRecheck = Effect.fn("PlanVerify.runFinalRecheck")(function* (
   }).pipe(Effect.orElseSucceed(() => null));
 
   if (statusCheck === null || statusCheck.exitCode !== 0) {
-    state.policyErrors.push({
-      code: "checkout_changed",
-      detail: "Failed to re-verify clean working tree after verification.",
-    });
-    return;
+    return { ok: false, detail: "Failed to re-verify clean working tree after verification." };
   }
   if (statusCheck.stdout.length > 0) {
     const dirtyPaths = parseStatusPorcelainZ(statusCheck.stdout);
-    state.dirty.push(...dirtyPaths);
+    return {
+      ok: false,
+      detail: `Working tree became dirty during verification (${dirtyPaths.length} path(s)).`,
+      dirty: dirtyPaths,
+    };
+  }
+
+  return { ok: true };
+});
+
+const runFinalRecheck = Effect.fn("PlanVerify.runFinalRecheck")(function* (
+  fs: FileSystem.FileSystem,
+  input: VerifyCheckoutDiffInput,
+  realWorktree: string,
+  expectedHead: PlanCommitSha,
+  state: MutableVerifyState,
+) {
+  const fresh = yield* verifyWorktreeFreshness(input.worktreePath, expectedHead, realWorktree);
+  if (!fresh.ok) {
+    if (fresh.dirty !== undefined) state.dirty.push(...fresh.dirty);
     state.policyErrors.push({
       code: "checkout_changed",
-      detail: `Working tree became dirty during verification (${dirtyPaths.length} path(s)).`,
+      detail: fresh.detail,
     });
     return;
   }
