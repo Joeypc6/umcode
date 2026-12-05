@@ -51,21 +51,32 @@ async function githubRequest(fetchImpl, apiBase, token, urlPath, init = {}) {
   return text ? JSON.parse(text) : null;
 }
 
-export async function findOpenTrackingIssue(fetchImpl, apiBase, repo, token) {
+export async function findOpenTrackingIssue(
+  fetchImpl,
+  apiBase,
+  repo,
+  token,
+  issueTitle = TRACKING_ISSUE_TITLE,
+) {
   const issues = await githubRequest(
     fetchImpl,
     apiBase,
     token,
     `/repos/${repo}/issues?state=open&per_page=100`,
   );
-  return (
-    issues.find((issue) => !issue.pull_request && issue.title === TRACKING_ISSUE_TITLE) ?? null
-  );
+  return issues.find((issue) => !issue.pull_request && issue.title === issueTitle) ?? null;
 }
 
-export function formatFailureBody({ stage, detail, runUrl, upstreamSha, timestamp }) {
+export function formatFailureBody({
+  stage,
+  detail,
+  runUrl,
+  upstreamSha,
+  timestamp,
+  subject = "nightly",
+}) {
   const lines = [
-    `The Umcode fork nightly failed at **${stage || "unknown"}** on ${timestamp}.`,
+    `The Umcode fork ${subject} failed at **${stage || "unknown"}** on ${timestamp}.`,
     "",
     `- **Run:** ${runUrl || "unavailable"}`,
   ];
@@ -75,10 +86,11 @@ export function formatFailureBody({ stage, detail, runUrl, upstreamSha, timestam
   if (detail) {
     lines.push("", "### Details", "", "```", detail.trim(), "```");
   }
-  lines.push(
-    "",
-    "No new release was published; the last good release remains active. This issue closes automatically on the next green nightly.",
-  );
+  const footer =
+    subject === "nightly"
+      ? "No new release was published; the last good release remains active. This issue closes automatically on the next green nightly."
+      : `This issue closes automatically on the next green ${subject} run.`;
+  lines.push("", footer);
   return lines.join("\n");
 }
 
@@ -110,12 +122,15 @@ export async function sendNtfyNotification(
 export async function reportNightlyFailure(options, fetchImpl = fetch) {
   const apiBase = (options.apiBase || "https://api.github.com").replace(/\/$/, "");
   const timestamp = options.timestamp || new Date().toISOString();
+  const issueTitle = options.issueTitle || TRACKING_ISSUE_TITLE;
+  const subject = options.subject || "nightly";
   const body = formatFailureBody({
     stage: options.stage,
     detail: options.detail,
     runUrl: options.runUrl,
     upstreamSha: options.upstreamSha,
     timestamp,
+    subject,
   });
 
   let issueNumber = null;
@@ -123,7 +138,13 @@ export async function reportNightlyFailure(options, fetchImpl = fetch) {
 
   if (options.repo && options.token) {
     try {
-      const existing = await findOpenTrackingIssue(fetchImpl, apiBase, options.repo, options.token);
+      const existing = await findOpenTrackingIssue(
+        fetchImpl,
+        apiBase,
+        options.repo,
+        options.token,
+        issueTitle,
+      );
       if (existing) {
         await githubRequest(
           fetchImpl,
@@ -154,7 +175,7 @@ export async function reportNightlyFailure(options, fetchImpl = fetch) {
           `/repos/${options.repo}/issues`,
           {
             method: "POST",
-            body: JSON.stringify({ title: TRACKING_ISSUE_TITLE, body }),
+            body: JSON.stringify({ title: issueTitle, body }),
           },
         );
         issueNumber = created.number;
@@ -173,7 +194,7 @@ export async function reportNightlyFailure(options, fetchImpl = fetch) {
   }
 
   const ntfyMessage = [
-    `Umcode nightly failed at ${options.stage || "unknown"}.`,
+    `Umcode ${subject} failed at ${options.stage || "unknown"}.`,
     options.detail ? options.detail.trim().slice(0, 300) : "",
     options.runUrl || "",
   ]
@@ -183,7 +204,7 @@ export async function reportNightlyFailure(options, fetchImpl = fetch) {
   const ntfyResult = await sendNtfyNotification(fetchImpl, {
     ntfyUrl: options.ntfyUrl,
     ntfyToken: options.ntfyToken,
-    title: `Umcode nightly failed (${options.stage || "unknown"})`,
+    title: `Umcode ${subject} failed (${options.stage || "unknown"})`,
     message: ntfyMessage,
     clickUrl: options.runUrl,
   });
@@ -194,9 +215,17 @@ export async function reportNightlyFailure(options, fetchImpl = fetch) {
 export async function resolveNightlyFailure(options, fetchImpl = fetch) {
   if (!options.repo || !options.token) return { closed: false, issueNumber: null };
   const apiBase = (options.apiBase || "https://api.github.com").replace(/\/$/, "");
+  const issueTitle = options.issueTitle || TRACKING_ISSUE_TITLE;
+  const subject = options.subject || "nightly";
   let existing = null;
   try {
-    existing = await findOpenTrackingIssue(fetchImpl, apiBase, options.repo, options.token);
+    existing = await findOpenTrackingIssue(
+      fetchImpl,
+      apiBase,
+      options.repo,
+      options.token,
+      issueTitle,
+    );
   } catch (error) {
     if (error && error.status === 410) return { closed: false, issueNumber: null };
     throw error;
@@ -204,7 +233,7 @@ export async function resolveNightlyFailure(options, fetchImpl = fetch) {
   if (!existing) return { closed: false, issueNumber: null };
 
   const note = [
-    "Resolved by a green nightly run.",
+    `Resolved by a green ${subject} run.`,
     options.tag ? `- **Release:** \`${options.tag}\`` : "",
     options.runUrl ? `- **Run:** ${options.runUrl}` : "",
   ]
@@ -237,6 +266,8 @@ async function main() {
     runUrl: args["run-url"] || process.env.NIGHTLY_RUN_URL || "",
     ntfyUrl: process.env.NTFY_URL || "",
     ntfyToken: process.env.NTFY_TOKEN || "",
+    issueTitle: args.title || process.env.NIGHTLY_ISSUE_TITLE || "",
+    subject: args.subject || process.env.NIGHTLY_SUBJECT || "",
   };
 
   if (args.mode === "fail") {

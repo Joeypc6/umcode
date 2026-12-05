@@ -5,20 +5,12 @@ on:
     - cron: "17 2 * * *"
   workflow_dispatch:
     inputs:
-      sync_upstream:
-        description: "Fast-forward upstream mirror and merge into main"
-        type: boolean
-        default: true
-      push_sync:
-        description: "Push updated upstream and main branches after verification passes"
-        type: boolean
-        default: true
       publish:
         description: "Publish GitHub nightly release (blocked until fork/brand/apply.mjs exists)"
         type: boolean
         default: true
       skip_checks:
-        description: "Skip typecheck (diagnostic dry-run only)"
+        description: "Skip typecheck and fork tests (diagnostic dry-run only)"
         type: boolean
         default: false
 
@@ -31,13 +23,12 @@ permissions:
   issues: write
 
 jobs:
-  sync_and_verify:
-    name: Sync upstream & verify
+  verify:
+    name: Verify main
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
       build_ref: ${{ steps.meta.outputs.build_ref }}
-      upstream_sha: ${{ steps.merge.outputs.upstream_sha }}
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       short_sha: ${{ steps.meta.outputs.short_sha }}
@@ -56,55 +47,9 @@ jobs:
             /*
             !/.repos/
           sparse-checkout-cone-mode: false
-          token: ${{ secrets.FORK_PUSH_TOKEN || github.token }}
 
-      - name: Sync upstream and merge into main
-        id: merge
-        env:
-          DO_SYNC: ${{ github.event_name == 'schedule' || inputs.sync_upstream }}
-        run: |
-          set -euo pipefail
-          git fetch --no-tags --filter=blob:none origin upstream:refs/heads/upstream
-          git remote add pingdotgg https://github.com/pingdotgg/t3code.git
-          git fetch --no-tags --filter=blob:none pingdotgg main:refs/remotes/pingdotgg/main
-
-          upstream_sha="$(git rev-parse refs/remotes/pingdotgg/main)"
-          old_upstream_sha="$(git rev-parse refs/heads/upstream)"
-          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
-          echo "pushed_main_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-          if [[ "$DO_SYNC" != "true" ]]; then
-            echo "merged=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping upstream merge (sync_upstream=false)."
-            exit 0
-          fi
-
-          if ! git merge-base --is-ancestor "$old_upstream_sha" "$upstream_sha"; then
-            echo "failure_stage=upstream-non-ff" >> "$GITHUB_OUTPUT"
-            echo "failure_detail=upstream branch ($old_upstream_sha) is not an ancestor of pingdotgg/main ($upstream_sha)." >> "$GITHUB_OUTPUT"
-            exit 1
-          fi
-
-          git branch -f upstream "$upstream_sha"
-          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
-            echo "merged=false" >> "$GITHUB_OUTPUT"
-            echo "main already contains upstream $upstream_sha."
-            exit 0
-          fi
-
-          git config user.name "umcode-nightly[bot]"
-          git config user.email "umcode-nightly[bot]@users.noreply.github.com"
-
-          if ! git merge --no-edit -m "chore(fork): merge upstream ${upstream_sha:0:10}" upstream; then
-            conflicts="$(git diff --name-only --diff-filter=U | tr '\n' ', ' | sed 's/, $//')"
-            git merge --abort || true
-            echo "failure_stage=merge-conflict" >> "$GITHUB_OUTPUT"
-            echo "failure_detail=Merge conflicts in: ${conflicts:-unknown}" >> "$GITHUB_OUTPUT"
-            echo "::error::Upstream merge conflict in: ${conflicts:-unknown}"
-            exit 1
-          fi
-
-          echo "merged=true" >> "$GITHUB_OUTPUT"
+      - name: Fetch upstream ref for seam check
+        run: git fetch --no-tags --filter=blob:none origin upstream:refs/heads/upstream
 
       - name: Run fork guard tests and seam check
         id: seams
@@ -182,47 +127,6 @@ jobs:
             echo "No extra fork app/package tests yet (fork/*.test.mjs already passed)."
           fi
 
-      - name: Push upstream mirror and merged main
-        id: push
-        env:
-          DO_PUSH: ${{ github.event_name == 'schedule' || inputs.push_sync }}
-          MERGED: ${{ steps.merge.outputs.merged }}
-        run: |
-          set -euo pipefail
-          if [[ "$DO_PUSH" != "true" ]]; then
-            echo "pushed=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping git push (push_sync=false)."
-            exit 0
-          fi
-
-          upstream_remote="$(git rev-parse origin/upstream)"
-          upstream_local="$(git rev-parse upstream)"
-          if [[ "$upstream_local" != "$upstream_remote" ]]; then
-            if ! push_out="$(git push origin upstream:upstream 2>&1)"; then
-              echo "$push_out"
-              echo "failure_stage=push-upstream" >> "$GITHUB_OUTPUT"
-              echo "failure_detail=$(printf '%s' "$push_out" | tail -n 5 | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
-              exit 1
-            fi
-          fi
-
-          if [[ "$MERGED" == "true" ]]; then
-            if ! push_out="$(git push origin HEAD:main 2>&1)"; then
-              echo "$push_out"
-              if [[ "$push_out" == *"without \`workflows\` permission"* || "$push_out" == *"without 'workflows' permission"* ]]; then
-                echo "failure_stage=push-workflows-permission" >> "$GITHUB_OUTPUT"
-                echo "failure_detail=Upstream changed .github/workflows/*; set repo secret FORK_PUSH_TOKEN (PAT with contents:write + workflows:write)." >> "$GITHUB_OUTPUT"
-              else
-                echo "failure_stage=push-main" >> "$GITHUB_OUTPUT"
-                echo "failure_detail=$(printf '%s' "$push_out" | tail -n 5 | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
-              fi
-              exit 1
-            fi
-            echo "pushed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "pushed=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Resolve build metadata
         id: meta
         env:
@@ -230,11 +134,7 @@ jobs:
           NIGHTLY_RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
-          if [[ "${{ steps.push.outputs.pushed }}" == "true" ]]; then
-            build_ref="$(git rev-parse HEAD)"
-          else
-            build_ref="${{ steps.merge.outputs.pushed_main_sha }}"
-          fi
+          build_ref="$(git rev-parse HEAD)"
           base_version="$(node -p 'require("./apps/desktop/package.json").version.replace(/[-+].*$/, "")')"
           nightly_date="$(date -u -d "$NIGHTLY_DATE" +%Y%m%d)"
           version="${base_version}-nightly.${nightly_date}.${NIGHTLY_RUN_NUMBER}"
@@ -254,8 +154,8 @@ jobs:
         id: state
         if: failure()
         env:
-          STAGE: ${{ steps.merge.outputs.failure_stage || steps.seams.outputs.failure_stage || steps.typecheck.outputs.failure_stage || steps.fork_tests.outputs.failure_stage || steps.push.outputs.failure_stage || 'sync_and_verify' }}
-          DETAIL: ${{ steps.merge.outputs.failure_detail || steps.seams.outputs.failure_detail || steps.typecheck.outputs.failure_detail || steps.fork_tests.outputs.failure_detail || steps.push.outputs.failure_detail || 'See workflow logs.' }}
+          STAGE: ${{ steps.seams.outputs.failure_stage || steps.typecheck.outputs.failure_stage || steps.fork_tests.outputs.failure_stage || 'verify' }}
+          DETAIL: ${{ steps.seams.outputs.failure_detail || steps.typecheck.outputs.failure_detail || steps.fork_tests.outputs.failure_detail || 'See workflow logs.' }}
         run: |
           {
             echo "failure_stage=$STAGE"
@@ -264,8 +164,8 @@ jobs:
 
   build_linux_x64:
     name: Build Linux x64 (AppImage & CLI)
-    needs: [sync_and_verify]
-    if: ${{ !cancelled() && needs.sync_and_verify.result == 'success' }}
+    needs: [verify]
+    if: ${{ !cancelled() && needs.verify.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -278,7 +178,7 @@ jobs:
       - name: Checkout build commit
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ needs.sync_and_verify.outputs.build_ref }}
+          ref: ${{ needs.verify.outputs.build_ref }}
           fetch-depth: 1
           fetch-tags: false
           sparse-checkout: |
@@ -343,11 +243,11 @@ jobs:
           sudo apt-get install -y patchelf libsecret-1-dev pkg-config libgtk-3-0t64 libnss3 libasound2t64 libgbm1 imagemagick librsvg2-bin
 
       - name: Align package versions
-        run: node scripts/update-release-package-versions.ts "${{ needs.sync_and_verify.outputs.version }}"
+        run: node scripts/update-release-package-versions.ts "${{ needs.verify.outputs.version }}"
 
       - name: Apply build-time rebrand (Part C)
-        if: needs.sync_and_verify.outputs.has_rebrand == 'true'
-        run: node fork/brand/apply.mjs --version "${{ needs.sync_and_verify.outputs.version }}"
+        if: needs.verify.outputs.has_rebrand == 'true'
+        run: node fork/brand/apply.mjs --version "${{ needs.verify.outputs.version }}"
 
       - name: Build JS bundle
         env:
@@ -356,7 +256,7 @@ jobs:
         run: vp run build:desktop:bundle
 
       - name: Apply web client brand assets
-        if: needs.sync_and_verify.outputs.has_rebrand != 'true'
+        if: needs.verify.outputs.has_rebrand != 'true'
         run: node scripts/apply-web-brand-assets.ts nightly apps/server/dist/client
 
       - name: Build Rust resource monitor
@@ -375,10 +275,10 @@ jobs:
           node scripts/build-cli-archive.ts \
             --platform linux \
             --arch x64 \
-            --version "${{ needs.sync_and_verify.outputs.version }}" \
+            --version "${{ needs.verify.outputs.version }}" \
             --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" \
             --output-dir release-cli
-          node scripts/smoke-cli-archive.ts --archive release-cli/* --expect-version "${{ needs.sync_and_verify.outputs.version }}"
+          node scripts/smoke-cli-archive.ts --archive release-cli/* --expect-version "${{ needs.verify.outputs.version }}"
 
       - name: Build Linux x64 AppImage
         env:
@@ -394,7 +294,7 @@ jobs:
             --platform linux \
             --target AppImage \
             --arch x64 \
-            --build-version "${{ needs.sync_and_verify.outputs.version }}" \
+            --build-version "${{ needs.verify.outputs.version }}" \
             --skip-build \
             --verbose
 
@@ -416,9 +316,9 @@ jobs:
           {
             echo "### Linux x64 build summary"
             echo ""
-            echo "- **Version:** \`${{ needs.sync_and_verify.outputs.version }}\`"
-            echo "- **Commit:** \`${{ needs.sync_and_verify.outputs.build_ref }}\`"
-            echo "- **Rebrand applied:** \`${{ needs.sync_and_verify.outputs.has_rebrand }}\`"
+            echo "- **Version:** \`${{ needs.verify.outputs.version }}\`"
+            echo "- **Commit:** \`${{ needs.verify.outputs.build_ref }}\`"
+            echo "- **Rebrand applied:** \`${{ needs.verify.outputs.has_rebrand }}\`"
             echo ""
             echo '```'
             ls -lh
@@ -445,12 +345,12 @@ jobs:
 
   publish:
     name: Publish nightly release
-    needs: [sync_and_verify, build_linux_x64]
+    needs: [verify, build_linux_x64]
     if: >-
       !cancelled() &&
-      needs.sync_and_verify.result == 'success' &&
+      needs.verify.result == 'success' &&
       needs.build_linux_x64.result == 'success' &&
-      needs.sync_and_verify.outputs.has_rebrand == 'true' &&
+      needs.verify.outputs.has_rebrand == 'true' &&
       (github.event_name == 'schedule' || inputs.publish)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -458,7 +358,7 @@ jobs:
       - name: Checkout fork scripts
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ needs.sync_and_verify.outputs.build_ref }}
+          ref: ${{ needs.verify.outputs.build_ref }}
           fetch-depth: 1
           fetch-tags: false
           sparse-checkout: |
@@ -473,10 +373,10 @@ jobs:
       - name: Create GitHub prerelease
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.sync_and_verify.outputs.tag }}
-          VERSION: ${{ needs.sync_and_verify.outputs.version }}
-          SHORT_SHA: ${{ needs.sync_and_verify.outputs.short_sha }}
-          BUILD_REF: ${{ needs.sync_and_verify.outputs.build_ref }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          SHORT_SHA: ${{ needs.verify.outputs.short_sha }}
+          BUILD_REF: ${{ needs.verify.outputs.build_ref }}
         run: |
           set -euo pipefail
           notes="$(printf 'Unofficial fork based on the T3 Code source code, built as Umcode.\n\n- Commit: `%s`\n- Scope: Linux x64 AppImage and CLI archive\n- Checksums: `SHA256SUMS`\n' "$BUILD_REF")"
@@ -491,14 +391,14 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           NIGHTLY_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: node fork/nightly-notify.mjs --resolve --tag "${{ needs.sync_and_verify.outputs.tag }}"
+        run: node fork/nightly-notify.mjs --resolve --tag "${{ needs.verify.outputs.tag }}"
 
   report_failure:
     name: Report nightly failure
-    needs: [sync_and_verify, build_linux_x64, publish]
+    needs: [verify, build_linux_x64, publish]
     if: >-
       always() &&
-      (needs.sync_and_verify.result == 'failure' ||
+      (needs.verify.result == 'failure' ||
        needs.build_linux_x64.result == 'failure' ||
        needs.publish.result == 'failure')
     runs-on: ubuntu-24.04
@@ -519,7 +419,6 @@ jobs:
           NTFY_URL: ${{ secrets.NTFY_URL }}
           NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
           NIGHTLY_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          NIGHTLY_UPSTREAM_SHA: ${{ needs.sync_and_verify.outputs.upstream_sha }}
-          NIGHTLY_FAILURE_STAGE: ${{ needs.sync_and_verify.result == 'failure' && (needs.sync_and_verify.outputs.failure_stage || 'sync_and_verify') || (needs.build_linux_x64.result == 'failure' && 'build_linux_x64' || 'publish') }}
-          NIGHTLY_FAILURE_DETAIL: ${{ needs.sync_and_verify.result == 'failure' && needs.sync_and_verify.outputs.failure_detail || 'Check the failed job logs in GitHub Actions.' }}
+          NIGHTLY_FAILURE_STAGE: ${{ needs.verify.result == 'failure' && (needs.verify.outputs.failure_stage || 'verify') || (needs.build_linux_x64.result == 'failure' && 'build_linux_x64' || 'publish') }}
+          NIGHTLY_FAILURE_DETAIL: ${{ needs.verify.result == 'failure' && needs.verify.outputs.failure_detail || 'Check the failed job logs in GitHub Actions.' }}
         run: node fork/nightly-notify.mjs --fail

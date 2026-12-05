@@ -1,0 +1,241 @@
+name: Fork Upstream Sync
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      push_sync:
+        description: "Push updated upstream and main branches after verification passes"
+        type: boolean
+        default: true
+      skip_checks:
+        description: "Skip typecheck and fork tests (diagnostic dry-run only)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: fork-sync-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync_upstream:
+    name: Sync upstream & verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      upstream_sha: ${{ steps.merge.outputs.upstream_sha }}
+      failure_stage: ${{ steps.state.outputs.failure_stage }}
+      failure_detail: ${{ steps.state.outputs.failure_detail }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: false
+          filter: blob:none
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+          token: ${{ secrets.FORK_PUSH_TOKEN || github.token }}
+
+      - name: Sync upstream and merge into main
+        id: merge
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --filter=blob:none origin upstream:refs/heads/upstream
+          git remote add pingdotgg https://github.com/pingdotgg/t3code.git
+          git fetch --no-tags --filter=blob:none pingdotgg main:refs/remotes/pingdotgg/main
+
+          upstream_sha="$(git rev-parse refs/remotes/pingdotgg/main)"
+          old_upstream_sha="$(git rev-parse refs/heads/upstream)"
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+
+          if ! git merge-base --is-ancestor "$old_upstream_sha" "$upstream_sha"; then
+            echo "failure_stage=upstream-non-ff" >> "$GITHUB_OUTPUT"
+            echo "failure_detail=upstream branch ($old_upstream_sha) is not an ancestor of pingdotgg/main ($upstream_sha)." >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          git branch -f upstream "$upstream_sha"
+          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            echo "main already contains upstream $upstream_sha."
+            exit 0
+          fi
+
+          git config user.name "umcode-nightly[bot]"
+          git config user.email "umcode-nightly[bot]@users.noreply.github.com"
+
+          if ! git merge --no-edit -m "chore(fork): merge upstream ${upstream_sha:0:10}" upstream; then
+            conflicts="$(git diff --name-only --diff-filter=U | tr '\n' ', ' | sed 's/, $//')"
+            git merge --abort || true
+            echo "failure_stage=merge-conflict" >> "$GITHUB_OUTPUT"
+            echo "failure_detail=Merge conflicts in: ${conflicts:-unknown}" >> "$GITHUB_OUTPUT"
+            echo "::error::Upstream merge conflict in: ${conflicts:-unknown}"
+            exit 1
+          fi
+
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+
+      - name: Run fork guard tests and seam check
+        id: seams
+        run: |
+          set -euo pipefail
+          node --test fork/*.test.mjs fork/brand/*.test.mjs
+          if ! output="$(node fork/check-seams.mjs --base upstream --head HEAD 2>&1)"; then
+            echo "$output"
+            detail="$(printf '%s' "$output" | tail -n 10 | tr '\n' ' ')"
+            echo "failure_stage=seam-check" >> "$GITHUB_OUTPUT"
+            echo "failure_detail=$detail" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          echo "$output"
+
+      - name: Setup dependencies
+        if: ${{ github.event_name == 'schedule' || !inputs.skip_checks }}
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Ensure Electron runtime
+        if: ${{ github.event_name == 'schedule' || !inputs.skip_checks }}
+        run: vp run --filter @t3tools/desktop ensure:electron
+
+      - name: Typecheck
+        id: typecheck
+        if: ${{ github.event_name == 'schedule' || !inputs.skip_checks }}
+        env:
+          NODE_OPTIONS: "--max-old-space-size=10240"
+        run: |
+          set -euo pipefail
+          if ! vp run -r --cache --concurrency-limit 2 typecheck; then
+            echo "failure_stage=typecheck" >> "$GITHUB_OUTPUT"
+            echo "failure_detail=vp run typecheck failed on merged tree." >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Get Playwright version
+        id: playwright_version
+        if: ${{ github.event_name == 'schedule' || !inputs.skip_checks }}
+        run: echo "version=$(node -p "require('./apps/web/node_modules/playwright/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        id: playwright_cache
+        if: ${{ github.event_name == 'schedule' || !inputs.skip_checks }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
+
+      - name: Install Playwright Chromium shell
+        if: ${{ (github.event_name == 'schedule' || !inputs.skip_checks) && steps.playwright_cache.outputs.cache-hit != 'true' }}
+        run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
+
+      - name: Ensure Playwright Chromium system deps
+        if: ${{ github.event_name == 'schedule' || !inputs.skip_checks }}
+        run: |
+          browser=$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f -print -quit)
+          if [ -z "$browser" ] || ldd "$browser" 2>/dev/null | grep -q 'not found'; then
+            node apps/web/node_modules/playwright/cli.js install-deps chromium
+          fi
+
+      - name: Run fork package and app tests
+        id: fork_tests
+        if: ${{ github.event_name == 'schedule' || !inputs.skip_checks }}
+        run: |
+          set -euo pipefail
+          mapfile -t extra_tests < <(find apps packages -type f \( -path 'apps/*/src/fork/*.test.*' -o -path 'apps/*/src/fork/**/*.test.*' -o -path 'packages/fork-*/*.test.*' -o -path 'packages/fork-*/**/*.test.*' \) 2>/dev/null || true)
+          if [[ ${#extra_tests[@]} -gt 0 ]]; then
+            if ! vp test run "${extra_tests[@]}"; then
+              echo "failure_stage=fork-tests" >> "$GITHUB_OUTPUT"
+              echo "failure_detail=Fork test suite failed." >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+          fi
+
+      - name: Push upstream mirror and merged main
+        id: push
+        env:
+          DO_PUSH: ${{ github.event_name == 'schedule' || inputs.push_sync }}
+          MERGED: ${{ steps.merge.outputs.merged }}
+        run: |
+          set -euo pipefail
+          if [[ "$DO_PUSH" != "true" ]]; then
+            echo "Skipping git push (push_sync=false)."
+            exit 0
+          fi
+
+          upstream_remote="$(git rev-parse origin/upstream)"
+          upstream_local="$(git rev-parse upstream)"
+          if [[ "$upstream_local" != "$upstream_remote" ]]; then
+            if ! push_out="$(git push origin upstream:upstream 2>&1)"; then
+              echo "$push_out"
+              echo "failure_stage=push-upstream" >> "$GITHUB_OUTPUT"
+              echo "failure_detail=$(printf '%s' "$push_out" | tail -n 5 | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+          fi
+
+          if [[ "$MERGED" == "true" ]]; then
+            if ! push_out="$(git push origin HEAD:main 2>&1)"; then
+              echo "$push_out"
+              if [[ "$push_out" == *"without \`workflows\` permission"* || "$push_out" == *"without 'workflows' permission"* ]]; then
+                echo "failure_stage=push-workflows-permission" >> "$GITHUB_OUTPUT"
+                echo "failure_detail=Upstream changed .github/workflows/*; set repo secret FORK_PUSH_TOKEN (PAT with contents:write + workflows:write)." >> "$GITHUB_OUTPUT"
+              else
+                echo "failure_stage=push-main" >> "$GITHUB_OUTPUT"
+                echo "failure_detail=$(printf '%s' "$push_out" | tail -n 5 | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+              fi
+              exit 1
+            fi
+          fi
+
+      - name: Close open upstream sync failure issue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NIGHTLY_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node fork/nightly-notify.mjs --resolve --title "[fork-sync-upstream] Upstream sync failed" --subject "upstream sync"
+
+      - name: Record failure state
+        id: state
+        if: failure()
+        env:
+          STAGE: ${{ steps.merge.outputs.failure_stage || steps.seams.outputs.failure_stage || steps.typecheck.outputs.failure_stage || steps.fork_tests.outputs.failure_stage || steps.push.outputs.failure_stage || 'sync_upstream' }}
+          DETAIL: ${{ steps.merge.outputs.failure_detail || steps.seams.outputs.failure_detail || steps.typecheck.outputs.failure_detail || steps.fork_tests.outputs.failure_detail || steps.push.outputs.failure_detail || 'See workflow logs.' }}
+        run: |
+          {
+            echo "failure_stage=$STAGE"
+            echo "failure_detail=$DETAIL"
+          } >> "$GITHUB_OUTPUT"
+
+  report_failure:
+    name: Report upstream sync failure
+    needs: [sync_upstream]
+    if: always() && needs.sync_upstream.result == 'failure'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout fork scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 1
+          fetch-tags: false
+          sparse-checkout: |
+            fork
+
+      - name: Open or update tracking issue and notify
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NTFY_URL: ${{ secrets.NTFY_URL }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          NIGHTLY_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          NIGHTLY_UPSTREAM_SHA: ${{ needs.sync_upstream.outputs.upstream_sha }}
+          NIGHTLY_FAILURE_STAGE: ${{ needs.sync_upstream.outputs.failure_stage || 'sync_upstream' }}
+          NIGHTLY_FAILURE_DETAIL: ${{ needs.sync_upstream.outputs.failure_detail || 'Check the failed job logs in GitHub Actions.' }}
+        run: node fork/nightly-notify.mjs --fail --title "[fork-sync-upstream] Upstream sync failed" --subject "upstream sync"

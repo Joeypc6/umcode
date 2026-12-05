@@ -148,3 +148,33 @@ test("skips tracking issue cleanly when repository issues are disabled (410) and
   );
   assert.deepEqual(resolved, { closed: false, issueNumber: null });
 });
+
+test("isolates tracking issues by custom issueTitle and subject", async () => {
+  const customTitle = "[fork-sync-upstream] Upstream sync failed";
+  const calls = [];
+  const fetchMock = async (url, init = {}) => {
+    calls.push({ url, method: init.method ?? "GET", body: init.body });
+    if (url.includes("/issues?state=open")) {
+      return mockResponse(200, [{ number: 5, title: TRACKING_ISSUE_TITLE }]);
+    }
+    if (url.endsWith("/issues") && init.method === "POST") return mockResponse(201, { number: 88 });
+    throw new Error(`Unexpected call: ${init.method ?? "GET"} ${url}`);
+  };
+
+  const created = await reportNightlyFailure(
+    {
+      repo: "UMCEKO/umcode",
+      token: "ghs_test",
+      stage: "typecheck",
+      issueTitle: customTitle,
+      subject: "upstream sync",
+      runUrl: "https://github.com/UMCEKO/umcode/actions/runs/555",
+      ntfyUrl: "",
+    },
+    fetchMock,
+  );
+  assert.deepEqual(created, { action: "created", issueNumber: 88, ntfySent: false });
+  const payload = JSON.parse(calls[1].body);
+  assert.equal(payload.title, customTitle);
+  assert.match(payload.body, /Umcode fork upstream sync failed/);
+});
