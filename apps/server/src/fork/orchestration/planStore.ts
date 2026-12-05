@@ -688,6 +688,8 @@ export interface PlanNodeRow {
   readonly claimedAt: string | null;
   readonly claimRootHead: string | null;
   readonly threadId: string | null;
+  readonly lastThreadId: string | null;
+  readonly lastHead: string | null;
   readonly taskId: string | null;
   readonly worktreePath: string | null;
   readonly baseCommitSha: string | null;
@@ -956,6 +958,8 @@ interface PlanNodeDb {
   readonly claimed_at: string | null;
   readonly claim_root_head: string | null;
   readonly thread_id: string | null;
+  readonly last_thread_id: string | null;
+  readonly last_head: string | null;
   readonly task_id: string | null;
   readonly worktree_path: string | null;
   readonly base_commit_sha: string | null;
@@ -1109,6 +1113,8 @@ const toNode = (row: PlanNodeDb): PlanNodeRow => ({
   claimedAt: row.claimed_at,
   claimRootHead: row.claim_root_head,
   threadId: row.thread_id,
+  lastThreadId: row.last_thread_id,
+  lastHead: row.last_head,
   taskId: row.task_id,
   worktreePath: row.worktree_path,
   baseCommitSha: row.base_commit_sha,
@@ -1576,6 +1582,8 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         dispatch_command_id = NULL,
         client_request_alias = NULL,
         claim_root_head = NULL,
+        last_thread_id = COALESCE(thread_id, last_thread_id),
+        last_head = COALESCE(claim_root_head, last_head),
         thread_id = NULL,
         task_id = NULL,
         worktree_path = NULL,

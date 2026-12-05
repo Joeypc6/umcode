@@ -430,6 +430,7 @@ const bindReservationFor = Effect.fn("OrchMembership.bindReservation")(function*
         reservation.roleSlug === null ? null : ((reservation.roleSource as never) ?? null),
       routeJson: reservation.routeJson,
       reservationId: reservation.id,
+      reviewSubject: reservation.reviewSubject,
     });
   }
 });
@@ -897,6 +898,31 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         childThreadId: task.childThreadId,
         remote,
       });
+    }
+    if (!terminal && owner !== undefined && task.childThreadId !== null && !remote) {
+      const member = yield* store.getMember(task.childThreadId);
+      if (
+        member !== null &&
+        member.kind === "subagent" &&
+        member.deletedAt === null &&
+        member.parentThreadId === task.threadId &&
+        member.taskId !== task.id
+      ) {
+        yield* store.upsertMember({
+          threadId: member.threadId,
+          rootThreadId: member.rootThreadId,
+          parentThreadId: member.parentThreadId,
+          depth: member.depth,
+          kind: member.kind,
+          taskId: task.id,
+          roleSlug: member.roleSlug,
+          roleSource: member.roleSource,
+          routeJson: member.routeJson,
+          reviewSubject: member.reviewSubject,
+          source: "follower",
+        });
+        publish({ type: "members", rootThreadId, threadIds: [member.threadId] });
+      }
     }
     if (terminal) {
       if (task.status === "failed" && task.childThreadId !== null) {

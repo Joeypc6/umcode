@@ -76,6 +76,8 @@ const downgradeFileToV4 = (filename: string) => {
   try {
     db.exec("PRAGMA foreign_keys = OFF;");
     for (const statement of [
+      "ALTER TABLE fork_orch_members DROP COLUMN review_subject",
+      "ALTER TABLE fork_orch_reservations DROP COLUMN review_subject",
       "DROP TABLE fork_orch_role_guidelines",
       "DROP TABLE fork_orch_plan_findings",
       "DROP TABLE fork_orch_plan_decisions",
@@ -1912,4 +1914,54 @@ it.effect(
       expect(decoded.plan?.policy).toEqual(policy);
       expect(decoded.nodes[0]?.ownedFiles).toEqual(ownedFiles);
     }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect("remembers the thread and head a review node last ran on across resets", () =>
+  withRawFile((_filename, store) =>
+    Effect.gen(function* () {
+      yield* store.putMode("root-live", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_r",
+        rootThreadId: "root-live",
+        title: "Plan R",
+        createdBy: "root-live",
+        nodes: [{ nodeId: "rv", title: "Review", kind: "review" }],
+        edges: [],
+      });
+      expect(yield* store.plans.getNode("plan_r", "rv")).toMatchObject({
+        lastThreadId: null,
+        lastHead: null,
+      });
+      yield* store.plans.claimNode("plan_r", "rv", {
+        launchAttemptId: "la_1",
+        dispatchCommandId: "cmd-1",
+        clientRequestAlias: null,
+        claimRootHead: SHA_A,
+      });
+      yield* store.plans.bindNodeExecution("plan_r", "rv", {
+        launchAttemptId: "la_1",
+        threadId: "rev-thread",
+        taskId: "task-1",
+      });
+      const reset = yield* store.plans.transitionNodeToPending("plan_r", "rv");
+      expect(reset).toMatchObject({
+        status: "pending",
+        threadId: null,
+        lastThreadId: "rev-thread",
+        lastHead: SHA_A,
+      });
+      yield* store.plans.claimNode("plan_r", "rv", {
+        launchAttemptId: "la_2",
+        dispatchCommandId: "cmd-2",
+        clientRequestAlias: null,
+        claimRootHead: null,
+      });
+      const unbound = yield* store.plans.transitionNodeToPending("plan_r", "rv");
+      expect(unbound).toMatchObject({
+        lastThreadId: "rev-thread",
+        lastHead: SHA_A,
+        launchCount: 2,
+      });
+    }),
+  ),
 );

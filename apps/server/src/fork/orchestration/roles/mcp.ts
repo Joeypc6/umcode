@@ -1,4 +1,5 @@
 import {
+  NodeId,
   OrchestratorMcpDelegateTaskInput,
   OrchestratorMcpDelegateTaskResult,
   OrchestratorMcpFailure,
@@ -21,7 +22,15 @@ import { requireMember } from "../gate.ts";
 import { MEMBER_TASK_LIMIT } from "../instructions.ts";
 import { launchPlanNode, type PlanError } from "../plan.ts";
 import { PlanId, PlanNodeId } from "../planWire.ts";
-import { OrchStore } from "../store.ts";
+import {
+  normalizeReason,
+  normalizeSubject,
+  planSubject,
+  REASON_MAX,
+  SUBJECT_MAX,
+  type ReviewOptions,
+} from "../reviewContinuity.ts";
+import { OrchStore, type OrchStoreError } from "../store.ts";
 import { orchestrationMembersOnly } from "../visibility.ts";
 import {
   EXCLUDE_MODELS_LIMIT,
@@ -113,6 +122,27 @@ const OrchDelegateInput = Schema.Struct({
       description: "Optional node revision guard when launching planNodeId.",
     }),
   ),
+  subject: Schema.optional(
+    Schema.String.check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(SUBJECT_MAX),
+      Schema.isPattern(/^[A-Za-z0-9#._:/ -]+$/),
+    ).annotate({
+      description:
+        "Reviewer roles: what is reviewed, such as pr-123 or lane:auth. A running or finished reviewer of the same subject is reused with t3_thread_send; a new subject starts a new reviewer.",
+    }),
+  ),
+  freshReview: Schema.optional(
+    Schema.Literal(true).annotate({
+      description:
+        "Reviewer roles: start a new reviewer although one already reviews this subject. Needs `reason`.",
+    }),
+  ),
+  reason: Schema.optional(
+    Schema.String.check(Schema.isMaxLength(REASON_MAX)).annotate({
+      description: "Why a second reviewer is wanted; required with freshReview.",
+    }),
+  ),
 });
 type OrchDelegateInput = typeof OrchDelegateInput.Type;
 
@@ -120,7 +150,10 @@ const OrchDelegateResult = Schema.Struct({
   ...OrchestratorMcpDelegateTaskResult.fields,
   route: RoleRoute,
   guidelines: Schema.NullOr(GuidelinesDelivery),
+  note: Schema.optional(Schema.String),
+  reused: Schema.optional(Schema.Struct({ previousThreadId: ThreadId, round: Schema.Int })),
 });
+type OrchDelegateOut = typeof OrchDelegateResult.Type;
 
 const routingDependencies = [
   McpInvocationContext.McpInvocationContext,
@@ -236,6 +269,55 @@ const handleRoles = Effect.fn("orchestration.roles")(function* () {
   } satisfies OrchRolesResult;
 }, Effect.mapError(asFailure));
 
+/** A plan review node's re-check: one queued message to its previous reviewer, shaped like a delegate result. */
+const sendRecheck = Effect.fn("orchestration.planRecheck")(function* (
+  service: OrchestratorMcpService.OrchestratorMcpServiceShape,
+  planScope: McpInvocationContext.McpInvocationScope,
+  input: {
+    readonly threadId: string;
+    readonly round: number;
+    readonly message: string;
+    readonly clientRequestId: string;
+    readonly roleSlug: string;
+  },
+): Effect.fn.Return<
+  { readonly childThreadId: string; readonly taskId: string; readonly raw: OrchDelegateOut },
+  OrchestratorMcpFailure | OrchStoreError,
+  OrchStore | ThreadManagementService.ThreadManagementService
+> {
+  const store = yield* OrchStore;
+  const sent = yield* service.sendToThread(planScope, {
+    threadId: ThreadId.make(input.threadId),
+    message: input.message,
+    mode: "queue",
+    clientRequestId: input.clientRequestId as never,
+  });
+  const taskId = sent.taskId ?? (yield* store.getMember(input.threadId))?.taskId ?? null;
+  if (taskId === null) {
+    return yield* new OrchestratorMcpFailure({
+      code: "orchestration_error",
+      message: `The re-check reached ${input.threadId} but its task could not be read.`,
+    });
+  }
+  const status = yield* service.taskStatus(planScope, NodeId.make(taskId));
+  return {
+    childThreadId: ThreadId.make(input.threadId),
+    taskId: status.taskId,
+    raw: {
+      ...status,
+      guidelines: null,
+      route: {
+        roleSlug: input.roleSlug,
+        via: "reused" as const,
+        entryIndex: -1,
+        target: null,
+        skipped: [],
+      },
+      reused: { previousThreadId: ThreadId.make(input.threadId), round: input.round },
+    },
+  };
+});
+
 const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
   input: OrchDelegateInput,
 ) {
@@ -250,9 +332,38 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
       message: `Unknown role ${input.role}. Roles: ${roles.map((candidate) => candidate.slug).join(", ")}.`,
     });
   }
-  const { role: _slug, excludeModels, planNodeId, planId, expectedRevision, ...rest } = input;
+  const {
+    role: _slug,
+    excludeModels,
+    planNodeId,
+    planId,
+    expectedRevision,
+    subject: rawSubject,
+    freshReview,
+    reason: rawReason,
+    ...rest
+  } = input;
+  const subject = rawSubject === undefined ? null : normalizeSubject(rawSubject);
+  if (subject === undefined) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: `subject must be 1-${SUBJECT_MAX} characters of letters, digits and # . _ : / space -.`,
+    });
+  }
+  const reason = rawReason === undefined ? undefined : normalizeReason(rawReason);
+  if (freshReview === true && reason === undefined) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: `freshReview needs a reason of 1-${REASON_MAX} characters.`,
+    });
+  }
+  const fresh = freshReview === true && reason !== undefined ? { reason } : null;
   const upstreamRole = UPSTREAM_ROLES.find((candidate) => candidate === role.upstreamRole);
-  const formatDelegated = (delegated: Effect.Success<ReturnType<typeof delegateRouted>>) => ({
+  const reviewOf = (reviewSubject: string | null, skipCheck: boolean): ReviewOptions | undefined =>
+    role.upstreamRole === "review" ? { subject: reviewSubject, fresh, skipCheck } : undefined;
+  const formatDelegated = (
+    delegated: Effect.Success<ReturnType<typeof delegateRouted>>,
+  ): OrchDelegateOut => ({
     ...delegated.result,
     guidelines: delegated.guidelines,
     route: delegated.route ?? {
@@ -262,6 +373,7 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
       target: null,
       skipped: [],
     },
+    ...(delegated.note === undefined ? {} : { note: delegated.note }),
   });
   if (planNodeId !== undefined) {
     return yield* launchPlanNode({
@@ -274,32 +386,51 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
       task: rest.task,
       isolation: rest.isolation,
       clientRequestId: rest.clientRequestId,
-      dispatch: ({ planScope, task, isolation, clientRequestId }) =>
-        delegateRouted(
-          planScope,
-          {
-            ...rest,
-            task,
-            ...(isolation === undefined ? {} : { isolation }),
-            clientRequestId,
-            ...(upstreamRole === undefined ? {} : { role: upstreamRole }),
-          },
-          (next) => service.delegateTask(planScope, next),
-          { roleSlug: role.slug, excludeModels },
-        ).pipe(
-          Effect.map((delegated) => ({
-            childThreadId: delegated.result.childThreadId,
-            taskId: delegated.result.taskId,
-            raw: formatDelegated(delegated),
-          })),
-        ),
+      freshReview: fresh !== null,
+      dispatch: (launch) =>
+        launch.reuse !== undefined
+          ? sendRecheck(service, launch.planScope, {
+              threadId: launch.reuse.threadId,
+              round: launch.reuse.round,
+              message: launch.task,
+              clientRequestId: launch.clientRequestId,
+              roleSlug: role.slug,
+            })
+          : delegateRouted(
+              launch.planScope,
+              {
+                ...rest,
+                task: launch.task,
+                ...(launch.isolation === undefined ? {} : { isolation: launch.isolation }),
+                clientRequestId: launch.clientRequestId,
+                ...(upstreamRole === undefined ? {} : { role: upstreamRole }),
+              },
+              (next) => service.delegateTask(launch.planScope, next),
+              {
+                roleSlug: role.slug,
+                excludeModels,
+                review: reviewOf(planSubject(launch.planId, launch.nodeId), true),
+              },
+            ).pipe(
+              Effect.map((delegated) => {
+                const raw = formatDelegated(delegated);
+                return {
+                  childThreadId: delegated.result.childThreadId,
+                  taskId: delegated.result.taskId,
+                  raw:
+                    launch.note === undefined || raw.note !== undefined
+                      ? raw
+                      : { ...raw, note: launch.note },
+                } as { childThreadId: string | null; taskId: string; raw: OrchDelegateOut };
+              }),
+            ),
     });
   }
   const delegated = yield* delegateRouted(
     scope,
     { ...rest, ...(upstreamRole === undefined ? {} : { role: upstreamRole }) },
     (next) => service.delegateTask(scope, next),
-    { roleSlug: role.slug, excludeModels },
+    { roleSlug: role.slug, excludeModels, review: reviewOf(subject, false) },
   );
   return formatDelegated(delegated);
 }, Effect.mapError(asFailure));

@@ -1747,3 +1747,132 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
   },
 );
+
+it.effect("reopens an ended member when a follow-up task starts on its thread", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.reserve(
+      {
+        id: "res",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        kind: "local_delegate",
+        requestKey: "command:mcp:ns:delegate-task:k",
+        requestNamespace: "ns",
+        clientRequestId: "k",
+        roleSlug: "reviewer",
+        roleSource: "orch_delegate",
+        reviewSubject: "pr-1",
+      },
+      5,
+    );
+    yield* handleStoredEvent(created("c1", "root", "command:mcp:ns:delegate-task:k"));
+    expect(yield* store.getMember("c1")).toMatchObject({
+      taskId: "task-c1",
+      reviewSubject: "pr-1",
+      roleSlug: "reviewer",
+    });
+    yield* handleStoredEvent(
+      stored(5, "subagent.updated", "root", {
+        id: "task-c1",
+        threadId: "root",
+        childThreadId: "c1",
+        origin: "app_owned",
+        status: "completed",
+      }),
+    );
+    expect((yield* store.getMember("c1"))?.endedAt).not.toBeNull();
+    expect(yield* store.activeCount("root")).toBe(0);
+
+    yield* handleStoredEvent(
+      stored(6, "subagent.updated", "root", {
+        id: "task-c1",
+        threadId: "root",
+        childThreadId: "c1",
+        origin: "app_owned",
+        status: "running",
+      }),
+    );
+    expect((yield* store.getMember("c1"))?.endedAt).not.toBeNull();
+
+    yield* handleStoredEvent(
+      stored(7, "subagent.updated", "root", {
+        id: "task-c1-r2",
+        threadId: "root",
+        childThreadId: "c1",
+        origin: "app_owned",
+        status: "running",
+      }),
+    );
+    expect(yield* store.getMember("c1")).toMatchObject({
+      taskId: "task-c1-r2",
+      endedAt: null,
+      reviewSubject: "pr-1",
+      roleSlug: "reviewer",
+    });
+    expect(yield* store.activeCount("root")).toBe(1);
+    expect((yield* store.memberByTask("task-c1-r2"))?.threadId).toBe("c1");
+    expect(yield* store.memberByTask("task-c1")).toBeNull();
+
+    yield* handleStoredEvent(
+      stored(8, "subagent.updated", "root", {
+        id: "task-c1-r2",
+        threadId: "root",
+        childThreadId: "c1",
+        origin: "app_owned",
+        status: "completed",
+      }),
+    );
+    expect((yield* store.getMember("c1"))?.endedAt).not.toBeNull();
+    expect(yield* store.activeCount("root")).toBe(0);
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+it.effect(
+  "counts a re-check toward the tree limit and leaves other parents' children alone",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.add("other", { parent: "root" });
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      applyMode(yield* store.putMode("root", { enabled: true, maxActive: 1, source: "owner" }, 1));
+      yield* handleStoredEvent(created("c1", "root"));
+      yield* store.markEnded("c1", "2026-01-01T00:00:00.000Z");
+      yield* handleStoredEvent(
+        stored(9, "subagent.updated", "other", {
+          id: "task-c1-r2",
+          threadId: "other",
+          childThreadId: "c1",
+          origin: "app_owned",
+          status: "running",
+        }),
+      );
+      expect((yield* store.getMember("c1"))?.endedAt).not.toBeNull();
+      yield* handleStoredEvent(
+        stored(10, "subagent.updated", "root", {
+          id: "task-c1-r2",
+          threadId: "root",
+          childThreadId: "c1",
+          origin: "app_owned",
+          status: "running",
+        }),
+      );
+      const refused = yield* store.reserve(
+        {
+          id: "extra",
+          rootThreadId: "root",
+          parentThreadId: "root",
+          kind: "local_delegate",
+          requestKey: "k-extra",
+          requestNamespace: "ns",
+          clientRequestId: "k-extra",
+        },
+        1,
+      );
+      expect(refused).toBe("full");
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+  },
+);

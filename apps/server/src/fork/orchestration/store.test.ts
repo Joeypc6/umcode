@@ -44,7 +44,7 @@ const tempFile = Effect.gen(function* () {
   return path.join(directory, "orchestration.sqlite");
 });
 
-it.effect("migrates a fresh file to version 6 and reopens it", () =>
+it.effect("migrates a fresh file to version 7 and reopens it", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
@@ -60,7 +60,7 @@ it.effect("migrates a fresh file to version 6 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(6);
+    expect(KNOWN_VERSION).toBe(7);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -320,13 +320,15 @@ const achatNote = (key: string, over: Partial<OutboxInput> = {}): OutboxInput =>
   ...over,
 });
 
-it.effect("migrates a version 3 file to version 6 and keeps its notes", () =>
+it.effect("migrates a version 3 file to version 7 and keeps its notes", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       for (const statement of [
+        "ALTER TABLE fork_orch_members DROP COLUMN review_subject",
+        "ALTER TABLE fork_orch_reservations DROP COLUMN review_subject",
         "DROP TABLE fork_orch_role_guidelines",
         "DROP TABLE fork_orch_plan_findings",
         "DROP TABLE fork_orch_plan_decisions",
@@ -360,7 +362,7 @@ it.effect("migrates a version 3 file to version 6 and keeps its notes", () =>
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(6);
+    expect(seen.version).toBe(7);
     expect(seen.old).toMatchObject({ kind: "quiet", bindingRevision: null });
     expect(seen.bindings).toEqual([]);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
@@ -730,8 +732,16 @@ it.effect("adds the role guidelines table at migration 6 and keeps an older file
     }).pipe(Effect.provide(layerFile(filename)));
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      yield* sql.unsafe("DROP TABLE fork_orch_role_guidelines");
-      yield* sql.unsafe("PRAGMA user_version = 5");
+      for (const statement of [
+        "ALTER TABLE fork_orch_plan_nodes DROP COLUMN last_thread_id",
+        "ALTER TABLE fork_orch_plan_nodes DROP COLUMN last_head",
+        "ALTER TABLE fork_orch_members DROP COLUMN review_subject",
+        "ALTER TABLE fork_orch_reservations DROP COLUMN review_subject",
+        "DROP TABLE fork_orch_role_guidelines",
+        "PRAGMA user_version = 5",
+      ]) {
+        yield* sql.unsafe(statement);
+      }
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
     const seen = yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -746,7 +756,7 @@ it.effect("adds the role guidelines table at migration 6 and keeps an older file
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(6);
+    expect(seen.version).toBe(7);
     expect(seen.mode).toMatchObject({ enabled: true });
     expect(seen.rows).toMatchObject([
       { layer: "global", slug: "*", text: "Be brief.", revision: 1 },
@@ -847,6 +857,137 @@ it.effect("keeps a root named global apart from the global row and has no thread
       const edited = yield* store.putRoleGuideline("global", "*", "EDITED", 1);
       expect(edited).toMatchObject({ layer: "root", revision: 2 });
       expect(yield* rows(null)).toEqual(["global:GLOBAL"]);
+    }),
+  ),
+);
+
+it.effect("adds the review columns at migration 7 and keeps an older file's data", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.upsertMember({
+        threadId: "kid",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-kid",
+        roleSlug: "reviewer",
+        roleSource: "orch_delegate",
+        source: "delegate",
+      });
+    }).pipe(Effect.provide(layerFile(filename)));
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      for (const statement of [
+        "ALTER TABLE fork_orch_plan_nodes DROP COLUMN last_thread_id",
+        "ALTER TABLE fork_orch_plan_nodes DROP COLUMN last_head",
+        "ALTER TABLE fork_orch_members DROP COLUMN review_subject",
+        "ALTER TABLE fork_orch_reservations DROP COLUMN review_subject",
+        "PRAGMA user_version = 6",
+      ]) {
+        yield* sql.unsafe(statement);
+      }
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
+    const seen = yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const store = yield* OrchStore;
+      const names = (table: string) =>
+        sql
+          .unsafe<{ readonly name: string }>(`SELECT name FROM pragma_table_info('${table}')`)
+          .pipe(Effect.map((rows) => rows.map((row) => row.name)));
+      return {
+        version: (yield* sql.unsafe<{ readonly user_version: number }>("PRAGMA user_version"))[0]
+          ?.user_version,
+        kid: yield* store.getMember("kid"),
+        members: yield* names("fork_orch_members"),
+        reservations: yield* names("fork_orch_reservations"),
+        nodes: yield* names("fork_orch_plan_nodes"),
+      };
+    }).pipe(
+      Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
+    );
+    expect(seen.version).toBe(KNOWN_VERSION);
+    expect(seen.kid).toMatchObject({ roleSlug: "reviewer", reviewSubject: null });
+    expect(seen.members).toContain("review_subject");
+    expect(seen.reservations).toContain("review_subject");
+    expect(seen.nodes).toEqual(expect.arrayContaining(["last_thread_id", "last_head"]));
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("keeps a member's review subject when a follow-up task reopens it", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const base = {
+        threadId: "kid",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent" as const,
+        roleSlug: "reviewer",
+        roleSource: "orch_delegate" as const,
+        source: "delegate" as const,
+      };
+      yield* store.upsertMember({ ...base, taskId: "task-1", reviewSubject: "pr-1" });
+      yield* store.markEnded("kid", "2026-01-01T00:00:00.000Z");
+      const reopened = yield* store.upsertMember({
+        ...base,
+        taskId: "task-2",
+        source: "follower",
+        reviewSubject: null,
+      });
+      expect(reopened).toMatchObject({
+        reviewSubject: "pr-1",
+        taskId: "task-2",
+        endedAt: null,
+        roleSlug: "reviewer",
+        roleSource: "orch_delegate",
+      });
+      const again = yield* store.upsertMember({
+        ...base,
+        taskId: "task-2",
+        reviewSubject: "other",
+      });
+      expect(again.reviewSubject).toBe("pr-1");
+    }),
+  ),
+);
+
+it.effect("stores a reservation's review subject and hands it to the member identity", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const reserved = yield* store.reserve(
+        reservation("k1", {
+          roleSlug: "reviewer",
+          roleSource: "orch_delegate",
+          reviewSubject: "pr-9",
+        }),
+        5,
+      );
+      expect(reserved).toMatchObject({ row: { reviewSubject: "pr-9" }, created: true });
+      yield* store.upsertMember({
+        threadId: "kid",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        source: "follower",
+      });
+      yield* store.setMemberIdentity("kid", {
+        roleSlug: "reviewer",
+        roleSource: "orch_delegate",
+        routeJson: null,
+        reservationId: "id-k1",
+        reviewSubject: "pr-9",
+      });
+      expect(yield* store.getMember("kid")).toMatchObject({
+        roleSlug: "reviewer",
+        reviewSubject: "pr-9",
+      });
     }),
   ),
 );

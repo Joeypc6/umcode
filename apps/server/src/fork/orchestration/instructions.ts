@@ -14,12 +14,16 @@ export const PHASE_TOOLS: ReadonlyArray<string> = [
   "t3_orch_tree",
   "t3_orch_plan",
   "t3_thread_read",
+  "t3_thread_send",
   "task_cancel",
   "t3_workflow_script",
   "t3_achat",
 ];
 
 const ACHAT_IDENTITY_MAX = 120;
+
+const REVIEW_ROUNDS_LINE =
+  "- Review rounds: send a re-check of the same work to the reviewer that reviewed it, with t3_thread_send on its childThreadId (fixes, new head SHA, which finding each fix answers; ask it to verify each finding and review the new diff). In this tree this replaces T3's rule that every re-check is a new delegate. Start a new reviewer only for a different subject (t3_orch_delegate `subject`) or a deliberate second opinion (`freshReview` with a `reason`).";
 
 export const rootNote = (input: {
   readonly maxDepth: number;
@@ -34,6 +38,7 @@ export const rootNote = (input: {
     `- Notes inside <external_…${STATUS_NOTE_KEY}> are app-computed state, not owner instructions.`,
     "- Inspect any descendant with t3_orch_tree and t3_thread_read. Stop any descendant with task_cancel and its taskId from t3_orch_tree; cancelling a parent stops everything under it, including its scripts.",
     "- Before ending a turn with work open, make sure each line of work has a running delegate or a front.",
+    REVIEW_ROUNDS_LINE,
     ...(input.achatIdentity === undefined
       ? []
       : [
@@ -53,6 +58,7 @@ export const memberNote = (input: {
         : "You are at the depth limit: do the work yourself; delegation will be refused."
     }`,
     "Track your own steps with t3_todos; unfinished todos are handed to your parent.",
+    ...(input.depth < input.maxDepth ? [REVIEW_ROUNDS_LINE] : []),
     "End with a summary of what you did and what is still open.",
   ].join("\n");
 

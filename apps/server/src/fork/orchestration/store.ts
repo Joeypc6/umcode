@@ -119,6 +119,7 @@ export interface MemberRow {
   readonly roleSlug: string | null;
   readonly roleSource: RoleSource | null;
   readonly routeJson: string | null;
+  readonly reviewSubject: string | null;
   readonly source: MemberSource;
   readonly createdAt: string;
   readonly endedAt: string | null;
@@ -140,6 +141,7 @@ export interface MemberUpsert {
   readonly roleSlug?: string | null | undefined;
   readonly roleSource?: RoleSource | null | undefined;
   readonly routeJson?: string | null | undefined;
+  readonly reviewSubject?: string | null | undefined;
   readonly source: MemberSource;
 }
 
@@ -160,6 +162,7 @@ export interface ReservationRow {
   readonly roleSlug: string | null;
   readonly roleSource: string | null;
   readonly routeJson: string | null;
+  readonly reviewSubject: string | null;
   readonly releaseReason: ReleaseReason | null;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -178,6 +181,7 @@ export interface ReservationInput {
   readonly roleSlug?: string | null | undefined;
   readonly roleSource?: string | null | undefined;
   readonly routeJson?: string | null | undefined;
+  readonly reviewSubject?: string | null | undefined;
 }
 
 /** One origin request's dispatch owner: the attempt it is on and whether that attempt's start was refused. */
@@ -411,6 +415,7 @@ export class OrchStore extends Context.Service<
         readonly roleSource: RoleSource | null;
         readonly routeJson: string | null;
         readonly reservationId: string | null;
+        readonly reviewSubject?: string | null | undefined;
       },
     ) => StoreResult<void>;
     /** One admission for a new key and a revived released one: tree limit and role or pool cap; a non-script key released as terminal stays released. */
@@ -772,6 +777,15 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
       )`,
     ],
   ],
+  [
+    7,
+    [
+      `ALTER TABLE fork_orch_plan_nodes ADD COLUMN last_thread_id TEXT`,
+      `ALTER TABLE fork_orch_plan_nodes ADD COLUMN last_head TEXT`,
+      `ALTER TABLE fork_orch_members ADD COLUMN review_subject TEXT`,
+      `ALTER TABLE fork_orch_reservations ADD COLUMN review_subject TEXT`,
+    ],
+  ],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
@@ -827,6 +841,7 @@ interface MemberDb {
   readonly role_slug: string | null;
   readonly role_source: RoleSource | null;
   readonly route_json: string | null;
+  readonly review_subject: string | null;
   readonly source: MemberSource;
   readonly created_at: string;
   readonly ended_at: string | null;
@@ -848,6 +863,7 @@ const toMember = (row: MemberDb): MemberRow => ({
   roleSlug: row.role_slug,
   roleSource: row.role_source,
   routeJson: row.route_json,
+  reviewSubject: row.review_subject,
   source: row.source,
   createdAt: row.created_at,
   endedAt: row.ended_at,
@@ -871,6 +887,7 @@ interface ReservationDb {
   readonly role_slug: string | null;
   readonly role_source: string | null;
   readonly route_json: string | null;
+  readonly review_subject: string | null;
   readonly release_reason: ReleaseReason | null;
   readonly created_at: string;
   readonly updated_at: string;
@@ -893,6 +910,7 @@ const toReservation = (row: ReservationDb): ReservationRow => ({
   roleSlug: row.role_slug,
   roleSource: row.role_source,
   routeJson: row.route_json,
+  reviewSubject: row.review_subject,
   releaseReason: row.release_reason,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
@@ -1459,13 +1477,13 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
         const at = yield* now;
         yield* sql`INSERT INTO fork_orch_members (
             thread_id, root_thread_id, parent_thread_id, depth, kind, task_id, script_run_id, call_name,
-            attempt, child_run_id, reservation_id, role_slug, role_source, route_json, source, created_at
+            attempt, child_run_id, reservation_id, role_slug, role_source, route_json, review_subject, source, created_at
           ) VALUES (
             ${input.threadId}, ${input.rootThreadId}, ${input.parentThreadId}, ${input.depth}, ${input.kind},
             ${input.taskId ?? null}, ${input.scriptRunId ?? null}, ${input.callName ?? null},
             ${input.attempt ?? null}, ${input.childRunId ?? null}, ${input.reservationId ?? null},
             ${input.roleSlug ?? null}, ${input.roleSource ?? null}, ${input.routeJson ?? null},
-            ${input.source}, ${at}
+            ${input.reviewSubject ?? null}, ${input.source}, ${at}
           ) ON CONFLICT (thread_id) DO UPDATE SET
             root_thread_id = excluded.root_thread_id,
             parent_thread_id = excluded.parent_thread_id,
@@ -1473,6 +1491,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
             ended_at = CASE WHEN excluded.task_id IS NOT NULL AND excluded.task_id IS NOT fork_orch_members.task_id
               THEN NULL ELSE fork_orch_members.ended_at END,
             task_id = COALESCE(excluded.task_id, fork_orch_members.task_id),
+            review_subject = COALESCE(fork_orch_members.review_subject, excluded.review_subject),
             child_run_id = COALESCE(fork_orch_members.child_run_id, excluded.child_run_id)`;
         return (yield* readMember(input.threadId))!;
       }),
@@ -1555,6 +1574,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
           role_slug = COALESCE(role_slug, ${identity.roleSlug}),
           role_source = CASE WHEN role_slug IS NULL THEN ${identity.roleSource} ELSE role_source END,
           route_json = COALESCE(route_json, ${identity.routeJson}),
+          review_subject = COALESCE(review_subject, ${identity.reviewSubject ?? null}),
           reservation_id = COALESCE(reservation_id, ${identity.reservationId})
         WHERE thread_id = ${threadId}`.pipe(Effect.asVoid),
     );
@@ -1594,12 +1614,13 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
           yield* sql`INSERT INTO fork_orch_reservations (
               id, root_thread_id, parent_thread_id, kind, request_key, request_namespace,
               client_request_id, environment_id, state, lease_until, role_slug, role_source,
-              route_json, created_at, updated_at
+              route_json, review_subject, created_at, updated_at
             ) VALUES (
               ${input.id}, ${input.rootThreadId}, ${input.parentThreadId}, ${input.kind},
               ${input.requestKey}, ${input.requestNamespace ?? null}, ${input.clientRequestId ?? null},
               ${input.environmentId ?? null}, 'reserved', ${input.leaseUntil ?? null},
-              ${input.roleSlug ?? null}, ${input.roleSource ?? null}, ${input.routeJson ?? null}, ${at}, ${at}
+              ${input.roleSlug ?? null}, ${input.roleSource ?? null}, ${input.routeJson ?? null},
+              ${input.reviewSubject ?? null}, ${at}, ${at}
             )`;
           return { row: (yield* readReservation(input.id))!, created: true } as const;
         }),

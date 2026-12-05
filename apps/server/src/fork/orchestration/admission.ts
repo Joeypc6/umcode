@@ -120,6 +120,7 @@ export interface SlotRequest {
   readonly roleSlug?: string | null | undefined;
   readonly roleSource?: string | null | undefined;
   readonly routeJson?: string | null | undefined;
+  readonly reviewSubject?: string | null | undefined;
 }
 
 export const newId = Effect.sync(() => SecureRandom.uuidV4Unsafe());

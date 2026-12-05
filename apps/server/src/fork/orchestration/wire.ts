@@ -397,6 +397,7 @@ export const RoleRoute = Schema.Struct({
   entryIndex: Schema.Int,
   target: Schema.NullOr(RoleTarget),
   skipped: Schema.Array(RoleSkip),
+  freshReview: Schema.optionalKey(Schema.Struct({ reason: Schema.String })),
 });
 export type RoleRoute = typeof RoleRoute.Type;
 

@@ -42,6 +42,12 @@ import {
 } from "./instructions.ts";
 import { resolveMembership } from "./membership.ts";
 import { cachedMembership, putMember, rootModeOf } from "./membershipCache.ts";
+import {
+  checkReviewLine,
+  isReviewRole,
+  lineKeyOf,
+  type ReviewOptions,
+} from "./reviewContinuity.ts";
 import { roleSlugFromUpstream } from "./roles/catalog.ts";
 import { routeOf } from "./roles/intake.ts";
 import { rootLaunchOf } from "./roles/live.ts";
@@ -155,6 +161,7 @@ const afterRun = Effect.fn("OrchDelegate.afterRun")(function* (input: {
         roleSlug: input.roleSlug,
         roleSource: input.roleSource,
         routeJson: row.routeJson,
+        reviewSubject: row.reviewSubject,
       });
       putMember(childThreadId, {
         rootThreadId: input.rootThreadId,
@@ -190,12 +197,21 @@ const afterRun = Effect.fn("OrchDelegate.afterRun")(function* (input: {
 export interface DelegateRole {
   readonly roleSlug: string;
   readonly excludeModels?: ReadonlyArray<string> | undefined;
+  readonly review?: ReviewOptions | undefined;
 }
 
 export interface Delegated {
   readonly result: OrchestratorMcpDelegateTaskResult;
   readonly route: RoleRoute | null;
   readonly guidelines: GuidelinesDelivery | null;
+  readonly note?: string | undefined;
+}
+
+/** A reviewer delegation's line: its subject, why it skips the continuity check, and what the check noted. */
+interface ReviewCall {
+  readonly subject: string | null;
+  readonly freshReason: string | null;
+  readonly note: string | null;
 }
 
 type Run = (
@@ -324,8 +340,10 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
     readonly root: string;
     readonly depth: number;
     readonly maxDepth: number | undefined;
+    readonly review: ReviewCall | null;
   }) {
     const root = at.root;
+    const review = at.review;
     const childDepth = at.depth + 1;
     const roleSlug =
       role?.roleSlug ??
@@ -401,7 +419,11 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
       const launchTarget = routed && route?.target != null ? route.target : pinned;
       const next = launchTarget === undefined ? base : withTarget(base, launchTarget);
       const requestKey = delegateRequestKey(scope.requestNamespace, clientRequestId, remote);
-      const routeJson = route === null ? null : jsonOf(route);
+      const shown =
+        route === null || review?.freshReason == null
+          ? route
+          : { ...route, freshReview: { reason: review.freshReason } };
+      const routeJson = shown === null ? null : jsonOf(shown);
       const kind = remote ? "remote_delegate" : "local_delegate";
       const committed =
         input.clientRequestId !== undefined &&
@@ -423,7 +445,7 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
           storeError,
         );
         if (held === null || held.state === "released") {
-          return { _tag: "Done", delegated: { result: yield* launch, route } } as const;
+          return { _tag: "Done", delegated: { result: yield* launch, route: shown } } as const;
         }
       }
       const slot = yield* services(
@@ -440,10 +462,11 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
           roleSlug,
           roleSource,
           routeJson,
+          reviewSubject: review === null ? null : review.subject,
         }),
       ).pipe(storeError);
       if (slot._tag === "Terminal") {
-        return { _tag: "Done", delegated: { result: yield* launch, route } } as const;
+        return { _tag: "Done", delegated: { result: yield* launch, route: shown } } as const;
       }
       if (slot._tag === "Full") {
         return yield* refuse(
@@ -533,7 +556,7 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
       );
       if (Exit.isSuccess(exit)) {
         if (Option.isNone(exit.value)) return { _tag: "Moved" } as const;
-        return { _tag: "Done", delegated: { result: exit.value.value, route } } as const;
+        return { _tag: "Done", delegated: { result: exit.value.value, route: shown } } as const;
       }
       if (owned !== undefined) {
         const after = yield* services(store.value.getRoute(originKey)).pipe(storeError);
@@ -549,6 +572,7 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
           result,
           route: delegated.route,
           guidelines: guidelines?.delivery ?? null,
+          ...(review?.note == null ? {} : { note: review.note }),
         })),
       );
     // An unconfigured role keeps the inherited target, which excludeModels must pass; the launch pins the target it checked.
@@ -661,12 +685,44 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
         return yield* refuse(TASK_RESERVE_TEXT);
       }
     }
-    return yield* dispatch({
+    const at = {
       recorded,
       root: recorded?.rootThreadId ?? membership!.rootThreadId,
       depth: membership?.depth ?? 0,
       maxDepth: mode?.maxDepth,
-    });
+    };
+    const reviewSlug =
+      role?.roleSlug ??
+      roleSlugFromUpstream(input.role) ??
+      (recorded === null ? null : (routeOf(recorded.routeJson)?.roleSlug ?? null));
+    if (remote || !isReviewRole(reviewSlug)) return yield* dispatch({ ...at, review: null });
+    const review: ReviewCall = {
+      subject: role?.review?.subject ?? null,
+      freshReason: role?.review?.fresh?.reason ?? null,
+      note: null,
+    };
+    if (recorded !== null || review.freshReason !== null || role?.review?.skipCheck === true) {
+      return yield* dispatch({ ...at, review });
+    }
+    const line = {
+      rootThreadId: at.root,
+      parentThreadId: callerId,
+      roleSlug: reviewSlug,
+      subject: review.subject,
+    };
+    return yield* store.value.withRequestLock(
+      `review:${lineKeyOf(line)}`,
+      Effect.gen(function* () {
+        const replay =
+          keyed &&
+          ((yield* store.value.reservationByKey("local_delegate", originKey).pipe(storeError)) !==
+            null ||
+            (yield* threads.value.hasReceipt(CommandId.make(originKey))));
+        const verdict = replay ? null : yield* services(checkReviewLine(line)).pipe(storeError);
+        if (verdict?._tag === "Refuse") return yield* refuse(verdict.message);
+        return yield* dispatch({ ...at, review: { ...review, note: verdict?.note ?? null } });
+      }),
+    );
   });
   return yield* keyed ? store.value.withRequestLock(originKey, guarded) : guarded;
 });

@@ -77,6 +77,8 @@ export class FakeWorld {
   readonly failing = new Set<string>();
   /** Checkout folders by thread id, as the thread shell's `worktreePath`. */
   readonly worktrees = new Map<string, string>();
+  /** Thread shell `lastError` text by thread id. */
+  readonly lastErrors = new Map<string, string>();
   sendFailures = 0;
 
   add(
@@ -113,6 +115,7 @@ export class FakeWorld {
     return {
       ...base,
       ...(this.worktrees.has(id) ? { worktreePath: this.worktrees.get(id) } : {}),
+      ...(this.lastErrors.has(id) ? { lastError: this.lastErrors.get(id) } : {}),
       deletedAt: thread.deleted ? base.createdAt : null,
       lineage: {
         rootThreadId: ThreadId.make(thread.parent ?? thread.id),

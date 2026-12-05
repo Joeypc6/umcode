@@ -19,6 +19,7 @@ import * as Bus from "./bus.ts";
 import { linkOf } from "./context.ts";
 import { MEMBER_TASK_LIMIT } from "./instructions.ts";
 import type { PlanMetadataUpdate } from "./membership.ts";
+import { decidePlanReuse, PLAN_REUSE_PREFIX, planRecheckHeader } from "./reviewContinuity.ts";
 import { renderPlanBrief, renderPlanTree } from "./planBrief.ts";
 import {
   canonicalizeOwnedPatterns,
@@ -162,6 +163,9 @@ const withChildCommandLock = Effect.fn("OrchPlan.withChildCommandLock")(function
 
 const reservedNodeThreadIdBytes = (node: PlanNodeRow): number => {
   if (node.threadId !== null) return node.threadId.length;
+  if (node.status === "running" && node.dispatchCommandId?.startsWith(PLAN_REUSE_PREFIX) === true) {
+    return node.lastThreadId?.length ?? 0;
+  }
   if (node.status === "running" && node.dispatchCommandId !== null) {
     return derive.delegatedTaskThread({ commandId: CommandId.make(node.dispatchCommandId) }).length;
   }
@@ -3268,6 +3272,7 @@ export interface LaunchPlanNodeArgs<Res, E = never, R = never> {
   readonly task: string;
   readonly isolation?: "shared" | "worktree" | undefined;
   readonly clientRequestId?: string | undefined;
+  readonly freshReview?: boolean | undefined;
   readonly hooks?:
     | {
         readonly beforeDispatch?: () => Effect.Effect<void>;
@@ -3278,6 +3283,10 @@ export interface LaunchPlanNodeArgs<Res, E = never, R = never> {
     readonly task: string;
     readonly isolation?: "shared" | "worktree" | undefined;
     readonly clientRequestId: string;
+    readonly planId: string;
+    readonly nodeId: string;
+    readonly reuse?: { readonly threadId: string; readonly round: number } | undefined;
+    readonly note?: string | undefined;
   }) => Effect.Effect<
     {
       readonly childThreadId?: string | null | undefined;
@@ -3330,7 +3339,19 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
     ? "worktree"
     : args.isolation;
 
-  const claimRootHead = isFileOwning ? yield* resolveRootHead(args.rootThreadId) : null;
+  const reviewing = prelim.node.kind === "review";
+  const decision =
+    reviewing && args.freshReview !== true
+      ? yield* decidePlanReuse({
+          rootThreadId: args.rootThreadId,
+          lastThreadId: prelim.node.lastThreadId,
+        })
+      : null;
+  const claimRootHead = isFileOwning
+    ? yield* resolveRootHead(args.rootThreadId)
+    : reviewing
+      ? yield* resolveRootHead(args.rootThreadId).pipe(Effect.orElseSucceed(() => null))
+      : null;
   const freshAttemptId = yield* newAttemptId;
 
   let activeClaim: {
@@ -3394,8 +3415,23 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
                   }
                   const planNamespace = planDelegateNamespace(plan.planId, node.nodeId);
                   const requestKey = `plan:${plan.planId}:${node.nodeId}:${node.launchAttemptId}`;
+                  const replayReuse =
+                    node.kind === "review" &&
+                    node.lastThreadId !== null &&
+                    node.dispatchCommandId.startsWith(PLAN_REUSE_PREFIX)
+                      ? { threadId: node.lastThreadId, round: node.launchCount }
+                      : null;
                   const brief = renderBriefFromSnapshot(snap, node.nodeId);
-                  const combinedTask = `${brief}\n\n${args.task}`;
+                  const combinedTask =
+                    replayReuse === null
+                      ? `${brief}\n\n${args.task}`
+                      : `${planRecheckHeader({
+                          planId: plan.planId,
+                          nodeId: node.nodeId,
+                          round: node.launchCount,
+                          head: node.claimRootHead,
+                          previousHead: node.lastHead,
+                        })}\n\n${args.task}`;
                   if (combinedTask.length > MEMBER_TASK_LIMIT) {
                     return yield* failInvalid(
                       `Task plus plan brief exceeds the ${MEMBER_TASK_LIMIT}-character limit (${combinedTask.length} chars).`,
@@ -3411,6 +3447,8 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
                     requestKey,
                     ownedFiles: node.ownedFiles,
                     combinedTask,
+                    reuse: replayReuse,
+                    note: undefined as string | undefined,
                   };
                 }
                 return yield* failInvalid(
@@ -3463,13 +3501,23 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
 
               const planNamespace = planDelegateNamespace(plan.planId, node.nodeId);
               const requestKey = `plan:${plan.planId}:${node.nodeId}:${freshAttemptId}`;
-              const dispatchCommandId = delegateRequestKey(planNamespace, requestKey, false);
-              const expectedChildThreadId = derive.delegatedTaskThread({
-                commandId: CommandId.make(dispatchCommandId),
-              });
+              const reuseThreadId =
+                decision?._tag === "Reuse" &&
+                node.kind === "review" &&
+                node.lastThreadId === decision.threadId
+                  ? decision.threadId
+                  : null;
+              const dispatchCommandId =
+                reuseThreadId === null
+                  ? delegateRequestKey(planNamespace, requestKey, false)
+                  : `${PLAN_REUSE_PREFIX}${plan.planId}:${node.nodeId}:${freshAttemptId}`;
+              const expectedThreadIdBytes =
+                reuseThreadId === null
+                  ? derive.delegatedTaskThread({ commandId: CommandId.make(dispatchCommandId) })
+                      .length
+                  : reuseThreadId.length;
               const totalThreadIdBytes =
-                planNodeThreadIdBytesExcluding(snap.nodes, node.nodeId) +
-                expectedChildThreadId.length;
+                planNodeThreadIdBytesExcluding(snap.nodes, node.nodeId) + expectedThreadIdBytes;
               if (totalThreadIdBytes > PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal) {
                 return yield* failInvalid(
                   `Plan node threadId budget exceeded (${totalThreadIdBytes} > ${PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal} bytes).`,
@@ -3486,7 +3534,16 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
               }
               const claimedSnap = (yield* store.plans.getSnapshot(plan.planId))!;
               const brief = renderBriefFromSnapshot(claimedSnap, node.nodeId);
-              const combinedTask = `${brief}\n\n${args.task}`;
+              const combinedTask =
+                reuseThreadId === null
+                  ? `${brief}\n\n${args.task}`
+                  : `${planRecheckHeader({
+                      planId: plan.planId,
+                      nodeId: node.nodeId,
+                      round: claimed.launchCount,
+                      head: claimRootHead,
+                      previousHead: node.lastHead,
+                    })}\n\n${args.task}`;
               if (combinedTask.length > MEMBER_TASK_LIMIT) {
                 return yield* failInvalid(
                   `Task plus plan brief exceeds the ${MEMBER_TASK_LIMIT}-character limit (${combinedTask.length} chars).`,
@@ -3502,6 +3559,11 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
                 requestKey,
                 ownedFiles: node.ownedFiles,
                 combinedTask,
+                reuse:
+                  reuseThreadId === null
+                    ? null
+                    : { threadId: reuseThreadId, round: claimed.launchCount },
+                note: decision?._tag === "Fresh" ? (decision.note ?? undefined) : undefined,
               };
             }),
           );
@@ -3528,6 +3590,10 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
           task: claim.combinedTask,
           ...(effectiveIsolation === undefined ? {} : { isolation: effectiveIsolation }),
           clientRequestId: claim.requestKey,
+          planId: claim.planId,
+          nodeId: claim.nodeId,
+          ...(claim.reuse === null ? {} : { reuse: claim.reuse }),
+          ...(claim.note === undefined ? {} : { note: claim.note }),
         }),
       );
       if (dispatched.childThreadId != null) {
