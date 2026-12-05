@@ -58,11 +58,16 @@ function ChromeForThread({
   const shell = useQuietThreadShell(shown);
   const hiddenKeys = useHiddenThreadKeys();
   const hidingAnywhere = useAnyEnvironmentHiding();
-  // Held here, in the one component both branches share, so the fallback hand-off never releases the family.
-  useOpenThreadFamily(
-    shown,
-    shown !== null && shell === null && (root !== undefined || member !== undefined),
-  );
+  const orchestrationRoot =
+    shown === null
+      ? null
+      : root !== undefined
+        ? shown
+        : member !== undefined
+          ? scopeThreadRef(shown.environmentId, member.rootThreadId)
+          : null;
+  // Held by orchestration root here so fallback hand-off and sibling navigation never release the family.
+  useOpenThreadFamily(orchestrationRoot, orchestrationRoot !== null && shell === null);
   // ThreadRouteView owns redirects for hidden, deleted and off-shell threads, so those get its children.
   const unavailable =
     shown !== null &&

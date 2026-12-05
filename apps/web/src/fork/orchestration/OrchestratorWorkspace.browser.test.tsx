@@ -11,6 +11,7 @@ import { act, render } from "../../../test/render";
 import { SidebarProvider } from "~/components/ui/sidebar";
 import type { DraftId } from "~/composerDraftStore";
 import { threadFamilies } from "~/state/threads";
+import { makeThreadFixture } from "~/test-fixtures";
 import type { ThreadRouteTarget } from "~/threadRoutes";
 import { requestDiffHandoff } from "./deckState";
 import { OrchestratorWorkspace } from "./OrchestratorWorkspace";
@@ -26,6 +27,7 @@ const state = vi.hoisted(() => ({
   hiddenKeys: new Set<string>() as ReadonlySet<string>,
   hiding: false,
   deletedIds: new Set<string>() as ReadonlySet<string>,
+  presentIds: new Set<string>() as ReadonlySet<string>,
 }));
 
 vi.mock("~/state/entities", async (importOriginal) => {
@@ -37,9 +39,17 @@ vi.mock("~/state/entities", async (importOriginal) => {
     useQuietThreadShell: (...args: Parameters<typeof original.useQuietThreadShell>) => {
       const shell = original.useQuietThreadShell(...args);
       const threadId = args[0]?.threadId;
-      return threadId !== undefined && state.deletedIds.has(threadId)
-        ? ({ deletedAt: "2026-01-01T00:00:00.000Z" } as never)
-        : shell;
+      if (threadId !== undefined && state.deletedIds.has(threadId)) {
+        return { deletedAt: "2026-01-01T00:00:00.000Z" } as never;
+      }
+      if (threadId !== undefined && state.presentIds.has(threadId)) {
+        return makeThreadFixture({
+          environmentId: ENVIRONMENT,
+          id: threadId as ThreadId,
+          title: threadId,
+        }) as never;
+      }
+      return shell;
     },
   };
 });
@@ -700,6 +710,54 @@ describe("OrchestratorWorkspace", () => {
     } finally {
       mount.mockRestore();
       state.hiding = false;
+    }
+  });
+
+  it("keeps the root family mounted and diff handoff open across sibling navigation while tag hiding stays on", async () => {
+    const rootId = nextRootId();
+    const memberA = `${rootId}-lead-1`;
+    const memberB = `${rootId}-lead-2`;
+    using stub = installStub(rootId);
+    stub.modes.members = [
+      { threadId: memberA, rootThreadId: rootId, roleSlug: "implementer" },
+      { threadId: memberB, rootThreadId: rootId, roleSlug: "reviewer" },
+    ];
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    const release = vi.fn(() => {
+      state.presentIds = new Set();
+    });
+    const mount = vi.spyOn(threadFamilies, "mount").mockImplementation((_reg, _env, id) => {
+      if (id === rootId) state.presentIds = new Set([memberA, memberB]);
+      return release;
+    });
+    try {
+      state.hiding = true;
+      state.presentIds = new Set();
+      const chrome = (threadId: string) => (
+        <SidebarProvider>
+          <ForkThreadChrome target={target(threadId)} hidden={false}>
+            <div data-testid="member-fallback">Fallback</div>
+          </ForkThreadChrome>
+        </SidebarProvider>
+      );
+      await using screen = await render(chrome(memberA));
+      await act(async () => stub.pushModes({ type: "changed", threadId: rootId, enabled: true }));
+      expect(mount).toHaveBeenCalledWith(expect.anything(), ENVIRONMENT, rootId);
+      await screen.rerender(chrome(memberA));
+      await expect
+        .poll(() => screen.container.querySelector('[data-umcode-orch-workspace="root"]'))
+        .not.toBeNull();
+
+      requestDiffHandoff(threadKey(ref(memberB)));
+      await screen.rerender(chrome(memberB));
+      await expect.element(page.getByRole("heading", { name: "Workspace Diff" })).toBeVisible();
+      expect(mount).toHaveBeenCalledTimes(1);
+      expect(release).not.toHaveBeenCalled();
+    } finally {
+      mount.mockRestore();
+      state.hiding = false;
+      state.presentIds = new Set();
     }
   });
 
