@@ -1,12 +1,14 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 
 import { act, render } from "../../../test/render";
 import { SidebarProvider } from "~/components/ui/sidebar";
+import type { DraftId } from "~/composerDraftStore";
 import type { ThreadRouteTarget } from "~/threadRoutes";
 import { OrchestratorWorkspace } from "./OrchestratorWorkspace";
 import { ForkThreadChrome } from "./ThreadChrome";
@@ -106,6 +108,8 @@ interface Stub {
     truncated: boolean;
   };
   tree: ReadonlyArray<object>;
+  todos: Array<object>;
+  puts: Array<Record<string, unknown>>;
   pushModes: (event: object) => void;
 }
 
@@ -159,6 +163,8 @@ function installStub(rootId: string): Stub & Disposable {
         endedAt: "2026-01-01T00:03:30.000Z",
       }),
     ],
+    todos: [],
+    puts: [],
     pushModes: (event) =>
       modesController?.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`)),
   };
@@ -203,11 +209,20 @@ function installStub(rootId: string): Stub & Disposable {
         summary: { active: 1, activeScripts: 0 },
         tree: active.tree,
         roles: { roles: [], routes: {}, cooldowns: [] },
-        todos: [],
+        todos: active.todos,
         undelivered: [],
         holds: { total: 0, running: [], waiting: [] },
         flags: [],
         achat: null,
+      });
+    }
+    const modeMatch = new RegExp(`^${API}/threads/([^/]+)/mode$`).exec(url.pathname);
+    if (modeMatch !== null && request.method === "PUT") {
+      const body = (await request.json()) as Record<string, unknown>;
+      active.puts.push(body);
+      return json(200, {
+        version: 1,
+        mode: { ...modeFor(decodeURIComponent(modeMatch[1]!)), ...body, revision: 4 },
       });
     }
     if (new RegExp(`^${API}/threads/[^/]+/ops/events$`).test(url.pathname)) {
@@ -404,30 +419,181 @@ describe("OrchestratorWorkspace", () => {
       .toBeVisible();
   });
 
-  it("keeps Settings, Crew, and Diff drawers mutually exclusive and closes on Escape", async () => {
+  it("opens one drawer at a time with the real diff and terminal bodies and closes on Escape", async () => {
     const rootId = nextRootId();
     using _stub = installStub(rootId);
     localStorage.clear();
     await page.viewport(1100, 800);
     await using _screen = await render(workspace(rootId));
 
-    await clickElement(page.getByRole("button", { name: "Orchestrator settings" }).element());
+    await userEvent.click(page.getByRole("button", { name: "Orchestrator settings" }));
     await expect.element(page.getByText("Orchestrator Settings")).toBeVisible();
-
-    await clickElement(document.querySelector('button[aria-label="Toggle crew and roles rail"]'));
-    await expect.element(page.getByText("Crew & Roles")).toBeVisible();
-    await expect.element(page.getByText("Orchestrator Settings")).not.toBeInTheDocument();
-
-    await clickElement(
-      document.querySelector('button[aria-label="Open diffs and terminal drawer"]'),
-    );
-    await expect.element(page.getByText("Workspace Diff")).toBeVisible();
-    await expect.element(page.getByText("Crew & Roles")).not.toBeInTheDocument();
-
-    await act(() => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    });
+    await userEvent.keyboard("{Escape}");
     await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+
+    await userEvent.click(page.getByRole("button", { name: "Toggle crew and roles rail" }));
+    await expect.element(page.getByText("Crew & Roles")).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+
+    await userEvent.click(page.getByRole("button", { name: "Open coordinator diff" }));
+    await expect.element(page.getByText("Workspace Diff")).toBeVisible();
+    await expect.poll(() => document.querySelector("[data-umcode-workspace-diff]")).not.toBeNull();
+    expect(document.body.textContent).not.toContain("Tool diffs and shell outputs");
+
+    await userEvent.click(page.getByRole("dialog").getByRole("button", { name: "Terminal" }));
+    await expect
+      .element(page.getByRole("dialog").getByText("Terminal", { exact: true }).first())
+      .toBeVisible();
+    expect(document.querySelector("[data-umcode-workspace-diff]")).toBeNull();
+
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("keeps ordinary standard chats mounted across standard navigation and draft promotion", async () => {
+    const rootId = nextRootId();
+    using _stub = installStub(rootId);
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    let mounts = 0;
+    function Probe() {
+      const [id] = useState(() => ++mounts);
+      return <div data-testid="probe">{id}</div>;
+    }
+    const chrome = (next: ThreadRouteTarget) => (
+      <SidebarProvider>
+        <ForkThreadChrome target={next} hidden={false}>
+          <Probe />
+        </ForkThreadChrome>
+      </SidebarProvider>
+    );
+    await using screen = await render(chrome({ kind: "draft", draftId: "draft-1" as DraftId }));
+    await expect.element(page.getByTestId("probe")).toBeVisible();
+    await screen.rerender(chrome(target(`${rootId}-plain-a`)));
+    await screen.rerender(chrome(target(`${rootId}-plain-b`)));
+    await expect.element(page.getByTestId("probe")).toHaveTextContent("1");
+    expect(mounts).toBe(1);
+  });
+
+  it("never blanks the workspace from the mobile switcher after a desktop expand", async () => {
+    const rootId = nextRootId();
+    using _stub = installStub(rootId);
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    await userEvent.click(page.getByRole("button", { name: "Expand operations stage" }));
+    expect(document.querySelector('[data-umcode-pane="coordinator"]')).toBeNull();
+
+    await page.viewport(390, 844);
+    await expect.element(page.getByRole("button", { name: "Coord", exact: true })).toBeVisible();
+    expect(page.getByRole("button", { name: /Expand operations stage/ }).elements()).toHaveLength(
+      0,
+    );
+    await userEvent.click(page.getByRole("button", { name: "Coord", exact: true }));
+    await expect.element(page.getByRole("region", { name: "Coordinator" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Ops", exact: true }));
+    await expect
+      .element(page.getByRole("region", { name: "Operations and live agents" }))
+      .toBeVisible();
+  });
+
+  it("resizes the splitter from the keyboard and keeps it within bounds", async () => {
+    const rootId = nextRootId();
+    using _stub = installStub(rootId);
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    const splitter = page.getByRole("separator", { name: /Resize coordinator/ });
+    await expect.element(splitter).toBeVisible();
+    (splitter.element() as HTMLElement).focus();
+    const before = Number(splitter.element().getAttribute("aria-valuenow"));
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(Number(splitter.element().getAttribute("aria-valuenow"))).toBe(before + 5);
+    await userEvent.keyboard("{End}");
+    expect(Number(splitter.element().getAttribute("aria-valuenow"))).toBe(64);
+    await userEvent.keyboard("{Home}");
+    expect(Number(splitter.element().getAttribute("aria-valuenow"))).toBe(28);
+  });
+
+  it("sends only changed settings with the loaded revision and rejects out-of-range values", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    await userEvent.click(page.getByRole("button", { name: "Orchestrator settings" }));
+    const depth = page.getByLabelText(/^Max depth/);
+    await expect.element(depth).toBeVisible();
+    await userEvent.fill(depth, "6");
+    await userEvent.click(page.getByRole("button", { name: "Save settings" }));
+    await expect
+      .element(page.getByText("Max depth must be a whole number from 1 to 4."))
+      .toBeVisible();
+    expect(stub.puts).toHaveLength(0);
+
+    await userEvent.fill(depth, "2");
+    await userEvent.click(page.getByRole("button", { name: "Save settings" }));
+    await expect.element(page.getByText("Settings saved.")).toBeVisible();
+    expect(stub.puts).toEqual([{ enabled: true, expectedRevision: 3, maxDepth: 2 }]);
+  });
+
+  it("opens a Todos owner in the Agents stage instead of the right panel", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    stub.todos = [
+      {
+        threadId: rootId,
+        id: "t1",
+        title: "Review the diff",
+        status: "pending",
+        front: null,
+        doneCondition: null,
+        ref: null,
+        ownerThreadId: `${rootId}-lead-2`,
+        originThreadId: rootId,
+        checklist: [],
+        journal: [],
+        sortKey: 1,
+        revision: 1,
+        createdAt: "2026-12-04T10:00:00.000Z",
+        updatedAt: "2026-12-04T10:00:00.000Z",
+        closedAt: null,
+        closedBy: null,
+        handedUpFrom: null,
+      },
+    ];
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    await userEvent.click(page.getByRole("tab", { name: /^Todos/ }));
+    await userEvent.click(page.getByRole("button", { name: "Open owner Lead Two" }));
+    await expect
+      .element(page.getByRole("tab", { name: /^Agents/ }))
+      .toHaveAttribute("aria-selected", "true");
+    await expect
+      .poll(() => document.querySelector(`[data-umcode-agent-pane="${rootId}-lead-2"]`))
+      .not.toBeNull();
+  });
+
+  it("opens a focused member the 200-node tree omits and starts on Ops in a narrow view", async () => {
+    const rootId = nextRootId();
+    using _stub = installStub(rootId);
+    localStorage.clear();
+    await page.viewport(390, 844);
+    await using _screen = await render(workspace(rootId, `${rootId}-outside-tree`));
+
+    await expect
+      .element(page.getByRole("region", { name: "Operations and live agents" }))
+      .toBeVisible();
+    await expect
+      .poll(() => document.querySelector(`[data-umcode-agent-pane="${rootId}-outside-tree"]`))
+      .not.toBeNull();
+    expect(document.body.textContent).not.toContain("No delegated agents yet");
   });
 
   it("passes standard threads through ForkThreadChrome untouched and focuses member threads inside parent workspace", async () => {

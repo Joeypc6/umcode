@@ -132,6 +132,20 @@ const press = async (name: string | RegExp) => {
 
 const row = (id: string) => document.querySelector<HTMLElement>(`[data-umcode-todo="${id}"]`)!;
 
+describe("owner links", () => {
+  it("hands the owner to onOpenThread instead of the right panel", async () => {
+    const opened: Array<string> = [];
+    await using _screen = await mount({
+      todos: [todo("o", { ownerThreadId: "owner-thread" as ThreadId })],
+      threadTitles: new Map([["owner-thread", "Owner One"]]),
+      onOpenThread: (threadId) => opened.push(threadId),
+    });
+    await press("Open owner Owner One");
+    expect(opened).toEqual(["owner-thread"]);
+    expect(useRightPanelStore.getState().byThreadKey).toEqual({});
+  });
+});
+
 describe("todo list", () => {
   it("renders each status with its glyph, strikes done ones and mutes dropped ones", async () => {
     await using _screen = await mount({

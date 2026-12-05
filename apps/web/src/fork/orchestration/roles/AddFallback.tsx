@@ -7,6 +7,7 @@ import { ModelPickerContent } from "~/components/chat/ModelPickerContent";
 import type { ModelEsque } from "~/components/chat/providerIconUtils";
 import { Button } from "~/components/ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
+import { Radio, RadioGroup } from "~/components/ui/radio-group";
 import { cn } from "~/lib/utils";
 import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "~/providerInstances";
 import type { RoleChainEntry } from "../wire";
@@ -110,32 +111,30 @@ export function AddFallback({
               {descriptor === null ? (
                 <span className="flex-1" />
               ) : (
-                <div
-                  role="radiogroup"
+                <RadioGroup
                   aria-label="Reasoning effort"
-                  className="flex min-w-0 flex-1 flex-wrap gap-1"
+                  value={effort}
+                  onValueChange={(value) => setEffort(String(value))}
+                  className="min-w-0 flex-1 flex-row flex-wrap"
                 >
                   {[
                     { id: DEFAULT_EFFORT, label: "Default" },
                     ...descriptor.options.map(({ id, label }) => ({ id, label })),
                   ].map((option) => (
-                    <button
+                    <label
                       key={option.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={effort === option.id}
                       className={cn(
-                        "rounded-md border px-2 py-0.5 text-xs",
+                        "flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs",
                         effort === option.id
                           ? "border-primary bg-accent text-accent-foreground"
                           : "text-muted-foreground hover:bg-accent/50",
                       )}
-                      onClick={() => setEffort(option.id)}
                     >
+                      <Radio value={option.id} />
                       {option.label}
-                    </button>
+                    </label>
                   ))}
-                </div>
+                </RadioGroup>
               )}
               <Button size="compact" disabled={picked === null} onClick={add}>
                 Add

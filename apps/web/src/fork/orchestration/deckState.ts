@@ -1,3 +1,4 @@
+import type { ThreadId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { getLocalStorageItem, setLocalStorageItem } from "~/hooks/useLocalStorage";
@@ -127,6 +128,40 @@ export function formatRelativeTime(iso: string | null, nowMs = Date.now()): stri
   return `${Math.round(hours / 24)}d`;
 }
 
+/** A member the server tree omits (it caps at 200 nodes) still opens as a live pane. */
+export function untrackedMemberNode(
+  threadId: string,
+  rootThreadId: string,
+  title: string,
+): TreeNode {
+  return {
+    threadId: threadId as ThreadId,
+    taskId: null,
+    parentThreadId: rootThreadId as ThreadId,
+    depth: 1,
+    kind: "subagent",
+    title,
+    link: "",
+    status: "idle",
+    providerInstanceId: "",
+    model: null,
+    effort: null,
+    tokens: { total: 0, unknown: true },
+    role: null,
+    failedOver: false,
+    todo: null,
+    flags: [],
+    activeBackground: 0,
+    pendingQuestion: false,
+    startedAt: null,
+    endedAt: null,
+  };
+}
+
+export function pinLatest(pinnedIds: ReadonlyArray<string>, threadId: string): Array<string> {
+  return [...pinnedIds.filter((id) => id !== threadId), threadId].slice(-DECK_MAX_PANES);
+}
+
 export interface DeckSelection {
   readonly panes: ReadonlyArray<TreeNode>;
   readonly overflowActive: ReadonlyArray<TreeNode>;
@@ -174,13 +209,13 @@ export function selectDeckPanes(
     if (focused !== undefined) add(focused);
   }
 
-  for (const node of [...active].sort(attentionFirst)) {
-    if (!dismissedSet.has(node.threadId) || pinnedSet.has(node.threadId)) add(node);
-  }
-
   for (const id of prefs.pinnedIds) {
     const pinnedNode = members.find((node) => node.threadId === id);
     if (pinnedNode !== undefined) add(pinnedNode);
+  }
+
+  for (const node of [...active].sort(attentionFirst)) {
+    if (!dismissedSet.has(node.threadId)) add(node);
   }
 
   // When idle with nothing pinned, auto-load the latest substantive agent so the Ops stage stays alive.

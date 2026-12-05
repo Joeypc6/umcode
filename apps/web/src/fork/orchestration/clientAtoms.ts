@@ -26,6 +26,7 @@ import {
   postFlagDismissAt,
   postTodoActionAt,
   putCooldownAt,
+  putModeAt,
   putModeWithRetry,
   putRoleAt,
   putRoleOrderAt,
@@ -226,7 +227,20 @@ const setModeEffect = ({ threadId, request }: SetModeInput) =>
     })),
   );
 
-export const setModeAtom = orchestrationRuntime.fn<SetModeInput>()(setModeEffect);
+const saveModeOnceEffect = ({ threadId, request }: SetModeInput) =>
+  Effect.try({
+    try: () => threadUrl(threadId, "mode"),
+    catch: () => NOT_FOUND_URL,
+  }).pipe(
+    Effect.flatMap((url) => putModeAt(url, request)),
+    Effect.orElseSucceed((): ModeMutation => ({
+      _tag: "Failed",
+      message: "The primary environment is off.",
+    })),
+  );
+
+/** Settings edits are checked against the revision the form loaded and never replayed on a stale one. */
+export const saveModeOnceAtom = orchestrationRuntime.fn<SetModeInput>()(saveModeOnceEffect);
 
 /** For handlers outside React, such as the thread context menu. */
 export const setModeNow = (input: SetModeInput): Promise<ModeMutation> =>

@@ -2,14 +2,15 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import {
+  DiffIcon,
   GaugeIcon,
   LayoutGridIcon,
   ListTodoIcon,
   type LucideIcon,
   Maximize2Icon,
   Minimize2Icon,
-  PanelRightIcon,
   PinIcon,
+  TerminalIcon,
   WaypointsIcon,
   WorkflowIcon,
   XIcon,
@@ -66,12 +67,14 @@ export function OpsStage({
   pinnedSet,
   focusedPaneId,
   opsExpanded,
+  canExpand,
   portrait,
   widePortrait,
   live,
   scripts,
   onSelectTab,
   onToggleExpand,
+  onOpenThread,
   onTogglePin,
   onFocusPane,
   onDismissPane,
@@ -90,12 +93,14 @@ export function OpsStage({
   readonly pinnedSet: ReadonlySet<string>;
   readonly focusedPaneId: string | null;
   readonly opsExpanded: boolean;
+  readonly canExpand: boolean;
   readonly portrait: boolean;
   readonly widePortrait: boolean;
   readonly live: Parameters<typeof FrontsList>[0]["live"];
   readonly scripts: ReturnType<typeof useScriptRunsSummary>;
   readonly onSelectTab: (tab: OpsPaneTab) => void;
   readonly onToggleExpand: () => void;
+  readonly onOpenThread: (threadId: string) => void;
   readonly onTogglePin: (threadId: string) => void;
   readonly onFocusPane: (threadId: string | null) => void;
   readonly onDismissPane: (threadId: string) => void;
@@ -103,7 +108,7 @@ export function OpsStage({
   readonly onRefreshOps: () => void;
   readonly onOpenToolDiff: (target: ToolCallDiffTarget, threadRef: ScopedThreadRef) => void;
   readonly onRunShellCommand: (command: string, threadRef: ScopedThreadRef) => void;
-  readonly onOpenUtilityDrawer: (threadRef: ScopedThreadRef) => void;
+  readonly onOpenUtilityDrawer: (threadRef: ScopedThreadRef, kind: "diff" | "shell") => void;
 }) {
   const visiblePanes =
     focusedPaneId !== null
@@ -164,24 +169,26 @@ export function OpsStage({
           })}
         </div>
 
-        <SharedTooltipTrigger
-          render={
-            <Button
-              size="icon-xs"
-              variant="ghost"
-              aria-label={opsExpanded ? "Restore split workspace" : "Expand operations stage"}
-              onClick={onToggleExpand}
-            />
-          }
-          side="bottom"
-          label={opsExpanded ? "Restore split" : "Expand stage"}
-        >
-          {opsExpanded ? (
-            <Minimize2Icon className="size-3.5" />
-          ) : (
-            <Maximize2Icon className="size-3.5" />
-          )}
-        </SharedTooltipTrigger>
+        {canExpand ? (
+          <SharedTooltipTrigger
+            render={
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                aria-label={opsExpanded ? "Restore split workspace" : "Expand operations stage"}
+                onClick={onToggleExpand}
+              />
+            }
+            side="bottom"
+            label={opsExpanded ? "Restore split" : "Expand stage"}
+          >
+            {opsExpanded ? (
+              <Minimize2Icon className="size-3.5" />
+            ) : (
+              <Maximize2Icon className="size-3.5" />
+            )}
+          </SharedTooltipTrigger>
+        ) : null}
       </div>
 
       {activeTab === "agents" ? (
@@ -254,7 +261,13 @@ export function OpsStage({
         </div>
       ) : activeTab === "plan" ? (
         <div className="min-h-0 flex-1 overflow-y-auto p-4">
-          <PlanTab shown={shown} panelRef={root} root={root} onOpsChanged={onRefreshOps} />
+          <PlanTab
+            shown={shown}
+            panelRef={root}
+            root={root}
+            onOpsChanged={onRefreshOps}
+            onOpenThread={onOpenThread}
+          />
         </div>
       ) : activeTab === "todos" ? (
         <div className="min-h-0 flex-1 overflow-y-auto p-4">
@@ -273,6 +286,7 @@ export function OpsStage({
                 onOpenScripts={() => onSelectTab("scripts")}
                 onOpenPlan={() => onSelectTab("plan")}
                 onChanged={onRefreshOps}
+                onOpenThread={onOpenThread}
               />
             )}
             <SideChatFronts root={root} />
@@ -316,7 +330,7 @@ function AgentPaneCard({
   readonly onDismiss: () => void;
   readonly onOpenToolDiff: (target: ToolCallDiffTarget, threadRef: ScopedThreadRef) => void;
   readonly onRunShellCommand: (command: string, threadRef: ScopedThreadRef) => void;
-  readonly onOpenUtilityDrawer: (threadRef: ScopedThreadRef) => void;
+  readonly onOpenUtilityDrawer: (threadRef: ScopedThreadRef, kind: "diff" | "shell") => void;
 }) {
   const paneRef = scopeThreadRef(root.environmentId, pane.threadId as ThreadId);
   const accent = pane.role === null ? "var(--border)" : ROLE_TINT_COLOR[pane.role.tint];
@@ -354,14 +368,28 @@ function AgentPaneCard({
             <Button
               size="icon-xs"
               variant="ghost"
-              aria-label={`Diffs and terminal for ${pane.title}`}
-              onClick={() => onOpenUtilityDrawer(paneRef)}
+              aria-label={`Diff for ${pane.title}`}
+              onClick={() => onOpenUtilityDrawer(paneRef, "diff")}
             />
           }
           side="bottom"
-          label="Diffs & terminal"
+          label="Diff"
         >
-          <PanelRightIcon className="size-3.5" />
+          <DiffIcon className="size-3.5" />
+        </SharedTooltipTrigger>
+        <SharedTooltipTrigger
+          render={
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              aria-label={`Terminal for ${pane.title}`}
+              onClick={() => onOpenUtilityDrawer(paneRef, "shell")}
+            />
+          }
+          side="bottom"
+          label="Terminal"
+        >
+          <TerminalIcon className="size-3.5" />
         </SharedTooltipTrigger>
         <SharedTooltipTrigger
           render={

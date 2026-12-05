@@ -8,6 +8,7 @@ import {
   type DeckPrefs,
   DEFAULT_DECK_PREFS,
   formatRelativeTime,
+  pinLatest,
   readDeckPrefs,
   resolveDeckOrientation,
   selectDeckPanes,
@@ -163,8 +164,8 @@ describe("selectDeckPanes", () => {
     expect(result.panes).toHaveLength(DECK_MAX_PANES);
     expect(result.panes.map((entry) => entry.threadId)).toEqual([
       "focused",
-      "attn",
       "pinned",
+      "attn",
       "newest",
     ]);
     expect(result.overflowActive.map((entry) => entry.threadId)).toEqual(["dismissed", "overflow"]);
@@ -172,6 +173,21 @@ describe("selectDeckPanes", () => {
     expect(result.settledCount).toBe(1);
     expect(result.autoSelectedIdle).toBe(false);
     expect(result.sortedMembers.some((entry) => entry.threadId === "root")).toBe(false);
+  });
+
+  it("shows a pinned settled agent even when four active agents are running", () => {
+    const actives = ["a1", "a2", "a3", "a4"].map((id, index) =>
+      node(id, { startedAt: `2026-01-01T00:0${index + 1}:00.000Z` }),
+    );
+    const settled = node("done", { status: "completed" });
+    const result = selectDeckPanes(
+      [root, ...actives, settled],
+      "root",
+      { pinnedIds: ["done"], dismissedIds: [] },
+      null,
+    );
+    expect(result.panes.map((entry) => entry.threadId)).toEqual(["done", "a4", "a3", "a2"]);
+    expect(result.overflowActive.map((entry) => entry.threadId)).toEqual(["a1"]);
   });
 
   it("keeps a dismissed active agent visible when it is also pinned", () => {
@@ -227,6 +243,14 @@ describe("selectDeckPanes", () => {
     );
     expect(result.panes.map((entry) => entry.threadId)).toEqual(["s2"]);
     expect(result.autoSelectedIdle).toBe(true);
+  });
+});
+
+describe("pinLatest", () => {
+  it("appends the newest pin and drops the oldest past the pane cap", () => {
+    expect(pinLatest(["a", "b"], "c")).toEqual(["a", "b", "c"]);
+    expect(pinLatest(["a", "b"], "a")).toEqual(["b", "a"]);
+    expect(pinLatest(["a", "b", "c", "d"], "e")).toEqual(["b", "c", "d", "e"]);
   });
 });
 

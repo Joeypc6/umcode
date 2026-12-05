@@ -6,7 +6,12 @@ import type { ReactNode } from "react";
 
 import { usePrimaryEnvironmentId } from "~/state/environments";
 import type { ThreadRouteTarget } from "~/threadRoutes";
-import { memberRoleAtomFamily, rootEntryAtomFamily } from "./clientAtoms";
+import {
+  memberRoleAtomFamily,
+  NO_MEMBER_ATOM,
+  NO_ROOT_ATOM,
+  rootEntryAtomFamily,
+} from "./clientAtoms";
 import { OrchestratorWorkspace } from "./OrchestratorWorkspace";
 
 export function ForkThreadChrome({
@@ -19,29 +24,35 @@ export function ForkThreadChrome({
   readonly children?: ReactNode;
 }) {
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  if (target?.kind !== "server") return <>{children}</>;
-  if (target.threadRef.environmentId !== primaryEnvironmentId) return <>{children}</>;
+  const shown =
+    target?.kind === "server" && target.threadRef.environmentId === primaryEnvironmentId
+      ? target.threadRef
+      : null;
   return (
-    <ChromeForThread key={threadKey(target.threadRef)} shown={target.threadRef} background={hidden}>
+    <ChromeForThread shown={shown} background={hidden}>
       {children}
     </ChromeForThread>
   );
 }
 
+// Children stay in one tree position so standard-to-standard navigation and draft promotion never remount them.
 function ChromeForThread({
   shown,
   background,
   children,
 }: {
-  readonly shown: ScopedThreadRef;
+  readonly shown: ScopedThreadRef | null;
   readonly background: boolean;
   readonly children?: ReactNode;
 }) {
-  const root = useAtomValue(rootEntryAtomFamily(shown.threadId));
-  const member = useAtomValue(memberRoleAtomFamily(threadKey(shown)));
-  if (root !== undefined) {
+  const root = useAtomValue(shown === null ? NO_ROOT_ATOM : rootEntryAtomFamily(shown.threadId));
+  const member = useAtomValue(
+    shown === null ? NO_MEMBER_ATOM : memberRoleAtomFamily(threadKey(shown)),
+  );
+  if (shown !== null && root !== undefined) {
     return (
       <OrchestratorWorkspace
+        key={shown.threadId}
         shown={shown}
         root={shown}
         initialFocusThreadId={null}
@@ -49,9 +60,10 @@ function ChromeForThread({
       />
     );
   }
-  if (member !== undefined) {
+  if (shown !== null && member !== undefined) {
     return (
       <OrchestratorWorkspace
+        key={member.rootThreadId}
         shown={shown}
         root={scopeThreadRef(shown.environmentId, member.rootThreadId)}
         initialFocusThreadId={shown.threadId}

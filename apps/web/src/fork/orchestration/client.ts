@@ -491,11 +491,8 @@ export const putModeAt = Effect.fn("orchestration.mode.put")(
       );
     }
     const error = yield* decodeError(text).pipe(Effect.option);
-    if (response.status === 409) {
-      return {
-        _tag: "Stale",
-        currentRevision: Option.isSome(error) ? error.value.currentRevision : undefined,
-      } satisfies ModeMutation;
+    if (response.status === 409 && Option.isSome(error) && error.value.error === "stale") {
+      return { _tag: "Stale", currentRevision: error.value.currentRevision } satisfies ModeMutation;
     }
     return {
       _tag: "Failed",

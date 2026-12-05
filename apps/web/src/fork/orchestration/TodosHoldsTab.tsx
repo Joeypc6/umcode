@@ -66,22 +66,28 @@ const FRONT_STYLE = {
 
 const VIOLET_BADGE = "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300";
 
-function useOpenThread(shown: ScopedThreadRef, panelRef: ScopedThreadRef) {
+function useOpenThread(
+  shown: ScopedThreadRef,
+  panelRef: ScopedThreadRef,
+  onOpenThread: ((threadId: string) => void) | undefined,
+) {
   const trigger = useSideThreadTrigger();
   const navigate = useNavigate();
   return (threadId: ThreadId) =>
-    trigger((intent) =>
-      openSideThread({
-        threadRef: scopeThreadRef(shown.environmentId, threadId),
-        panelRef,
-        intent,
-        navigate: (target) =>
-          void navigate({
-            to: "/$environmentId/$threadId",
-            params: buildThreadRouteParams(target),
+    onOpenThread !== undefined
+      ? { onClick: () => onOpenThread(threadId) }
+      : trigger((intent) =>
+          openSideThread({
+            threadRef: scopeThreadRef(shown.environmentId, threadId),
+            panelRef,
+            intent,
+            navigate: (target) =>
+              void navigate({
+                to: "/$environmentId/$threadId",
+                params: buildThreadRouteParams(target),
+              }),
           }),
-      }),
-    );
+        );
 }
 
 type OpenThread = ReturnType<typeof useOpenThread>;
@@ -577,6 +583,7 @@ export function TodosHoldsTab({
   onOpenScripts,
   onOpenPlan,
   onChanged,
+  onOpenThread,
 }: {
   readonly shown: ScopedThreadRef;
   readonly panelRef: ScopedThreadRef;
@@ -588,11 +595,12 @@ export function TodosHoldsTab({
   readonly onOpenScripts: () => void;
   readonly onOpenPlan?: () => void;
   readonly onChanged: () => void;
+  readonly onOpenThread?: (threadId: string) => void;
 }) {
   const canOperate = useEnvironmentScope(shown.environmentId, AuthOrchestrationOperateScope);
   const act = useAtomSet(todoActionAtom, { mode: "promiseExit" });
   const dismiss = useAtomSet(flagDismissAtom, { mode: "promiseExit" });
-  const openThread = useOpenThread(shown, panelRef);
+  const openThread = useOpenThread(shown, panelRef, onOpenThread);
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 

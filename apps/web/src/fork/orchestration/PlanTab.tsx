@@ -120,22 +120,28 @@ const FINDING_SEVERITY_VARIANT: Record<
   info: "secondary",
 };
 
-function useOpenPlanThread(shown: ScopedThreadRef, panelRef: ScopedThreadRef) {
+function useOpenPlanThread(
+  shown: ScopedThreadRef,
+  panelRef: ScopedThreadRef,
+  onOpenThread: ((threadId: string) => void) | undefined,
+) {
   const trigger = useSideThreadTrigger();
   const navigate = useNavigate();
   return (threadId: string) =>
-    trigger((intent) =>
-      openSideThread({
-        threadRef: scopeThreadRef(shown.environmentId, threadId as ThreadId),
-        panelRef,
-        intent,
-        navigate: (target) =>
-          void navigate({
-            to: "/$environmentId/$threadId",
-            params: buildThreadRouteParams(target),
+    onOpenThread !== undefined
+      ? { onClick: () => onOpenThread(threadId) }
+      : trigger((intent) =>
+          openSideThread({
+            threadRef: scopeThreadRef(shown.environmentId, threadId as ThreadId),
+            panelRef,
+            intent,
+            navigate: (target) =>
+              void navigate({
+                to: "/$environmentId/$threadId",
+                params: buildThreadRouteParams(target),
+              }),
           }),
-      }),
-    );
+        );
 }
 
 type OpenPlanThread = ReturnType<typeof useOpenPlanThread>;
@@ -1143,11 +1149,13 @@ export function PlanTab({
   panelRef,
   root,
   onOpsChanged,
+  onOpenThread,
 }: {
   readonly shown: ScopedThreadRef;
   readonly panelRef: ScopedThreadRef;
   readonly root: ScopedThreadRef;
   readonly onOpsChanged?: () => void;
+  readonly onOpenThread?: (threadId: string) => void;
 }) {
   const key = threadKey(shown);
   const planAtom = planOpsAtomFamily(key);
@@ -1155,7 +1163,7 @@ export function PlanTab({
   const refreshPlan = useAtomRefresh(planAtom);
   const archivePlan = useAtomSet(archivePlanAtom, { mode: "promiseExit" });
   const canOperate = useEnvironmentScope(root.environmentId, AuthOrchestrationOperateScope);
-  const openThread = useOpenPlanThread(shown, panelRef);
+  const openThread = useOpenPlanThread(shown, panelRef, onOpenThread);
 
   const [viewMode, setViewModeState] = useState<PlanViewMode>(readPlanViewMode);
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());

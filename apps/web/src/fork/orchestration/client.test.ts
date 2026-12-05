@@ -594,6 +594,20 @@ describe("putModeAt", () => {
     }),
   );
 
+  it.effect("relays a permanent 409 as a failure instead of a stale revision", () =>
+    Effect.gen(function* () {
+      const body = JSON.stringify({
+        error: "irreversible_mode",
+        message: "Orchestration mode is one-way.",
+        currentRevision: 4,
+      });
+      expect(yield* put(respond(409, body))).toEqual({
+        _tag: "Failed",
+        message: "Orchestration mode is one-way.",
+      });
+    }),
+  );
+
   it.effect("relays a refusal and survives a transport failure", () =>
     Effect.gen(function* () {
       const refusal = JSON.stringify({
@@ -639,6 +653,34 @@ describe("putModeWithRetry", () => {
       }).pipe(Effect.provideService(HttpClient.HttpClient, client));
       expect(sent).toEqual([1, 7]);
       expect(result._tag).toBe("Done");
+    }),
+  );
+
+  it.effect("never retries a permanent 409", () =>
+    Effect.gen(function* () {
+      let calls = 0;
+      const client = HttpClient.make((request) => {
+        calls += 1;
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(
+              JSON.stringify({
+                error: "irreversible_mode",
+                message: "One-way.",
+                currentRevision: 5,
+              }),
+              { status: 409, headers: { "content-type": "application/json" } },
+            ),
+          ),
+        );
+      });
+      const result = yield* putModeWithRetry("http://x/mode", {
+        enabled: false,
+        expectedRevision: 1,
+      }).pipe(Effect.provideService(HttpClient.HttpClient, client));
+      expect(calls).toBe(1);
+      expect(result).toEqual({ _tag: "Failed", message: "One-way." });
     }),
   );
 

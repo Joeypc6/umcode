@@ -1,26 +1,36 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
 import { useAtomRefresh, useAtomSet, useAtomValue } from "@effect/atom-react";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import {
   AuthOrchestrationOperateScope,
   AuthRelayConfigureScope,
   type ScopedThreadRef,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
 import {
   AlertTriangleIcon,
   Columns2Icon,
+  DiffIcon,
   Maximize2Icon,
   Minimize2Icon,
   NetworkIcon,
   PanelLeftIcon,
-  PanelRightIcon,
   Rows2Icon,
   Settings2Icon,
+  TerminalIcon,
   UsersIcon,
 } from "lucide-react";
-import { type CSSProperties, type PointerEvent, useEffect, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -29,7 +39,7 @@ import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { Sheet, SheetHeader, SheetPopup, SheetTitle } from "~/components/ui/sheet";
 import { SidebarInset } from "~/components/ui/sidebar";
 import { Switch } from "~/components/ui/switch";
-import type { ToolCallDiffTarget } from "~/diffPanelStore";
+import { type ToolCallDiffTarget, useDiffPanelStore } from "~/diffPanelStore";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { isEditableFocused } from "~/lib/editableFocus";
 import { observeResize } from "~/lib/observeResize";
@@ -42,7 +52,7 @@ import { BindingDialog } from "../achat/BindingDialog";
 import { useFrontsBadgeCount } from "../fronts/FrontsDrawer";
 import { frontsLiveAtomFamily } from "../fronts/liveAtom";
 import { useScriptRunsSummary } from "../workflows/ScriptRunsPanel";
-import { opsAtomFamily, rootEntryAtomFamily, setModeAtom } from "./clientAtoms";
+import { opsAtomFamily, rootEntryAtomFamily, saveModeOnceAtom } from "./clientAtoms";
 import { CrewRail } from "./CrewRail";
 import {
   COORD_MIN_HEIGHT,
@@ -54,9 +64,11 @@ import {
   OPS_MIN_WIDTH,
   OPS_PANE_TABS,
   type OpsPaneTab,
+  pinLatest,
   readDeckPrefs,
   resolveDeckOrientation,
   selectDeckPanes,
+  untrackedMemberNode,
   writeDeckPrefs,
 } from "./deckState";
 import { EmbeddedPaneChat } from "./EmbeddedPaneChat";
@@ -65,6 +77,14 @@ import { OpsStage } from "./OpsStage";
 import { OrchestrationAccent } from "./OrchestrationAccent";
 import { formatTokens } from "./tree";
 import type { Mode } from "./wire";
+import { WorkspaceDiffDrawer, WorkspaceTerminalDrawer } from "./WorkspaceDrawers";
+
+const OPS_RATIO_RANGE = { min: 0.28, max: 0.64 } as const;
+const COORD_RATIO_RANGE = { min: 0.28, max: 0.65 } as const;
+const SPLITTER_STEP = 0.05;
+
+const clampRatio = (value: number, range: { readonly min: number; readonly max: number }) =>
+  Math.min(range.max, Math.max(range.min, value));
 
 const NEXT_ORIENTATION: Record<DeckOrientationMode, DeckOrientationMode> = {
   auto: "horizontal",
@@ -78,17 +98,25 @@ const ORIENTATION_LABEL: Record<DeckOrientationMode, string> = {
   vertical: "Layout: Vertical (click for Auto)",
 };
 
+const MAX_DEPTH = { min: 1, max: 4 } as const;
+const MAX_ACTIVE = { min: 1, max: 64 } as const;
+const QUIET_MINUTES = { min: 5, max: 30 } as const;
+
+const inRange = (value: number, range: { readonly min: number; readonly max: number }) =>
+  Number.isInteger(value) && value >= range.min && value <= range.max;
+
 const minutesOf = (mode: Mode) => Math.round(mode.quietAfterMs / 60_000);
 
 type ActiveDrawer =
   | { readonly kind: "crew" }
   | { readonly kind: "settings" }
+  | { readonly kind: "diff"; readonly threadRef: ScopedThreadRef }
   | {
-      readonly kind: "diff";
+      readonly kind: "shell";
       readonly threadRef: ScopedThreadRef;
-      readonly target?: ToolCallDiffTarget;
+      readonly command: string | null;
+      readonly nonce: number;
     }
-  | { readonly kind: "shell"; readonly threadRef: ScopedThreadRef; readonly command: string }
   | null;
 
 export function OrchestratorWorkspace({
@@ -107,13 +135,26 @@ export function OrchestratorWorkspace({
     return initialFocusThreadId !== null ? { ...stored, opsTab: "agents" } : stored;
   });
   const [focusedPaneId, setFocusedPaneId] = useState<string | null>(initialFocusThreadId);
+  const [seenFocusThreadId, setSeenFocusThreadId] = useState(initialFocusThreadId);
   const [opsExpanded, setOpsExpanded] = useState(false);
   const [coordExpanded, setCoordExpanded] = useState(false);
   const [activeDrawer, setActiveDrawer] = useState<ActiveDrawer>(null);
-  const [mobileView, setMobileView] = useState<"coord" | "ops">("coord");
+  const [mobileView, setMobileView] = useState<"coord" | "ops">(
+    initialFocusThreadId !== null ? "ops" : "coord",
+  );
   const [size, setSize] = useState({ width: 1600, height: 960 });
   const [dragging, setDragging] = useState(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const drawerNonce = useRef(0);
+
+  if (seenFocusThreadId !== initialFocusThreadId) {
+    setSeenFocusThreadId(initialFocusThreadId);
+    setFocusedPaneId(initialFocusThreadId);
+    if (initialFocusThreadId !== null) {
+      setPrefsState((current) => ({ ...current, opsTab: "agents" }));
+      setMobileView("ops");
+    }
+  }
 
   const attachBody = useStableCallback((node: HTMLDivElement | null) => {
     bodyRef.current = node;
@@ -181,7 +222,17 @@ export function OrchestratorWorkspace({
   const scripts = useScriptRunsSummary(root);
 
   const tree = ops?.tree ?? [];
-  const selection = selectDeckPanes(tree, root.threadId, prefs, focusedPaneId);
+  const focusedShell = useQuietThreadShell(
+    focusedPaneId === null ? null : scopeThreadRef(root.environmentId, focusedPaneId as ThreadId),
+  );
+  const focusedUntracked =
+    focusedPaneId !== null &&
+    focusedPaneId !== root.threadId &&
+    !tree.some((node) => node.threadId === focusedPaneId);
+  const deckTree = focusedUntracked
+    ? [...tree, untrackedMemberNode(focusedPaneId, root.threadId, focusedShell?.title ?? "Agent")]
+    : tree;
+  const selection = selectDeckPanes(deckTree, root.threadId, prefs, focusedPaneId);
   const pinnedSet = new Set(prefs.pinnedIds);
   const openPaneIds = new Set(selection.panes.map((pane) => pane.threadId));
 
@@ -212,8 +263,11 @@ export function OrchestratorWorkspace({
   const orientation = resolveDeckOrientation(prefs.orientation, size.width, size.height);
   const portrait = orientation === "vertical";
   const isMobile = size.width > 0 && size.width <= DECK_MOBILE_MAX_WIDTH;
+  const opsMaximized = opsExpanded && !isMobile;
+  const coordMaximized = coordExpanded && !isMobile;
   const canShowInlineRail = !portrait && size.width >= 1220;
-  const showInlineRail = canShowInlineRail && prefs.crewRailOpen && !opsExpanded && !coordExpanded;
+  const showInlineRail =
+    canShowInlineRail && prefs.crewRailOpen && !opsMaximized && !coordMaximized;
 
   const selectAgent = (threadId: string) => {
     setCoordExpanded(false);
@@ -234,11 +288,10 @@ export function OrchestratorWorkspace({
     const base = selection.autoSelectedIdle
       ? selection.panes.map((pane) => pane.threadId)
       : prefs.pinnedIds;
-    const nextPinned = [...base.filter((id) => id !== threadId), threadId];
     updatePrefs({
       ...prefs,
       opsTab: "agents",
-      pinnedIds: nextPinned,
+      pinnedIds: pinLatest(base, threadId),
       dismissedIds: prefs.dismissedIds.filter((id) => id !== threadId),
     });
     setActiveDrawer(null);
@@ -248,7 +301,7 @@ export function OrchestratorWorkspace({
   const togglePin = (threadId: string) => {
     const nextPinned = pinnedSet.has(threadId)
       ? prefs.pinnedIds.filter((id) => id !== threadId)
-      : [...prefs.pinnedIds, threadId];
+      : pinLatest(prefs.pinnedIds, threadId);
     updatePrefs({
       ...prefs,
       pinnedIds: nextPinned,
@@ -267,18 +320,52 @@ export function OrchestratorWorkspace({
     });
   };
 
-  const openToolDiff = (target: ToolCallDiffTarget, threadRef: ScopedThreadRef) =>
-    setActiveDrawer({ kind: "diff", threadRef, target });
+  const openThreadInStage = (threadId: string) => {
+    selectAgent(threadId);
+    if (!tree.some((node) => node.threadId === threadId)) setFocusedPaneId(threadId);
+  };
+
+  const openToolDiff = (target: ToolCallDiffTarget, threadRef: ScopedThreadRef) => {
+    useDiffPanelStore.getState().selectToolCall(threadRef, target);
+    setActiveDrawer({ kind: "diff", threadRef });
+  };
   const runShellCommand = (command: string, threadRef: ScopedThreadRef) =>
-    setActiveDrawer({ kind: "shell", threadRef, command });
+    setActiveDrawer({ kind: "shell", threadRef, command, nonce: ++drawerNonce.current });
+  const openUtilityDrawer = (threadRef: ScopedThreadRef, kind: "diff" | "shell") =>
+    setActiveDrawer(
+      kind === "diff"
+        ? { kind, threadRef }
+        : { kind, threadRef, command: null, nonce: ++drawerNonce.current },
+    );
 
   const onSplitterDown = (event: PointerEvent<HTMLDivElement>) => {
     event.currentTarget.setPointerCapture(event.pointerId);
     setDragging(true);
   };
 
+  const onSplitterKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const range = portrait ? COORD_RATIO_RANGE : OPS_RATIO_RANGE;
+    const current = clampRatio(portrait ? prefs.coordHeightRatio : prefs.opsRatio, range);
+    const grow = portrait ? "ArrowUp" : "ArrowLeft";
+    const shrink = portrait ? "ArrowDown" : "ArrowRight";
+    const next =
+      event.key === grow
+        ? current + SPLITTER_STEP
+        : event.key === shrink
+          ? current - SPLITTER_STEP
+          : event.key === "Home"
+            ? range.min
+            : event.key === "End"
+              ? range.max
+              : null;
+    if (next === null) return;
+    event.preventDefault();
+    const ratio = Number(clampRatio(next, range).toFixed(3));
+    updatePrefs(portrait ? { ...prefs, coordHeightRatio: ratio } : { ...prefs, opsRatio: ratio });
+  };
+
   const onSplitterMove = (event: PointerEvent<HTMLDivElement>) => {
-    if (!dragging || bodyRef.current === null) return;
+    if (!event.currentTarget.hasPointerCapture(event.pointerId) || bodyRef.current === null) return;
     const rect = bodyRef.current.getBoundingClientRect();
     if (portrait) {
       const clampedH = Math.max(
@@ -307,22 +394,28 @@ export function OrchestratorWorkspace({
   const firstInput = waitingInput[0];
   const firstFlag = openFlags[0];
 
-  const showCoord = !opsExpanded && (!isMobile || mobileView === "coord");
-  const showOps = !coordExpanded && (!isMobile || mobileView === "ops");
+  const showCoord = !opsMaximized && (!isMobile || mobileView === "coord");
+  const showOps = !coordMaximized && (!isMobile || mobileView === "ops");
+
+  const switchMobileView = (view: "coord" | "ops") => {
+    setOpsExpanded(false);
+    setCoordExpanded(false);
+    setMobileView(view);
+  };
 
   const opsStyle: CSSProperties | undefined =
-    opsExpanded || isMobile
+    opsMaximized || isMobile
       ? { flex: "1 1 auto", width: "100%", height: "100%" }
       : portrait
         ? { flex: "1 1 0%", minHeight: "240px", width: "100%" }
-        : { width: `${Math.round(Math.min(0.64, Math.max(0.28, prefs.opsRatio)) * 100)}%` };
+        : { width: `${Math.round(clampRatio(prefs.opsRatio, OPS_RATIO_RANGE) * 100)}%` };
 
   const coordStyle: CSSProperties | undefined =
-    coordExpanded || isMobile
+    coordMaximized || isMobile
       ? { flex: "1 1 auto", width: "100%", height: "100%" }
       : portrait
         ? {
-            height: `${Math.round(Math.min(0.65, Math.max(0.28, prefs.coordHeightRatio)) * 100)}%`,
+            height: `${Math.round(clampRatio(prefs.coordHeightRatio, COORD_RATIO_RANGE) * 100)}%`,
             width: "100%",
           }
         : { flex: "1 1 0%", minWidth: `${COORD_MIN_WIDTH}px` };
@@ -468,7 +561,7 @@ export function OrchestratorWorkspace({
               <div className="flex items-center gap-0.5 rounded-md border border-border/70 p-0.5">
                 <button
                   type="button"
-                  onClick={() => setMobileView("coord")}
+                  onClick={() => switchMobileView("coord")}
                   className={cn(
                     "rounded px-2 py-0.5 text-2xs font-medium",
                     mobileView === "coord"
@@ -480,7 +573,7 @@ export function OrchestratorWorkspace({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setMobileView("ops")}
+                  onClick={() => switchMobileView("ops")}
                   className={cn(
                     "rounded px-2 py-0.5 text-2xs font-medium",
                     mobileView === "ops" ? "bg-secondary text-foreground" : "text-muted-foreground",
@@ -624,38 +717,54 @@ export function OrchestratorWorkspace({
                         <Button
                           size="icon-xs"
                           variant="ghost"
-                          aria-label="Open diffs and terminal drawer"
-                          onClick={() => setActiveDrawer({ kind: "diff", threadRef: root })}
+                          aria-label="Open coordinator diff"
+                          onClick={() => openUtilityDrawer(root, "diff")}
                         />
                       }
                       side="bottom"
-                      label="Diffs & terminal"
+                      label="Diff"
                     >
-                      <PanelRightIcon className="size-3.5" />
+                      <DiffIcon className="size-3.5" />
                     </SharedTooltipTrigger>
                     <SharedTooltipTrigger
                       render={
                         <Button
                           size="icon-xs"
                           variant="ghost"
-                          aria-label={
-                            coordExpanded ? "Restore 3-zone workspace" : "Maximize coordinator"
-                          }
-                          onClick={() => {
-                            setOpsExpanded(false);
-                            setCoordExpanded((current) => !current);
-                          }}
+                          aria-label="Open coordinator terminal"
+                          onClick={() => openUtilityDrawer(root, "shell")}
                         />
                       }
                       side="bottom"
-                      label={coordExpanded ? "Restore workspace" : "Maximize coordinator"}
+                      label="Terminal"
                     >
-                      {coordExpanded ? (
-                        <Minimize2Icon className="size-3.5" />
-                      ) : (
-                        <Maximize2Icon className="size-3.5" />
-                      )}
+                      <TerminalIcon className="size-3.5" />
                     </SharedTooltipTrigger>
+                    {isMobile ? null : (
+                      <SharedTooltipTrigger
+                        render={
+                          <Button
+                            size="icon-xs"
+                            variant="ghost"
+                            aria-label={
+                              coordExpanded ? "Restore 3-zone workspace" : "Maximize coordinator"
+                            }
+                            onClick={() => {
+                              setOpsExpanded(false);
+                              setCoordExpanded((current) => !current);
+                            }}
+                          />
+                        }
+                        side="bottom"
+                        label={coordExpanded ? "Restore workspace" : "Maximize coordinator"}
+                      >
+                        {coordExpanded ? (
+                          <Minimize2Icon className="size-3.5" />
+                        ) : (
+                          <Maximize2Icon className="size-3.5" />
+                        )}
+                      </SharedTooltipTrigger>
+                    )}
                   </div>
                 </div>
                 <EmbeddedPaneChat
@@ -673,10 +782,25 @@ export function OrchestratorWorkspace({
                 role="separator"
                 aria-orientation={portrait ? "horizontal" : "vertical"}
                 aria-label="Resize coordinator and operations panes"
+                aria-valuemin={Math.round(
+                  (portrait ? COORD_RATIO_RANGE : OPS_RATIO_RANGE).min * 100,
+                )}
+                aria-valuemax={Math.round(
+                  (portrait ? COORD_RATIO_RANGE : OPS_RATIO_RANGE).max * 100,
+                )}
+                aria-valuenow={Math.round(
+                  clampRatio(
+                    portrait ? prefs.coordHeightRatio : prefs.opsRatio,
+                    portrait ? COORD_RATIO_RANGE : OPS_RATIO_RANGE,
+                  ) * 100,
+                )}
+                tabIndex={0}
                 onPointerDown={onSplitterDown}
                 onPointerMove={onSplitterMove}
                 onPointerUp={onSplitterUp}
                 onPointerCancel={onSplitterUp}
+                onLostPointerCapture={onSplitterUp}
+                onKeyDown={onSplitterKeyDown}
                 className={cn(
                   "shrink-0 select-none transition-colors",
                   portrait
@@ -705,7 +829,8 @@ export function OrchestratorWorkspace({
                   tabCounts={tabCounts}
                   pinnedSet={pinnedSet}
                   focusedPaneId={focusedPaneId}
-                  opsExpanded={opsExpanded}
+                  opsExpanded={opsMaximized}
+                  canExpand={!isMobile}
                   portrait={portrait}
                   widePortrait={portrait && size.width >= DECK_WIDE_PORTRAIT_WIDTH}
                   live={live}
@@ -715,6 +840,7 @@ export function OrchestratorWorkspace({
                     setCoordExpanded(false);
                     setOpsExpanded((current) => !current);
                   }}
+                  onOpenThread={openThreadInStage}
                   onTogglePin={togglePin}
                   onFocusPane={setFocusedPaneId}
                   onDismissPane={dismissPane}
@@ -722,7 +848,7 @@ export function OrchestratorWorkspace({
                   onRefreshOps={refreshOps}
                   onOpenToolDiff={openToolDiff}
                   onRunShellCommand={runShellCommand}
-                  onOpenUtilityDrawer={(threadRef) => setActiveDrawer({ kind: "diff", threadRef })}
+                  onOpenUtilityDrawer={openUtilityDrawer}
                 />
               </div>
             ) : null}
@@ -736,7 +862,14 @@ export function OrchestratorWorkspace({
           if (!open) setActiveDrawer(null);
         }}
       >
-        <SheetPopup side={activeDrawer?.kind === "crew" ? "left" : "right"}>
+        <SheetPopup
+          side={activeDrawer?.kind === "crew" ? "left" : "right"}
+          className={
+            activeDrawer?.kind === "diff" || activeDrawer?.kind === "shell"
+              ? "max-w-[min(96vw,1040px)]"
+              : undefined
+          }
+        >
           <SheetHeader>
             <SheetTitle>
               {activeDrawer?.kind === "crew"
@@ -744,9 +877,29 @@ export function OrchestratorWorkspace({
                 : activeDrawer?.kind === "settings"
                   ? "Orchestrator Settings"
                   : activeDrawer?.kind === "shell"
-                    ? "Shell Command"
+                    ? "Terminal"
                     : "Workspace Diff"}
             </SheetTitle>
+            {activeDrawer?.kind === "diff" || activeDrawer?.kind === "shell" ? (
+              <div className="flex items-center gap-1">
+                <Button
+                  size="xs"
+                  variant={activeDrawer.kind === "diff" ? "secondary" : "outline"}
+                  onClick={() => openUtilityDrawer(activeDrawer.threadRef, "diff")}
+                >
+                  <DiffIcon className="size-3.5" />
+                  Diff
+                </Button>
+                <Button
+                  size="xs"
+                  variant={activeDrawer.kind === "shell" ? "secondary" : "outline"}
+                  onClick={() => openUtilityDrawer(activeDrawer.threadRef, "shell")}
+                >
+                  <TerminalIcon className="size-3.5" />
+                  Terminal
+                </Button>
+              </div>
+            ) : null}
           </SheetHeader>
           {activeDrawer?.kind === "crew" ? (
             <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -773,18 +926,13 @@ export function OrchestratorWorkspace({
               <WorkspaceSettingsBody root={root} mode={ops?.mode} onChanged={refreshOps} />
             </div>
           ) : activeDrawer?.kind === "shell" ? (
-            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4 text-xs text-muted-foreground">
-              <pre className="overflow-x-auto rounded-md border bg-card p-3 font-mono text-foreground">
-                {activeDrawer.command}
-              </pre>
-            </div>
+            <WorkspaceTerminalDrawer
+              key={activeDrawer.nonce}
+              threadRef={activeDrawer.threadRef}
+              command={activeDrawer.command}
+            />
           ) : activeDrawer?.kind === "diff" ? (
-            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4 text-xs text-muted-foreground">
-              <p>
-                Tool diffs and shell outputs from embedded panes open here without spawning a
-                permanent extra column.
-              </p>
-            </div>
+            <WorkspaceDiffDrawer shown={shown} threadRef={activeDrawer.threadRef} />
           ) : null}
         </SheetPopup>
       </Sheet>
@@ -803,66 +951,11 @@ function WorkspaceSettingsBody({
 }) {
   const canOperate = useEnvironmentScope(root.environmentId, AuthOrchestrationOperateScope);
   const canConfigureChat = useEnvironmentScope(root.environmentId, AuthRelayConfigureScope);
-  const save = useAtomSet(setModeAtom, { mode: "promiseExit" });
   const opsResult = Option.getOrUndefined(
     AsyncResult.value(useAtomValue(opsAtomFamily(threadKey(root)))),
   );
   const binding = opsResult?._tag === "Ok" ? (opsResult.data.achat ?? null) : null;
-
-  const [depth, setDepth] = useState(() => String(mode?.maxDepth ?? 3));
-  const [active, setActive] = useState(() => String(mode?.maxActive ?? 24));
-  const [quiet, setQuiet] = useState(() => String(mode ? minutesOf(mode) : 9));
-  const [scripts, setScripts] = useState(() => mode?.scriptsForLeads ?? true);
-  const [message, setMessage] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
-
-  const submit = async () => {
-    if (mode === undefined) return;
-    const nextDepth = Number(depth);
-    const nextActive = Number(active);
-    const nextQuiet = Number(quiet);
-    if (!Number.isInteger(nextDepth) || nextDepth < 1 || nextDepth > 6) {
-      setMessage("Max depth must be a whole number from 1 to 6.");
-      return;
-    }
-    if (!Number.isInteger(nextActive) || nextActive < 1 || nextActive > 64) {
-      setMessage("Max active agents must be a whole number from 1 to 64.");
-      return;
-    }
-    if (!Number.isInteger(nextQuiet) || nextQuiet < 1 || nextQuiet > 60) {
-      setMessage("Quiet threshold must be a whole number from 1 to 60 minutes.");
-      return;
-    }
-    setBusy(true);
-    setMessage(null);
-    const exit = await save({
-      threadId: root.threadId,
-      request: {
-        enabled: true,
-        maxDepth: nextDepth,
-        maxActive: nextActive,
-        quietAfterMs: nextQuiet * 60_000,
-        scriptsForLeads: scripts,
-        expectedRevision: mode.revision,
-      },
-    });
-    setBusy(false);
-    if (exit._tag === "Failure") {
-      setMessage("Could not save settings.");
-      return;
-    }
-    if (exit.value._tag === "Done") {
-      setMessage("Settings saved.");
-      onChanged();
-      return;
-    }
-    setMessage(
-      exit.value._tag === "Stale"
-        ? "Settings changed in another window. Close and reopen to edit."
-        : exit.value.message,
-    );
-  };
 
   return (
     <div className="flex flex-col gap-5 text-sm">
@@ -874,54 +967,18 @@ function WorkspaceSettingsBody({
         </p>
       </div>
 
-      <div className="flex flex-col gap-3">
-        <label className="flex flex-col gap-1 text-xs">
-          <span>Max depth (1–6)</span>
-          <Input
-            size="sm"
-            inputMode="numeric"
-            value={depth}
-            disabled={!canOperate || mode === undefined}
-            onChange={(event) => setDepth(event.target.value)}
-          />
-        </label>
-        <label className="flex flex-col gap-1 text-xs">
-          <span>Max active agents (1–64)</span>
-          <Input
-            size="sm"
-            inputMode="numeric"
-            value={active}
-            disabled={!canOperate || mode === undefined}
-            onChange={(event) => setActive(event.target.value)}
-          />
-        </label>
-        <label className="flex flex-col gap-1 text-xs">
-          <span>Quiet watchdog (minutes, 1–60)</span>
-          <Input
-            size="sm"
-            inputMode="numeric"
-            value={quiet}
-            disabled={!canOperate || mode === undefined}
-            onChange={(event) => setQuiet(event.target.value)}
-          />
-        </label>
-        <label className="flex items-center justify-between gap-2 text-xs">
-          <span>Allow scripts for leads</span>
-          <Switch
-            checked={scripts}
-            disabled={!canOperate || mode === undefined}
-            onCheckedChange={setScripts}
-          />
-        </label>
-        {message === null ? null : <p className="text-xs text-muted-foreground">{message}</p>}
-        <Button
-          size="sm"
-          disabled={busy || !canOperate || mode === undefined}
-          onClick={() => void submit()}
-        >
-          {busy ? "Saving…" : "Save settings"}
-        </Button>
-      </div>
+      {mode === undefined ? (
+        <p role="status" className="text-xs text-muted-foreground">
+          Loading settings…
+        </p>
+      ) : (
+        <RuntimeLimitsForm
+          root={root}
+          loaded={mode}
+          canOperate={canOperate}
+          onChanged={onChanged}
+        />
+      )}
 
       <div className="border-t pt-4">
         {binding !== null ? (
@@ -960,6 +1017,142 @@ function WorkspaceSettingsBody({
         binding={binding}
         onSaved={onChanged}
       />
+    </div>
+  );
+}
+
+function RuntimeLimitsForm({
+  root,
+  loaded,
+  canOperate,
+  onChanged,
+}: {
+  readonly root: ScopedThreadRef;
+  readonly loaded: Mode;
+  readonly canOperate: boolean;
+  readonly onChanged: () => void;
+}) {
+  const save = useAtomSet(saveModeOnceAtom, { mode: "promiseExit" });
+  const [baseline, setBaseline] = useState(loaded);
+  const [depth, setDepth] = useState(String(loaded.maxDepth));
+  const [active, setActive] = useState(String(loaded.maxActive));
+  const [quiet, setQuiet] = useState(String(minutesOf(loaded)));
+  const [scripts, setScripts] = useState(loaded.scriptsForLeads);
+  const [message, setMessage] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const submit = async () => {
+    const nextDepth = Number(depth);
+    const nextActive = Number(active);
+    const nextQuiet = Number(quiet);
+    const depthChanged = nextDepth !== baseline.maxDepth;
+    const activeChanged = nextActive !== baseline.maxActive;
+    const quietChanged = nextQuiet !== minutesOf(baseline);
+    if (depthChanged && !inRange(nextDepth, MAX_DEPTH)) {
+      setMessage(`Max depth must be a whole number from ${MAX_DEPTH.min} to ${MAX_DEPTH.max}.`);
+      return;
+    }
+    if (activeChanged && !inRange(nextActive, MAX_ACTIVE)) {
+      setMessage(
+        `Max active agents must be a whole number from ${MAX_ACTIVE.min} to ${MAX_ACTIVE.max}.`,
+      );
+      return;
+    }
+    if (quietChanged && !inRange(nextQuiet, QUIET_MINUTES)) {
+      setMessage(
+        `Quiet threshold must be a whole number from ${QUIET_MINUTES.min} to ${QUIET_MINUTES.max} minutes.`,
+      );
+      return;
+    }
+    const changes = {
+      ...(depthChanged ? { maxDepth: nextDepth } : {}),
+      ...(activeChanged ? { maxActive: nextActive } : {}),
+      ...(quietChanged ? { quietAfterMs: nextQuiet * 60_000 } : {}),
+      ...(scripts === baseline.scriptsForLeads ? {} : { scriptsForLeads: scripts }),
+    };
+    if (Object.keys(changes).length === 0) {
+      setMessage("No changes to save.");
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    const exit = await save({
+      threadId: root.threadId,
+      request: { enabled: true, expectedRevision: baseline.revision, ...changes },
+    });
+    setBusy(false);
+    if (exit._tag === "Failure") {
+      setMessage("Could not save settings.");
+      return;
+    }
+    if (exit.value._tag === "Done") {
+      setBaseline(exit.value.mode);
+      setMessage("Settings saved.");
+      onChanged();
+      return;
+    }
+    setMessage(
+      exit.value._tag === "Stale"
+        ? "Settings changed in another window. Close and reopen to edit."
+        : exit.value.message,
+    );
+  };
+
+  return (
+    <div className="flex flex-col gap-3">
+      <label className="flex flex-col gap-1 text-xs">
+        <span>
+          Max depth ({MAX_DEPTH.min}–{MAX_DEPTH.max})
+        </span>
+        <Input
+          size="sm"
+          type="number"
+          inputMode="numeric"
+          min={MAX_DEPTH.min}
+          max={MAX_DEPTH.max}
+          value={depth}
+          disabled={!canOperate}
+          onChange={(event) => setDepth(event.target.value)}
+        />
+      </label>
+      <label className="flex flex-col gap-1 text-xs">
+        <span>
+          Max active agents ({MAX_ACTIVE.min}–{MAX_ACTIVE.max})
+        </span>
+        <Input
+          size="sm"
+          type="number"
+          inputMode="numeric"
+          min={MAX_ACTIVE.min}
+          max={MAX_ACTIVE.max}
+          value={active}
+          disabled={!canOperate}
+          onChange={(event) => setActive(event.target.value)}
+        />
+      </label>
+      <label className="flex flex-col gap-1 text-xs">
+        <span>
+          Quiet watchdog (minutes, {QUIET_MINUTES.min}–{QUIET_MINUTES.max})
+        </span>
+        <Input
+          size="sm"
+          type="number"
+          inputMode="numeric"
+          min={QUIET_MINUTES.min}
+          max={QUIET_MINUTES.max}
+          value={quiet}
+          disabled={!canOperate}
+          onChange={(event) => setQuiet(event.target.value)}
+        />
+      </label>
+      <label className="flex items-center justify-between gap-2 text-xs">
+        <span>Allow scripts for leads</span>
+        <Switch checked={scripts} disabled={!canOperate} onCheckedChange={setScripts} />
+      </label>
+      {message === null ? null : <p className="text-xs text-muted-foreground">{message}</p>}
+      <Button size="sm" disabled={busy || !canOperate} onClick={() => void submit()}>
+        {busy ? "Saving…" : "Save settings"}
+      </Button>
     </div>
   );
 }

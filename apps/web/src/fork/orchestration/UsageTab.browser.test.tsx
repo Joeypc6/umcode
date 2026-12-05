@@ -677,6 +677,27 @@ describe("roles view", () => {
     });
   });
 
+  it("moves and selects the reasoning effort with the arrow keys as one tab stop", async () => {
+    const { stub, screen } = await openRoles();
+    using _s = stub;
+    await using _m = screen;
+    await userEvent.click(page.getByRole("button", { name: "Add fallback to Reviewer" }));
+    const picker = page.getByRole("dialog");
+    await userEvent.click(picker.getByRole("button", { name: "Codex" }));
+    await userEvent.click(picker.getByRole("option", { name: /^GPT 6\.2 Sol/ }));
+    const effort = picker.getByRole("radiogroup", { name: "Reasoning effort" });
+    await expect.element(effort).toBeVisible();
+    const radios = effort.getByRole("radio").elements() as Array<HTMLElement>;
+    expect(radios.filter((radio) => radio.tabIndex === 0)).toHaveLength(1);
+    await expect.element(effort.getByRole("radio", { name: "Default" })).toBeChecked();
+    (effort.getByRole("radio", { name: "Default" }).element() as HTMLElement).focus();
+    await userEvent.keyboard("{ArrowRight}");
+    await expect.element(effort.getByRole("radio", { name: "Default" })).not.toBeChecked();
+    expect(radios.filter((radio) => radio.getAttribute("aria-checked") === "true")).toHaveLength(1);
+    await userEvent.keyboard("{ArrowLeft}");
+    await expect.element(effort.getByRole("radio", { name: "Default" })).toBeChecked();
+  });
+
   it("adds the first model to an unconfigured role", async () => {
     const { stub, screen } = await openRoles();
     using _s = stub;
