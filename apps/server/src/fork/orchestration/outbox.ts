@@ -130,7 +130,7 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
     if (!questionHolds(question, questionMode?.enabled === true)) {
       return yield* store.markOutbox(row.commandId, { _tag: "Abandoned", reason: QUESTION_CLOSED });
     }
-    if (row.kind === "question_answer" && barrierOver(row.threadId)) return current;
+    if (isQuestionNote && barrierOver(row.threadId)) return current;
     if (row.kind === "question_answer" && row.title === null && hasWaiter(row.subjectId!)) {
       return current;
     }

@@ -5,6 +5,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import { TestClock } from "effect/testing";
 
+import { lowerBarrier, raiseBarrier } from "./admission.ts";
 import { queued } from "./bubbleQueue.ts";
 import { member, Phase3World } from "./phase3.testkit.ts";
 import {
@@ -626,5 +627,50 @@ it.effect("never delivers an answer both by message and inline when a replay rac
     const outbox = yield* store.getOutbox(answerCommandId(questionId));
     expect(outbox).toMatchObject({ state: "sent" });
     expect(outbox?.delivery).not.toBe("inline");
+  }).pipe(provide(world));
+});
+
+it.effect("refuses inline claim on replay after a prior answer send attempt failed", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    const store = yield* OrchStore;
+    const first = yield* Effect.forkChild(
+      ask(L2, "Post-dispatch failure", { clientRequestId: "fail-1" }),
+    );
+    yield* settle;
+    yield* TestClock.adjust("41 seconds");
+    const pending = yield* Fiber.join(first);
+    const questionId = "questionId" in pending ? pending.questionId : "";
+
+    world.sendFailures = 1;
+    yield* answerQuestion(caller(L1), {
+      action: "answer",
+      questionId,
+      answer: "committed upstream",
+    } as never);
+    const failed = yield* store.getOutbox(answerCommandId(questionId));
+    expect(failed).toMatchObject({ state: "pending", attempts: 1 });
+
+    const replayed = yield* ask(L2, "Post-dispatch failure", { clientRequestId: "fail-1" });
+    expect(replayed).toMatchObject({ status: "pending" });
+    expect(yield* store.getOutbox(answerCommandId(questionId))).toMatchObject({
+      state: "pending",
+      attempts: 1,
+    });
+  }).pipe(provide(world));
+});
+
+it.effect("does not dispatch a parent_question note to a thread under a cancel barrier", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    raiseBarrier([L1], "cancel-tok");
+    const asking = yield* Effect.forkChild(ask(L2, "Under barrier"));
+    yield* settle;
+    yield* TestClock.adjust("41 seconds");
+    yield* Fiber.join(asking);
+    lowerBarrier([L1], "cancel-tok");
+    expect(world.sent.filter((note) => note.threadId === L1)).toHaveLength(0);
   }).pipe(provide(world));
 });

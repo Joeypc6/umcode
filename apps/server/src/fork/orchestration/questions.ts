@@ -181,6 +181,7 @@ const consumeInline = Effect.fn("OrchQuestions.consumeInline")(function* (row: Q
         const outbox = yield* store.getOutbox(answerCommandId(row.questionId));
         if (outbox === null) return true;
         if (outbox.state === "pending") {
+          if (outbox.attempts > 0) return false;
           yield* store.markOutbox(outbox.commandId, { _tag: "Sent", delivery: "inline" });
           return true;
         }
@@ -446,11 +447,10 @@ const withThreadLocks = <A, E, R>(
 ): Effect.Effect<A, E, R> =>
   ids.reduceRight((inner, id) => store.withThreadLock(id, inner), effect);
 
-/** Closes every question asked by `start`, its descendants and `extra`; a cancel is the one close that takes blocking questions too. */
-export const closeSubtree = Effect.fn("OrchQuestions.closeSubtree")(function* (
+/** Sorted thread ids in `start`'s stored subtree plus `extra`, bounded by SUBTREE_LIMIT. */
+export const subtreeThreadIds = Effect.fn("OrchQuestions.subtreeThreadIds")(function* (
   start: string,
   extra: Iterable<string>,
-  reason: string,
 ) {
   const store = yield* OrchStore;
   const found = new Set<string>([start, ...extra]);
@@ -462,7 +462,17 @@ export const closeSubtree = Effect.fn("OrchQuestions.closeSubtree")(function* (
       queue.push(child.threadId);
     }
   }
-  const sorted = [...found].toSorted();
+  return [...found].toSorted();
+});
+
+/** Closes every question asked by `start`, its descendants and `extra`; a cancel is the one close that takes blocking questions too. */
+export const closeSubtree = Effect.fn("OrchQuestions.closeSubtree")(function* (
+  start: string,
+  extra: Iterable<string>,
+  reason: string,
+) {
+  const store = yield* OrchStore;
+  const sorted = yield* subtreeThreadIds(start, extra);
   return yield* withThreadLocks(store, sorted, closeAskedBy(sorted, reason, "all"));
 });
 
