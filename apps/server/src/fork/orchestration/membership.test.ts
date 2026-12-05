@@ -395,7 +395,28 @@ it.effect("counts neither terminal delegates nor settled script workers after a 
           yield* jobs.setChild("script-root", name, child);
         }
         yield* jobs.appendSettle("script-root", "a", { outcome: { ok: true, value: 1 } });
+        for (const asker of ["sw-done", "sw-live"]) {
+          yield* store.questions.ask({
+            questionId: `q-${asker}`,
+            rootThreadId: "root",
+            askerThreadId: asker,
+            askerDepth: 1,
+            targetThreadId: "root",
+            question: `question from ${asker}`,
+            context: null,
+            options: [],
+            blocking: false,
+            requestNamespace: `provider:${asker}`,
+            clientRequestId: undefined,
+            noteText: "note",
+          });
+        }
         yield* bootScan("boot");
+        expect(yield* store.questions.get("q-sw-done")).toMatchObject({
+          status: "cancelled",
+          closeReason: "asker settled",
+        });
+        expect(yield* store.questions.get("q-sw-live")).toMatchObject({ status: "open" });
         const ended = (id: string) =>
           store.getMember(id).pipe(Effect.map((row) => row?.endedAt !== null));
         expect(yield* ended("kid-done")).toBe(true);

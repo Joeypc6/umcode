@@ -287,7 +287,6 @@ export function OpsStage({
                 undelivered={ops.undelivered ?? []}
                 holds={ops.holds}
                 flags={openFlags}
-                questions={ops.questions}
                 threadTitles={new Map(tree.map((node) => [node.threadId, node.title]))}
                 onOpenScripts={() => onSelectTab("scripts")}
                 onOpenPlan={() => onSelectTab("plan")}

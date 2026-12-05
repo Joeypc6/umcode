@@ -377,7 +377,6 @@ it.live("narrows the ops reply to the requested sections and refuses unknown nam
         "flags",
         "holds",
         "mode",
-        "questions",
         "roles",
         "summary",
         "todos",
@@ -1208,6 +1207,58 @@ it.live("emits a single plan-only ops/events SSE frame when only plan changes", 
       const seen = yield* Fiber.join(collected);
       const changed = seen.filter((event: any) => event.type === "changed") as Array<any>;
       expect(changed).toEqual([{ type: "changed", sections: ["plan"] }]);
+    }),
+  );
+});
+
+it.live("never batches questions with older ops sections in one SSE frame", () => {
+  const fake = world();
+  const LegacyOpsEvent = Schema.Struct({
+    type: Schema.Literal("changed"),
+    sections: Schema.Array(
+      Schema.Literals([
+        "mode",
+        "summary",
+        "tree",
+        "roles",
+        "burn",
+        "todos",
+        "holds",
+        "flags",
+        "achat",
+      ]),
+    ),
+  });
+  const decodeLegacy = Schema.decodeUnknownOption(LegacyOpsEvent);
+  return run(fake, (client, revoked) =>
+    Effect.gen(function* () {
+      const first = yield* Deferred.make<void>();
+      const gotBoth = yield* Deferred.make<void>();
+      let changedCount = 0;
+      const response = yield* client.get(`/api/fork/orchestration/threads/${ROOT}/ops/events`);
+      const collected = yield* events(response).pipe(
+        Stream.tap((event) =>
+          Effect.gen(function* () {
+            if (event.type === "ready") return yield* Deferred.succeed(first, undefined);
+            changedCount += 1;
+            if (changedCount >= 2) yield* Deferred.succeed(gotBoth, undefined);
+          }),
+        ),
+        Stream.runCollect,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.await(first);
+      Bus.publish({ type: "ops", rootThreadId: ROOT, sections: ["questions", "tree", "summary"] });
+      yield* Deferred.await(gotBoth);
+      yield* Deferred.succeed(revoked, undefined);
+      const seen = yield* Fiber.join(collected);
+      const changed = seen.filter((event: any) => event.type === "changed") as Array<any>;
+      expect(changed).toEqual([
+        { type: "changed", sections: ["tree", "summary"] },
+        { type: "changed", sections: ["questions"] },
+      ]);
+      expect(decodeLegacy(changed[0])._tag).toBe("Some");
+      expect(decodeLegacy(changed[1])._tag).toBe("None");
     }),
   );
 });

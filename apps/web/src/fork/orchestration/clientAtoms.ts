@@ -25,6 +25,8 @@ import {
   type PlanMutation,
   type PlanState,
   planStreamAt,
+  type QuestionsState,
+  questionsStreamAt,
   postFlagDismissAt,
   postTodoActionAt,
   putCooldownAt,
@@ -109,6 +111,7 @@ const NOT_FOUND_URL = "primary environment off" as const;
 
 const UNSUPPORTED_OPS: OpsState = { _tag: "Unsupported" };
 const UNSUPPORTED_PLAN: PlanState = { _tag: "Unsupported" };
+const UNSUPPORTED_QUESTIONS: QuestionsState = { _tag: "Unsupported" };
 
 const memberFetchAtomFamily = Atom.family((stamp: string) => {
   const [threadId = ""] = stamp.split("|");
@@ -194,6 +197,25 @@ export const planOpsAtomFamily = Atom.family((key: string) => {
   return orchestrationRuntime
     .atom(stream)
     .pipe(Atom.withLabel(`fork-orchestration:ops-plan:${key}`));
+});
+
+/** Questions ride their own read and event frame, so an older server never rejects the dock snapshot. */
+export const questionsOpsAtomFamily = Atom.family((key: string) => {
+  const { threadId } = parseThreadKey(key);
+  const stream = Effect.try({
+    try: () => ({
+      snapshot: threadUrl(threadId, "ops"),
+      events: threadUrl(threadId, "ops/events"),
+    }),
+    catch: () => NOT_FOUND_URL,
+  }).pipe(
+    Effect.map((urls) => questionsStreamAt(urls)),
+    Effect.orElseSucceed(() => Stream.make(UNSUPPORTED_QUESTIONS)),
+    Stream.unwrap,
+  );
+  return orchestrationRuntime
+    .atom(stream)
+    .pipe(Atom.withLabel(`fork-orchestration:ops-questions:${key}`));
 });
 
 const decodeKeys = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.String)));

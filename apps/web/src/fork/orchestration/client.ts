@@ -37,6 +37,7 @@ import {
   type OpsSection,
   OrchestrationErrorResponse,
   QuestionDetailResponse,
+  type QuestionView,
   RoleDeleteResponse,
   type RoleGuidelinesSaveRequest,
   RoleGuidelinesPreviewResponse,
@@ -338,7 +339,6 @@ export const DOCK_SECTIONS: ReadonlyArray<OpsSection> = [
   "holds",
   "flags",
   "achat",
-  "questions",
 ];
 
 /** Burn is costly, so only the mounted Burn view asks for it. */
@@ -357,7 +357,6 @@ export const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): Ops
   const flags = partial.flags ?? current.flags;
   const achat = partial.achat === undefined ? current.achat : partial.achat;
   const plan = partial.plan === undefined ? current.plan : partial.plan;
-  const questions = partial.questions ?? current.questions;
   return {
     version: current.version,
     mode: partial.mode ?? current.mode,
@@ -371,7 +370,6 @@ export const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): Ops
     ...(flags === undefined ? {} : { flags }),
     ...(achat === undefined ? {} : { achat }),
     ...(plan === undefined ? {} : { plan }),
-    ...(questions === undefined ? {} : { questions }),
   };
 };
 
@@ -428,45 +426,64 @@ export const opsStreamAt = (
 
 export type PlanState = Exclude<Fetched<PlanView>, { readonly _tag: "Failed" }>;
 
-export const fetchPlanAt = Effect.fn("orchestration.plan.fetch")(function* (url: string) {
+/** One section read alone; an older server rejects an unknown section with 400, which is terminal Unsupported. */
+const fetchSectionAt = Effect.fn("orchestration.section.fetch")(function* <A>(
+  url: string,
+  pick: (data: OpsPartialResponse) => A | undefined,
+) {
   const decode = Schema.decodeUnknownEffect(Schema.fromJsonString(OpsPartialResponse));
   const client = yield* HttpClient.HttpClient;
   const response = yield* client.get(url);
   if (response.status >= 500) return failed(response.status);
-  // Older servers reject unknown section "plan" with 400; treat as terminal Unsupported.
   if (response.status === 400) return UNSUPPORTED;
   if (!isJson(response.headers["content-type"])) return UNSUPPORTED;
   const text = yield* response.text;
   if (response.status === 200) {
     return yield* decode(text).pipe(
-      Effect.map((data): Fetched<PlanView> =>
-        data.plan === undefined ? UNSUPPORTED : { _tag: "Ok", data: data.plan },
-      ),
-      Effect.orElseSucceed((): Fetched<PlanView> => UNSUPPORTED),
+      Effect.map((data): Fetched<A> => {
+        const picked = pick(data);
+        return picked === undefined ? UNSUPPORTED : { _tag: "Ok", data: picked };
+      }),
+      Effect.orElseSucceed((): Fetched<A> => UNSUPPORTED),
     );
   }
   const error = yield* decodeError(text).pipe(Effect.option);
   if (Option.isNone(error)) return response.status === 404 ? UNSUPPORTED : failed(response.status);
-  if (response.status === 404) return { _tag: "NotFound" } as Fetched<PlanView>;
-  return { _tag: "Failed", message: error.value.message } as Fetched<PlanView>;
+  if (response.status === 404) return { _tag: "NotFound" } as Fetched<A>;
+  return { _tag: "Failed", message: error.value.message } as Fetched<A>;
 });
 
-export const planStreamAt = (
+export const fetchPlanAt = (url: string) => fetchSectionAt(url, (data) => data.plan);
+
+export type QuestionsState = Exclude<
+  Fetched<ReadonlyArray<QuestionView>>,
+  { readonly _tag: "Failed" }
+>;
+
+export const fetchQuestionsAt = (url: string) => fetchSectionAt(url, (data) => data.questions);
+
+const sectionStreamAt = <A>(
+  section: OpsSection,
+  fetchAt: (
+    url: string,
+  ) => Effect.Effect<Fetched<A>, HttpClientError.HttpClientError, HttpClient.HttpClient>,
   urls: { readonly snapshot: string; readonly events: string },
-  timing: Timing = DEFAULT_TIMING,
-): Stream.Stream<PlanState, never, HttpClient.HttpClient> =>
+  timing: Timing,
+): Stream.Stream<Exclude<Fetched<A>, { readonly _tag: "Failed" }>, never, HttpClient.HttpClient> =>
   Stream.unwrap(
     Effect.sync(() => {
-      const planUrl = sectionsUrl(urls.snapshot, ["plan"]);
-      let last: PlanState | null = null;
-      const load = Effect.fn("orchestration.plan.load")(function* () {
-        const result = yield* readWithRetry(fetchPlanAt(planUrl), timing.read);
+      const sectionUrl = sectionsUrl(urls.snapshot, [section]);
+      let last: Exclude<Fetched<A>, { readonly _tag: "Failed" }> | null = null;
+      const load = Effect.fn("orchestration.section.load")(function* () {
+        const result = yield* readWithRetry(fetchAt(sectionUrl), timing.read);
         if (result._tag === "Failed") return last;
         return (last = result);
       });
       const events = eventsAt(urls.events, OpsEvent).pipe(
         Stream.mapEffect((event) =>
-          event.type === "ready" || event.sections.includes("plan") ? load() : Effect.succeed(null),
+          event.type === "ready" || event.sections.includes(section)
+            ? load()
+            : Effect.succeed(null),
         ),
         Stream.filterMap((state) => (state === null ? Result.failVoid : Result.succeed(state))),
       );
@@ -483,6 +500,17 @@ export const planStreamAt = (
       ).pipe(Stream.retry(timing.reconnect), Stream.orDie);
     }),
   );
+
+export const planStreamAt = (
+  urls: { readonly snapshot: string; readonly events: string },
+  timing: Timing = DEFAULT_TIMING,
+) => sectionStreamAt("plan", fetchPlanAt, urls, timing);
+
+/** Questions are read alone so an older server's 400 on the unknown section never costs the dock snapshot. */
+export const questionsStreamAt = (
+  urls: { readonly snapshot: string; readonly events: string },
+  timing: Timing = DEFAULT_TIMING,
+) => sectionStreamAt("questions", fetchQuestionsAt, urls, timing);
 
 const decodeMode = Schema.decodeUnknownEffect(Schema.fromJsonString(ModeResponse));
 

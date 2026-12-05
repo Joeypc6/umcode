@@ -249,7 +249,7 @@ export function OrchestratorWorkspace({
   const rootNode = tree.find((node) => node.threadId === root.threadId);
   const decisionCount = planBadgeCount(ops?.holds);
   const openFlags = ops?.flags ?? [];
-  const waitingInput = selection.sortedMembers.filter(needsOwnerInput);
+  const waitingInput = tree.filter(needsOwnerInput);
   const attentionCount = decisionCount + waitingInput.length + openFlags.length;
   const cooldownCount = ops?.roles?.cooldowns.length ?? 0;
 
@@ -666,11 +666,16 @@ export function OrchestratorWorkspace({
                   size="xs"
                   variant="outline"
                   onClick={() => {
+                    if (firstInput.threadId === root.threadId) {
+                      setCoordExpanded(false);
+                      if (isMobile) setMobileView("coord");
+                      return;
+                    }
                     selectAgent(firstInput.threadId);
                     setFocusedPaneId(firstInput.threadId);
                   }}
                 >
-                  Focus agent
+                  {firstInput.threadId === root.threadId ? "Open chat" : "Focus agent"}
                 </Button>
               ) : (
                 <Button size="xs" variant="outline" onClick={() => selectOpsTab("todos")}>

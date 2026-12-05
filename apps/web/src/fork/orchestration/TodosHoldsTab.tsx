@@ -1,6 +1,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
-import { useAtomSet } from "@effect/atom-react";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { threadKey } from "@t3tools/client-runtime/state/entities";
 import {
   AuthOrchestrationOperateScope,
   type ScopedThreadRef,
@@ -8,6 +9,8 @@ import {
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
+import { AsyncResult } from "effect/reactivity";
 import {
   ChevronRightIcon,
   CircleCheckIcon,
@@ -30,7 +33,7 @@ import { cn } from "~/lib/utils";
 import { useEnvironmentScope } from "~/state/session";
 import { buildThreadRouteParams } from "~/threadRoutes";
 import type { Mutated } from "./client";
-import { flagDismissAtom, todoActionAtom } from "./clientAtoms";
+import { flagDismissAtom, questionsOpsAtomFamily, todoActionAtom } from "./clientAtoms";
 import {
   checklistProgress,
   dismissibleFlag,
@@ -51,6 +54,8 @@ import type {
   TodoItem,
   UndeliveredUnpark,
 } from "./wire";
+
+const NO_QUESTIONS: ReadonlyArray<QuestionView> = [];
 
 const STALE_MESSAGE = "Changed elsewhere; reloaded.";
 
@@ -581,7 +586,6 @@ export function TodosHoldsTab({
   undelivered,
   holds,
   flags,
-  questions,
   threadTitles,
   onOpenScripts,
   onOpenPlan,
@@ -594,7 +598,6 @@ export function TodosHoldsTab({
   readonly undelivered: ReadonlyArray<UndeliveredUnpark>;
   readonly holds: HoldsView | undefined;
   readonly flags: ReadonlyArray<FlagView>;
-  readonly questions?: ReadonlyArray<QuestionView> | undefined;
   readonly threadTitles: ReadonlyMap<string, string>;
   readonly onOpenScripts: () => void;
   readonly onOpenPlan?: () => void;
@@ -605,6 +608,10 @@ export function TodosHoldsTab({
   const act = useAtomSet(todoActionAtom, { mode: "promiseExit" });
   const dismiss = useAtomSet(flagDismissAtom, { mode: "promiseExit" });
   const openThread = useOpenThread(shown, panelRef, onOpenThread);
+  const fetchedQuestions = Option.getOrUndefined(
+    AsyncResult.value(useAtomValue(questionsOpsAtomFamily(threadKey(shown)))),
+  );
+  const questions = fetchedQuestions?._tag === "Ok" ? fetchedQuestions.data : NO_QUESTIONS;
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -695,7 +702,7 @@ export function TodosHoldsTab({
           actions={actions}
         />
       )}
-      <AgentQuestions questions={questions ?? []} rootThreadId={shown.threadId} titleOf={titleOf} />
+      <AgentQuestions questions={questions} rootThreadId={shown.threadId} titleOf={titleOf} />
     </div>
   );
 }

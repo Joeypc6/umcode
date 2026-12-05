@@ -270,6 +270,7 @@ const endWorkerOf = Effect.fn("OrchAdmission.endWorker")(function* (childRunId: 
   if (member === null || member.endedAt !== null) return;
   const at = DateTime.formatIso(yield* DateTime.now);
   if (yield* store.markEnded(member.threadId, at)) {
+    yield* store.questions.cancelAsked([member.threadId], "asker settled", "non_blocking");
     publishSummary(member.rootThreadId);
     Bus.publish({ type: "ops", rootThreadId: member.rootThreadId, sections: ["tree"] });
     if (

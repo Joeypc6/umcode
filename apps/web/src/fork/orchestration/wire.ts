@@ -564,7 +564,6 @@ export const OpsResponse = Schema.Struct({
   flags: Schema.optionalKey(Schema.Array(FlagView)),
   achat: Schema.optionalKey(Schema.NullOr(AChatBindingInfo)),
   plan: Schema.optionalKey(PlanView),
-  questions: Schema.optionalKey(Schema.Array(QuestionView)),
 });
 export type OpsResponse = typeof OpsResponse.Type;
 

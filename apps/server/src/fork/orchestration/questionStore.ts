@@ -3,7 +3,7 @@ import type * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 
 import * as Bus from "./bus.ts";
-import { signalWaiter } from "./questionWaiters.ts";
+import { signalClosed } from "./questionWaiters.ts";
 import type { OrchStoreError, OutboxInput, OutboxRow } from "./store.ts";
 import {
   QUESTION_OPEN_PER_ASKER,
@@ -28,6 +28,7 @@ export const QUESTION_MIGRATION: ReadonlyArray<string> = [
     context            TEXT CHECK (context IS NULL OR length(context) <= 4000),
     options_json       TEXT,
     blocking           INTEGER NOT NULL CHECK (blocking IN (0, 1)),
+    retargeted         INTEGER NOT NULL DEFAULT 0 CHECK (retargeted IN (0, 1)),
     status             TEXT NOT NULL CHECK (status IN ('open','answered','cancelled','unanswerable')),
     answer             TEXT CHECK (answer IS NULL OR length(answer) <= 4000),
     answered_by        TEXT,
@@ -94,6 +95,7 @@ export interface QuestionRow {
   readonly context: string | null;
   readonly options: ReadonlyArray<QuestionOption>;
   readonly blocking: boolean;
+  readonly retargeted: boolean;
   readonly status: QuestionStatus;
   readonly answer: string | null;
   readonly answeredBy: string | null;
@@ -117,6 +119,7 @@ interface QuestionDb {
   readonly context: string | null;
   readonly options_json: string | null;
   readonly blocking: number;
+  readonly retargeted: number;
   readonly status: QuestionStatus;
   readonly answer: string | null;
   readonly answered_by: string | null;
@@ -150,6 +153,7 @@ const toQuestion = (row: QuestionDb): QuestionRow => ({
   context: row.context,
   options: parseOptions(row.options_json),
   blocking: row.blocking === 1,
+  retargeted: row.retargeted === 1,
   status: row.status,
   answer: row.answer,
   answeredBy: row.answered_by,
@@ -200,7 +204,8 @@ export type AskOutcome =
   | { readonly _tag: "Created"; readonly row: QuestionRow; readonly outbox: OutboxRow }
   | { readonly _tag: "Replayed"; readonly row: QuestionRow }
   | { readonly _tag: "AskerCap" }
-  | { readonly _tag: "RootCap" };
+  | { readonly _tag: "RootCap" }
+  | { readonly _tag: "RootOff" };
 
 export interface AnsweredRow {
   readonly row: QuestionRow;
@@ -228,7 +233,10 @@ export type EscalateOutcome =
   | { readonly _tag: "Missing" }
   | { readonly _tag: "NotTarget"; readonly row: QuestionRow }
   | { readonly _tag: "Closed"; readonly row: QuestionRow }
-  | { readonly _tag: "AlreadyEscalated"; readonly row: QuestionRow };
+  | { readonly _tag: "AlreadyEscalated"; readonly row: QuestionRow }
+  | { readonly _tag: "AskerCap" }
+  | { readonly _tag: "RootCap" }
+  | { readonly _tag: "RootOff" };
 
 export type RetargetOutcome =
   | {
@@ -281,7 +289,7 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
   const wake = (rows: ReadonlyArray<QuestionRow>) =>
     sql.afterCommit(
       Effect.sync(() => {
-        for (const row of rows) signalWaiter(row.questionId, "closed");
+        for (const row of rows) signalClosed(row.questionId);
       }),
     );
 
@@ -338,6 +346,31 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
       Effect.map((row) => (row !== null && row.rootThreadId === rootThreadId ? row : null)),
     );
 
+  /** Inside the caller's transaction: refuses a root switched off or deleted, then both open-question caps. */
+  const admit = Effect.fn("OrchQuestions.admit")(function* (
+    rootThreadId: string,
+    askerThreadId: string,
+    escalated: boolean,
+  ) {
+    const [mode] = yield* sql<{
+      readonly n: number;
+    }>`SELECT count(*) AS n FROM fork_orch_modes
+      WHERE thread_id = ${rootThreadId} AND enabled = 1 AND deleted_at IS NULL`;
+    if ((mode?.n ?? 0) === 0) return "RootOff" as const;
+    const [own] = yield* sql<{
+      readonly n: number;
+    }>`SELECT count(*) AS n FROM fork_orch_questions
+      WHERE asker_thread_id = ${askerThreadId} AND status = 'open'
+        AND (escalated_from IS NOT NULL) = ${escalated ? 1 : 0}`;
+    if ((own?.n ?? 0) >= QUESTION_OPEN_PER_ASKER) return "AskerCap" as const;
+    const [total] = yield* sql<{
+      readonly n: number;
+    }>`SELECT count(*) AS n FROM fork_orch_questions
+      WHERE root_thread_id = ${rootThreadId} AND status = 'open'`;
+    if ((total?.n ?? 0) >= QUESTION_OPEN_PER_ROOT) return "RootCap" as const;
+    return null;
+  });
+
   const ask = (input: AskInput): StoreResult<AskOutcome> =>
     guard(
       "Could not save the question.",
@@ -357,16 +390,8 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
             const same = open.find((row) => normalizeQuestion(row.question) === wanted);
             if (same !== undefined) return { _tag: "Replayed", row: toQuestion(same) } as const;
           }
-          const [own] = yield* sql<{
-            readonly n: number;
-          }>`SELECT count(*) AS n FROM fork_orch_questions
-            WHERE asker_thread_id = ${input.askerThreadId} AND status = 'open' AND escalated_from IS NULL`;
-          if ((own?.n ?? 0) >= QUESTION_OPEN_PER_ASKER) return { _tag: "AskerCap" } as const;
-          const [total] = yield* sql<{
-            readonly n: number;
-          }>`SELECT count(*) AS n FROM fork_orch_questions
-            WHERE root_thread_id = ${input.rootThreadId} AND status = 'open'`;
-          if ((total?.n ?? 0) >= QUESTION_OPEN_PER_ROOT) return { _tag: "RootCap" } as const;
+          const refused = yield* admit(input.rootThreadId, input.askerThreadId, false);
+          if (refused !== null) return { _tag: refused } as const;
           yield* sql`INSERT INTO fork_orch_questions (
               question_id, root_thread_id, asker_thread_id, asker_depth, target_thread_id, escalated_from,
               question, context, options_json, blocking, status, request_namespace, client_request_id,
@@ -500,6 +525,8 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
           if (origin.status !== "open") return { _tag: "Closed", row: origin } as const;
           if (origin.escalatedAs !== null)
             return { _tag: "AlreadyEscalated", row: origin } as const;
+          const refused = yield* admit(origin.rootThreadId, input.by, true);
+          if (refused !== null) return { _tag: refused } as const;
           const at = yield* now;
           const built = input.build(origin);
           yield* sql`INSERT INTO fork_orch_questions (
@@ -567,8 +594,9 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
           if (row === null || row.status !== "open") return { _tag: "Closed" } as const;
           const at = yield* now;
           const moved = yield* sql<QuestionDb>`UPDATE fork_orch_questions
-            SET target_thread_id = ${input.targetThreadId}, revision = revision + 1
+            SET target_thread_id = ${input.targetThreadId}, retargeted = 1, revision = revision + 1
             WHERE question_id = ${row.questionId} AND status = 'open' AND revision = ${row.revision}
+              AND retargeted = 0
             RETURNING *`;
           if (moved[0] === undefined) return { _tag: "Closed" } as const;
           const outbox = yield* insertOutbox(
@@ -610,10 +638,17 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
           const row = yield* read(input.questionId);
           if (row === null || row.status !== "open") return [];
           const at = yield* now;
-          const closedRows: Array<AnsweredRow> = [];
+          const closedQuestions: Array<QuestionRow> = [];
           for (const entry of yield* chainBelow(row)) {
             const closed = yield* close(entry, "unanswerable", at, { reason: input.reason });
-            if (closed === null) continue;
+            if (closed !== null) closedQuestions.push(closed);
+          }
+          yield* abandonOutbox(
+            closedQuestions.map((entry) => entry.questionId),
+            at,
+          );
+          const closedRows: Array<AnsweredRow> = [];
+          for (const closed of closedQuestions) {
             closedRows.push({
               row: closed,
               outbox: yield* note(
@@ -625,10 +660,6 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
               ),
             });
           }
-          yield* abandonOutbox(
-            closedRows.map((entry) => entry.row.questionId),
-            at,
-          );
           yield* wake(closedRows.map((entry) => entry.row));
           yield* publish(row.rootThreadId);
           return closedRows;
@@ -680,7 +711,13 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
           const rows = yield* sql<QuestionDb>`SELECT * FROM fork_orch_questions
             WHERE status = 'open' AND asker_thread_id IN (SELECT value FROM json_each(${ids(threadIds)}))
               AND (${scope === "all" ? 1 : 0} = 1 OR blocking = 0)`;
-          return { rows: yield* cancelRows(rows, reason, at) };
+          const closed = yield* cancelRows(rows, reason, at);
+          if (scope === "all") {
+            yield* sql`UPDATE fork_orch_outbox SET state = 'abandoned', last_error = ${QUESTION_CLOSED}, updated_at = ${at}
+              WHERE kind = 'question_answer' AND state = 'pending'
+                AND thread_id IN (SELECT value FROM json_each(${ids(threadIds)}))`;
+          }
+          return { rows: closed };
         }),
       ),
     );

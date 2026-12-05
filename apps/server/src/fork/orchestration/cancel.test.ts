@@ -1553,3 +1553,45 @@ it.effect("closes the questions of the caller's own cancelled task", () => {
     expect(yield* store.questions.get("q-own")).toMatchObject({ status: "cancelled" });
   }).pipe(Effect.provide(env(fake)));
 });
+
+it.effect("keeps the open questions of a subtree whose stop was rejected", () => {
+  const fake = tree();
+  const run = () =>
+    Effect.fail({
+      _tag: "OrchestratorMcpFailure",
+      code: "task_not_cancellable",
+      message: "upstream refused",
+    } as never);
+  return Effect.gen(function* () {
+    const store = yield* seed;
+    yield* askFrom(store, "q-kept", "leaf", "worker");
+    const exit = yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
+      Effect.exit,
+    );
+    expect(Exit.isFailure(exit)).toBe(true);
+    expect(yield* store.questions.get("q-kept")).toMatchObject({ status: "open" });
+    expect(yield* store.getOutbox("command:umcode-orch:parent-question:q-kept")).toMatchObject({
+      state: "pending",
+    });
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("abandons a queued answer note to a cancelled child", () => {
+  const fake = tree();
+  const { run } = recorder();
+  return Effect.gen(function* () {
+    const store = yield* seed;
+    yield* askFrom(store, "q-answered", "leaf", "worker");
+    const answered = yield* store.questions.answer({
+      questionId: "q-answered",
+      by: "worker",
+      answer: "go left",
+      textFor: () => "answer note",
+    });
+    expect(answered._tag).toBe("Answered");
+    const note = "command:umcode-orch:question-answer:q-answered";
+    expect(yield* store.getOutbox(note)).toMatchObject({ state: "pending", threadId: "leaf" });
+    yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run);
+    expect(yield* store.getOutbox(note)).toMatchObject({ state: "abandoned" });
+  }).pipe(Effect.provide(env(fake)));
+});

@@ -6,19 +6,25 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 
-import { requestBubble } from "./bubbleUp.ts";
 import { linkOf } from "./context.ts";
 import { deliver } from "./outbox.ts";
 import {
   answerNote,
   askNote,
+  bubbleForClosed,
   escalatedNotice,
   retargetQuestion,
   roleLabelOf,
   targetOf,
 } from "./questionNotes.ts";
 import { answerCommandId, type QuestionRow } from "./questionStore.ts";
-import { registerWaiter, signalWaiter, unregisterWaiter } from "./questionWaiters.ts";
+import {
+  claimWaiter,
+  registerWaiter,
+  signalClosed,
+  unregisterWaiter,
+  type Waiter,
+} from "./questionWaiters.ts";
 import { OrchStore } from "./store.ts";
 import {
   QUESTION_INLINE_WAIT_MS,
@@ -42,6 +48,8 @@ const PENDING_BLOCKING = (questionId: string) =>
 const PENDING_NON_BLOCKING =
   "Continue; the answer arrives as a message. Don't redo work if it confirms your assumption.";
 const PENDING_WORKER = "Proceed on a stated assumption; your attempt ends with your turn.";
+
+const ROOT_OFF = "Orchestrator Mode is off for this tree; ask nobody.";
 
 const refuse = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
@@ -82,17 +90,6 @@ export const detailOf = (row: QuestionRow): QuestionDetail => ({
   answeredBy: row.answeredBy,
   closeReason: row.closeReason,
   closedAt: row.closedAt,
-});
-
-/** Re-checks every parent whose child just had a question close, so a held hand-up can run. */
-const bubbleForClosed = Effect.fn("OrchQuestions.bubbleForClosed")(function* (
-  rows: ReadonlyArray<QuestionRow>,
-) {
-  const store = yield* OrchStore;
-  for (const asker of new Set(rows.map((row) => row.askerThreadId))) {
-    const member = yield* store.getMember(asker).pipe(Effect.orElseSucceed(() => null));
-    if (member !== null) requestBubble(member.parentThreadId);
-  }
 });
 
 const memberOf = Effect.fn("OrchQuestions.member")(function* (caller: QuestionCaller) {
@@ -147,31 +144,29 @@ const resultOf = (caller: QuestionCaller, row: QuestionRow): QuestionToolResult 
   }
 };
 
-/** Waits for the question to close: a deferred the answerer completes, a 2-second row poll as a safety net, and a bounded timeout. */
-const waitInline = Effect.fn("OrchQuestions.waitInline")(function* (questionId: string) {
+/** Waits for the question to close: the registered waiter an answerer completes, a 2-second row poll as a safety net, and a bounded timeout. */
+const awaitClosed = Effect.fn("OrchQuestions.awaitClosed")(function* (
+  questionId: string,
+  waiter: Waiter,
+) {
   const store = yield* OrchStore;
-  const waiter = registerWaiter(questionId);
   const poll = Effect.gen(function* () {
     for (;;) {
       yield* Effect.sleep(POLL_EVERY);
       const row = yield* store.questions.get(questionId).pipe(Effect.orElseSucceed(() => null));
       if (row === null || row.status !== "open") {
-        signalWaiter(questionId, "closed");
+        signalClosed(questionId);
         return;
       }
     }
   });
   const poller = yield* Effect.forkChild(poll, { startImmediately: true });
-  return yield* Deferred.await(waiter).pipe(
+  yield* Deferred.await(waiter.deferred).pipe(
     Effect.timeoutOption(Duration.millis(QUESTION_INLINE_WAIT_MS)),
-    Effect.map((outcome) =>
-      Option.isSome(outcome) || !signalWaiter(questionId, "timeout") ? "closed" : "timeout",
-    ),
-    Effect.ensuring(
-      Fiber.interrupt(poller).pipe(
-        Effect.andThen(Effect.sync(() => unregisterWaiter(questionId, waiter))),
-      ),
-    ),
+    Effect.map((outcome) => {
+      if (Option.isNone(outcome)) claimWaiter(waiter, "timeout");
+    }),
+    Effect.ensuring(Fiber.interrupt(poller)),
   );
 });
 
@@ -194,7 +189,8 @@ export const askParent = Effect.fn("OrchQuestions.askParent")(function* (
       "You are the root: ask the owner in chat or with t3_orch_plan decision_add.",
     );
   }
-  if (input.question === undefined) return yield* refuse("ask_parent needs question.");
+  const text = input.question;
+  if (text === undefined) return yield* refuse("ask_parent needs question.");
   const member = yield* memberOf(caller);
   const target = yield* targetOf(member);
   if (target === null) {
@@ -210,43 +206,69 @@ export const askParent = Effect.fn("OrchQuestions.askParent")(function* (
   const blocking = input.blocking ?? true;
   const context = input.context === undefined || input.context === "" ? null : input.context;
   const options = input.options ?? [];
-  const outcome = yield* store.withThreadLock(
-    target.threadId,
-    store.questions.ask({
-      questionId,
-      rootThreadId: member.rootThreadId,
-      askerThreadId: member.threadId,
-      askerDepth: member.depth,
-      targetThreadId: target.threadId,
-      question: input.question,
-      context,
-      options,
-      blocking,
-      requestNamespace: caller.requestNamespace,
-      clientRequestId: input.clientRequestId,
-      noteText: askNote(
-        { questionId, question: input.question, context, options, blocking },
-        { threadId: member.threadId, depth: member.depth, roleLabel: roleLabelOf(member) },
-        target.depth,
-      ),
-    }),
+  const held: Array<{ readonly id: string; readonly waiter: Waiter }> = [];
+  const hold = (id: string) => {
+    const waiter = registerWaiter(id);
+    held.push({ id, waiter });
+    return waiter;
+  };
+  return yield* Effect.gen(function* () {
+    // Registered before the insert, so an answer that commits at any later point finds the waiter.
+    let waiter = hold(questionId);
+    const outcome = yield* store.withThreadLock(
+      target.threadId,
+      store.questions.ask({
+        questionId,
+        rootThreadId: member.rootThreadId,
+        askerThreadId: member.threadId,
+        askerDepth: member.depth,
+        targetThreadId: target.threadId,
+        question: text,
+        context,
+        options,
+        blocking,
+        requestNamespace: caller.requestNamespace,
+        clientRequestId: input.clientRequestId,
+        noteText: askNote(
+          { questionId, question: text, context, options, blocking },
+          { threadId: member.threadId, depth: member.depth, roleLabel: roleLabelOf(member) },
+          target.depth,
+        ),
+      }),
+    );
+    if (outcome._tag === "AskerCap") {
+      return yield* refuse(
+        `You have ${QUESTION_OPEN_PER_ASKER} open questions; wait for answers or end your turn.`,
+      );
+    }
+    if (outcome._tag === "RootCap") {
+      return yield* refuse(
+        `This tree has ${QUESTION_OPEN_PER_ROOT} open questions; wait for answers or end your turn.`,
+      );
+    }
+    if (outcome._tag === "RootOff") return yield* refuse(ROOT_OFF);
+    if (outcome._tag === "Replayed") {
+      for (const entry of held) unregisterWaiter(entry.id, entry.waiter);
+      held.length = 0;
+      waiter = hold(outcome.row.questionId);
+    }
+    if (outcome._tag === "Created") yield* deliver(outcome.outbox).pipe(Effect.ignore);
+    const current = (yield* store.questions.get(outcome.row.questionId)) ?? outcome.row;
+    if (current.status === "open") yield* awaitClosed(current.questionId, waiter);
+    const after = (yield* store.questions.get(current.questionId)) ?? current;
+    // A timed-out wait leaves the answer to its note, so it is never delivered twice.
+    if (waiter.claimed === "timeout" && after.status === "answered") {
+      return resultOf(caller, { ...after, status: "open" });
+    }
+    yield* consumeInline(after);
+    return resultOf(caller, after);
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        for (const entry of held) unregisterWaiter(entry.id, entry.waiter);
+      }),
+    ),
   );
-  if (outcome._tag === "AskerCap") {
-    return yield* refuse(
-      `You have ${QUESTION_OPEN_PER_ASKER} open questions; wait for answers or end your turn.`,
-    );
-  }
-  if (outcome._tag === "RootCap") {
-    return yield* refuse(
-      `This tree has ${QUESTION_OPEN_PER_ROOT} open questions; wait for answers or end your turn.`,
-    );
-  }
-  if (outcome._tag === "Created") yield* deliver(outcome.outbox).pipe(Effect.ignore);
-  if (outcome.row.status !== "open") return resultOf(caller, outcome.row);
-  yield* waitInline(outcome.row.questionId);
-  const after = (yield* store.questions.get(outcome.row.questionId)) ?? outcome.row;
-  yield* consumeInline(after);
-  return resultOf(caller, after);
 });
 
 export const answerQuestion = Effect.fn("OrchQuestions.answer")(function* (
@@ -276,7 +298,7 @@ export const answerQuestion = Effect.fn("OrchQuestions.answer")(function* (
   }
   let inline = false;
   for (const { row, outbox } of outcome.answered) {
-    const claimed = signalWaiter(row.questionId, "closed");
+    const claimed = signalClosed(row.questionId);
     if (row.questionId === input.questionId) inline = claimed;
     if (!claimed) yield* deliver(outbox).pipe(Effect.ignore);
   }
@@ -358,6 +380,16 @@ export const escalateQuestion = Effect.fn("OrchQuestions.escalate")(function* (
       return yield* refuse(
         `Question ${input.questionId} already went up as ${outcome.row.escalatedAs}.`,
       );
+    case "AskerCap":
+      return yield* refuse(
+        `You have ${QUESTION_OPEN_PER_ASKER} open escalations; wait for answers or answer one yourself.`,
+      );
+    case "RootCap":
+      return yield* refuse(
+        `This tree has ${QUESTION_OPEN_PER_ROOT} open questions; wait for answers or answer one yourself.`,
+      );
+    case "RootOff":
+      return yield* refuse(ROOT_OFF);
     case "Escalated":
       break;
   }
@@ -419,7 +451,7 @@ export const retargetQuestionsOf = Effect.fn("OrchQuestions.retargetQuestionsOf"
 ) {
   const store = yield* OrchStore;
   for (const row of yield* store.questions.openFor(threadId)) {
-    const notes = yield* retargetQuestion(row, false);
+    const notes = yield* retargetQuestion(row);
     for (const note of notes) yield* deliver(note).pipe(Effect.ignore);
   }
 });

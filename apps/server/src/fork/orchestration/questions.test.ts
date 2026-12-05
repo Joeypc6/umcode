@@ -1,10 +1,11 @@
 import { expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import { TestClock } from "effect/testing";
 
-import { deliver } from "./outbox.ts";
+import { queued } from "./bubbleQueue.ts";
 import { member, Phase3World } from "./phase3.testkit.ts";
 import {
   answerQuestion,
@@ -15,7 +16,6 @@ import {
   retargetQuestionsOf,
   type QuestionCaller,
 } from "./questions.ts";
-import { retargetQuestion } from "./questionNotes.ts";
 import { hasWaiter, resetWaitersForTests } from "./questionWaiters.ts";
 import { layerMemory, OrchStore } from "./store.ts";
 import { layerWithRoots } from "./testkit.ts";
@@ -365,12 +365,174 @@ it.effect("moves a question once when its target is gone, then closes it as unan
     const [row] = yield* openFor(L2);
     world.thread(L2, { deletedAt: "2026-01-01T00:00:00.000Z" } as never);
     yield* retargetQuestionsOf(L2);
-    const moved = yield* store.questions.get(row!.questionId);
-    expect(moved).toMatchObject({ targetThreadId: L1, status: "open" });
-    const notes = yield* retargetQuestion(moved!, true);
-    for (const note of notes) yield* deliver(note).pipe(Effect.ignore);
-    expect(yield* store.questions.get(row!.questionId)).toMatchObject({ status: "unanswerable" });
+    expect(yield* store.questions.get(row!.questionId)).toMatchObject({
+      targetThreadId: L1,
+      status: "open",
+      retargeted: true,
+    });
+    world.thread(L1, { deletedAt: "2026-01-01T00:00:00.000Z" } as never);
+    queued.clear();
+    yield* retargetQuestionsOf(L1);
+    expect(yield* store.questions.get(row!.questionId)).toMatchObject({
+      status: "unanswerable",
+      retargeted: true,
+    });
+    expect(
+      yield* store.getOutbox(
+        `command:umcode-orch:question-unanswerable:${encodeURIComponent(row!.questionId)}`,
+      ),
+    ).toMatchObject({ state: "sent", threadId: L3 });
+    expect(
+      world.sent.some((note) => note.threadId === L3 && note.text.includes("cannot be answered")),
+    ).toBe(true);
+    expect(queued.has(L2)).toBe(true);
     expect(yield* Fiber.join(fiber)).toMatchObject({ status: "unanswerable" });
+  }).pipe(provide(world));
+});
+
+it.effect("delivers a fast answer inline only while the first note is still sending", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    const store = yield* OrchStore;
+    const gate = yield* Deferred.make<void>();
+    world.beforeSend = (input) => (input.threadId === ROOT ? Deferred.await(gate) : Effect.void);
+    const fiber = yield* Effect.forkChild(ask(L1, "Fast one?"));
+    yield* settle;
+    const [row] = yield* openFor(ROOT);
+    expect(row).toBeDefined();
+    expect(world.sent).toEqual([]);
+    const given = yield* answerQuestion(caller(ROOT, "root"), {
+      action: "answer",
+      questionId: row!.questionId,
+      answer: "fast",
+    } as never);
+    expect(given).toMatchObject({ status: "answered", delivered: "inline" });
+    yield* Deferred.succeed(gate, undefined);
+    expect(yield* Fiber.join(fiber)).toMatchObject({ status: "answered", answer: "fast" });
+    expect(world.sent.filter((note) => note.threadId === L1)).toEqual([]);
+    expect(
+      yield* store.getOutbox(
+        `command:umcode-orch:question-answer:${encodeURIComponent(row!.questionId)}`,
+      ),
+    ).toMatchObject({ state: "sent", delivery: "inline" });
+  }).pipe(provide(world));
+});
+
+it.effect("serves concurrent replays of one question without clobbering each other's wait", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    const input = { action: "ask_parent", question: "Replay?", clientRequestId: "req-9" } as never;
+    const first = yield* Effect.forkChild(askParent(caller(L1), input));
+    yield* settle;
+    const second = yield* Effect.forkChild(askParent(caller(L1), input));
+    const third = yield* Effect.forkChild(askParent(caller(L1), input));
+    yield* settle;
+    const [row] = yield* openFor(ROOT);
+    expect(yield* openFor(ROOT)).toHaveLength(1);
+    const given = yield* answerQuestion(caller(ROOT, "root"), {
+      action: "answer",
+      questionId: row!.questionId,
+      answer: "once",
+    } as never);
+    expect(given).toMatchObject({ status: "answered", delivered: "inline" });
+    for (const fiber of [first, second, third]) {
+      expect(yield* Fiber.join(fiber)).toMatchObject({ status: "answered", answer: "once" });
+    }
+    expect(world.sent.filter((note) => note.threadId === L1)).toEqual([]);
+    expect(hasWaiter(row!.questionId)).toBe(false);
+  }).pipe(provide(world));
+});
+
+it.effect("refuses an ask whose root was switched off while its target was resolved", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    const store = yield* OrchStore;
+    const gate = yield* Deferred.make<void>();
+    world.shellGate = (id) => (id === ROOT ? Deferred.await(gate) : Effect.void);
+    const fiber = yield* Effect.forkChild(ask(L1, "Too late?").pipe(Effect.flip));
+    yield* settle;
+    const mode = yield* store.getMode(ROOT);
+    yield* store.putMode(ROOT, { enabled: false, source: "owner" }, mode!.revision);
+    yield* Deferred.succeed(gate, undefined);
+    expect(yield* Fiber.join(fiber)).toMatchObject({ code: "invalid_request" });
+    expect(yield* store.questions.openForRoot(ROOT, QUESTION_OPEN_PER_ROOT)).toEqual([]);
+    expect(yield* store.getOutbox("command:umcode-orch:parent-question:none")).toBeNull();
+    expect(world.sent).toEqual([]);
+  }).pipe(provide(world));
+});
+
+it.effect("refuses an escalation whose root was switched off while its target was resolved", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    const store = yield* OrchStore;
+    const leaf = yield* Effect.forkChild(ask(L3, "Deep question"));
+    yield* settle;
+    const [atMid] = yield* openFor(L2);
+    const gate = yield* Deferred.make<void>();
+    world.shellGate = (id) => (id === L1 ? Deferred.await(gate) : Effect.void);
+    const fiber = yield* Effect.forkChild(
+      escalateQuestion(caller(L2), {
+        action: "escalate",
+        questionId: atMid!.questionId,
+      } as never).pipe(Effect.flip),
+    );
+    yield* settle;
+    const mode = yield* store.getMode(ROOT);
+    yield* store.putMode(ROOT, { enabled: false, source: "owner" }, mode!.revision);
+    yield* Deferred.succeed(gate, undefined);
+    expect(yield* Fiber.join(fiber)).toMatchObject({ code: "invalid_request" });
+    expect(yield* store.questions.openForRoot(ROOT, QUESTION_OPEN_PER_ROOT)).toEqual([]);
+    yield* Fiber.join(leaf);
+  }).pipe(provide(world));
+});
+
+it.effect("caps escalations per asker and per root", () => {
+  const world = worldOf();
+  const seed = (id: string, asker: string, target: string) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      return yield* store.questions.ask({
+        questionId: id,
+        rootThreadId: ROOT,
+        askerThreadId: asker,
+        askerDepth: 3,
+        targetThreadId: target,
+        question: `text ${id}`,
+        context: null,
+        options: [],
+        blocking: false,
+        requestNamespace: `provider:${asker}`,
+        clientRequestId: undefined,
+        noteText: "note",
+      });
+    });
+  const escalate = (id: string, by = L2) =>
+    escalateQuestion(caller(by), { action: "escalate", questionId: id } as never);
+  return Effect.gen(function* () {
+    yield* chain;
+    for (let index = 0; index < QUESTION_OPEN_PER_ASKER; index++) {
+      yield* seed(`q-e${index}`, `thread:filler-${index}`, L2);
+      yield* escalate(`q-e${index}`);
+    }
+    yield* seed("q-e-extra", "thread:filler-extra", L2);
+    const refused = yield* escalate("q-e-extra").pipe(Effect.flip);
+    expect(String((refused as { message: string }).message)).toContain(
+      `${QUESTION_OPEN_PER_ASKER} open escalations`,
+    );
+    const store = yield* OrchStore;
+    yield* seed("q-e-last", "thread:filler-last", L1);
+    const open = yield* store.questions.openForRoot(ROOT, QUESTION_OPEN_PER_ROOT);
+    for (let index = open.length; index < QUESTION_OPEN_PER_ROOT; index++) {
+      yield* seed(`q-r${index}`, `thread:root-filler-${index}`, ROOT);
+    }
+    const full = yield* escalate("q-e-last", L1).pipe(Effect.flip);
+    expect(String((full as { message: string }).message)).toContain(
+      `${QUESTION_OPEN_PER_ROOT} open`,
+    );
   }).pipe(provide(world));
 });
 

@@ -107,7 +107,7 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
     if (row.kind !== "parent_question" || question === null || question.status !== "open") {
       return abandoned;
     }
-    const notes = yield* retargetQuestion(question, row.dedupeKey.endsWith(":r1"));
+    const notes = yield* retargetQuestion(question);
     for (const note of notes) yield* deliver(note).pipe(Effect.ignore);
     return abandoned;
   });

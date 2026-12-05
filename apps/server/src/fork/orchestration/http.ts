@@ -662,8 +662,8 @@ const opsRoute = (services: Services) =>
           );
         }
         const wants = (name: (typeof OPS_SECTIONS)[number]) =>
-          name === "plan"
-            ? sections !== undefined && sections.has("plan")
+          name === "plan" || name === "questions"
+            ? sections !== undefined && sections.has(name)
             : sections === undefined || sections.has(name);
         const tree = wants("tree")
           ? yield* buildTree({
@@ -961,13 +961,15 @@ const opsEventsRoute = (services: Services) =>
               Stream.groupedWithin(256, OPS_COALESCE),
               Stream.map((batches): ReadonlyArray<OpsEvent> => {
                 const unique = [...new Set(batches.flat())];
-                const nonPlan = unique.filter((section) => section !== "plan");
+                const shared = unique.filter(
+                  (section) => section !== "plan" && section !== "questions",
+                );
                 const frames: Array<OpsEvent> = [];
-                if (nonPlan.length > 0) {
-                  frames.push({ type: "changed", sections: nonPlan as never });
+                if (shared.length > 0) {
+                  frames.push({ type: "changed", sections: shared as never });
                 }
-                if (unique.includes("plan")) {
-                  frames.push({ type: "changed", sections: ["plan"] });
+                for (const alone of ["plan", "questions"] as const) {
+                  if (unique.includes(alone)) frames.push({ type: "changed", sections: [alone] });
                 }
                 return frames;
               }),

@@ -292,10 +292,28 @@ it.effect("frees the slot of a settled script worker for the next attempt at the
     expect(yield* scriptHooks.admit(attemptOf("a"))).toMatchObject({ ok: true });
     yield* scriptHooks.bind(attemptOf("a"), "child-a");
     yield* store.upsertMember(workerRow("a", "child-a"));
+    yield* store.questions.ask({
+      questionId: "q-worker",
+      rootThreadId: "root",
+      askerThreadId: "worker-a",
+      askerDepth: 1,
+      targetThreadId: "root",
+      question: "which branch?",
+      context: null,
+      options: [],
+      blocking: false,
+      requestNamespace: "provider:worker-a",
+      clientRequestId: undefined,
+      noteText: "note",
+    });
     expect(yield* store.activeCount("root")).toBe(1);
     expect((yield* scriptHooks.admit(attemptOf("b"))).ok).toBe(false);
     yield* scriptHooks.release(attemptOf("a"), "terminal");
     expect((yield* store.getMember("worker-a"))?.endedAt).not.toBeNull();
+    expect(yield* store.questions.get("q-worker")).toMatchObject({
+      status: "cancelled",
+      closeReason: "asker settled",
+    });
     expect(yield* store.activeCount("root")).toBe(0);
     expect(yield* scriptHooks.admit(attemptOf("b"))).toMatchObject({ ok: true });
     installScriptHooks(undefined);

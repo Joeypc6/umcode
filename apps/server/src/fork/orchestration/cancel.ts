@@ -842,6 +842,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
   const reason = input.reason ?? "stopped by ancestor cancel";
   const execution: ExecuteInput = { scope: caller, run, reason, stopped: new Set([input.taskId]) };
   let handoffPending = false;
+  let stopCommitted = false;
   const result = yield* withCommandLock(
     stopCommandId,
     Effect.gen(function* () {
@@ -930,6 +931,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
                   }
                   if (checked.value) {
                     handoffPending = true;
+                    stopCommitted = true;
                     return activatePreparedCascade(services.store, recorded.key).pipe(
                       Effect.ignore,
                     );
@@ -956,6 +958,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
             );
           }
           handoffPending = true;
+          stopCommitted = true;
           yield* activatePreparedCascade(services.store, recorded.key).pipe(
             Effect.asVoid,
             Effect.catch((error) =>
@@ -1009,7 +1012,9 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
     }).pipe(
       Effect.ensuring(
         Effect.suspend(() =>
-          provided(closeSubtree(target.threadId, barrierIds, QUESTIONS_CANCELLED)),
+          stopCommitted
+            ? provided(closeSubtree(target.threadId, barrierIds, QUESTIONS_CANCELLED))
+            : Effect.void,
         ).pipe(
           Effect.catch(warnQuestions),
           Effect.andThen(Effect.sync(() => lowerBarrier(barrierIds, token))),

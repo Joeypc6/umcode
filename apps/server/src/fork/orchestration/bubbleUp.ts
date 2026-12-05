@@ -9,6 +9,7 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import { forkParked } from "../../serverActivation.ts";
 import { attemptKeyOf } from "../workflows/names.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
+import { armBubbleWake, queued, requestBubble } from "./bubbleQueue.ts";
 import { linkOf } from "./context.ts";
 import { deliver } from "./outbox.ts";
 import { OrchStore, type MemberRow, type OutboxRow } from "./store.ts";
@@ -30,14 +31,7 @@ const RELOCK_ROUNDS = 4;
 
 export const bubbledKey = (episode: string) => `bubbled:${episode}`;
 
-const queued = new Set<string>();
-let wake: (() => void) | undefined;
-
-/** Asks the bubble daemon to reconcile this parent soon; safe to call from anywhere, never blocks. */
-export const requestBubble = (parentThreadId: string): void => {
-  queued.add(parentThreadId);
-  wake?.();
-};
+export { requestBubble };
 
 interface Episode {
   readonly key: string;
@@ -609,13 +603,7 @@ export const bubbleLayer = Layer.effectDiscard(
       return yield* Effect.forever(
         Effect.gen(function* () {
           if (queued.size === 0) {
-            yield* Effect.callback<void>((resume) => {
-              wake = () => {
-                wake = undefined;
-                resume(Effect.void);
-              };
-              if (queued.size > 0) wake();
-            });
+            yield* Effect.callback<void>((resume) => armBubbleWake(() => resume(Effect.void)));
           }
           yield* drainQueued;
         }),

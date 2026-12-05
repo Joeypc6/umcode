@@ -922,6 +922,7 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
       }
       if (yield* workerTerminal({ ...origin, childRunId: runId })) {
         yield* store.markEnded(thread.id, at);
+        yield* store.questions.cancelAsked([thread.id], "asker settled", "non_blocking");
         yield* notePlanThreadEnded(store, parent.rootThreadId, publish);
       }
       publish({ type: "members", rootThreadId: parent.rootThreadId, threadIds: [thread.id] });
@@ -1213,6 +1214,7 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
       );
       if ((yield* workerTerminal(worker)) && (yield* store.markEnded(threadId, at))) {
         endedAny = true;
+        yield* store.questions.cancelAsked([threadId], "asker settled", "non_blocking");
       }
       queue.push({ id: threadId, depth: next.depth + 1 });
     }

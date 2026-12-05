@@ -53,6 +53,8 @@ export class Phase3World {
     readonly messageId: string;
   }> = [];
   sendFailures = 0;
+  beforeSend: ((input: { readonly threadId: string }) => Effect.Effect<void>) | null = null;
+  shellGate: ((id: string) => Effect.Effect<void>) | null = null;
 
   thread(id: string, over: Partial<OrchestrationV2ThreadShell> = {}) {
     this.shells.set(id, { ...this.shells.get(id), ...over });
@@ -117,7 +119,10 @@ export class Phase3World {
   get layer() {
     const world = this;
     return Layer.mock(ThreadManagementService.ThreadManagementService)({
-      getThreadShell: (id) => Effect.succeed(world.shellOf(id)),
+      getThreadShell: (id) =>
+        (world.shellGate?.(id) ?? Effect.void).pipe(
+          Effect.andThen(Effect.sync(() => world.shellOf(id))),
+        ),
       getThreadRecords: (id, _fields, filter) =>
         Effect.succeed({
           subagents: (world.tasks.get(id) ?? [])
@@ -148,19 +153,24 @@ export class Phase3World {
           runtimeRequests: world.runtimeRequests.get(id) ?? [],
           turnItems: world.turnItems.get(id) ?? [],
         } as never),
-      sendToThread: (input) => {
-        if (world.sendFailures > 0) {
-          world.sendFailures -= 1;
-          return Effect.fail({ _tag: "SendFailed", message: "no" } as never);
-        }
-        world.sent.push({
-          threadId: input.threadId,
-          text: input.text,
-          commandId: input.commandId,
-          messageId: input.messageId,
-        });
-        return Effect.succeed({ delivery: "queued" } as never);
-      },
+      sendToThread: (input) =>
+        (world.beforeSend?.(input) ?? Effect.void).pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              if (world.sendFailures > 0) {
+                world.sendFailures -= 1;
+                return Effect.fail({ _tag: "SendFailed", message: "no" } as never);
+              }
+              world.sent.push({
+                threadId: input.threadId,
+                text: input.text,
+                commandId: input.commandId,
+                messageId: input.messageId,
+              });
+              return Effect.succeed({ delivery: "queued" } as never);
+            }),
+          ),
+        ),
     });
   }
 }

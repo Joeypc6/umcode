@@ -984,6 +984,28 @@ describe("OrchestratorWorkspace", () => {
       expect(strip()?.textContent).toContain("is waiting for your input");
     });
 
+    it("shows the root's own pending input in the owner strip", async () => {
+      const rootId = nextRootId();
+      using _clock = frozenClock();
+      using stub = installStub(rootId);
+      stub.tree = [
+        treeNode(rootId, null, 0, {
+          title: "Workspace Root",
+          status: "input",
+          pendingQuestion: true,
+          pendingRequestKind: "user_input",
+        }),
+        mark(rootId, "lead", 1, { title: "Lead" }),
+      ];
+      localStorage.clear();
+      await page.viewport(1440, 900);
+      await using _screen = await render(workspace(rootId));
+
+      await expect.poll(strip).not.toBeNull();
+      expect(strip()?.textContent).toContain("Workspace Root is waiting for your input");
+      await expect.element(page.getByRole("button", { name: "1 hold" })).toBeVisible();
+    });
+
     it("shows a muted ? on the asker and a count chip on the target that focuses the asker", async () => {
       const rootId = nextRootId();
       using _clock = frozenClock();

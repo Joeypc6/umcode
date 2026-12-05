@@ -15,6 +15,7 @@ import {
   fetchQuestionDetailAt,
   fetchModesAt,
   fetchPlanAt,
+  fetchQuestionsAt,
   fetchRoleGuidelinesPreviewAt,
   mergeOps,
   modesStreamAt,
@@ -23,6 +24,8 @@ import {
   type OpsState,
   type PlanState,
   planStreamAt,
+  type QuestionsState,
+  questionsStreamAt,
   putModeAt,
   postFlagDismissAt,
   postTodoActionAt,
@@ -954,7 +957,7 @@ describe("opsStreamAt with roles and burn", () => {
         served.client,
       );
       expect(served.snapshotUrls[0]).toBe(
-        "http://x/ops?sections=mode,summary,tree,roles,todos,holds,flags,achat,questions",
+        "http://x/ops?sections=mode,summary,tree,roles,todos,holds,flags,achat",
       );
       expect(served.snapshotUrls).toContain("http://x/ops?sections=roles");
       expect(served.snapshotUrls.some((url) => sectionsOf(url)?.includes("burn") === true)).toBe(
@@ -1411,7 +1414,7 @@ describe("mergeOps with todos, holds and flags", () => {
     expect(unbound.achat).toBeNull();
   });
 
-  it("asks the dock for todos, holds, flags, achat and questions", () => {
+  it("asks the dock for todos, holds, flags and achat, never questions", () => {
     expect(DOCK_SECTIONS).toEqual([
       "mode",
       "summary",
@@ -1421,26 +1424,7 @@ describe("mergeOps with todos, holds and flags", () => {
       "holds",
       "flags",
       "achat",
-      "questions",
     ]);
-  });
-
-  it("keeps held questions a partial does not name and replaces them when it does", () => {
-    const question = {
-      questionId: "q1",
-      askerThreadId: THREAD,
-      targetThreadId: THREAD,
-      depth: 2,
-      blocking: true,
-      escalatedAs: null,
-      createdAt: "2026-12-05T10:00:00.000Z",
-      preview: "Which db?",
-    };
-    const held = mergeOps(current, decodeOpsPartial({ version: 1, questions: [question] }));
-    expect(held.questions).toEqual([question]);
-    expect(mergeOps(held, { version: 1, tree: [] }).questions).toBe(held.questions);
-    expect(mergeOps(held, decodeOpsPartial({ version: 1, questions: [] })).questions).toEqual([]);
-    expect(current.questions).toBeUndefined();
   });
 
   it("decodes a tree node from an older server without the question fields", () => {
@@ -1712,6 +1696,91 @@ describe("plan opt-in client and mergeOps", () => {
         expect(plans.slice(0, 2)).toEqual(["plan_alpha", null]);
         expect(served.snapshots.count).toBe(3);
       }),
+  );
+});
+
+describe("questions section", () => {
+  const URLS = { snapshot: "http://x/ops", events: "http://x/ops/events" };
+  const QUESTION = {
+    questionId: "q1",
+    askerThreadId: THREAD,
+    targetThreadId: THREAD,
+    depth: 2,
+    blocking: true,
+    escalatedAs: null,
+    createdAt: "2026-12-05T10:00:00.000Z",
+    preview: "Which db?",
+  };
+  const sectionsOf = (url: string) => new URL(url).searchParams.get("sections")?.split(",") ?? [];
+
+  it.effect("fetchQuestionsAt maps 400 from an older server to Unsupported", () =>
+    Effect.gen(function* () {
+      const older = respond(400, JSON.stringify({ error: "bad_request", message: "bad sections" }));
+      expect(
+        yield* fetchQuestionsAt("http://x/ops?sections=questions").pipe(
+          Effect.provideService(HttpClient.HttpClient, older),
+        ),
+      ).toEqual(UNSUPPORTED);
+    }),
+  );
+
+  it.effect("loads the dock cleanly when the server rejects the questions section", () =>
+    Effect.gen(function* () {
+      const served = serve({
+        snapshot: (_call, url) =>
+          sectionsOf(url).includes("questions")
+            ? { status: 400, body: JSON.stringify({ error: "bad_request", message: "bad" }) }
+            : {
+                status: 200,
+                body: JSON.stringify({
+                  version: 1,
+                  mode: MODE,
+                  summary: { active: 0, activeScripts: 0 },
+                  tree: [NODE],
+                }),
+              },
+        streams: [sse({ type: "ready" })],
+      });
+      const dock: Array<OpsState> = yield* collect(
+        opsStreamAt(URLS, NO_RETRY, DOCK_SECTIONS),
+        served.client,
+      );
+      expect(dock[0]?._tag).toBe("Ok");
+      const questions: Array<QuestionsState> = yield* collect(
+        questionsStreamAt(URLS, NO_RETRY),
+        served.client,
+      );
+      expect(questions).toEqual([UNSUPPORTED]);
+      expect(served.snapshotUrls.at(-1)).toBe("http://x/ops?sections=questions");
+    }),
+  );
+
+  it.effect("questionsStreamAt refreshes only on questions events", () =>
+    Effect.gen(function* () {
+      const served = serve({
+        snapshot: (call) => ({
+          status: 200,
+          body: JSON.stringify({ version: 1, questions: call === 0 ? [QUESTION] : [] }),
+        }),
+        streams: [
+          sse(
+            { type: "changed", sections: ["tree", "summary"] },
+            { type: "changed", sections: ["questions"] },
+          ),
+        ],
+      });
+      const seen: Array<QuestionsState> = yield* collect(
+        questionsStreamAt(URLS, NO_RETRY),
+        served.client,
+      );
+      expect(served.snapshotUrls.every((url) => url === "http://x/ops?sections=questions")).toBe(
+        true,
+      );
+      expect(
+        seen.slice(0, 2).map((entry) => (entry._tag === "Ok" ? entry.data.length : -1)),
+      ).toEqual([1, 0]);
+      expect(served.snapshots.count).toBe(3);
+    }),
   );
 });
 

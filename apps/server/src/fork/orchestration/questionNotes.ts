@@ -2,6 +2,7 @@ import { ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import { requestBubble } from "./bubbleQueue.ts";
 import { linkOf } from "./context.ts";
 import { MAX_WALK_HOPS } from "./membershipCache.ts";
 import type { AnsweredRow, QuestionRow } from "./questionStore.ts";
@@ -98,20 +99,29 @@ const unanswerableNote = (questionId: string): string =>
 export const roleLabelOf = (member: MemberRow | null): string | null =>
   liveRoleView(member?.roleSlug ?? null)?.label ?? null;
 
-/** Moves a question whose target is gone to the next live ancestor, or closes it as unanswerable; returns the notes to send. */
-export const retargetQuestion = Effect.fn("OrchQuestions.retarget")(function* (
-  row: QuestionRow,
-  alreadyMoved: boolean,
+/** Re-checks every parent whose child just had a question close, so a held hand-up can run. */
+export const bubbleForClosed = Effect.fn("OrchQuestions.bubbleForClosed")(function* (
+  rows: ReadonlyArray<QuestionRow>,
 ) {
   const store = yield* OrchStore;
+  for (const asker of new Set(rows.map((row) => row.askerThreadId))) {
+    const member = yield* store.getMember(asker).pipe(Effect.orElseSucceed(() => null));
+    if (member !== null) requestBubble(member.parentThreadId);
+  }
+});
+
+/** Moves a question whose target is gone to the next live ancestor once, then closes it as unanswerable; returns the notes to send. */
+export const retargetQuestion = Effect.fn("OrchQuestions.retarget")(function* (row: QuestionRow) {
+  const store = yield* OrchStore;
   const asker = yield* store.getMember(row.askerThreadId);
-  const target = asker === null || alreadyMoved ? null : yield* targetOf(asker);
+  const target = asker === null || row.retargeted ? null : yield* targetOf(asker);
   if (asker === null || target === null || target.threadId === row.targetThreadId) {
     const closed: ReadonlyArray<AnsweredRow> = yield* store.questions.markUnanswerable({
       questionId: row.questionId,
       reason: "nobody above can answer",
       textFor: (entry) => unanswerableNote(entry.questionId),
     });
+    yield* bubbleForClosed(closed.map((entry) => entry.row));
     return closed.map((entry) => entry.outbox);
   }
   const moved = yield* store.questions.retarget({
