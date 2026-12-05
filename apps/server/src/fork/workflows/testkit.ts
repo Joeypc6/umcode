@@ -460,17 +460,18 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
   const seedChildUnderKey = (scriptRunId: string, callName: string, input: Schema.Json) =>
     Effect.gen(function* () {
       const store = yield* WorkflowStore.WorkflowStore;
+      const idempotencyKey = `${scriptRunId}/${callName}`;
       const runId = `cut-off-${scriptRunId}`;
       yield* store.runStarted({
         runId,
         workflow: HOST_AGENT,
         version: HOST_AGENT_VERSION,
         engineTag: `${HOST_AGENT}@${HOST_AGENT_VERSION}`,
-        idempotencyKey: `${scriptRunId}/${callName}`,
+        idempotencyKey,
         input,
         parent: { runId: scriptRunId, wait: "agents" },
       });
-      return runId;
+      return (yield* store.runByKey(HOST_AGENT, idempotencyKey))?.run_id ?? runId;
     }).pipe(Effect.provide(WorkflowStore.layer.pipe(Layer.provide(database))));
   return {
     defaults,
