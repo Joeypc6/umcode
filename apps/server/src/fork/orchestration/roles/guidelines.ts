@@ -1,12 +1,8 @@
-// @effect-diagnostics nodeBuiltinImport:off -- an O_NOFOLLOW open has no FileSystem equivalent
-import * as NodeFS from "node:fs";
-import * as NodeFSP from "node:fs/promises";
-import * as NodePath from "node:path";
-
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import { openBeneath, OpenBeneathError, type OpenBeneathOptions } from "../../achat/openBeneath.ts";
 import { sha256 } from "../../workflows/names.ts";
 import { ROLE_GUIDELINES_BUDGET } from "../instructions.ts";
 import { OrchStore, type RoleGuidelineRow } from "../store.ts";
@@ -59,88 +55,56 @@ const repoSection = (
   text,
 });
 
-const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = NodeFS.constants;
-
-/** Where an open descriptor really lives: /proc on Linux, elsewhere a realpath proven to be the same inode. */
-const pathOfHandle = async (handle: NodeFSP.FileHandle, file: string): Promise<string> => {
-  try {
-    return await NodeFSP.readlink(`/proc/self/fd/${handle.fd}`);
-  } catch {
-    const real = await NodeFSP.realpath(file);
-    const [opened, named] = await Promise.all([handle.stat(), NodeFSP.lstat(real)]);
-    return opened.dev === named.dev && opened.ino === named.ino ? real : "";
-  }
-};
-
 const readGuarded = async (
   checkout: string,
   slug: string,
-  afterChecks: (() => Promise<void> | void) | undefined,
+  options: OpenBeneathOptions | undefined,
 ): Promise<RepoSection> => {
-  const root = await NodeFSP.realpath(checkout);
-  const dir = NodePath.join(root, ".umcode");
-  const roles = NodePath.join(dir, "roles");
-  const file = NodePath.join(roles, `${slug}.md`);
-  for (const path of [dir, roles, file]) {
-    const stat = await NodeFSP.lstat(path);
-    if (stat.isSymbolicLink()) return repoSection(slug, "symlink");
-    if (path === file ? !stat.isFile() : !stat.isDirectory())
-      return repoSection(slug, "unreadable");
-  }
-  await afterChecks?.();
-  const handle = await NodeFSP.open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-  try {
-    const opened = await pathOfHandle(handle, file);
-    if (opened !== file) {
-      return repoSection(
-        slug,
-        opened.startsWith(`${root}${NodePath.sep}`) ? "symlink" : "outside_root",
-      );
-    }
-    const stat = await handle.stat();
-    if (!stat.isFile()) return repoSection(slug, "unreadable");
-    if (stat.size > GUIDELINE_FILE_MAX_BYTES) return repoSection(slug, "too_large");
-    const buffer = Buffer.alloc(GUIDELINE_FILE_MAX_BYTES + 1);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    if (bytesRead > GUIDELINE_FILE_MAX_BYTES) return repoSection(slug, "too_large");
-    const bytes = buffer.subarray(0, bytesRead);
-    if (bytes.includes(0)) return repoSection(slug, "not_utf8");
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes).trim();
-    return text === "" ? repoSection(slug, "missing") : repoSection(slug, "ok", text);
-  } finally {
-    await handle.close();
-  }
+  const { bytes } = await openBeneath(checkout, rolePath(slug), GUIDELINE_FILE_MAX_BYTES, options);
+  if (bytes.includes(0)) return repoSection(slug, "not_utf8");
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes).trim();
+  return text === "" ? repoSection(slug, "missing") : repoSection(slug, "ok", text);
 };
 
 const warned = new Set<string>();
 
-const codeOf = (error: unknown): string =>
-  typeof error === "object" && error !== null && "code" in error ? String(error.code) : "unknown";
+const codeOf = (error: unknown): string => {
+  if (error instanceof OpenBeneathError) return error.code;
+  return typeof error === "object" && error !== null && "code" in error
+    ? String(error.code)
+    : "unknown";
+};
 
 class GuidelineReadError extends Schema.TaggedError<GuidelineReadError>()("GuidelineReadError", {
   code: Schema.String,
 }) {}
 
-/** Reads `<checkout>/.umcode/roles/<slug>.md` inside the checkout only; every outcome is a status, never a failure. `afterChecks` is a test seam that runs before the open. */
+/** Reads `<checkout>/.umcode/roles/<slug>.md` through a descriptor-anchored walk; every outcome is a status, never a failure. */
 export const readRepoGuideline = (
   checkout: string,
   slug: string,
-  afterChecks?: () => Promise<void> | void,
+  options?: OpenBeneathOptions,
 ): Effect.Effect<RepoSection> =>
   !ROLE_SLUG_PATTERN.test(slug)
     ? Effect.succeed(repoSection(slug, "outside_root"))
     : Effect.tryPromise({
-        try: () => readGuarded(checkout, slug, afterChecks),
+        try: () => readGuarded(checkout, slug, options),
         catch: (error) => new GuidelineReadError({ code: codeOf(error) }),
       }).pipe(
         Effect.catch(({ code }) => {
-          if (code === "ENOENT" || code === "ENOTDIR")
+          if (code === "not_found" || code === "empty") {
             return Effect.succeed(repoSection(slug, "missing"));
-          if (code === "ELOOP") return Effect.succeed(repoSection(slug, "symlink"));
+          }
+          if (code === "too_large") return Effect.succeed(repoSection(slug, "too_large"));
+          if (code === "symlink") return Effect.succeed(repoSection(slug, "symlink"));
+          if (code === "mount_crossing" || code === "invalid_path") {
+            return Effect.succeed(repoSection(slug, "outside_root"));
+          }
+          if (code === "not_regular") return Effect.succeed(repoSection(slug, "unreadable"));
           if (code === "ERR_ENCODING_INVALID_ENCODED_DATA") {
             return Effect.succeed(repoSection(slug, "not_utf8"));
           }
-          const key = `${checkout}\u0000${slug}\u0000${code}`;
+          const key = code === "no_proc" ? "no_proc" : `${checkout}\u0000${slug}\u0000${code}`;
           const first = !warned.has(key);
           warned.add(key);
           return (

@@ -351,37 +351,49 @@ describe("readRepoGuideline", () => {
     ),
   );
 
-  const readAfterSwap = (slug: string, swap: () => void, root: string) =>
-    readRepoGuideline(root, slug, swap);
+  const readAfterDir = (
+    slug: string,
+    afterSegments: ReadonlyArray<string>,
+    swap: () => void,
+    root: string,
+  ) =>
+    readRepoGuideline(root, slug, {
+      onDirectoryOpened: (segments) => {
+        if (segments.length === afterSegments.length) swap();
+      },
+    });
 
-  it.effect("catches a .umcode swapped for a symlink after the checks and before the open", () =>
-    withCheckout(({ root, outside, write }) =>
+  it.effect("stays inside the held .umcode descriptor when .umcode is swapped mid-walk", () =>
+    withCheckout(({ root, outside, write, read }) =>
       Effect.gen(function* () {
         write("tester.md", "inside");
         NodeFS.mkdirSync(NodePath.join(outside, "roles"), { recursive: true });
         NodeFS.writeFileSync(NodePath.join(outside, "roles", "tester.md"), "outside");
-        const swapped = yield* readAfterSwap(
+        const inFlight = yield* readAfterDir(
           "tester",
+          [".umcode"],
           () => {
             NodeFS.renameSync(NodePath.join(root, ".umcode"), NodePath.join(root, ".moved"));
             NodeFS.symlinkSync(outside, NodePath.join(root, ".umcode"));
           },
           root,
         );
-        expect(swapped).toMatchObject({ status: "outside_root", text: null });
+        expect(inFlight).toMatchObject({ status: "ok", text: "inside" });
+        expect(yield* read()).toMatchObject({ status: "symlink", text: null });
       }),
     ),
   );
 
-  it.effect("catches a roles directory swapped for an in-checkout symlink before the open", () =>
+  it.effect("catches a roles directory swapped for an in-checkout symlink before it opens", () =>
     withCheckout(({ root, rolesDir, write }) =>
       Effect.gen(function* () {
         write("tester.md", "inside");
         const other = NodePath.join(root, "other");
         NodeFS.mkdirSync(other);
         NodeFS.writeFileSync(NodePath.join(other, "tester.md"), "elsewhere");
-        const swapped = yield* readAfterSwap(
+        const swapped = yield* readAfterDir(
           "tester",
+          [".umcode"],
           () => {
             NodeFS.renameSync(rolesDir, NodePath.join(root, ".umcode", "moved"));
             NodeFS.symlinkSync(other, rolesDir);
@@ -398,8 +410,9 @@ describe("readRepoGuideline", () => {
       Effect.gen(function* () {
         write("tester.md", "inside");
         NodeFS.writeFileSync(NodePath.join(outside, "secret.md"), "secret");
-        const swapped = yield* readAfterSwap(
+        const swapped = yield* readAfterDir(
           "tester",
+          [".umcode", "roles"],
           () => {
             NodeFS.rmSync(NodePath.join(rolesDir, "tester.md"));
             NodeFS.symlinkSync(
@@ -414,8 +427,20 @@ describe("readRepoGuideline", () => {
     ),
   );
 
+  it.effect("fails closed when /proc/self/fd is unavailable instead of falling back", () =>
+    withCheckout(({ root, outside, write }) =>
+      Effect.gen(function* () {
+        write("tester.md", "inside");
+        const res = yield* readRepoGuideline(root, "tester", {
+          procFdRoot: NodePath.join(outside, "no-proc"),
+        });
+        expect(res).toMatchObject({ status: "unreadable", text: null });
+      }),
+    ),
+  );
+
   it.effect.skipIf(NodePath.sep === "\\")(
-    "reports a FIFO as unreadable without blocking, before or after the checks",
+    "reports a FIFO as unreadable without blocking, before or mid-walk",
     () =>
       withCheckout(({ root, rolesDir, write, read }) =>
         Effect.gen(function* () {
@@ -426,8 +451,9 @@ describe("readRepoGuideline", () => {
           expect(yield* read()).toMatchObject({ status: "unreadable", text: null });
           NodeFS.rmSync(file);
           write("tester.md", "inside");
-          const swapped = yield* readAfterSwap(
+          const swapped = yield* readAfterDir(
             "tester",
+            [".umcode", "roles"],
             () => {
               NodeFS.rmSync(file);
               NodeChildProcess.execFileSync("mkfifo", [file]);
