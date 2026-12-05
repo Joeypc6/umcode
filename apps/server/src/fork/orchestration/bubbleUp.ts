@@ -233,6 +233,8 @@ const processChild = Effect.fn("OrchBubble.child")(function* (
   if ((yield* store.getMeta(bubbledKey(episode.key))) !== null) return null;
   const { quiet, shell } = yield* quiescent(child.threadId);
   if (!quiet) return null;
+  // The child's own blocking question covers it; its todos wait with it until the question closes.
+  if (yield* store.questions.hasOpenBlocking(child.threadId)) return null;
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const parentShell = yield* threads.getThreadShell(ThreadId.make(parentThreadId));
   const parentIdle =

@@ -459,6 +459,54 @@ export const TreeBurn = Schema.Struct({
 });
 export type TreeBurn = typeof TreeBurn.Type;
 
+const QuestionOption = Schema.Struct({
+  label: Schema.String,
+  detail: Schema.optionalKey(Schema.String),
+});
+
+export const QuestionView = Schema.Struct({
+  questionId: Schema.String,
+  askerThreadId: ThreadId,
+  targetThreadId: ThreadId,
+  depth: Schema.Int,
+  blocking: Schema.Boolean,
+  escalatedAs: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+  preview: Schema.String,
+});
+export type QuestionView = typeof QuestionView.Type;
+
+export const QuestionDetail = Schema.Struct({
+  ...QuestionView.fields,
+  rootThreadId: ThreadId,
+  status: Schema.Literals(["open", "answered", "cancelled", "unanswerable"]),
+  question: Schema.String,
+  context: Schema.NullOr(Schema.String),
+  options: Schema.Array(QuestionOption),
+  escalatedFrom: Schema.NullOr(Schema.String),
+  answer: Schema.NullOr(Schema.String),
+  answeredBy: Schema.NullOr(Schema.String),
+  closeReason: Schema.NullOr(Schema.String),
+  closedAt: Schema.NullOr(Schema.String),
+});
+export type QuestionDetail = typeof QuestionDetail.Type;
+
+export const QuestionDetailResponse = Schema.Struct({
+  version: Schema.Literal(ORCHESTRATION_API_VERSION),
+  question: QuestionDetail,
+});
+export type QuestionDetailResponse = typeof QuestionDetailResponse.Type;
+
+export const PendingRequestKind = Schema.Literals(["user_input", "approval"]);
+export type PendingRequestKind = typeof PendingRequestKind.Type;
+
+const TreeOpenQuestion = Schema.Struct({
+  questionId: Schema.String,
+  toThreadId: ThreadId,
+  blocking: Schema.Boolean,
+  createdAt: Schema.String,
+});
+
 export const TreeNode = Schema.Struct({
   threadId: ThreadId,
   taskId: Schema.NullOr(Schema.String),
@@ -481,6 +529,9 @@ export const TreeNode = Schema.Struct({
   flags: Schema.Array(TreeFlag),
   activeBackground: Schema.Int,
   pendingQuestion: Schema.Boolean,
+  pendingRequestKind: Schema.optionalKey(Schema.NullOr(PendingRequestKind)),
+  openQuestion: Schema.optionalKey(Schema.NullOr(TreeOpenQuestion)),
+  questionsToAnswer: Schema.optionalKey(Schema.Int),
   scriptRunId: Schema.optionalKey(Schema.String),
   callName: Schema.optionalKey(Schema.String),
   attempt: Schema.optionalKey(Schema.Int),
@@ -513,6 +564,7 @@ export const OpsResponse = Schema.Struct({
   flags: Schema.optionalKey(Schema.Array(FlagView)),
   achat: Schema.optionalKey(Schema.NullOr(AChatBindingInfo)),
   plan: Schema.optionalKey(PlanView),
+  questions: Schema.optionalKey(Schema.Array(QuestionView)),
 });
 export type OpsResponse = typeof OpsResponse.Type;
 
@@ -529,6 +581,7 @@ export const OpsPartialResponse = Schema.Struct({
   flags: Schema.optionalKey(Schema.Array(FlagView)),
   achat: Schema.optionalKey(Schema.NullOr(AChatBindingInfo)),
   plan: Schema.optionalKey(PlanView),
+  questions: Schema.optionalKey(Schema.Array(QuestionView)),
 });
 export type OpsPartialResponse = typeof OpsPartialResponse.Type;
 
@@ -690,6 +743,7 @@ export const OpsSection = Schema.Literals([
   "flags",
   "achat",
   "plan",
+  "questions",
 ]);
 export type OpsSection = typeof OpsSection.Type;
 

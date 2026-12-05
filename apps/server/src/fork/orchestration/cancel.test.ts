@@ -1500,3 +1500,56 @@ it.effect("readStopReceipt returns receipt metadata from statev2.sqlite for Stop
     }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+const askFrom = (
+  store: OrchStore["Service"],
+  id: string,
+  asker: string,
+  target: string,
+  blocking = true,
+) =>
+  store.questions.ask({
+    questionId: id,
+    rootThreadId: "root",
+    askerThreadId: asker,
+    askerDepth: 3,
+    targetThreadId: target,
+    question: `question ${id}`,
+    context: null,
+    options: [],
+    blocking,
+    requestNamespace: `provider:${asker}`,
+    clientRequestId: undefined,
+    noteText: "note",
+  });
+
+it.effect("closes the questions of a cancelled subtree, blocking ones too", () => {
+  const fake = tree();
+  const { run } = recorder();
+  return Effect.gen(function* () {
+    const store = yield* seed;
+    const inside = yield* askFrom(store, "q-leaf", "leaf", "worker");
+    const outside = yield* askFrom(store, "q-lead", "lead", "root");
+    expect(inside._tag).toBe("Created");
+    expect(outside._tag).toBe("Created");
+    yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run);
+    expect(yield* store.questions.get("q-leaf")).toMatchObject({
+      status: "cancelled",
+      closeReason: "task cancelled",
+    });
+    expect(yield* store.questions.get("q-lead")).toMatchObject({ status: "open" });
+    const note = yield* store.getOutbox("command:umcode-orch:parent-question:q-leaf");
+    expect(note).toMatchObject({ state: "abandoned" });
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("closes the questions of the caller's own cancelled task", () => {
+  const fake = tree();
+  const { run } = recorder();
+  return Effect.gen(function* () {
+    const store = yield* seed;
+    yield* askFrom(store, "q-own", "lead", "root");
+    yield* forkCancelTask(scopeOf("root"), cancelInput("task-lead"), run);
+    expect(yield* store.questions.get("q-own")).toMatchObject({ status: "cancelled" });
+  }).pipe(Effect.provide(env(fake)));
+});

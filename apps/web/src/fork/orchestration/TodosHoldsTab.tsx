@@ -41,10 +41,12 @@ import {
   recentJournal,
   todosForThread,
 } from "./holds";
+import { AgentQuestions } from "./AgentQuestions";
 import type {
   FlagView,
   HoldItem,
   HoldsView,
+  QuestionView,
   TodoActionRequest,
   TodoItem,
   UndeliveredUnpark,
@@ -579,6 +581,7 @@ export function TodosHoldsTab({
   undelivered,
   holds,
   flags,
+  questions,
   threadTitles,
   onOpenScripts,
   onOpenPlan,
@@ -591,6 +594,7 @@ export function TodosHoldsTab({
   readonly undelivered: ReadonlyArray<UndeliveredUnpark>;
   readonly holds: HoldsView | undefined;
   readonly flags: ReadonlyArray<FlagView>;
+  readonly questions?: ReadonlyArray<QuestionView> | undefined;
   readonly threadTitles: ReadonlyMap<string, string>;
   readonly onOpenScripts: () => void;
   readonly onOpenPlan?: () => void;
@@ -691,6 +695,7 @@ export function TodosHoldsTab({
           actions={actions}
         />
       )}
+      <AgentQuestions questions={questions ?? []} rootThreadId={shown.threadId} titleOf={titleOf} />
     </div>
   );
 }

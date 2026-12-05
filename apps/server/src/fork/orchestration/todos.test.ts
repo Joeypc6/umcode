@@ -20,6 +20,7 @@ import {
   dropDeletedThread,
   logTodo,
   ownerTodoAction,
+  setFront,
   setStatus,
   SUPERSEDED,
   upsertTodo,
@@ -457,4 +458,39 @@ it.effect("handed-up tombstones reject reopen/status/log and reuse cleanly only 
       closeReason: null,
     });
   }).pipe(Effect.provide(layerWithRoots([ROOT]))),
+);
+
+it.effect("refuses a needs_owner front for a depth-2 member and still allows parked", () =>
+  run(freshWorld(), () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const owner = { state: "needs_owner", why: "w", unparkCondition: "u" } as const;
+      const parked = { state: "parked", why: "w", unparkCondition: "u" } as const;
+      const refused = yield* upsertTodo(store, GRANDCHILD, {
+        id: "deep",
+        title: "Deep",
+        front: owner,
+      }).pipe(Effect.flip);
+      expect(String((refused as { message: string }).message)).toContain("ask_parent");
+      yield* upsertTodo(store, GRANDCHILD, { id: "deep", title: "Deep" });
+      const viaFront = yield* setFront(store, GRANDCHILD, "deep", owner).pipe(Effect.flip);
+      expect(String((viaFront as { message: string }).message)).toContain("ask_parent");
+      yield* setFront(store, GRANDCHILD, "deep", parked);
+      expect((yield* store.todos.get(GRANDCHILD, "deep"))?.frontState).toBe("parked");
+      yield* setFront(store, GRANDCHILD, "deep", null);
+    }),
+  ),
+);
+
+it.effect("keeps needs_owner for the root and depth-1 members", () =>
+  run(freshWorld(), () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const owner = { state: "needs_owner", why: "w", unparkCondition: "u" } as const;
+      yield* upsertTodo(store, CHILD, { id: "lead-front", title: "Lead", front: owner });
+      yield* upsertTodo(store, ROOT, { id: "root-front", title: "Root", front: owner });
+      expect((yield* store.todos.get(CHILD, "lead-front"))?.frontState).toBe("needs_owner");
+      expect((yield* store.todos.get(ROOT, "root-front"))?.frontState).toBe("needs_owner");
+    }),
+  ),
 );

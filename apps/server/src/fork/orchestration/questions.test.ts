@@ -1,0 +1,388 @@
+import { expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import { TestClock } from "effect/testing";
+
+import { deliver } from "./outbox.ts";
+import { member, Phase3World } from "./phase3.testkit.ts";
+import {
+  answerQuestion,
+  askParent,
+  closeSubtree,
+  escalateQuestion,
+  listQuestions,
+  retargetQuestionsOf,
+  type QuestionCaller,
+} from "./questions.ts";
+import { retargetQuestion } from "./questionNotes.ts";
+import { hasWaiter, resetWaitersForTests } from "./questionWaiters.ts";
+import { layerMemory, OrchStore } from "./store.ts";
+import { layerWithRoots } from "./testkit.ts";
+import {
+  QUESTION_INLINE_WAIT_MS,
+  QUESTION_OPEN_PER_ASKER,
+  QUESTION_OPEN_PER_ROOT,
+} from "./wire.ts";
+
+const ROOT = "thread:q-root";
+const L1 = "thread:q-lead";
+const L2 = "thread:q-mid";
+const L3 = "thread:q-leaf";
+
+const worldOf = () => new Phase3World().idle(ROOT).idle(L1).idle(L2).idle(L3);
+
+const provide = (world: Phase3World) =>
+  Effect.provide(Layer.mergeAll(layerWithRoots([ROOT], layerMemory), world.layer));
+
+const caller = (threadId: string, kind: QuestionCaller["kind"] = "subagent"): QuestionCaller => ({
+  threadId,
+  requestNamespace: `provider:${threadId}`,
+  kind,
+});
+
+const chain = Effect.gen(function* () {
+  resetWaitersForTests();
+  yield* member(L1, ROOT, ROOT);
+  yield* member(L2, L1, ROOT);
+  yield* member(L3, L2, ROOT);
+});
+
+const settle = Effect.gen(function* () {
+  for (let turn = 0; turn < 25; turn++) yield* Effect.yieldNow;
+});
+
+const openFor = (threadId: string) =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    return yield* store.questions.openFor(threadId);
+  });
+
+const ask = (threadId: string, question: string, extra: { blocking?: boolean } = {}) =>
+  askParent(caller(threadId), { action: "ask_parent", question, ...extra } as never);
+
+it.effect("refuses the root and a thread that is not in the tree", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    const root = yield* ask(ROOT, "what now?").pipe(Effect.flip);
+    expect(root).toMatchObject({ code: "invalid_request" });
+    const stranger = yield* ask("thread:q-stranger", "hello?").pipe(Effect.flip);
+    expect(stranger).toMatchObject({ code: "invalid_request" });
+  }).pipe(provide(world));
+});
+
+it.effect("answers inline within the wait and sends no second message", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    const store = yield* OrchStore;
+    const fiber = yield* Effect.forkChild(ask(L1, "Which branch?"));
+    yield* settle;
+    const [row] = yield* openFor(ROOT);
+    expect(row).toMatchObject({ askerThreadId: L1, blocking: true, status: "open" });
+    expect(hasWaiter(row!.questionId)).toBe(true);
+    expect(world.sent.map((note) => note.threadId)).toEqual([ROOT]);
+    const given = yield* answerQuestion(caller(ROOT, "root"), {
+      action: "answer",
+      questionId: row!.questionId,
+      answer: "main",
+    } as never);
+    expect(given).toMatchObject({ status: "answered", delivered: "inline", cascaded: 0 });
+    const result = yield* Fiber.join(fiber);
+    expect(result).toMatchObject({ status: "answered", answer: "main" });
+    expect(world.sent).toHaveLength(1);
+    expect(
+      yield* store.getOutbox(
+        `command:umcode-orch:question-answer:${encodeURIComponent(row!.questionId)}`,
+      ),
+    ).toMatchObject({
+      state: "sent",
+      delivery: "inline",
+    });
+  }).pipe(provide(world));
+});
+
+it.effect("returns pending after the inline wait with the right next step per kind", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    const blocking = yield* Effect.forkChild(ask(L1, "Blocking one"));
+    const quiet = yield* Effect.forkChild(ask(L2, "Quiet one", { blocking: false }));
+    const worker = yield* Effect.forkChild(
+      askParent(caller(L3, "script_worker"), {
+        action: "ask_parent",
+        question: "Worker?",
+      } as never),
+    );
+    yield* settle;
+    yield* TestClock.adjust(QUESTION_INLINE_WAIT_MS + 1_000);
+    const [first, second, third] = [
+      yield* Fiber.join(blocking),
+      yield* Fiber.join(quiet),
+      yield* Fiber.join(worker),
+    ];
+    expect(first).toMatchObject({ status: "pending" });
+    expect((first as { next: string }).next).toContain("waiting on q-");
+    expect((second as { next: string }).next).toContain("Continue; the answer arrives");
+    expect((third as { next: string }).next).toContain("stated assumption");
+  }).pipe(provide(world));
+});
+
+it.effect("replays a clientRequestId and dedupes the same open text", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    const input = {
+      action: "ask_parent",
+      question: "Same thing?",
+      clientRequestId: "req-1",
+    } as never;
+    const first = yield* Effect.forkChild(askParent(caller(L1), input));
+    yield* settle;
+    const replay = yield* Effect.forkChild(askParent(caller(L1), input));
+    const shouted = yield* Effect.forkChild(ask(L1, "  SAME   thing? "));
+    yield* settle;
+    expect(yield* openFor(ROOT)).toHaveLength(1);
+    yield* TestClock.adjust(QUESTION_INLINE_WAIT_MS + 1_000);
+    const results = [
+      yield* Fiber.join(first),
+      yield* Fiber.join(replay),
+      yield* Fiber.join(shouted),
+    ];
+    expect(
+      new Set(results.map((result) => (result as { questionId: string }).questionId)).size,
+    ).toBe(1);
+    expect(world.sent).toHaveLength(1);
+  }).pipe(provide(world));
+});
+
+it.effect("caps open questions per asker and per root", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    const store = yield* OrchStore;
+    const seed = (id: string, asker: string) =>
+      store.questions.ask({
+        questionId: id,
+        rootThreadId: ROOT,
+        askerThreadId: asker,
+        askerDepth: 3,
+        targetThreadId: ROOT,
+        question: `text ${id}`,
+        context: null,
+        options: [],
+        blocking: false,
+        requestNamespace: `provider:${asker}`,
+        clientRequestId: undefined,
+        noteText: "note",
+      });
+    for (let index = 0; index < QUESTION_OPEN_PER_ASKER; index++) yield* seed(`q-a${index}`, L3);
+    const refused = yield* ask(L3, "one too many").pipe(Effect.flip);
+    expect(refused).toMatchObject({ code: "invalid_request" });
+    expect(String((refused as { message: string }).message)).toContain(
+      `${QUESTION_OPEN_PER_ASKER} open`,
+    );
+    for (let index = QUESTION_OPEN_PER_ASKER; index < QUESTION_OPEN_PER_ROOT; index++) {
+      yield* seed(`q-r${index}`, `thread:filler-${index}`);
+    }
+    const full = yield* ask(L2, "tree is full").pipe(Effect.flip);
+    expect(String((full as { message: string }).message)).toContain(
+      `${QUESTION_OPEN_PER_ROOT} open`,
+    );
+  }).pipe(provide(world));
+});
+
+it.effect("escalates 3 to 2 to 1 to root and one root answer reaches every asker once", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    const store = yield* OrchStore;
+    const leaf = yield* Effect.forkChild(ask(L3, "Deep question"));
+    yield* settle;
+    const [atMid] = yield* openFor(L2);
+    expect(atMid).toBeDefined();
+    const notMid = yield* escalateQuestion(caller(L1), {
+      action: "escalate",
+      questionId: atMid!.questionId,
+    } as never).pipe(Effect.flip);
+    expect(notMid).toMatchObject({ code: "invalid_request" });
+    const up = yield* escalateQuestion(caller(L2), {
+      action: "escalate",
+      questionId: atMid!.questionId,
+    } as never);
+    expect(up).toMatchObject({ questionId: atMid!.questionId });
+    const again = yield* escalateQuestion(caller(L2), {
+      action: "escalate",
+      questionId: atMid!.questionId,
+    } as never).pipe(Effect.flip);
+    expect(String((again as { message: string }).message)).toContain("already went up");
+    const [atLead] = yield* openFor(L1);
+    yield* escalateQuestion(caller(L1), {
+      action: "escalate",
+      questionId: atLead!.questionId,
+    } as never);
+    const [atRoot] = yield* openFor(ROOT);
+    expect(atRoot).toMatchObject({ escalatedFrom: atLead!.questionId });
+    expect(
+      world.sent
+        .filter((note) => note.threadId === L2)
+        .map((note) => note.text.includes("went up")),
+    ).toEqual([false, true]);
+    const answered = yield* answerQuestion(caller(ROOT, "root"), {
+      action: "answer",
+      questionId: atRoot!.questionId,
+      answer: "go left",
+    } as never);
+    expect(answered).toMatchObject({ status: "answered", cascaded: 2 });
+    const result = yield* Fiber.join(leaf);
+    expect(result).toMatchObject({ status: "answered", answer: "go left" });
+    const answerTargets = world.sent
+      .filter((note) => note.text.includes("go left"))
+      .map((note) => note.threadId)
+      .toSorted();
+    expect(answerTargets).toEqual([L1, L2].toSorted());
+    expect(yield* store.questions.get(atMid!.questionId)).toMatchObject({ status: "answered" });
+    expect(yield* openFor(ROOT)).toEqual([]);
+  }).pipe(provide(world));
+});
+
+it.effect("a direct answer withdraws the escalation above it", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    const store = yield* OrchStore;
+    const leaf = yield* Effect.forkChild(ask(L3, "Could be either"));
+    yield* settle;
+    const [atMid] = yield* openFor(L2);
+    yield* escalateQuestion(caller(L2), {
+      action: "escalate",
+      questionId: atMid!.questionId,
+    } as never);
+    const [atLead] = yield* openFor(L1);
+    yield* answerQuestion(caller(L2), {
+      action: "answer",
+      questionId: atMid!.questionId,
+      answer: "mid decided",
+    } as never);
+    expect(yield* Fiber.join(leaf)).toMatchObject({ status: "answered", answer: "mid decided" });
+    expect((yield* store.questions.get(atLead!.questionId))?.status).not.toBe("open");
+    expect(yield* openFor(L1)).toEqual([]);
+  }).pipe(provide(world));
+});
+
+it.effect(
+  "refuses an answer from a thread the question was not asked of, and a second answer",
+  () => {
+    const world = worldOf();
+    return Effect.gen(function* () {
+      yield* chain;
+      const fiber = yield* Effect.forkChild(ask(L2, "Who answers?"));
+      yield* settle;
+      const [row] = yield* openFor(L1);
+      const wrong = yield* answerQuestion(caller(ROOT, "root"), {
+        action: "answer",
+        questionId: row!.questionId,
+        answer: "me",
+      } as never).pipe(Effect.flip);
+      expect(wrong).toMatchObject({ code: "invalid_request" });
+      yield* answerQuestion(caller(L1), {
+        action: "answer",
+        questionId: row!.questionId,
+        answer: "ok",
+      } as never);
+      const twice = yield* answerQuestion(caller(L1), {
+        action: "answer",
+        questionId: row!.questionId,
+        answer: "ok again",
+      } as never).pipe(Effect.flip);
+      expect(String((twice as { message: string }).message)).toContain("already answered");
+      yield* Fiber.join(fiber);
+    }).pipe(provide(world));
+  },
+);
+
+it.effect("cancelling a subtree closes its questions and wakes the waiting asker", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    const store = yield* OrchStore;
+    const fiber = yield* Effect.forkChild(ask(L3, "Will be cancelled"));
+    yield* settle;
+    const [row] = yield* openFor(L2);
+    yield* closeSubtree(L2, [], "task cancelled");
+    const result = yield* Fiber.join(fiber);
+    expect(result).toMatchObject({ status: "cancelled" });
+    expect(yield* store.questions.get(row!.questionId)).toMatchObject({
+      status: "cancelled",
+      closeReason: "task cancelled",
+    });
+    expect(yield* openFor(L2)).toEqual([]);
+  }).pipe(provide(world));
+});
+
+it.effect("a settled asker closes only its non-blocking questions", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    const store = yield* OrchStore;
+    const blocking = yield* Effect.forkChild(ask(L3, "Blocking?"));
+    const quiet = yield* Effect.forkChild(ask(L3, "Quiet?", { blocking: false }));
+    yield* settle;
+    const rows = yield* openFor(L2);
+    const closed = yield* store.questions.cancelAsked([L3], "asker settled", "non_blocking");
+    expect(closed.rows.map((row) => row.blocking)).toEqual([false]);
+    expect((yield* openFor(L2)).map((row) => row.blocking)).toEqual([true]);
+    expect(rows).toHaveLength(2);
+    yield* store.questions.cancelAsked([L3], "task cancelled", "all");
+    yield* Fiber.join(blocking);
+    yield* Fiber.join(quiet);
+  }).pipe(provide(world));
+});
+
+it.effect("lists what a thread asked and what it has to answer", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    const fiber = yield* Effect.forkChild(ask(L2, "From mid"));
+    yield* settle;
+    const asked = yield* listQuestions(caller(L2));
+    const toAnswer = yield* listQuestions(caller(L1));
+    expect(asked).toMatchObject({ asked: [{ askerThreadId: L2 }], toAnswer: [] });
+    expect(toAnswer).toMatchObject({ asked: [], toAnswer: [{ askerThreadId: L2 }] });
+    yield* TestClock.adjust(QUESTION_INLINE_WAIT_MS + 1_000);
+    yield* Fiber.join(fiber);
+  }).pipe(provide(world));
+});
+
+it.effect("moves a question once when its target is gone, then closes it as unanswerable", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    const store = yield* OrchStore;
+    const fiber = yield* Effect.forkChild(ask(L3, "Where did you go?"));
+    yield* settle;
+    const [row] = yield* openFor(L2);
+    world.thread(L2, { deletedAt: "2026-01-01T00:00:00.000Z" } as never);
+    yield* retargetQuestionsOf(L2);
+    const moved = yield* store.questions.get(row!.questionId);
+    expect(moved).toMatchObject({ targetThreadId: L1, status: "open" });
+    const notes = yield* retargetQuestion(moved!, true);
+    for (const note of notes) yield* deliver(note).pipe(Effect.ignore);
+    expect(yield* store.questions.get(row!.questionId)).toMatchObject({ status: "unanswerable" });
+    expect(yield* Fiber.join(fiber)).toMatchObject({ status: "unanswerable" });
+  }).pipe(provide(world));
+});
+
+it.effect("returns unanswerable at once when nobody above is left", () => {
+  const world = worldOf();
+  return Effect.gen(function* () {
+    yield* chain;
+    world.thread(ROOT, { deletedAt: "2026-01-01T00:00:00.000Z" } as never);
+    world.thread(L1, { deletedAt: "2026-01-01T00:00:00.000Z" } as never);
+    expect(yield* ask(L2, "Anyone there?")).toMatchObject({
+      questionId: "none",
+      status: "unanswerable",
+    });
+  }).pipe(provide(world));
+});

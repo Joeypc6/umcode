@@ -502,7 +502,7 @@ it.effect("prepends the role's guidelines before the task and keeps the brief li
     expect(task).not.toContain("OTHER-ROOT");
     expect(at("</role_guidelines>\n\nDo the thing")).toBeGreaterThan(0);
     expect(at("[Umcode orchestration: you are depth 1 of 3.")).toBeGreaterThan(at("Do the thing"));
-    expect(task.endsWith("delegate sub-tasks.]")).toBe(true);
+    expect(task.endsWith("owner-only decisions.]")).toBe(true);
     expect(delegated.guidelines).toEqual({
       bytes: new TextEncoder().encode(task.slice(0, task.indexOf("</role_guidelines>") + 18))
         .length,
@@ -566,7 +566,7 @@ it.effect("appends the depth line even when a guideline quotes its prefix", () =
     yield* forkDelegate(scopeOf("root"), input({ role: "review" }), runWith(seen));
     const task = seen[0]!.task;
     expect(task.match(/\[Umcode orchestration: you are depth/g)).toHaveLength(2);
-    expect(task.endsWith("delegate sub-tasks.]")).toBe(true);
+    expect(task.endsWith("owner-only decisions.]")).toBe(true);
     expect(task.endsWith("depth 9 of 9.")).toBe(false);
   }).pipe(Effect.provide(env(fake)));
 });

@@ -39,6 +39,7 @@ import {
   readStopReceipt,
 } from "./membershipCache.ts";
 import { enqueueAncestorCancel } from "./outbox.ts";
+import { closeSubtree } from "./questions.ts";
 import { OrchStore, type OrchStoreError } from "./store.ts";
 
 /** Past this many threads a cancel refuses rather than stop work it did not check. */
@@ -594,6 +595,13 @@ const executeCancellationPlan = Effect.fn("OrchCancel.execute")(function* (
 
 const FOLLOWER_NAMESPACE = "umcode-orch-follower";
 
+const QUESTIONS_CANCELLED = "task cancelled";
+
+const warnQuestions = (error: unknown) =>
+  Effect.logWarning("Could not close the questions of a cancelled subtree.", {
+    message: String(error),
+  });
+
 /** Persists concrete stop actions before execution and atomically acknowledges only resolved ones. */
 export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (input: {
   readonly ownerThreadId: string;
@@ -639,6 +647,10 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
     }
     if (input.activate !== undefined && !(yield* input.activate())) return true;
   }
+  yield* closeSubtree(input.childThreadId, [], QUESTIONS_CANCELLED).pipe(
+    Effect.provideService(OrchStore, store),
+    Effect.catch(warnQuestions),
+  );
   const owner = yield* threads.getThreadShell(ThreadId.make(input.ownerThreadId));
   const child = yield* threads.getThreadShell(ThreadId.make(input.childThreadId));
   let freshActions: ReadonlyArray<PlanAction> = [];
@@ -752,19 +764,25 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
     (task) => task.id === input.taskId && task.origin === "app_owned",
   );
   if (ownTask !== undefined) {
-    if (ownTask.childThreadId !== null && input.clientRequestId !== undefined) {
-      const stopCommandId = cancelCommandId(caller.requestNamespace, input.clientRequestId);
-      return yield* withCommandLock(
-        stopCommandId,
-        assertNoReceiptCollision(
-          services,
-          stopCommandId,
-          ownTask.childThreadId,
-          input.clientRequestId,
-        ).pipe(Effect.andThen(() => run(scope, input))),
+    const ownChild = ownTask.childThreadId;
+    const stopped =
+      ownChild !== null && input.clientRequestId !== undefined
+        ? yield* withCommandLock(
+            cancelCommandId(caller.requestNamespace, input.clientRequestId),
+            assertNoReceiptCollision(
+              services,
+              cancelCommandId(caller.requestNamespace, input.clientRequestId),
+              ownChild,
+              input.clientRequestId,
+            ).pipe(Effect.andThen(() => run(scope, input))),
+          )
+        : yield* run(scope, input);
+    if (ownChild !== null) {
+      yield* provided(closeSubtree(ownChild, [], QUESTIONS_CANCELLED)).pipe(
+        Effect.catch(warnQuestions),
       );
     }
-    return yield* run(scope, input);
+    return stopped;
   }
   if (membership === null) return yield* run(scope, input);
   const target = yield* services.store.memberByTask(input.taskId).pipe(Effect.mapError(unexpected));
@@ -990,7 +1008,11 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
       );
     }).pipe(
       Effect.ensuring(
-        Effect.sync(() => lowerBarrier(barrierIds, token)).pipe(
+        Effect.suspend(() =>
+          provided(closeSubtree(target.threadId, barrierIds, QUESTIONS_CANCELLED)),
+        ).pipe(
+          Effect.catch(warnQuestions),
+          Effect.andThen(Effect.sync(() => lowerBarrier(barrierIds, token))),
           Effect.andThen(Effect.suspend(() => (handoffPending ? wakeCascades : Effect.void))),
         ),
       ),

@@ -21,6 +21,7 @@ import {
   planOutboxPrefixRange,
   type PlanQueries,
 } from "./planStore.ts";
+import { makeQuestionQueries, QUESTION_MIGRATION, type QuestionQueries } from "./questionStore.ts";
 import { ROLE_CATALOG } from "./roles/catalog.ts";
 import { makeTodoQueries, TODO_MIGRATION, type TodoQueries } from "./todoStore.ts";
 import {
@@ -76,9 +77,11 @@ export type OutboxKind =
   | "ancestor_cancel"
   | "failover"
   | "achat"
-  | "plan_decision";
+  | "plan_decision"
+  | "parent_question"
+  | "question_answer";
 export type OutboxState = "pending" | "sent" | "abandoned";
-export type OutboxDelivery = "started" | "queued" | "steered" | "restarted";
+export type OutboxDelivery = "started" | "queued" | "steered" | "restarted" | "inline";
 
 export interface ModeRow {
   readonly threadId: string;
@@ -387,6 +390,7 @@ export class OrchStore extends Context.Service<
     ) => Effect.Effect<A, E, R>;
     readonly todos: TodoQueries;
     readonly plans: PlanQueries;
+    readonly questions: QuestionQueries;
     readonly threadRevision: (threadId: string) => StoreResult<number>;
     readonly getMode: (threadId: string) => StoreResult<ModeRow | null>;
     readonly listModes: () => StoreResult<ReadonlyArray<ModeRow>>;
@@ -786,6 +790,7 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
       `ALTER TABLE fork_orch_reservations ADD COLUMN review_subject TEXT`,
     ],
   ],
+  [8, QUESTION_MIGRATION],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
@@ -1233,6 +1238,8 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     return toOutbox(rows[0]!);
   });
 
+  const questions = makeQuestionQueries({ sql, now, query, insertOutbox, guard });
+
   const countActive = (rootThreadId: string) =>
     sql<{ readonly n: number }>`
       SELECT
@@ -1405,7 +1412,10 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
                 revision = excluded.revision, enabled_at = excluded.enabled_at,
                 disabled_at = excluded.disabled_at, updated_at = excluded.updated_at`;
             yield* bump(threadId);
-            if (current?.enabled === true && !next.enabled) yield* revokeOnSwitchOff(threadId, at);
+            if (current?.enabled === true && !next.enabled) {
+              yield* revokeOnSwitchOff(threadId, at);
+              yield* questions.cancelForRootRaw(threadId, "mode disabled", at);
+            }
             return next;
           }),
         ),
@@ -1424,6 +1434,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
         }>`SELECT count(*) AS n FROM fork_orch_modes WHERE thread_id = ${threadId} AND deleted_at = ${at}`;
         yield* sql`DELETE FROM fork_orch_request_routes WHERE root_thread_id = ${threadId}`;
         yield* abandonAChat(threadId, ACHAT_BINDING_CHANGED, at);
+        yield* questions.cancelForRootRaw(threadId, "root deleted", at);
         const [modeDeleted] = yield* sql<{
           readonly n: number;
         }>`SELECT count(*) AS n FROM fork_orch_modes WHERE thread_id = ${threadId} AND deleted_at IS NOT NULL`;
@@ -2437,6 +2448,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
   return OrchStore.of({
     todos,
     plans,
+    questions,
     withTodoLock,
     withPlanLock,
     getMeta,

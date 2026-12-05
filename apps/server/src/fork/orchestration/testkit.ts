@@ -81,6 +81,8 @@ export class FakeWorld {
   readonly worktrees = new Map<string, string>();
   /** Thread shell `lastError` text by thread id. */
   readonly lastErrors = new Map<string, string>();
+  /** Pending runtime request kind by thread id, as the thread shell's `pendingRuntimeRequest`. */
+  readonly pendingRequests = new Map<string, string>();
   sendFailures = 0;
 
   add(
@@ -120,6 +122,9 @@ export class FakeWorld {
       ...base,
       ...(this.worktrees.has(id) ? { worktreePath: this.worktrees.get(id) } : {}),
       ...(this.lastErrors.has(id) ? { lastError: this.lastErrors.get(id) } : {}),
+      ...(this.pendingRequests.has(id)
+        ? { pendingRuntimeRequest: { kind: this.pendingRequests.get(id) } }
+        : {}),
       deletedAt: thread.deleted ? base.createdAt : null,
       archivedAt: thread.archived === true ? base.createdAt : null,
       ...(thread.forkedFromNode === undefined

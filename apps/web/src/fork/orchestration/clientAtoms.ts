@@ -16,6 +16,7 @@ import {
   deleteRoleAt,
   DOCK_SECTIONS,
   fetchMemberAt,
+  fetchQuestionDetailAt,
   fetchRoleGuidelinesPreviewAt,
   type Mutated,
   type ModeMutation,
@@ -345,6 +346,25 @@ export const roleGuidelinesPreviewAtomFamily = Atom.family((key: string) => {
     )
     .pipe(Atom.withLabel(`fork-orchestration:guidelines-preview:${key}`));
 });
+
+/** On demand: only an expanded question row subscribes, so a collapsed list costs no text fetch. */
+export const questionDetailAtomFamily = Atom.family((key: string) => {
+  const { threadId, questionId }: { threadId: string; questionId: string } = JSON.parse(key);
+  return orchestrationRuntime
+    .atom(
+      Effect.try({
+        try: () => threadUrl(threadId, `questions/${encodeURIComponent(questionId)}`),
+        catch: () => NOT_FOUND_URL,
+      }).pipe(
+        Effect.flatMap(fetchQuestionDetailAt),
+        Effect.orElseSucceed(() => ({ _tag: "Unsupported" }) as const),
+      ),
+    )
+    .pipe(Atom.withLabel(`fork-orchestration:question-detail:${key}`));
+});
+
+export const questionDetailKey = (threadId: string, questionId: string) =>
+  JSON.stringify({ threadId, questionId });
 
 export const guidelinesPreviewKey = (key: GuidelinesPreviewKey) => JSON.stringify(key);
 

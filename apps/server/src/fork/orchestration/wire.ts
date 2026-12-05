@@ -1,4 +1,9 @@
-import { NodeId, ThreadId, TrimmedNonEmptyString } from "@t3tools/contracts";
+import {
+  NodeId,
+  OrchestratorMcpClientRequestId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { DecisionPrerequisite, PlanConflictReason, PlanNodeId, PlanView } from "./planWire.ts";
@@ -629,6 +634,98 @@ export const NodeStatus = Schema.Literals([
 ]);
 export type NodeStatus = typeof NodeStatus.Type;
 
+export const QUESTION_INLINE_WAIT_MS = 40_000;
+export const QUESTION_OPEN_PER_ASKER = 3;
+export const QUESTION_OPEN_PER_ROOT = 50;
+export const QUESTION_PREVIEW_CHARS = 200;
+
+export const QuestionOption = Schema.Struct({
+  label: Schema.String.check(Schema.isMaxLength(80)),
+  detail: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(300))),
+});
+export type QuestionOption = typeof QuestionOption.Type;
+
+export const QuestionStatus = Schema.Literals(["open", "answered", "cancelled", "unanswerable"]);
+export type QuestionStatus = typeof QuestionStatus.Type;
+
+export const QuestionToolInput = Schema.Struct({
+  action: Schema.Literals(["ask_parent", "answer", "escalate", "list"]),
+  question: Schema.optionalKey(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2000)),
+  ),
+  context: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(4000))),
+  options: Schema.optionalKey(Schema.Array(QuestionOption).check(Schema.isMaxLength(5))),
+  blocking: Schema.optionalKey(Schema.Boolean),
+  questionId: Schema.optionalKey(Schema.String),
+  answer: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4000))),
+  clientRequestId: Schema.optionalKey(OrchestratorMcpClientRequestId),
+});
+export type QuestionToolInput = typeof QuestionToolInput.Type;
+
+/** What a question list and the ops snapshot carry: previews only, never the context or the answer. */
+export const QuestionView = Schema.Struct({
+  questionId: Schema.String,
+  askerThreadId: ThreadId,
+  targetThreadId: ThreadId,
+  depth: Schema.Int,
+  blocking: Schema.Boolean,
+  escalatedAs: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+  preview: Schema.String,
+});
+export type QuestionView = typeof QuestionView.Type;
+
+export const QuestionToolResult = Schema.Union([
+  Schema.Struct({
+    questionId: Schema.String,
+    status: Schema.Literals(["answered", "pending", "cancelled", "unanswerable"]),
+    answer: Schema.NullOr(Schema.String),
+    answeredBy: Schema.NullOr(Schema.String),
+    next: Schema.optionalKey(Schema.String),
+  }),
+  Schema.Struct({
+    questionId: Schema.String,
+    status: Schema.Literal("answered"),
+    delivered: Schema.Literals(["inline", "message"]),
+    cascaded: Schema.Int,
+  }),
+  Schema.Struct({ questionId: Schema.String, escalatedAs: Schema.String, to: Schema.String }),
+  Schema.Struct({ asked: Schema.Array(QuestionView), toAnswer: Schema.Array(QuestionView) }),
+]);
+export type QuestionToolResult = typeof QuestionToolResult.Type;
+
+export const QuestionDetail = Schema.Struct({
+  ...QuestionView.fields,
+  rootThreadId: ThreadId,
+  status: QuestionStatus,
+  question: Schema.String,
+  context: Schema.NullOr(Schema.String),
+  options: Schema.Array(QuestionOption),
+  escalatedFrom: Schema.NullOr(Schema.String),
+  answer: Schema.NullOr(Schema.String),
+  answeredBy: Schema.NullOr(Schema.String),
+  closeReason: Schema.NullOr(Schema.String),
+  closedAt: Schema.NullOr(Schema.String),
+});
+export type QuestionDetail = typeof QuestionDetail.Type;
+
+export const QuestionDetailResponse = Schema.Struct({
+  version: Schema.Literal(ORCH_API_VERSION),
+  question: QuestionDetail,
+});
+export type QuestionDetailResponse = typeof QuestionDetailResponse.Type;
+
+export const PendingRequestKind = Schema.Literals(["user_input", "approval"]);
+export type PendingRequestKind = typeof PendingRequestKind.Type;
+
+export const TreeOpenQuestion = Schema.Struct({
+  questionId: Schema.String,
+  toThreadId: ThreadId,
+  blocking: Schema.Boolean,
+  createdAt: Schema.String,
+});
+export type TreeOpenQuestion = typeof TreeOpenQuestion.Type;
+
 export const TreeNode = Schema.Struct({
   threadId: ThreadId,
   taskId: Schema.NullOr(Schema.String),
@@ -658,6 +755,9 @@ export const TreeNode = Schema.Struct({
   flags: Schema.Array(TreeFlag),
   activeBackground: Schema.Int,
   pendingQuestion: Schema.Boolean,
+  pendingRequestKind: Schema.NullOr(PendingRequestKind),
+  openQuestion: Schema.NullOr(TreeOpenQuestion),
+  questionsToAnswer: Schema.Int,
   scriptRunId: Schema.optionalKey(Schema.String),
   callName: Schema.optionalKey(Schema.String),
   attempt: Schema.optionalKey(Schema.Int),
@@ -680,6 +780,7 @@ export const OpsResponse = Schema.Struct({
   flags: Schema.optionalKey(Schema.Array(FlagView)),
   achat: Schema.optionalKey(Schema.NullOr(AChatBindingInfo)),
   plan: Schema.optionalKey(PlanView),
+  questions: Schema.optionalKey(Schema.Array(QuestionView)),
 });
 export type OpsResponse = typeof OpsResponse.Type;
 
@@ -696,6 +797,7 @@ export const OpsPartialResponse = Schema.Struct({
   flags: Schema.optionalKey(Schema.Array(FlagView)),
   achat: Schema.optionalKey(Schema.NullOr(AChatBindingInfo)),
   plan: Schema.optionalKey(PlanView),
+  questions: Schema.optionalKey(Schema.Array(QuestionView)),
 });
 export type OpsPartialResponse = typeof OpsPartialResponse.Type;
 
@@ -710,6 +812,7 @@ export const OpsSection = Schema.Literals([
   "flags",
   "achat",
   "plan",
+  "questions",
 ]);
 
 export const ModesEvent = Schema.Union([

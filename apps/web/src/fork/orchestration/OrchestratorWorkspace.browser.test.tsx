@@ -141,6 +141,9 @@ interface Stub {
   };
   tree: ReadonlyArray<object>;
   todos: Array<object>;
+  questions: Array<object>;
+  questionDetails: Map<string, object>;
+  detailGets: Array<string>;
   puts: Array<Record<string, unknown>>;
   pushModes: (event: object) => void;
 }
@@ -196,6 +199,9 @@ function installStub(rootId: string): Stub & Disposable {
       }),
     ],
     todos: [],
+    questions: [],
+    questionDetails: new Map(),
+    detailGets: [],
     puts: [],
     pushModes: (event) =>
       modesController?.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`)),
@@ -254,7 +260,19 @@ function installStub(rootId: string): Stub & Disposable {
         holds: { total: 0, running: [], waiting: [] },
         flags: [],
         achat: null,
+        questions: active.questions,
       });
+    }
+    const questionMatch = new RegExp(`^${API}/threads/([^/]+)/questions/([^/]+)$`).exec(
+      url.pathname,
+    );
+    if (questionMatch !== null && request.method === "GET") {
+      const questionId = decodeURIComponent(questionMatch[2]!);
+      active.detailGets.push(questionId);
+      const question = active.questionDetails.get(questionId);
+      return question === undefined
+        ? json(404, { error: "not_found", message: "That question does not exist." })
+        : json(200, { version: 1, question });
     }
     const modeMatch = new RegExp(`^${API}/threads/([^/]+)/mode$`).exec(url.pathname);
     if (modeMatch !== null && request.method === "PUT") {
@@ -881,5 +899,236 @@ describe("OrchestratorWorkspace", () => {
       .not.toBeNull();
     await expect.element(page.getByRole("button", { name: /Back to grid/ })).toBeVisible();
     expect(member.container.querySelector('[data-testid="member-fallback"]')).toBeNull();
+  });
+
+  describe("agent questions", () => {
+    const NOW = "2026-12-05T12:00:00.000Z";
+    const ASKED_AT = "2026-12-05T11:57:00.000Z";
+    const frozenClock = (): Disposable => {
+      vi.setSystemTime(new Date(NOW));
+      return { [Symbol.dispose]: () => vi.useRealTimers() };
+    };
+
+    const mark = (rootId: string, id: string, depth: number, over: object = {}) =>
+      treeNode(`${rootId}-${id}`, depth === 1 ? rootId : `${rootId}-lead`, depth, {
+        title: id,
+        ...over,
+      });
+
+    const strip = () => document.querySelector("[data-umcode-action-strip]");
+
+    it("keeps parent-bound questions and depth 2+ user input out of the owner strip and hold count", async () => {
+      const rootId = nextRootId();
+      using _clock = frozenClock();
+      using stub = installStub(rootId);
+      stub.tree = [
+        treeNode(rootId, null, 0, { title: "Workspace Root" }),
+        mark(rootId, "lead", 1, {
+          title: "Lead",
+          openQuestion: {
+            questionId: "q1",
+            toThreadId: rootId,
+            blocking: true,
+            createdAt: NOW,
+          },
+        }),
+        mark(rootId, "deep-input", 2, {
+          title: "Deep Input",
+          status: "input",
+          pendingQuestion: true,
+          pendingRequestKind: "user_input",
+        }),
+      ];
+      localStorage.clear();
+      await page.viewport(1440, 900);
+      await using _screen = await render(workspace(rootId));
+
+      await expect
+        .element(page.getByRole("tree", { name: "Agent delegation tree" }).getByText("Deep Input"))
+        .toBeVisible();
+      expect(strip()).toBeNull();
+      expect(document.body.textContent).not.toMatch(/\d+ holds?\b/);
+      expect(
+        document.querySelector(`[data-umcode-agent-pane="${rootId}-deep-input"]`),
+      ).not.toBeNull();
+      expect(
+        document.querySelector(`[data-umcode-agent-pane="${rootId}-deep-input"]`)?.className,
+      ).not.toContain("border-warning");
+    });
+
+    it("keeps a depth 3 approval and a depth 1 user input as owner attention", async () => {
+      const rootId = nextRootId();
+      using _clock = frozenClock();
+      using stub = installStub(rootId);
+      stub.tree = [
+        treeNode(rootId, null, 0, { title: "Workspace Root" }),
+        mark(rootId, "lead", 1, {
+          title: "Lead",
+          status: "input",
+          pendingQuestion: true,
+          pendingRequestKind: "user_input",
+        }),
+        treeNode(`${rootId}-deep`, `${rootId}-lead`, 3, {
+          title: "Deep Approver",
+          status: "input",
+          pendingQuestion: true,
+          pendingRequestKind: "approval",
+        }),
+      ];
+      localStorage.clear();
+      await page.viewport(1440, 900);
+      await using _screen = await render(workspace(rootId));
+
+      await expect.poll(strip).not.toBeNull();
+      await expect.element(page.getByRole("button", { name: "2 holds" })).toBeVisible();
+      expect(strip()?.textContent).toContain("is waiting for your input");
+    });
+
+    it("shows a muted ? on the asker and a count chip on the target that focuses the asker", async () => {
+      const rootId = nextRootId();
+      using _clock = frozenClock();
+      const askedAt = ASKED_AT;
+      using stub = installStub(rootId);
+      stub.tree = [
+        treeNode(rootId, null, 0, { title: "Workspace Root" }),
+        mark(rootId, "lead", 1, { title: "Lead One", questionsToAnswer: 2 }),
+        mark(rootId, "late", 2, {
+          title: "Late Asker",
+          startedAt: "2026-01-01T00:09:00.000Z",
+          openQuestion: {
+            questionId: "q-late",
+            toThreadId: `${rootId}-lead`,
+            blocking: true,
+            createdAt: NOW,
+          },
+        }),
+        mark(rootId, "early", 2, {
+          title: "Early Asker",
+          startedAt: "2026-01-01T00:01:00.000Z",
+          openQuestion: {
+            questionId: "q-early",
+            toThreadId: `${rootId}-lead`,
+            blocking: true,
+            createdAt: askedAt,
+          },
+        }),
+        mark(rootId, "native", 2, {
+          title: "Native Asker",
+          status: "input",
+          pendingQuestion: true,
+          pendingRequestKind: "user_input",
+        }),
+      ];
+      localStorage.clear();
+      await page.viewport(1440, 900);
+      await using _screen = await render(workspace(rootId));
+
+      const rail = () => document.querySelector('aside[aria-label="Crew hierarchy and roles"]');
+      await expect
+        .poll(() => rail()?.querySelectorAll("[data-umcode-waiting-on-parent]").length)
+        .toBe(3);
+      const labels = [...rail()!.querySelectorAll("[data-umcode-waiting-on-parent]")].map((el) =>
+        el.getAttribute("aria-label"),
+      );
+      expect(labels).toContain("Asked Lead One · 3m");
+      expect(labels).toContain("Waiting on parent");
+      expect(rail()?.querySelector("[data-umcode-waiting-on-parent]")?.className).not.toMatch(
+        /red|amber|warning|animate/,
+      );
+      expect(strip()).toBeNull();
+
+      const chip = rail()!.querySelector<HTMLElement>("[data-umcode-questions-chip]");
+      expect(chip?.textContent).toBe("2 questions from children");
+      await clickElement(chip);
+      await expect
+        .poll(() => document.querySelector(`[data-umcode-agent-pane="${rootId}-early"]`))
+        .not.toBeNull();
+      expect(document.querySelector(`[data-umcode-agent-pane="${rootId}-late"]`)).toBeNull();
+      await expect.element(page.getByRole("button", { name: /Back to grid/ })).toBeVisible();
+    });
+
+    it("lists open agent questions collapsed and fetches the full text only on expand", async () => {
+      const rootId = nextRootId();
+      using _clock = frozenClock();
+      using stub = installStub(rootId);
+      stub.tree = [
+        treeNode(rootId, null, 0, { title: "Workspace Root" }),
+        mark(rootId, "lead", 1, { title: "Lead One" }),
+        mark(rootId, "kid", 2, { title: "Kid A" }),
+      ];
+      stub.questions = [
+        {
+          questionId: "q1",
+          askerThreadId: `${rootId}-kid`,
+          targetThreadId: `${rootId}-lead`,
+          depth: 2,
+          blocking: true,
+          escalatedAs: null,
+          createdAt: NOW,
+          preview: "Which database should the cache use?",
+        },
+        {
+          questionId: "q2",
+          askerThreadId: `${rootId}-lead`,
+          targetThreadId: rootId,
+          depth: 1,
+          blocking: false,
+          escalatedAs: "esc-1",
+          createdAt: NOW,
+          preview: "May we drop the legacy route?",
+        },
+      ];
+      stub.questionDetails.set("q1", {
+        ...(stub.questions[0] as object),
+        rootThreadId: rootId,
+        status: "open",
+        question: "Which database should the cache use, given Redis is down?",
+        context: "Redis is unavailable in CI.",
+        options: [{ label: "sqlite", detail: "local file" }, { label: "memory" }],
+        escalatedFrom: null,
+        answer: null,
+        answeredBy: null,
+        closeReason: null,
+        closedAt: null,
+      });
+      localStorage.clear();
+      await page.viewport(1440, 900);
+      await using _screen = await render(workspace(rootId));
+
+      await userEvent.click(page.getByRole("tab", { name: /^Todos/ }));
+      const group = page.getByRole("button", { name: "Agent questions (2)" });
+      await expect.element(group).toBeVisible();
+      await expect.element(group).toHaveAttribute("aria-expanded", "false");
+      expect(document.querySelector("[data-umcode-question]")).toBeNull();
+
+      await userEvent.click(group);
+      await expect.element(page.getByText("Kid A → Lead One")).toBeVisible();
+      await expect.element(page.getByText("Which database should the cache use?")).toBeVisible();
+      await expect.element(page.getByText("escalated")).toBeVisible();
+      expect(stub.detailGets).toEqual([]);
+
+      await userEvent.click(page.getByRole("button", { name: /Kid A → Lead One/ }));
+      await expect
+        .element(page.getByText("Which database should the cache use, given Redis is down?"))
+        .toBeVisible();
+      await expect.element(page.getByText("Redis is unavailable in CI.")).toBeVisible();
+      await expect.element(page.getByText("sqlite")).toBeVisible();
+      expect(stub.detailGets).toEqual(["q1"]);
+    });
+
+    it("shows no Agent questions group without open questions", async () => {
+      const rootId = nextRootId();
+      using _clock = frozenClock();
+      using _stub = installStub(rootId);
+      localStorage.clear();
+      await page.viewport(1440, 900);
+      await using _screen = await render(workspace(rootId));
+
+      await userEvent.click(page.getByRole("tab", { name: /^Todos/ }));
+      await expect
+        .element(page.getByRole("tab", { name: /^Todos/ }))
+        .toHaveAttribute("aria-selected", "true");
+      expect(document.body.textContent).not.toContain("Agent questions");
+    });
   });
 });

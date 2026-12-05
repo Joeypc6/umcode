@@ -18,9 +18,24 @@ export const PHASE_TOOLS: ReadonlyArray<string> = [
   "task_cancel",
   "t3_workflow_script",
   "t3_achat",
+  "t3_orch_question",
 ];
 
 const ACHAT_IDENTITY_MAX = 120;
+
+const ROOT_QUESTIONS_LINE =
+  "- Children's questions arrive as [Umcode] notes: answer each promptly with t3_orch_question answer from decisions already made; ask the owner only for genuine owner decisions, then answer.";
+
+const LEAD_QUESTION_LINES: ReadonlyArray<string> = [
+  "- Ask root with t3_orch_question ask_parent before asking the owner; ask the owner (chat, decision_add, needs_owner) only for a decision only the owner can make.",
+  "- Answer your children's questions from your brief and root's decisions; escalate to root what you can't answer.",
+];
+
+const DEEP_QUESTION_LINES: ReadonlyArray<string> = [
+  "- Never guess over a decision your brief, parent or root may already have made: ask with t3_orch_question ask_parent. Decide yourself only what changes nothing outside your brief, and say so in your summary.",
+  "- Never ask the user directly: no built-in ask-user tool, no t3_orch_plan decision_add, no needs_owner fronts. A child's question you can't answer goes up with t3_orch_question escalate.",
+  "- Need a credential? Ask your parent first; request_secret only if it has none.",
+];
 
 const REVIEW_ROUNDS_LINE =
   "- Review rounds: send a re-check of the same work to the reviewer that reviewed it, with t3_thread_send on its childThreadId (fixes, new head SHA, which finding each fix answers; ask it to verify each finding and review the new diff). In this tree this replaces T3's rule that every re-check is a new delegate. Start a new reviewer only for a different subject (t3_orch_delegate `subject`) or a deliberate second opinion (`freshReview` with a `reason`).";
@@ -39,6 +54,7 @@ export const rootNote = (input: {
     "- Inspect any descendant with t3_orch_tree and t3_thread_read. Stop any descendant with task_cancel and its taskId from t3_orch_tree; cancelling a parent stops everything under it, including its scripts.",
     "- Before ending a turn with work open, make sure each line of work has a running delegate or a front.",
     REVIEW_ROUNDS_LINE,
+    ROOT_QUESTIONS_LINE,
     ...(input.achatIdentity === undefined
       ? []
       : [
@@ -57,6 +73,7 @@ export const memberNote = (input: {
         ? "You may split your task with t3_orch_delegate (by role) or delegate_task when parts are independent; each child counts toward the tree's limit."
         : "You are at the depth limit: do the work yourself; delegation will be refused."
     }`,
+    ...(input.depth === 1 ? LEAD_QUESTION_LINES : input.depth >= 2 ? DEEP_QUESTION_LINES : []),
     "Track your own steps with t3_todos; unfinished todos are handed to your parent.",
     ...(input.depth < input.maxDepth ? [REVIEW_ROUNDS_LINE] : []),
     "End with a summary of what you did and what is still open.",
@@ -64,14 +81,19 @@ export const memberNote = (input: {
 
 const BRIEF_PREFIX = "\n\n[Umcode orchestration: you are depth ";
 
-/** The one line `forkDelegate` appends to a child's brief; at most 120 characters. */
+const LEAD_BRIEF_TAIL =
+  "Questions: ask root with t3_orch_question ask_parent first; ask the owner only for owner-only decisions.";
+const DEEP_BRIEF_TAIL =
+  "Questions go to your parent (t3_orch_question ask_parent), never the user; don't re-decide what's settled.";
+
+/** The one line `forkDelegate` appends to a child's brief; at most 240 characters. */
 export const briefLine = (input: {
   readonly childDepth: number;
   readonly maxDepth: number;
 }): string =>
   `${BRIEF_PREFIX}${input.childDepth} of ${input.maxDepth}. You ${
     input.childDepth < input.maxDepth ? "may" : "may not"
-  } delegate sub-tasks.]`;
+  } delegate sub-tasks. ${input.childDepth === 1 ? LEAD_BRIEF_TAIL : DEEP_BRIEF_TAIL}]`;
 
 export const hasBriefLine = (task: string): boolean => task.includes(BRIEF_PREFIX);
 

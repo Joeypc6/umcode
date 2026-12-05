@@ -37,6 +37,7 @@ import * as Bus from "./bus.ts";
 import { computeHolds } from "./holds.ts";
 import { daemonsLayer } from "./mcp.ts";
 import { deliver } from "./outbox.ts";
+import { detailOf, viewOf } from "./questions.ts";
 import { applyMode, bootScan, resolveMembership, shellFacts } from "./membership.ts";
 import { cachedMembership, isTopLevel } from "./membershipCache.ts";
 import { planRoutesLayer } from "./planHttp.ts";
@@ -95,6 +96,8 @@ import {
   type OpsPartialResponse,
   type OpsResponse,
   type OrchErrorResponse,
+  type QuestionDetailResponse,
+  QUESTION_OPEN_PER_ROOT,
   type RoleConfigView,
   type RoleGuidelinesPreviewResponse,
   type RoleGuidelinesSaveResponse,
@@ -135,6 +138,7 @@ type Ok =
   | RoleGuidelinesPreviewResponse
   | RoleGuidelinesSaveResponse
   | TodoActionResponse
+  | QuestionDetailResponse
   | FlagDismissResponse
   | PutAChatBindingResponse;
 
@@ -509,8 +513,30 @@ const modeRoute = (services: Services) =>
   );
 
 const OPS_SECTIONS: ReadonlyArray<
-  "mode" | "summary" | "tree" | "roles" | "burn" | "todos" | "holds" | "flags" | "achat" | "plan"
-> = ["mode", "summary", "tree", "roles", "burn", "todos", "holds", "flags", "achat", "plan"];
+  | "mode"
+  | "summary"
+  | "tree"
+  | "roles"
+  | "burn"
+  | "todos"
+  | "holds"
+  | "flags"
+  | "achat"
+  | "plan"
+  | "questions"
+> = [
+  "mode",
+  "summary",
+  "tree",
+  "roles",
+  "burn",
+  "todos",
+  "holds",
+  "flags",
+  "achat",
+  "plan",
+  "questions",
+];
 
 const STORAGE_HOST_PATTERN = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
 const MAX_STORAGE_HOSTS = 32;
@@ -682,6 +708,11 @@ const opsRoute = (services: Services) =>
               .getPlanView(membership.rootThreadId)
               .pipe(Effect.mapError(internal("Could not read the plan.")))
           : undefined;
+        const questions = wants("questions")
+          ? (yield* store.questions
+              .openForRoot(membership.rootThreadId, QUESTION_OPEN_PER_ROOT)
+              .pipe(Effect.mapError(internal("Could not read the questions.")))).map(viewOf)
+          : undefined;
         return ok({
           version: ORCH_API_VERSION,
           ...(wants("mode") ? { mode: toModeView(mode) } : {}),
@@ -696,14 +727,44 @@ const opsRoute = (services: Services) =>
           ...(lists !== undefined && wants("flags") ? { flags: lists.flags } : {}),
           ...(wants("achat") ? { achat: achat ?? null } : {}),
           ...(plan === undefined ? {} : { plan }),
+          ...(questions === undefined ? {} : { questions }),
         } as OpsPartialResponse);
+      }),
+    ),
+  );
+
+const QUESTION_ID_MAX = 64;
+
+const questionRoute = (services: Services) =>
+  HttpRouter.add(
+    "GET",
+    `${ORCH_ROUTE}/threads/:threadId/questions/:questionId`,
+    guarded(services)(
+      Effect.gen(function* () {
+        yield* authorize(AuthOrchestrationReadScope);
+        const threadId = yield* pathThreadId();
+        const questionId = yield* pathParam("questionId");
+        const membership = yield* rootOf(threadId);
+        const store = yield* OrchStore;
+        const row =
+          questionId.length > QUESTION_ID_MAX
+            ? null
+            : yield* store.questions
+                .getForRoot(membership.rootThreadId, questionId)
+                .pipe(Effect.mapError(internal("Could not read the question.")));
+        if (row === null) {
+          return yield* Effect.fail(fail(404, "not_found", "That question does not exist."));
+        }
+        return ok({ version: ORCH_API_VERSION, question: detailOf(row) });
       }),
     ),
   );
 
 const notifyStatusOf = (row: OutboxRow): NotifyStatus => ({
   state: row.state,
-  ...(row.delivery === null ? {} : { delivery: row.delivery }),
+  ...(row.delivery === null
+    ? {}
+    : { delivery: row.delivery === "inline" ? "queued" : row.delivery }),
   ...(row.state !== "sent" && row.lastError !== null
     ? { error: publicNotifyError(row.lastError)! }
     : {}),
@@ -1262,6 +1323,7 @@ export const routesLayer = Layer.unwrap(
       modeRoute(services),
       opsRoute(services),
       todoActionRoute(services),
+      questionRoute(services),
       flagDismissRoute(services),
       modesEventsRoute(services),
       opsEventsRoute(services),

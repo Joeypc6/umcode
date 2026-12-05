@@ -377,6 +377,7 @@ it.live("narrows the ops reply to the requested sections and refuses unknown nam
         "flags",
         "holds",
         "mode",
+        "questions",
         "roles",
         "summary",
         "todos",
@@ -1407,3 +1408,65 @@ it.live("previews what a child would receive, with and without a root and its ch
     ),
   );
 });
+
+it.live(
+  "lists open questions in the ops reply and serves one question to its own root only",
+  () => {
+    const fake = world();
+    return run(fake, (client) =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* store.upsertMember({
+          threadId: "thread-kid",
+          rootThreadId: ROOT,
+          parentThreadId: ROOT,
+          depth: 1,
+          kind: "subagent",
+          taskId: "task-kid",
+          source: "delegate",
+        });
+        putMember("thread-kid", {
+          rootThreadId: ROOT,
+          depth: 1,
+          kind: "subagent",
+          parentThreadId: ROOT,
+        });
+        const long = "x".repeat(500);
+        yield* store.questions.ask({
+          questionId: "q-http",
+          rootThreadId: ROOT,
+          askerThreadId: "thread-kid",
+          askerDepth: 1,
+          targetThreadId: ROOT,
+          question: long,
+          context: "background",
+          options: [{ label: "A" }],
+          blocking: true,
+          requestNamespace: "provider:thread-kid",
+          clientRequestId: undefined,
+          noteText: "note",
+        });
+        const base = `/api/fork/orchestration/threads`;
+        const ops = (yield* (yield* client.get(`${base}/${ROOT}/ops?sections=questions`))
+          .json) as any;
+        expect(Object.keys(ops).sort()).toEqual(["questions", "version"]);
+        expect(ops.questions).toHaveLength(1);
+        expect(ops.questions[0]).toMatchObject({
+          questionId: "q-http",
+          askerThreadId: "thread-kid",
+          targetThreadId: ROOT,
+          blocking: true,
+        });
+        expect(ops.questions[0].preview.length).toBeLessThanOrEqual(200);
+        const detail = (yield* (yield* client.get(`${base}/${ROOT}/questions/q-http`)).json) as any;
+        expect(detail).toMatchObject({
+          question: { questionId: "q-http", status: "open", question: long, context: "background" },
+        });
+        const fromKid = yield* client.get(`${base}/thread-kid/questions/q-http`);
+        expect(fromKid.status).toBe(200);
+        expect((yield* client.get(`${base}/${ROOT}/questions/q-missing`)).status).toBe(404);
+        expect((yield* client.get(`${base}/thread-plain/questions/q-http`)).status).toBe(404);
+      }),
+    );
+  },
+);

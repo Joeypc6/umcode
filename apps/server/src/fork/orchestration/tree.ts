@@ -6,10 +6,17 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import { linkOf } from "./context.ts";
 import { routeOf } from "./roles/intake.ts";
 import { liveRoleView } from "./roles/store.ts";
+import type { QuestionRow } from "./questionStore.ts";
 import { OrchStore, type MemberRow } from "./store.ts";
 import type { FlagRow } from "./todoStore.ts";
 import { threadBurn } from "./usage/burn.ts";
-import { TREE_NODE_LIMIT, type NodeStatus, type TreeFlag, type TreeNode } from "./wire.ts";
+import {
+  QUESTION_OPEN_PER_ROOT,
+  TREE_NODE_LIMIT,
+  type NodeStatus,
+  type TreeFlag,
+  type TreeNode,
+} from "./wire.ts";
 
 const MEMBER_READ_LIMIT = 1_000;
 const TASK_STATUS: Readonly<Record<string, NodeStatus>> = {
@@ -35,6 +42,13 @@ const RUN_STATUS: Readonly<Record<string, NodeStatus>> = {
   interrupted: "interrupted",
   rolled_back: "cancelled",
 };
+
+const TERMINAL_STATUS: ReadonlySet<NodeStatus> = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+  "interrupted",
+]);
 
 export type TreeFocus = "all" | "leads" | "subtree";
 
@@ -105,10 +119,29 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
     { concurrency: 8, discard: true },
   );
   const marks = yield* treeMarks(picked);
+  const asked = new Map<string, QuestionRow>();
+  const toAnswer = new Map<string, number>();
+  for (const question of yield* store.questions.openForRoot(
+    request.rootThreadId,
+    QUESTION_OPEN_PER_ROOT,
+  )) {
+    if (question.escalatedFrom === null && !asked.has(question.askerThreadId)) {
+      asked.set(question.askerThreadId, question);
+    }
+    toAnswer.set(question.targetThreadId, (toAnswer.get(question.targetThreadId) ?? 0) + 1);
+  }
   const nodes = yield* Effect.forEach(
     picked,
     (id) =>
-      nodeOf(threads, id, byThread.get(id) ?? null, request.rootThreadId, records).pipe(
+      nodeOf(
+        threads,
+        id,
+        byThread.get(id) ?? null,
+        request.rootThreadId,
+        records,
+        asked.get(id) ?? null,
+        toAnswer.get(id) ?? 0,
+      ).pipe(
         Effect.map((node): TreeNode | null =>
           node === null
             ? null
@@ -157,6 +190,8 @@ const nodeOf = Effect.fn("OrchTree.node")(function* (
   row: MemberRow | null,
   rootThreadId: string,
   taskStatuses: ReadonlyMap<string, string>,
+  openQuestion: QuestionRow | null,
+  questionsToAnswer: number,
 ) {
   const id = ThreadId.make(threadId);
   const shell = yield* threads.getThreadShell(id).pipe(Effect.orElseSucceed(() => null));
@@ -164,14 +199,19 @@ const nodeOf = Effect.fn("OrchTree.node")(function* (
   const usage = yield* threadBurn(threadId);
   const taskStatus = row?.taskId == null ? undefined : taskStatuses.get(row.taskId);
   const ended = row?.endedAt != null;
+  const settled: NodeStatus =
+    taskStatus !== undefined
+      ? (TASK_STATUS[taskStatus] ?? "idle")
+      : ended
+        ? (RUN_STATUS[shell.status] ?? "completed")
+        : (RUN_STATUS[shell.activityRunStatus ?? shell.status] ?? "idle");
+  const waitingOnParent = openQuestion?.blocking === true && TERMINAL_STATUS.has(settled);
   const status: NodeStatus =
     shell.pendingRuntimeRequest !== null && !ended
       ? "input"
-      : taskStatus !== undefined
-        ? (TASK_STATUS[taskStatus] ?? "idle")
-        : ended
-          ? (RUN_STATUS[shell.status] ?? "completed")
-          : (RUN_STATUS[shell.activityRunStatus ?? shell.status] ?? "idle");
+      : waitingOnParent
+        ? "waiting"
+        : settled;
   const role = liveRoleView(row?.roleSlug ?? null);
   const route = routeOf(row?.routeJson ?? null) ?? null;
   const node: TreeNode = {
@@ -197,6 +237,22 @@ const nodeOf = Effect.fn("OrchTree.node")(function* (
     flags: [],
     activeBackground: shell.pendingBackgroundTasks?.length ?? 0,
     pendingQuestion: shell.pendingRuntimeRequest !== null,
+    pendingRequestKind:
+      shell.pendingRuntimeRequest === null
+        ? null
+        : shell.pendingRuntimeRequest.kind === "user_input"
+          ? "user_input"
+          : "approval",
+    openQuestion:
+      openQuestion === null
+        ? null
+        : {
+            questionId: openQuestion.questionId,
+            toThreadId: ThreadId.make(openQuestion.targetThreadId),
+            blocking: openQuestion.blocking,
+            createdAt: openQuestion.createdAt,
+          },
+    questionsToAnswer,
     ...(row?.scriptRunId == null ? {} : { scriptRunId: row.scriptRunId }),
     ...(row?.callName == null ? {} : { callName: row.callName }),
     ...(row?.attempt == null ? {} : { attempt: row.attempt }),

@@ -48,7 +48,7 @@ const isReadAction = (input: PlanToolInput): boolean => READ_ACTIONS.has(input.a
 
 const PlanTool = Tool.make("t3_orch_plan", {
   description:
-    "The orchestration plan for this tree: a DAG of nodes (seam, lane, build, review, decision) with owned files, interfaces, findings and owner decisions. Read: plan_tree (live tree and open-front counts), plan_ready, plan_validate (Gate-1), plan_brief, plan_coverage, plan_decisions. Coordinator only: plan_init, plan_add_node, plan_update_node, plan_remove_node, plan_policy, plan_verify_lane (marks file-owning nodes done), finding_update. Anyone: finding_add (on work nodes). Root and leads: decision_add. Only the owner resolves decisions or defers findings, in the Ops dock. Launch a ready node with t3_orch_delegate planNodeId.",
+    "The orchestration plan for this tree: a DAG of nodes (seam, lane, build, review, decision) with owned files, interfaces, findings and owner decisions. Read: plan_tree (live tree and open-front counts), plan_ready, plan_validate (Gate-1), plan_brief, plan_coverage, plan_decisions. Coordinator only: plan_init, plan_add_node, plan_update_node, plan_remove_node, plan_policy, plan_verify_lane (marks file-owning nodes done), finding_update. Anyone: finding_add (on work nodes). Root and depth-1 leads: decision_add. Only the owner resolves decisions or defers findings, in the Ops dock. Launch a ready node with t3_orch_delegate planNodeId.",
   parameters: PlanToolInput,
   success: PlanToolResult,
   failure: OrchestratorMcpFailure,
@@ -100,7 +100,6 @@ const toMcpFailure = (error: PlanError | OrchestratorMcpFailure): OrchestratorMc
 const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) {
   const scope = yield* McpInvocationContext.McpInvocationContext;
   const caller = yield* requireMember(scope, "t3_orch_plan");
-  const store = yield* OrchStore;
   const rootThreadId = caller.membership.rootThreadId;
   const callerId = caller.thread.threadId;
   const callerKind = caller.membership.kind;
@@ -383,12 +382,12 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
     }
 
     case "decision_add": {
-      const mode = yield* store.getMode(rootThreadId);
-      const maxDepth = mode?.maxDepth ?? 3;
       const isRoot = callerKind === "root";
-      const isLead = callerKind === "subagent" && caller.membership.depth < maxDepth;
+      const isLead = callerKind === "subagent" && caller.membership.depth === 1;
       if (!isRoot && !isLead) {
-        return yield* invalid("Only the orchestration root and leads can add owner decisions.");
+        return yield* invalid(
+          "Only the orchestration root and depth-1 leads add owner decisions. Ask your parent with t3_orch_question ask_parent; it escalates if the owner must decide.",
+        );
       }
       const question = yield* needs(input.question, "decision_add requires question.");
       const res = yield* addPlanDecision({

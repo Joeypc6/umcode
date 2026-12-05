@@ -305,6 +305,22 @@ export interface UpsertInput {
   readonly front?: FrontInput | undefined;
 }
 
+const DEEP_OWNER_FRONT =
+  "At depth ≥ 2, owner questions go through your parent: t3_orch_question ask_parent. Park it with front parked if it waits on something else.";
+
+/** Depth 2+ members never raise owner fronts; their questions climb through the parent. */
+const refuseDeepOwnerFront = Effect.fn("OrchTodos.refuseDeepOwnerFront")(function* (
+  store: Store,
+  threadId: string,
+  state: TodoFrontState,
+) {
+  if (state !== "needs_owner") return;
+  const row = yield* store.getMember(threadId);
+  if (row === null || row.deletedAt !== null || row.depth < 2) return;
+  const mode = yield* store.getMode(row.rootThreadId);
+  if (mode?.enabled === true) return yield* new TodoInvalid({ message: DEEP_OWNER_FRONT });
+});
+
 /** Creates or edits a todo; a closed one is revived (the fronts rule). `front` makes or keeps it a front. */
 export const upsertTodo = (store: Store, threadId: string, input: UpsertInput) =>
   locked(
@@ -312,6 +328,8 @@ export const upsertTodo = (store: Store, threadId: string, input: UpsertInput) =
     threadId,
     input.id,
     Effect.gen(function* () {
+      if (input.front !== undefined)
+        yield* refuseDeepOwnerFront(store, threadId, input.front.state);
       const at = yield* now;
       const existing = yield* store.todos.get(threadId, input.id);
       const fronting = input.front !== undefined;
@@ -397,6 +415,7 @@ export const setFront = (store: Store, threadId: string, id: string, front: Fron
     threadId,
     id,
     Effect.gen(function* () {
+      if (front !== null) yield* refuseDeepOwnerFront(store, threadId, front.state);
       const at = yield* now;
       const row = yield* requireRow(store, threadId, id);
       if (!isOpenTodo(row)) {

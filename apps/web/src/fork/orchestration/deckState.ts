@@ -2,6 +2,7 @@ import type { ThreadId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { getLocalStorageItem, setLocalStorageItem } from "~/hooks/useLocalStorage";
+import { needsOwnerInput } from "./questionsLogic";
 import type { TreeNode } from "./wire";
 
 export type OpsPaneTab = "agents" | "plan" | "todos" | "scripts" | "usage";
@@ -85,7 +86,7 @@ export function isActiveTreeNode(node: TreeNode): boolean {
 }
 
 export function needsAttentionTreeNode(node: TreeNode): boolean {
-  return node.status === "input" || node.pendingQuestion || node.flags.length > 0;
+  return needsOwnerInput(node) || node.flags.length > 0;
 }
 
 export function resolveDeckOrientation(

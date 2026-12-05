@@ -106,3 +106,96 @@ it.effect("keeps a finished member in the tree from its stored row", () => {
     expect(tree.active).toBe(0);
   }).pipe(Effect.provide(env(fake)));
 });
+
+it.effect("shows an open blocking question as waiting and counts what a parent must answer", () => {
+  const fake = new FakeWorld();
+  fake.add("root");
+  fake.child("root", "lead", "task-lead");
+  fake.child("lead", "leaf", "task-leaf");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    for (const [threadId, parent, depth] of [
+      ["lead", "root", 1],
+      ["leaf", "lead", 2],
+    ] as const) {
+      yield* store.upsertMember({
+        threadId,
+        rootThreadId: "root",
+        parentThreadId: parent,
+        depth,
+        kind: "subagent",
+        taskId: `task-${threadId}`,
+        source: "delegate",
+      });
+    }
+    const seed = (id: string, blocking: boolean) =>
+      store.questions.ask({
+        questionId: id,
+        rootThreadId: "root",
+        askerThreadId: "leaf",
+        askerDepth: 2,
+        targetThreadId: "lead",
+        question: `question ${id}`,
+        context: null,
+        options: [],
+        blocking,
+        requestNamespace: "provider:leaf",
+        clientRequestId: undefined,
+        noteText: "note",
+      });
+    yield* seed("q-quiet", false);
+    const quiet = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
+    expect(quiet.nodes.find((node) => node.threadId === "leaf")).toMatchObject({
+      status: "working",
+      openQuestion: { questionId: "q-quiet", blocking: false },
+    });
+    expect(quiet.nodes.find((node) => node.threadId === "lead")).toMatchObject({
+      questionsToAnswer: 1,
+      openQuestion: null,
+    });
+    fake.threads.get("lead")!.tasks[0]!.status = "completed";
+    yield* store.questions.cancelAsked(["leaf"], "test", "all");
+    yield* seed("q-block", true);
+    yield* store.markEnded("leaf", "2026-01-01T00:00:00.000Z");
+    const blocked = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
+    expect(blocked.nodes.find((node) => node.threadId === "leaf")).toMatchObject({
+      status: "waiting",
+      openQuestion: { questionId: "q-block", toThreadId: "lead", blocking: true },
+    });
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("reports the kind of a pending runtime request and lets it outrank waiting", () => {
+  const fake = new FakeWorld();
+  fake.add("root");
+  fake.child("root", "kid", "task-kid");
+  fake.pendingRequests.set("kid", "user_input");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.upsertMember({
+      threadId: "kid",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      taskId: "task-kid",
+      source: "delegate",
+    });
+    const input = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
+    expect(input.nodes[1]).toMatchObject({
+      status: "input",
+      pendingQuestion: true,
+      pendingRequestKind: "user_input",
+    });
+    fake.pendingRequests.set("kid", "approval");
+    const approval = yield* buildTree({
+      rootThreadId: "root",
+      scopeThreadId: "root",
+      focus: "all",
+    });
+    expect(approval.nodes[1]).toMatchObject({ pendingRequestKind: "approval" });
+    fake.pendingRequests.delete("kid");
+    const none = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
+    expect(none.nodes[1]).toMatchObject({ pendingQuestion: false, pendingRequestKind: null });
+  }).pipe(Effect.provide(env(fake)));
+});

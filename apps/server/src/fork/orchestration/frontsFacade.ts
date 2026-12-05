@@ -53,7 +53,7 @@ const notifyOf = (row: OutboxRow): NotifyRow => ({
   title: row.title ?? "",
   text: row.text,
   state: row.state,
-  delivery: row.delivery,
+  delivery: row.delivery === "inline" ? "queued" : row.delivery,
   lastError: row.lastError,
   attempts: row.attempts,
 });

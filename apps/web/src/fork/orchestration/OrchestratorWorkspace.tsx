@@ -75,6 +75,7 @@ import { EmbeddedPaneChat } from "./EmbeddedPaneChat";
 import { planBadgeCount, todosBadgeCount } from "./holds";
 import { OpsStage } from "./OpsStage";
 import { OrchestrationAccent } from "./OrchestrationAccent";
+import { needsOwnerInput } from "./questionsLogic";
 import { formatTokens } from "./tree";
 import type { Mode } from "./wire";
 import { WorkspaceDiffDrawer, WorkspaceTerminalDrawer } from "./WorkspaceDrawers";
@@ -248,9 +249,7 @@ export function OrchestratorWorkspace({
   const rootNode = tree.find((node) => node.threadId === root.threadId);
   const decisionCount = planBadgeCount(ops?.holds);
   const openFlags = ops?.flags ?? [];
-  const waitingInput = selection.sortedMembers.filter(
-    (node) => node.status === "input" || node.pendingQuestion,
-  );
+  const waitingInput = selection.sortedMembers.filter(needsOwnerInput);
   const attentionCount = decisionCount + waitingInput.length + openFlags.length;
   const cooldownCount = ops?.roles?.cooldowns.length ?? 0;
 
@@ -289,6 +288,11 @@ export function OrchestratorWorkspace({
     });
     setActiveDrawer(null);
     if (isMobile) setMobileView("ops");
+  };
+
+  const focusAsker = (threadId: string) => {
+    selectAgent(threadId);
+    setFocusedPaneId(threadId);
   };
 
   const addSplitAgent = (threadId: string) => {
@@ -687,6 +691,7 @@ export function OrchestratorWorkspace({
               ops={ops}
               onSelectAgent={selectAgent}
               onAddSplitAgent={addSplitAgent}
+              onFocusAsker={focusAsker}
               onOpenScripts={() => selectOpsTab("scripts")}
               onOpenRoles={() => selectOpsTab("usage")}
             />
@@ -842,6 +847,7 @@ export function OrchestratorWorkspace({
                   onOpenThread={openThreadInStage}
                   onTogglePin={togglePin}
                   onFocusPane={setFocusedPaneId}
+                  onFocusAsker={focusAsker}
                   onDismissPane={dismissPane}
                   onSwapInPane={addSplitAgent}
                   onRefreshOps={refreshOps}
@@ -910,6 +916,7 @@ export function OrchestratorWorkspace({
                 ops={ops}
                 onSelectAgent={selectAgent}
                 onAddSplitAgent={addSplitAgent}
+                onFocusAsker={focusAsker}
                 onOpenScripts={() => {
                   setActiveDrawer(null);
                   selectOpsTab("scripts");

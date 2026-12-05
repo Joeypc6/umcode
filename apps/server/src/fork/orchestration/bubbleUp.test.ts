@@ -663,3 +663,45 @@ it.effect(
     }).pipe(provide(world), Effect.provide(jobs));
   },
 );
+
+it.effect(
+  "holds the hand-up while the child has an open blocking question and runs it after the answer",
+  () => {
+    const world = new Phase3World().idle(ROOT);
+    ended(world, CHILD, "task-c");
+    world.run(CHILD, { id: "run-1", ordinal: 1, status: "completed" });
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* member(CHILD, ROOT, ROOT, { taskId: "task-c" });
+      yield* upsertTodo(store, CHILD, { id: "a", title: "A" });
+      yield* endMember(CHILD);
+      const seed = (id: string, blocking: boolean) =>
+        store.questions.ask({
+          questionId: id,
+          rootThreadId: ROOT,
+          askerThreadId: CHILD,
+          askerDepth: 1,
+          targetThreadId: ROOT,
+          question: `question ${id}`,
+          context: null,
+          options: [],
+          blocking,
+          requestNamespace: `provider:${CHILD}`,
+          clientRequestId: undefined,
+          noteText: "note",
+        });
+      yield* seed("q-quiet", false);
+      yield* seed("q-block", true);
+      expect(yield* reconcile(ROOT)).toEqual([]);
+      expect((yield* openOn(CHILD)).map((row) => row.id)).toEqual(["a"]);
+      yield* store.questions.answer({
+        questionId: "q-block",
+        by: ROOT,
+        answer: "yes",
+        textFor: () => "answer",
+      });
+      expect(yield* reconcile(ROOT)).toHaveLength(1);
+      expect(yield* openOn(CHILD)).toEqual([]);
+    }).pipe(provide(world));
+  },
+);

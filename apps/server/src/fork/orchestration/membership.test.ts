@@ -1987,3 +1987,92 @@ it.effect(
     }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
   },
 );
+
+const askedBy = (
+  store: OrchStore["Service"],
+  id: string,
+  asker: string,
+  target: string,
+  blocking: boolean,
+) =>
+  store.questions.ask({
+    questionId: id,
+    rootThreadId: "root",
+    askerThreadId: asker,
+    askerDepth: 1,
+    targetThreadId: target,
+    question: `question ${id}`,
+    context: null,
+    options: [],
+    blocking,
+    requestNamespace: `provider:${asker}`,
+    clientRequestId: undefined,
+    noteText: "note",
+  });
+
+it.effect(
+  "settling closes only the child's non-blocking questions and cancelling closes all",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    const update = (sequence: number, status: string) =>
+      stored(sequence, "subagent.updated", "root", {
+        id: "task-c1",
+        threadId: "root",
+        childThreadId: "c1",
+        origin: "app_owned",
+        status,
+      });
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* handleStoredEvent(created("c1", "root"));
+      yield* askedBy(store, "q-quiet", "c1", "root", false);
+      yield* askedBy(store, "q-block", "c1", "root", true);
+      yield* handleStoredEvent(update(5, "completed"));
+      expect(yield* store.questions.get("q-quiet")).toMatchObject({
+        status: "cancelled",
+        closeReason: "asker settled",
+      });
+      expect(yield* store.questions.get("q-block")).toMatchObject({ status: "open" });
+      yield* handleStoredEvent(update(6, "cancelled"));
+      expect(yield* store.questions.get("q-block")).toMatchObject({
+        status: "cancelled",
+        closeReason: "asker cancelled",
+      });
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+  },
+);
+
+it.effect("a deleted asker's questions close and a deleted target's move up", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  world.child("root", "c1", "task-c1");
+  world.child("c1", "c2", "task-c2");
+  const deleted = (sequence: number, threadId: string) =>
+    ({
+      sequence,
+      commandId: null,
+      event: {
+        type: "thread.deleted",
+        threadId,
+        occurredAt: DateTime.makeUnsafe("2026-01-03T00:00:00.000Z"),
+      },
+    }) as never;
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* handleStoredEvent(created("c1", "root"));
+    yield* handleStoredEvent(created("c2", "c1"));
+    yield* askedBy(store, "q-from-c1", "c1", "root", true);
+    yield* askedBy(store, "q-to-c1", "c2", "c1", true);
+    world.threads.get("c1")!.deleted = true;
+    yield* handleStoredEvent(deleted(7, "c1"));
+    expect(yield* store.questions.get("q-from-c1")).toMatchObject({
+      status: "cancelled",
+      closeReason: "thread deleted",
+    });
+    expect(yield* store.questions.get("q-to-c1")).toMatchObject({
+      status: "open",
+      targetThreadId: "root",
+    });
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});

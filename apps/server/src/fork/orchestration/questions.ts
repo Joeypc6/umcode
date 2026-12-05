@@ -1,0 +1,425 @@
+import { OrchestratorMcpFailure, ThreadId } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+
+import { requestBubble } from "./bubbleUp.ts";
+import { linkOf } from "./context.ts";
+import { deliver } from "./outbox.ts";
+import {
+  answerNote,
+  askNote,
+  escalatedNotice,
+  retargetQuestion,
+  roleLabelOf,
+  targetOf,
+} from "./questionNotes.ts";
+import { answerCommandId, type QuestionRow } from "./questionStore.ts";
+import { registerWaiter, signalWaiter, unregisterWaiter } from "./questionWaiters.ts";
+import { OrchStore } from "./store.ts";
+import {
+  QUESTION_INLINE_WAIT_MS,
+  QUESTION_OPEN_PER_ASKER,
+  QUESTION_OPEN_PER_ROOT,
+  QUESTION_PREVIEW_CHARS,
+  type QuestionDetail,
+  type QuestionToolInput,
+  type QuestionToolResult,
+  type QuestionView,
+} from "./wire.ts";
+
+const POLL_EVERY = Duration.seconds(2);
+const QUESTION_TEXT_MAX = 2_200;
+const CONTEXT_MAX = 4_000;
+
+const NO_PARENT =
+  "Nobody above you can answer. Proceed on the most conservative assumption and state it in your summary.";
+const PENDING_BLOCKING = (questionId: string) =>
+  `Your parent has the question. Continue with work that does not depend on it. If nothing is left, end your turn with one line: waiting on ${questionId}. The answer arrives as a message and resumes you.`;
+const PENDING_NON_BLOCKING =
+  "Continue; the answer arrives as a message. Don't redo work if it confirms your assumption.";
+const PENDING_WORKER = "Proceed on a stated assumption; your attempt ends with your turn.";
+
+const refuse = (message: string) =>
+  new OrchestratorMcpFailure({ code: "invalid_request", message });
+
+const cut = (text: string, max: number): string =>
+  text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+
+const newQuestionId = Effect.sync(
+  () => `q-${SecureRandom.uuidV4Unsafe().replaceAll("-", "").slice(0, 10)}`,
+);
+
+export interface QuestionCaller {
+  readonly threadId: string;
+  readonly requestNamespace: string;
+  readonly kind: "root" | "subagent" | "script_worker";
+}
+
+export const viewOf = (row: QuestionRow): QuestionView => ({
+  questionId: row.questionId,
+  askerThreadId: ThreadId.make(row.askerThreadId),
+  targetThreadId: ThreadId.make(row.targetThreadId),
+  depth: row.askerDepth,
+  blocking: row.blocking,
+  escalatedAs: row.escalatedAs,
+  createdAt: row.createdAt,
+  preview: cut(row.question, QUESTION_PREVIEW_CHARS),
+});
+
+export const detailOf = (row: QuestionRow): QuestionDetail => ({
+  ...viewOf(row),
+  rootThreadId: ThreadId.make(row.rootThreadId),
+  status: row.status,
+  question: row.question,
+  context: row.context,
+  options: row.options,
+  escalatedFrom: row.escalatedFrom,
+  answer: row.answer,
+  answeredBy: row.answeredBy,
+  closeReason: row.closeReason,
+  closedAt: row.closedAt,
+});
+
+/** Re-checks every parent whose child just had a question close, so a held hand-up can run. */
+const bubbleForClosed = Effect.fn("OrchQuestions.bubbleForClosed")(function* (
+  rows: ReadonlyArray<QuestionRow>,
+) {
+  const store = yield* OrchStore;
+  for (const asker of new Set(rows.map((row) => row.askerThreadId))) {
+    const member = yield* store.getMember(asker).pipe(Effect.orElseSucceed(() => null));
+    if (member !== null) requestBubble(member.parentThreadId);
+  }
+});
+
+const memberOf = Effect.fn("OrchQuestions.member")(function* (caller: QuestionCaller) {
+  const store = yield* OrchStore;
+  const member = yield* store.getMember(caller.threadId);
+  if (member === null || member.deletedAt !== null) {
+    return yield* refuse("t3_orch_question works only for members of an orchestration tree.");
+  }
+  return member;
+});
+
+const pendingFor = (caller: QuestionCaller, row: QuestionRow): string =>
+  caller.kind === "script_worker"
+    ? PENDING_WORKER
+    : row.blocking
+      ? PENDING_BLOCKING(row.questionId)
+      : PENDING_NON_BLOCKING;
+
+const resultOf = (caller: QuestionCaller, row: QuestionRow): QuestionToolResult => {
+  switch (row.status) {
+    case "answered":
+      return {
+        questionId: row.questionId,
+        status: "answered",
+        answer: row.answer,
+        answeredBy: row.answeredBy === null ? null : linkOf(row.answeredBy),
+      };
+    case "cancelled":
+      return {
+        questionId: row.questionId,
+        status: "cancelled",
+        answer: null,
+        answeredBy: null,
+        next: `The question was cancelled${row.closeReason === null ? "" : ` (${row.closeReason})`}. Proceed on a stated assumption.`,
+      };
+    case "unanswerable":
+      return {
+        questionId: row.questionId,
+        status: "unanswerable",
+        answer: null,
+        answeredBy: null,
+        next: NO_PARENT,
+      };
+    case "open":
+      return {
+        questionId: row.questionId,
+        status: "pending",
+        answer: null,
+        answeredBy: null,
+        next: pendingFor(caller, row),
+      };
+  }
+};
+
+/** Waits for the question to close: a deferred the answerer completes, a 2-second row poll as a safety net, and a bounded timeout. */
+const waitInline = Effect.fn("OrchQuestions.waitInline")(function* (questionId: string) {
+  const store = yield* OrchStore;
+  const waiter = registerWaiter(questionId);
+  const poll = Effect.gen(function* () {
+    for (;;) {
+      yield* Effect.sleep(POLL_EVERY);
+      const row = yield* store.questions.get(questionId).pipe(Effect.orElseSucceed(() => null));
+      if (row === null || row.status !== "open") {
+        signalWaiter(questionId, "closed");
+        return;
+      }
+    }
+  });
+  const poller = yield* Effect.forkChild(poll, { startImmediately: true });
+  return yield* Deferred.await(waiter).pipe(
+    Effect.timeoutOption(Duration.millis(QUESTION_INLINE_WAIT_MS)),
+    Effect.map((outcome) =>
+      Option.isSome(outcome) || !signalWaiter(questionId, "timeout") ? "closed" : "timeout",
+    ),
+    Effect.ensuring(
+      Fiber.interrupt(poller).pipe(
+        Effect.andThen(Effect.sync(() => unregisterWaiter(questionId, waiter))),
+      ),
+    ),
+  );
+});
+
+/** The inline answer is consumed here, so the note that would repeat it by message is closed as sent. */
+const consumeInline = Effect.fn("OrchQuestions.consumeInline")(function* (row: QuestionRow) {
+  const store = yield* OrchStore;
+  if (row.status !== "answered") return;
+  yield* store
+    .markOutbox(answerCommandId(row.questionId), { _tag: "Sent", delivery: "inline" })
+    .pipe(Effect.ignore);
+});
+
+export const askParent = Effect.fn("OrchQuestions.askParent")(function* (
+  caller: QuestionCaller,
+  input: QuestionToolInput,
+) {
+  const store = yield* OrchStore;
+  if (caller.kind === "root") {
+    return yield* refuse(
+      "You are the root: ask the owner in chat or with t3_orch_plan decision_add.",
+    );
+  }
+  if (input.question === undefined) return yield* refuse("ask_parent needs question.");
+  const member = yield* memberOf(caller);
+  const target = yield* targetOf(member);
+  if (target === null) {
+    return {
+      questionId: "none",
+      status: "unanswerable",
+      answer: null,
+      answeredBy: null,
+      next: NO_PARENT,
+    } satisfies QuestionToolResult;
+  }
+  const questionId = yield* newQuestionId;
+  const blocking = input.blocking ?? true;
+  const context = input.context === undefined || input.context === "" ? null : input.context;
+  const options = input.options ?? [];
+  const outcome = yield* store.withThreadLock(
+    target.threadId,
+    store.questions.ask({
+      questionId,
+      rootThreadId: member.rootThreadId,
+      askerThreadId: member.threadId,
+      askerDepth: member.depth,
+      targetThreadId: target.threadId,
+      question: input.question,
+      context,
+      options,
+      blocking,
+      requestNamespace: caller.requestNamespace,
+      clientRequestId: input.clientRequestId,
+      noteText: askNote(
+        { questionId, question: input.question, context, options, blocking },
+        { threadId: member.threadId, depth: member.depth, roleLabel: roleLabelOf(member) },
+        target.depth,
+      ),
+    }),
+  );
+  if (outcome._tag === "AskerCap") {
+    return yield* refuse(
+      `You have ${QUESTION_OPEN_PER_ASKER} open questions; wait for answers or end your turn.`,
+    );
+  }
+  if (outcome._tag === "RootCap") {
+    return yield* refuse(
+      `This tree has ${QUESTION_OPEN_PER_ROOT} open questions; wait for answers or end your turn.`,
+    );
+  }
+  if (outcome._tag === "Created") yield* deliver(outcome.outbox).pipe(Effect.ignore);
+  if (outcome.row.status !== "open") return resultOf(caller, outcome.row);
+  yield* waitInline(outcome.row.questionId);
+  const after = (yield* store.questions.get(outcome.row.questionId)) ?? outcome.row;
+  yield* consumeInline(after);
+  return resultOf(caller, after);
+});
+
+export const answerQuestion = Effect.fn("OrchQuestions.answer")(function* (
+  caller: QuestionCaller,
+  input: QuestionToolInput,
+) {
+  const store = yield* OrchStore;
+  if (input.questionId === undefined) return yield* refuse("answer needs questionId.");
+  if (input.answer === undefined) return yield* refuse("answer needs answer.");
+  const outcome = yield* store.questions.answer({
+    questionId: input.questionId,
+    by: caller.threadId,
+    answer: input.answer,
+    textFor: answerNote,
+  });
+  switch (outcome._tag) {
+    case "Missing":
+      return yield* refuse(`No question ${input.questionId}.`);
+    case "NotTarget":
+      return yield* refuse(
+        `Question ${input.questionId} was asked of ${linkOf(outcome.row.targetThreadId)}; only that thread answers it.`,
+      );
+    case "Closed":
+      return yield* refuse(`Question ${input.questionId} is already ${outcome.row.status}.`);
+    case "Answered":
+      break;
+  }
+  let inline = false;
+  for (const { row, outbox } of outcome.answered) {
+    const claimed = signalWaiter(row.questionId, "closed");
+    if (row.questionId === input.questionId) inline = claimed;
+    if (!claimed) yield* deliver(outbox).pipe(Effect.ignore);
+  }
+  yield* bubbleForClosed(outcome.answered.map((entry) => entry.row));
+  return {
+    questionId: input.questionId,
+    status: "answered" as const,
+    delivered: inline ? ("inline" as const) : ("message" as const),
+    cascaded: outcome.answered.length - 1,
+  } satisfies QuestionToolResult;
+});
+
+export const escalateQuestion = Effect.fn("OrchQuestions.escalate")(function* (
+  caller: QuestionCaller,
+  input: QuestionToolInput,
+) {
+  const store = yield* OrchStore;
+  if (caller.kind === "root") {
+    return yield* refuse(
+      "You are the root and nobody is above you: answer it, or decide with the owner and then answer.",
+    );
+  }
+  if (input.questionId === undefined) return yield* refuse("escalate needs questionId.");
+  const member = yield* memberOf(caller);
+  const target = yield* targetOf(member);
+  if (target === null) {
+    return yield* refuse("Nobody above you can take this question; answer it yourself.");
+  }
+  const newId = yield* newQuestionId;
+  const roleLabel = roleLabelOf(member);
+  const outcome = yield* store.withThreadLock(
+    target.threadId,
+    store.questions.escalate({
+      questionId: input.questionId,
+      by: caller.threadId,
+      byDepth: member.depth,
+      newQuestionId: newId,
+      targetThreadId: target.threadId,
+      requestNamespace: caller.requestNamespace,
+      build: (origin) => {
+        const question = cut(
+          `From ${linkOf(origin.askerThreadId)}: ${origin.question}`,
+          QUESTION_TEXT_MAX,
+        );
+        const context =
+          [origin.context, input.context]
+            .filter((part): part is string => part !== null && part !== undefined && part !== "")
+            .join("\n") || null;
+        const cutContext = context === null ? null : cut(context, CONTEXT_MAX);
+        return {
+          question,
+          context: cutContext,
+          noteText: askNote(
+            {
+              questionId: newId,
+              question,
+              context: cutContext,
+              options: origin.options,
+              blocking: origin.blocking,
+            },
+            { threadId: member.threadId, depth: member.depth, roleLabel },
+            target.depth,
+          ),
+          noticeText: origin.blocking ? escalatedNotice(origin.questionId, target.threadId) : null,
+        };
+      },
+    }),
+  );
+  switch (outcome._tag) {
+    case "Missing":
+      return yield* refuse(`No question ${input.questionId}.`);
+    case "NotTarget":
+      return yield* refuse(
+        `Question ${input.questionId} was asked of ${linkOf(outcome.row.targetThreadId)}; only that thread escalates it.`,
+      );
+    case "Closed":
+      return yield* refuse(`Question ${input.questionId} is already ${outcome.row.status}.`);
+    case "AlreadyEscalated":
+      return yield* refuse(
+        `Question ${input.questionId} already went up as ${outcome.row.escalatedAs}.`,
+      );
+    case "Escalated":
+      break;
+  }
+  yield* deliver(outcome.outbox).pipe(Effect.ignore);
+  if (outcome.notice !== null) yield* deliver(outcome.notice).pipe(Effect.ignore);
+  return {
+    questionId: input.questionId,
+    escalatedAs: outcome.row.questionId,
+    to: linkOf(target.threadId),
+  } satisfies QuestionToolResult;
+});
+
+export const listQuestions = Effect.fn("OrchQuestions.list")(function* (caller: QuestionCaller) {
+  const store = yield* OrchStore;
+  const asked = yield* store.questions.openAskedBy(caller.threadId);
+  const toAnswer = yield* store.questions.openFor(caller.threadId);
+  return {
+    asked: asked.map(viewOf),
+    toAnswer: toAnswer.map(viewOf),
+  } satisfies QuestionToolResult;
+});
+
+/** Closes what these threads asked and tells the parents whose hand-up was held; `all` also closes blocking questions. */
+const closeAskedBy = Effect.fn("OrchQuestions.closeAskedBy")(function* (
+  threadIds: ReadonlyArray<string>,
+  reason: string,
+  scope: "all" | "non_blocking",
+) {
+  const store = yield* OrchStore;
+  const closed = yield* store.questions.cancelAsked(threadIds, reason, scope);
+  yield* bubbleForClosed(closed.rows);
+  return closed.rows;
+});
+
+const SUBTREE_LIMIT = 2_000;
+
+/** Closes every question asked by `start`, its descendants and `extra`; a cancel is the one close that takes blocking questions too. */
+export const closeSubtree = Effect.fn("OrchQuestions.closeSubtree")(function* (
+  start: string,
+  extra: Iterable<string>,
+  reason: string,
+) {
+  const store = yield* OrchStore;
+  const found = new Set<string>([start, ...extra]);
+  const queue = [...found];
+  for (let index = 0; index < queue.length && found.size < SUBTREE_LIMIT; index++) {
+    for (const child of yield* store.membersByParent(queue[index]!)) {
+      if (found.has(child.threadId)) continue;
+      found.add(child.threadId);
+      queue.push(child.threadId);
+    }
+  }
+  return yield* closeAskedBy([...found], reason, "all");
+});
+
+/** A deleted thread no longer answers: each open question asked of it moves to the next live ancestor, or closes. */
+export const retargetQuestionsOf = Effect.fn("OrchQuestions.retargetQuestionsOf")(function* (
+  threadId: string,
+) {
+  const store = yield* OrchStore;
+  for (const row of yield* store.questions.openFor(threadId)) {
+    const notes = yield* retargetQuestion(row, false);
+    for (const note of notes) yield* deliver(note).pipe(Effect.ignore);
+  }
+});

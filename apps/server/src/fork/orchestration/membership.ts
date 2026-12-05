@@ -36,6 +36,7 @@ import { WorkflowsJobStore } from "../workflows/store.ts";
 import { holdScriptHooks, openScriptHooksAfter } from "../workflows/scriptHooks.ts";
 import { requestBubble } from "./bubbleUp.ts";
 import * as Bus from "./bus.ts";
+import { retargetQuestionsOf } from "./questions.ts";
 import { enqueueFailoverNote, intakeTurnError } from "./roles/intake.ts";
 import {
   actionKey,
@@ -983,6 +984,12 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
       }
       if (task.childThreadId !== null && !superseded) {
         yield* store.markEnded(task.childThreadId, at);
+        // A blocking question outlives its asker's turn; only a cancel closes it with the task.
+        yield* store.questions.cancelAsked(
+          [task.childThreadId],
+          task.status === "cancelled" ? "asker cancelled" : "asker settled",
+          task.status === "cancelled" ? "all" : "non_blocking",
+        );
         yield* notePlanThreadEnded(store, rootThreadId, publish);
       }
       if (owner !== undefined) defer(Effect.sync(() => requestBubble(task.threadId)));
@@ -1064,6 +1071,16 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
       );
     }
     const row = yield* store.softDeleteMember(id, at);
+    yield* store.questions.cancelAsked([id], "thread deleted", "all");
+    defer(
+      retargetQuestionsOf(id).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Could not move the questions of a deleted thread.", {
+            message: String(error),
+          }),
+        ),
+      ),
+    );
     yield* dropDeletedThread(store, id);
     if (row !== null) {
       yield* store.releaseByChild({ threadId: id }, "terminal");

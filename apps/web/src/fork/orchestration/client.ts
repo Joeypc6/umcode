@@ -36,6 +36,7 @@ import {
   OpsResponse,
   type OpsSection,
   OrchestrationErrorResponse,
+  QuestionDetailResponse,
   RoleDeleteResponse,
   type RoleGuidelinesSaveRequest,
   RoleGuidelinesPreviewResponse,
@@ -108,6 +109,7 @@ const fetchJsonAt = Effect.fn("orchestration.fetch")(function* <S extends Schema
 export const fetchModesAt = (url: string) => fetchJsonAt(url, ModesResponse);
 const fetchOpsAt = (url: string) => fetchJsonAt(url, OpsResponse);
 export const fetchMemberAt = (url: string) => fetchJsonAt(url, MemberResponse);
+export const fetchQuestionDetailAt = (url: string) => fetchJsonAt(url, QuestionDetailResponse);
 
 export interface ReadyModes {
   readonly _tag: "Ready";
@@ -336,6 +338,7 @@ export const DOCK_SECTIONS: ReadonlyArray<OpsSection> = [
   "holds",
   "flags",
   "achat",
+  "questions",
 ];
 
 /** Burn is costly, so only the mounted Burn view asks for it. */
@@ -354,6 +357,7 @@ export const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): Ops
   const flags = partial.flags ?? current.flags;
   const achat = partial.achat === undefined ? current.achat : partial.achat;
   const plan = partial.plan === undefined ? current.plan : partial.plan;
+  const questions = partial.questions ?? current.questions;
   return {
     version: current.version,
     mode: partial.mode ?? current.mode,
@@ -367,6 +371,7 @@ export const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): Ops
     ...(flags === undefined ? {} : { flags }),
     ...(achat === undefined ? {} : { achat }),
     ...(plan === undefined ? {} : { plan }),
+    ...(questions === undefined ? {} : { questions }),
   };
 };
 

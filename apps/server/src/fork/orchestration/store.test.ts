@@ -44,7 +44,7 @@ const tempFile = Effect.gen(function* () {
   return path.join(directory, "orchestration.sqlite");
 });
 
-it.effect("migrates a fresh file to version 7 and reopens it", () =>
+it.effect("migrates a fresh file to version 8 and reopens it", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
@@ -60,7 +60,7 @@ it.effect("migrates a fresh file to version 7 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(7);
+    expect(KNOWN_VERSION).toBe(8);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -320,7 +320,7 @@ const achatNote = (key: string, over: Partial<OutboxInput> = {}): OutboxInput =>
   ...over,
 });
 
-it.effect("migrates a version 3 file to version 7 and keeps its notes", () =>
+it.effect("migrates a version 3 file to version 8 and keeps its notes", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
@@ -345,6 +345,8 @@ it.effect("migrates a version 3 file to version 7 and keeps its notes", () =>
         "DROP TABLE fork_orch_achat_sent",
         `INSERT INTO fork_orch_outbox (command_id, message_id, thread_id, kind, dedupe_key, text, created_by, state, next_at, created_at, updated_at)
           VALUES ('old', 'old-m', 'root', 'quiet', 'quiet:old', 'x', 'agent', 'pending', 'x', 'x', 'x')`,
+        "DROP INDEX fork_orch_outbox_question_pending",
+        "DROP TABLE fork_orch_questions",
         "PRAGMA user_version = 3",
       ]) {
         yield* sql.unsafe(statement);
@@ -362,7 +364,7 @@ it.effect("migrates a version 3 file to version 7 and keeps its notes", () =>
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(7);
+    expect(seen.version).toBe(8);
     expect(seen.old).toMatchObject({ kind: "quiet", bindingRevision: null });
     expect(seen.bindings).toEqual([]);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
@@ -738,6 +740,8 @@ it.effect("adds the role guidelines table at migration 6 and keeps an older file
         "ALTER TABLE fork_orch_members DROP COLUMN review_subject",
         "ALTER TABLE fork_orch_reservations DROP COLUMN review_subject",
         "DROP TABLE fork_orch_role_guidelines",
+        "DROP INDEX fork_orch_outbox_question_pending",
+        "DROP TABLE fork_orch_questions",
         "PRAGMA user_version = 5",
       ]) {
         yield* sql.unsafe(statement);
@@ -756,7 +760,7 @@ it.effect("adds the role guidelines table at migration 6 and keeps an older file
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(7);
+    expect(seen.version).toBe(8);
     expect(seen.mode).toMatchObject({ enabled: true });
     expect(seen.rows).toMatchObject([
       { layer: "global", slug: "*", text: "Be brief.", revision: 1 },
@@ -886,6 +890,8 @@ it.effect("adds the review columns at migration 7 and keeps an older file's data
         "ALTER TABLE fork_orch_plan_nodes DROP COLUMN last_head",
         "ALTER TABLE fork_orch_members DROP COLUMN review_subject",
         "ALTER TABLE fork_orch_reservations DROP COLUMN review_subject",
+        "DROP INDEX fork_orch_outbox_question_pending",
+        "DROP TABLE fork_orch_questions",
         "PRAGMA user_version = 6",
       ]) {
         yield* sql.unsafe(statement);
@@ -990,4 +996,44 @@ it.effect("stores a reservation's review subject and hands it to the member iden
       });
     }),
   ),
+);
+
+it.effect(
+  "migration 8 keeps outbox rows, admits the question kinds and enforces the question CHECKs",
+  () =>
+    Effect.gen(function* () {
+      const filename = yield* tempFile;
+      yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+      const run = (statement: string) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return yield* sql.unsafe(statement).pipe(Effect.result);
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
+      const outbox = (id: string, kind: string, subject: string) =>
+        `INSERT INTO fork_orch_outbox (command_id, message_id, thread_id, kind, dedupe_key, subject_id, text, created_by, state, next_at, created_at, updated_at)
+        VALUES ('${id}', '${id}-m', 'root', '${kind}', '${kind}:${id}', ${subject}, 'x', 'agent', 'pending', 'x', 'x', 'x')`;
+      const question = (id: string, status: string, answer: string, blocking = 1) =>
+        `INSERT INTO fork_orch_questions (question_id, root_thread_id, asker_thread_id, asker_depth, target_thread_id, question, blocking, status, answer, revision, created_at)
+        VALUES ('${id}', 'root', 'kid', 1, 'root', 'q', ${blocking}, '${status}', ${answer}, 1, 'x')`;
+      const results = yield* Effect.all([
+        run(outbox("a", "parent_question", "'q-1'")),
+        run(outbox("b", "question_answer", "'q-1'")),
+        run(outbox("c", "parent_question", "NULL")),
+        run(outbox("d", "unknown_kind", "'q-1'")),
+        run(question("q-1", "open", "NULL")),
+        run(question("q-2", "answered", "NULL")),
+        run(question("q-3", "open", "'oops'")),
+        run(question("q-4", "open", "NULL", 2)),
+      ]);
+      expect(results.map((result) => result._tag)).toEqual([
+        "Success",
+        "Success",
+        "Failure",
+        "Failure",
+        "Success",
+        "Failure",
+        "Failure",
+        "Failure",
+      ]);
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

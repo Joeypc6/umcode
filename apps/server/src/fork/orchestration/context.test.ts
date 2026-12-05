@@ -54,7 +54,7 @@ it("tells a member at the limit to do the work itself", () => {
 
 it("keeps the brief line within its budget and detects it", () => {
   const line = briefLine({ childDepth: 3, maxDepth: 3 });
-  expect(line.length).toBeLessThanOrEqual(120);
+  expect(line.length).toBeLessThanOrEqual(240);
   expect(line.length).toBeLessThan(BRIEF_LINE_BUDGET);
   expect(line).toContain("may not delegate");
   expect(briefLine({ childDepth: 1, maxDepth: 3 })).toContain("may delegate");
@@ -209,3 +209,37 @@ it.effect("lists only roles with guidelines bytes in the live roles note", () =>
     expect(plain!.text).not.toContain("Guidelines attach");
   }),
 );
+
+it("keeps the brief line within 240 characters at every depth and detects it", () => {
+  for (let maxDepth = 1; maxDepth <= 9; maxDepth++) {
+    for (let childDepth = 1; childDepth <= maxDepth; childDepth++) {
+      const line = briefLine({ childDepth, maxDepth });
+      expect(line.length).toBeLessThanOrEqual(240);
+      expect(hasBriefLine(`task${line}`)).toBe(true);
+    }
+  }
+  expect(briefLine({ childDepth: 1, maxDepth: 3 })).toContain("ask root with t3_orch_question");
+  expect(briefLine({ childDepth: 2, maxDepth: 3 })).toContain("never the user");
+});
+
+it("tells leads and deeper members how to route questions", () => {
+  const lead = memberNote({ depth: 1, maxDepth: 3, rootLink: "root" });
+  const deep = memberNote({ depth: 2, maxDepth: 3, rootLink: "root" });
+  expect(lead).toContain("ask_parent");
+  expect(lead).toContain("decision_add");
+  expect(deep).toContain("ask_parent");
+  expect(deep).toContain("Never ask the user directly");
+  expect(lead).not.toContain("Never ask the user directly");
+  expect(rootNote({ maxDepth: 3, maxActive: 24 })).toContain("t3_orch_question answer");
+});
+
+it("keeps every note under the byte cap for every depth", () => {
+  for (let depth = 1; depth <= 9; depth++) {
+    const text = memberNote({
+      depth,
+      maxDepth: 9,
+      rootLink: `[root](https://example.test/t/${"x".repeat(200)})`,
+    });
+    expect(new TextEncoder().encode(text).length).toBeLessThan(NOTE_MAX_BYTES);
+  }
+});

@@ -79,6 +79,7 @@ const downgradeFileToV4 = (filename: string) => {
       "ALTER TABLE fork_orch_members DROP COLUMN review_subject",
       "ALTER TABLE fork_orch_reservations DROP COLUMN review_subject",
       "DROP TABLE fork_orch_role_guidelines",
+      "DROP TABLE fork_orch_questions",
       "DROP TABLE fork_orch_plan_findings",
       "DROP TABLE fork_orch_plan_decisions",
       "DROP TABLE fork_orch_plan_edges",

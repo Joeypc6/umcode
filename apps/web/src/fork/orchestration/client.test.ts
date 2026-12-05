@@ -12,6 +12,7 @@ import {
   deleteCooldownAt,
   DOCK_SECTIONS,
   fetchMemberAt,
+  fetchQuestionDetailAt,
   fetchModesAt,
   fetchPlanAt,
   fetchRoleGuidelinesPreviewAt,
@@ -214,6 +215,54 @@ describe("fetchMemberAt", () => {
   it.effect("tells a non-member (the fork's own 404) from a stock server", () =>
     Effect.gen(function* () {
       const body = JSON.stringify({ error: "member_not_found", message: "Not a member." });
+      expect(yield* fetchWith(respond(404, body))).toEqual({ _tag: "NotFound" });
+      expect(yield* fetchWith(respond(404, "not found", "text/plain"))).toEqual(UNSUPPORTED);
+    }),
+  );
+});
+
+describe("fetchQuestionDetailAt", () => {
+  const fetchWith = (client: HttpClient.HttpClient) =>
+    fetchQuestionDetailAt("http://x/api/fork/orchestration/threads/t/questions/q1").pipe(
+      Effect.provideService(HttpClient.HttpClient, client),
+    );
+
+  it.effect("reads the full question, context and options", () =>
+    Effect.gen(function* () {
+      const body = JSON.stringify({
+        version: 1,
+        question: {
+          questionId: "q1",
+          askerThreadId: "child-1",
+          targetThreadId: THREAD,
+          depth: 2,
+          blocking: true,
+          escalatedAs: null,
+          createdAt: "2026-12-05T10:00:00.000Z",
+          preview: "Which db?",
+          rootThreadId: THREAD,
+          status: "open",
+          question: "Which db should the cache use?",
+          context: "Redis is unavailable here.",
+          options: [{ label: "sqlite", detail: "local file" }, { label: "memory" }],
+          escalatedFrom: null,
+          answer: null,
+          answeredBy: null,
+          closeReason: null,
+          closedAt: null,
+        },
+      });
+      const result = yield* fetchWith(respond(200, body));
+      expect(result).toMatchObject({
+        _tag: "Ok",
+        data: { question: { question: "Which db should the cache use?" } },
+      });
+    }),
+  );
+
+  it.effect("tells a missing question from a stock server", () =>
+    Effect.gen(function* () {
+      const body = JSON.stringify({ error: "not_found", message: "That question does not exist." });
       expect(yield* fetchWith(respond(404, body))).toEqual({ _tag: "NotFound" });
       expect(yield* fetchWith(respond(404, "not found", "text/plain"))).toEqual(UNSUPPORTED);
     }),
@@ -905,7 +954,7 @@ describe("opsStreamAt with roles and burn", () => {
         served.client,
       );
       expect(served.snapshotUrls[0]).toBe(
-        "http://x/ops?sections=mode,summary,tree,roles,todos,holds,flags,achat",
+        "http://x/ops?sections=mode,summary,tree,roles,todos,holds,flags,achat,questions",
       );
       expect(served.snapshotUrls).toContain("http://x/ops?sections=roles");
       expect(served.snapshotUrls.some((url) => sectionsOf(url)?.includes("burn") === true)).toBe(
@@ -1362,7 +1411,7 @@ describe("mergeOps with todos, holds and flags", () => {
     expect(unbound.achat).toBeNull();
   });
 
-  it("asks the dock for todos, holds, flags and achat", () => {
+  it("asks the dock for todos, holds, flags, achat and questions", () => {
     expect(DOCK_SECTIONS).toEqual([
       "mode",
       "summary",
@@ -1372,7 +1421,38 @@ describe("mergeOps with todos, holds and flags", () => {
       "holds",
       "flags",
       "achat",
+      "questions",
     ]);
+  });
+
+  it("keeps held questions a partial does not name and replaces them when it does", () => {
+    const question = {
+      questionId: "q1",
+      askerThreadId: THREAD,
+      targetThreadId: THREAD,
+      depth: 2,
+      blocking: true,
+      escalatedAs: null,
+      createdAt: "2026-12-05T10:00:00.000Z",
+      preview: "Which db?",
+    };
+    const held = mergeOps(current, decodeOpsPartial({ version: 1, questions: [question] }));
+    expect(held.questions).toEqual([question]);
+    expect(mergeOps(held, { version: 1, tree: [] }).questions).toBe(held.questions);
+    expect(mergeOps(held, decodeOpsPartial({ version: 1, questions: [] })).questions).toEqual([]);
+    expect(current.questions).toBeUndefined();
+  });
+
+  it("decodes a tree node from an older server without the question fields", () => {
+    const decoded = decodeOps({
+      version: 1,
+      mode: MODE,
+      summary: { active: 1, activeScripts: 0 },
+      tree: [NODE],
+    });
+    expect(decoded.tree[0]?.pendingRequestKind).toBeUndefined();
+    expect(decoded.tree[0]?.openQuestion).toBeUndefined();
+    expect(decoded.tree[0]?.questionsToAnswer).toBeUndefined();
   });
 });
 

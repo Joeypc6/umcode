@@ -19,6 +19,7 @@ import { requireMember } from "./gate.ts";
 import { membershipLayer } from "./membership.ts";
 import { outboxLayer } from "./outbox.ts";
 import { PlanToolkit, planHandlersLayer } from "./planTool.ts";
+import { QuestionToolkit, questionHandlersLayer } from "./questionTool.ts";
 import { OrchRolesToolkit, rolesHandlersLayer } from "./roles/mcp.ts";
 import { OrchStore, storeLayer } from "./store.ts";
 import { TodosToolkit, todosHandlersLayer } from "./todosTool.ts";
@@ -130,6 +131,7 @@ export const withForkTools =
       upstream,
       register(OrchToolkit, handlersLayer),
       register(TodosToolkit, todosHandlersLayer),
+      register(QuestionToolkit, questionHandlersLayer),
       register(PlanToolkit, planHandlersLayer).pipe(
         Layer.provide(CommandReceiptStore.layerFromApplicationReceipts),
         Layer.provide(ThreadCommandExecutor.layer),

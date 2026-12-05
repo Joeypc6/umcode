@@ -765,3 +765,50 @@ describe("t3_orch_plan MCP tool", () => {
     },
   );
 });
+
+describe("t3_orch_plan decision_add depth gate", () => {
+  it.effect(
+    "allows the root and depth-1 leads and refuses depth 2 even when depth 3 is allowed",
+    () => {
+      resetPlanRuntimeForTests();
+      const lineage = (parent: string) =>
+        ({
+          lineage: {
+            rootThreadId: ThreadId.make(ROOT),
+            parentThreadId: ThreadId.make(parent),
+            relationshipToParent: "subagent",
+          },
+        }) as never;
+      const world = new Phase3World()
+        .thread(ROOT)
+        .thread(LEAD, lineage(ROOT))
+        .thread(WORKER, lineage(LEAD));
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* setupTree;
+        applyMode(yield* store.putMode(ROOT, { enabled: true, maxDepth: 3, source: "owner" }, 2));
+        const init = yield* invokePlan(ROOT, {
+          action: "plan_init",
+          title: "Depth Plan",
+          nodes: [{ nodeId: "a", title: "Node A", kind: "review" }],
+        });
+        const planId = (init.result as PlanToolResult).planId!;
+        const refused = yield* invokePlan(WORKER, {
+          action: "decision_add",
+          planId,
+          question: "Worker asks?",
+        });
+        expect(refused.isFailure).toBe(true);
+        expect(JSON.stringify(refused.result)).toContain("t3_orch_question ask_parent");
+        expect(
+          (yield* invokePlan(LEAD, { action: "decision_add", planId, question: "Lead asks?" }))
+            .isFailure,
+        ).toBe(false);
+        expect(
+          (yield* invokePlan(ROOT, { action: "decision_add", planId, question: "Root asks?" }))
+            .isFailure,
+        ).toBe(false);
+      }).pipe(Effect.provide(baseLayer(world)));
+    },
+  );
+});

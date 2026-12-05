@@ -26,6 +26,7 @@ import { ScriptRunsList, type useScriptRunsSummary } from "../workflows/ScriptRu
 import { type DeckSelection, needsAttentionTreeNode, type OpsPaneTab } from "./deckState";
 import { EmbeddedPaneChat } from "./EmbeddedPaneChat";
 import { PlanTab } from "./PlanTab";
+import { QuestionsFromChildrenChip, WaitingOnParentMark } from "./QuestionMarks";
 import { ROLE_TINT_COLOR, RoleGlyph, statusDotClass } from "./roles/RoleGlyph";
 import { SideChatFronts } from "./SideChatFronts";
 import { TodosHoldsTab } from "./TodosHoldsTab";
@@ -77,6 +78,7 @@ export function OpsStage({
   onOpenThread,
   onTogglePin,
   onFocusPane,
+  onFocusAsker,
   onDismissPane,
   onSwapInPane,
   onRefreshOps,
@@ -103,6 +105,7 @@ export function OpsStage({
   readonly onOpenThread: (threadId: string) => void;
   readonly onTogglePin: (threadId: string) => void;
   readonly onFocusPane: (threadId: string | null) => void;
+  readonly onFocusAsker: (threadId: string) => void;
   readonly onDismissPane: (threadId: string) => void;
   readonly onSwapInPane: (threadId: string) => void;
   readonly onRefreshOps: () => void;
@@ -241,6 +244,7 @@ export function OpsStage({
                 <AgentPaneCard
                   key={pane.threadId}
                   pane={pane}
+                  tree={tree}
                   root={root}
                   pinned={pinnedSet.has(pane.threadId)}
                   focused={focusedPaneId === pane.threadId}
@@ -250,6 +254,7 @@ export function OpsStage({
                   onToggleFocus={() =>
                     onFocusPane(focusedPaneId === pane.threadId ? null : pane.threadId)
                   }
+                  onFocusAsker={onFocusAsker}
                   onDismiss={() => onDismissPane(pane.threadId)}
                   onOpenToolDiff={onOpenToolDiff}
                   onRunShellCommand={onRunShellCommand}
@@ -282,6 +287,7 @@ export function OpsStage({
                 undelivered={ops.undelivered ?? []}
                 holds={ops.holds}
                 flags={openFlags}
+                questions={ops.questions}
                 threadTitles={new Map(tree.map((node) => [node.threadId, node.title]))}
                 onOpenScripts={() => onSelectTab("scripts")}
                 onOpenPlan={() => onSelectTab("plan")}
@@ -307,6 +313,7 @@ export function OpsStage({
 
 function AgentPaneCard({
   pane,
+  tree,
   root,
   pinned,
   focused,
@@ -314,12 +321,14 @@ function AgentPaneCard({
   canDismiss,
   onTogglePin,
   onToggleFocus,
+  onFocusAsker,
   onDismiss,
   onOpenToolDiff,
   onRunShellCommand,
   onOpenUtilityDrawer,
 }: {
   readonly pane: TreeNode;
+  readonly tree: ReadonlyArray<TreeNode>;
   readonly root: ScopedThreadRef;
   readonly pinned: boolean;
   readonly focused: boolean;
@@ -327,6 +336,7 @@ function AgentPaneCard({
   readonly canDismiss: boolean;
   readonly onTogglePin: () => void;
   readonly onToggleFocus: () => void;
+  readonly onFocusAsker: (threadId: string) => void;
   readonly onDismiss: () => void;
   readonly onOpenToolDiff: (target: ToolCallDiffTarget, threadRef: ScopedThreadRef) => void;
   readonly onRunShellCommand: (command: string, threadRef: ScopedThreadRef) => void;
@@ -335,6 +345,8 @@ function AgentPaneCard({
   const paneRef = scopeThreadRef(root.environmentId, pane.threadId as ThreadId);
   const accent = pane.role === null ? "var(--border)" : ROLE_TINT_COLOR[pane.role.tint];
   const attention = needsAttentionTreeNode(pane);
+  const titleOf = (threadId: string) =>
+    tree.find((node) => node.threadId === threadId)?.title ?? "Agent";
 
   return (
     <article
@@ -348,6 +360,10 @@ function AgentPaneCard({
       <header className="flex h-8 shrink-0 items-center gap-1.5 border-b border-border/60 px-2.5">
         <RoleGlyph role={pane.role} status={pane.status} />
         <span className="min-w-0 flex-1 truncate font-medium text-xs">{pane.title}</span>
+        <WaitingOnParentMark node={pane} titleOf={titleOf} />
+        <span className="hidden shrink-0 @[280px]:inline">
+          <QuestionsFromChildrenChip node={pane} tree={tree} onFocusAsker={onFocusAsker} />
+        </span>
         {autoPreview ? (
           <span className="hidden shrink-0 text-3xs text-muted-foreground @[360px]:inline">
             Latest

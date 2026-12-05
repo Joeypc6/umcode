@@ -14,9 +14,16 @@ import { useState } from "react";
 import { Input } from "~/components/ui/input";
 import { cn } from "~/lib/utils";
 import { compareNodesNewest, formatRelativeTime, isActiveTreeNode } from "./deckState";
+import { QuestionsFromChildrenChip, WaitingOnParentMark } from "./QuestionMarks";
 import { ROLE_TINT_COLOR, RoleGlyph, statusDotClass } from "./roles/RoleGlyph";
 import { buildForest, type ForestNode, formatTokens } from "./tree";
 import type { OpsResponse, TreeNode } from "./wire";
+
+interface QuestionContext {
+  readonly tree: ReadonlyArray<TreeNode>;
+  readonly titleOf: (threadId: string) => string;
+  readonly onFocusAsker: (threadId: string) => void;
+}
 
 type CrewFilter = "recent" | "active" | "failed" | "all";
 type CrewView = "tree" | "flat";
@@ -96,6 +103,7 @@ export function CrewRail({
   ops,
   onSelectAgent,
   onAddSplitAgent,
+  onFocusAsker,
   onOpenScripts,
   onOpenRoles,
 }: {
@@ -106,6 +114,7 @@ export function CrewRail({
   readonly ops: OpsResponse | undefined;
   readonly onSelectAgent: (threadId: string) => void;
   readonly onAddSplitAgent: (threadId: string) => void;
+  readonly onFocusAsker: (threadId: string) => void;
   readonly onOpenScripts: () => void;
   readonly onOpenRoles: () => void;
 }) {
@@ -158,6 +167,13 @@ export function CrewRail({
   const visibleFlat = filteredFlat.slice(0, cap);
   const totalFiltered = view === "tree" ? filteredForest.length : filteredFlat.length;
   const visibleCount = view === "tree" ? visibleTree.length : visibleFlat.length;
+
+  const titles = new Map(tree.map((node) => [node.threadId as string, node.title]));
+  const questions: QuestionContext = {
+    tree,
+    titleOf: (threadId) => titles.get(threadId) ?? "Agent",
+    onFocusAsker,
+  };
 
   const roles = ops?.roles?.roles ?? [];
   const cooldowns = ops?.roles?.cooldowns ?? [];
@@ -250,6 +266,7 @@ export function CrewRail({
                 depth={0}
                 openPaneIds={openPaneIds}
                 collapsed={collapsed}
+                questions={questions}
                 onToggle={toggleCollapsed}
                 onSelect={onSelectAgent}
                 onAddSplit={onAddSplitAgent}
@@ -265,6 +282,7 @@ export function CrewRail({
               isOpen={openPaneIds.has(node.threadId)}
               descendants={null}
               isCollapsed={false}
+              questions={questions}
               onToggle={null}
               onSelect={() => onSelectAgent(node.threadId)}
               onAddSplit={() => onAddSplitAgent(node.threadId)}
@@ -354,6 +372,7 @@ function TreeBranch({
   depth,
   openPaneIds,
   collapsed,
+  questions,
   onToggle,
   onSelect,
   onAddSplit,
@@ -363,6 +382,7 @@ function TreeBranch({
   readonly depth: number;
   readonly openPaneIds: ReadonlySet<string>;
   readonly collapsed: ReadonlySet<string>;
+  readonly questions: QuestionContext;
   readonly onToggle: (id: string) => void;
   readonly onSelect: (threadId: string) => void;
   readonly onAddSplit: (threadId: string) => void;
@@ -407,6 +427,7 @@ function TreeBranch({
                 depth={depth + 1}
                 openPaneIds={openPaneIds}
                 collapsed={collapsed}
+                questions={questions}
                 onToggle={onToggle}
                 onSelect={onSelect}
                 onAddSplit={onAddSplit}
@@ -435,6 +456,7 @@ function TreeBranch({
         isOpen={openPaneIds.has(entry.node.threadId)}
         descendants={stats}
         isCollapsed={isCollapsed}
+        questions={questions}
         onToggle={hasChildren ? () => onToggle(entry.node.threadId) : null}
         onSelect={() => onSelect(entry.node.threadId)}
         onAddSplit={() => onAddSplit(entry.node.threadId)}
@@ -448,6 +470,7 @@ function TreeBranch({
               depth={depth + 1}
               openPaneIds={openPaneIds}
               collapsed={collapsed}
+              questions={questions}
               onToggle={onToggle}
               onSelect={onSelect}
               onAddSplit={onAddSplit}
@@ -465,6 +488,7 @@ function CrewRow({
   isOpen,
   descendants,
   isCollapsed,
+  questions,
   onToggle,
   onSelect,
   onAddSplit,
@@ -473,6 +497,7 @@ function CrewRow({
   readonly isOpen: boolean;
   readonly descendants: { readonly total: number; readonly active: number } | null;
   readonly isCollapsed: boolean;
+  readonly questions: QuestionContext;
   readonly onToggle: (() => void) | null;
   readonly onSelect: () => void;
   readonly onAddSplit: () => void;
@@ -507,45 +532,57 @@ function CrewRow({
           )}
         </button>
       ) : null}
-      <button
-        type="button"
-        onClick={onSelect}
-        className={cn(
-          "flex min-w-0 flex-1 items-start gap-2 py-1.5 text-left",
-          onToggle !== null ? "pl-1 pr-1" : "px-2",
-        )}
-      >
-        <span className="mt-0.5 shrink-0">
-          <RoleGlyph role={node.role} status={node.status} />
-        </span>
-        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <div className="flex items-center gap-1.5">
-            <span className="min-w-0 flex-1 truncate text-xs font-medium leading-snug">
-              {node.title}
-            </span>
-            {descendants !== null && descendants.total > 0 ? (
-              <span
-                className={cn(
-                  "shrink-0 rounded-full px-1.5 py-0.5 font-mono text-3xs leading-none tabular-nums",
-                  descendants.active > 0
-                    ? "bg-success/20 text-success"
-                    : "bg-secondary text-muted-foreground",
-                )}
-              >
-                {descendants.active > 0
-                  ? `${descendants.active}/${descendants.total}`
-                  : `+${descendants.total}`}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <button
+          type="button"
+          onClick={onSelect}
+          className={cn(
+            "flex min-w-0 flex-1 items-start gap-2 py-1.5 text-left",
+            onToggle !== null ? "pl-1 pr-1" : "px-2",
+          )}
+        >
+          <span className="mt-0.5 shrink-0">
+            <RoleGlyph role={node.role} status={node.status} />
+          </span>
+          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <div className="flex items-center gap-1.5">
+              <span className="min-w-0 flex-1 truncate text-xs font-medium leading-snug">
+                {node.title}
               </span>
-            ) : null}
+              <WaitingOnParentMark node={node} titleOf={questions.titleOf} />
+              {descendants !== null && descendants.total > 0 ? (
+                <span
+                  className={cn(
+                    "shrink-0 rounded-full px-1.5 py-0.5 font-mono text-3xs leading-none tabular-nums",
+                    descendants.active > 0
+                      ? "bg-success/20 text-success"
+                      : "bg-secondary text-muted-foreground",
+                  )}
+                >
+                  {descendants.active > 0
+                    ? `${descendants.active}/${descendants.total}`
+                    : `+${descendants.total}`}
+                </span>
+              ) : null}
+            </div>
+            <div className="flex items-center gap-1.5 font-mono text-3xs text-muted-foreground tabular-nums">
+              <span className={cn("size-1.5 shrink-0 rounded-full", statusDotClass(node.status))} />
+              <span className="truncate">{node.model ?? "agent"}</span>
+              {node.tokens.total > 0 ? <span>· {formatTokens(node.tokens)}</span> : null}
+              {rel === null ? null : <span className="ml-auto shrink-0">{rel}</span>}
+            </div>
           </div>
-          <div className="flex items-center gap-1.5 font-mono text-3xs text-muted-foreground tabular-nums">
-            <span className={cn("size-1.5 shrink-0 rounded-full", statusDotClass(node.status))} />
-            <span className="truncate">{node.model ?? "agent"}</span>
-            {node.tokens.total > 0 ? <span>· {formatTokens(node.tokens)}</span> : null}
-            {rel === null ? null : <span className="ml-auto shrink-0">{rel}</span>}
+        </button>
+        {(node.questionsToAnswer ?? 0) > 0 ? (
+          <div className={cn("pb-1.5", onToggle !== null ? "pl-7" : "pl-8")}>
+            <QuestionsFromChildrenChip
+              node={node}
+              tree={questions.tree}
+              onFocusAsker={questions.onFocusAsker}
+            />
           </div>
-        </div>
-      </button>
+        ) : null}
+      </div>
       {isOpen ? null : (
         <button
           type="button"
