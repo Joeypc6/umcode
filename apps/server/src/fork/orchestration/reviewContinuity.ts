@@ -258,7 +258,14 @@ const refusal = (line: ReviewLine, found: Extract<Assessment, { reusable: true }
 /** Refuses a second reviewer on a line whose reviewer a re-check can still reach; call it under the line's lock. */
 export const checkReviewLine = Effect.fn("OrchReview.check")(function* (line: ReviewLine) {
   const store = yield* OrchStore;
-  const members = (yield* store.membersByParent(line.parentThreadId))
+  const { rawMembers, reservations } = yield* store.transaction(
+    Effect.gen(function* () {
+      const rawMembers = yield* store.membersByParent(line.parentThreadId);
+      const reservations = yield* store.liveReservations(line.rootThreadId);
+      return { rawMembers, reservations };
+    }),
+  );
+  const members = rawMembers
     .filter(
       (row) =>
         row.kind === "subagent" &&
@@ -277,7 +284,7 @@ export const checkReviewLine = Effect.fn("OrchReview.check")(function* (line: Re
     skipped ??= found;
   }
   let starting: ReservationRow | undefined;
-  for (const row of yield* store.liveReservations(line.rootThreadId)) {
+  for (const row of reservations) {
     if (
       row.kind !== "local_delegate" ||
       row.parentThreadId !== line.parentThreadId ||
