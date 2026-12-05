@@ -1910,6 +1910,8 @@ describe("plan engine", () => {
           const runVerifyUnderWsLock = <E>(mutateBeforeRelease: () => Effect.Effect<void, E>) =>
             Effect.gen(function* () {
               world.idle(CHILD, { worktreePath: wtDir } as never);
+              const beforePlanRev = (yield* realStore.plans.get(planId))!.revision;
+              const beforeNodeRev = (yield* realStore.plans.getNode(planId, "lane"))!.revision;
               const lockHeld = yield* Deferred.make<void>();
               const releaseLock = yield* Deferred.make<void>();
               const enteredThreadLocks = yield* Deferred.make<void>();
@@ -1979,8 +1981,12 @@ describe("plan engine", () => {
               yield* Deferred.succeed(releaseLock, undefined);
               if (wsFiber !== undefined) yield* Fiber.join(wsFiber);
               const verifyRes = yield* Fiber.join(verifyFiber);
-              expect(planLockEntered).toBe(1);
-              expect(txEntered).toBe(false);
+              expect(planLockEntered).toBe(2);
+              expect(yield* realStore.plans.listStamps(planId, "lane")).toEqual([]);
+              expect((yield* realStore.plans.get(planId))?.revision).toBe(beforePlanRev);
+              expect((yield* realStore.plans.getNode(planId, "lane"))?.revision).toBe(
+                beforeNodeRev,
+              );
               return verifyRes;
             });
 
@@ -2341,6 +2347,235 @@ describe("plan engine", () => {
             threadId: null,
             worktreePath: null,
           });
+        }).pipe(Effect.provide(Layer.mergeAll(env(world), ThreadCommandExecutor.layer)));
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+          ),
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "rejects verifyPlanLane with shared_checkout when a review node binds the same worktree during policy scan",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD).idle(CHILD2);
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { repoDir, wtDir, baseSha } = yield* makeTempGitWorktree;
+        world.idle(ROOT, { worktreePath: repoDir } as never);
+        world.idle(CHILD, { worktreePath: wtDir } as never);
+        world.idle(CHILD2, { worktreePath: wtDir } as never);
+
+        yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* member(CHILD, ROOT, ROOT, { taskId: "task-lane-share" });
+          yield* member(CHILD2, ROOT, ROOT, { taskId: "task-rev-share" });
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Shared Checkout Race Plan",
+            nodes: [
+              { nodeId: "lane", title: "Lane", kind: "lane", ownedFiles: ["src/**"] },
+              { nodeId: "rev-share", title: "Review Share", kind: "review" },
+            ],
+          });
+          const planId = view.plan!.planId;
+
+          yield* fs.makeDirectory(path.join(wtDir, "src"), { recursive: true });
+          yield* fs.writeFileString(path.join(wtDir, "src/s.ts"), "export const s = 1;\n");
+          yield* git(wtDir, ["add", "src/s.ts"]);
+          yield* git(wtDir, ["commit", "-m", "add s"]);
+          yield* store.plans.claimNode(planId, "lane", {
+            launchAttemptId: "la_share_race",
+            dispatchCommandId: "cmd-share-race",
+            clientRequestAlias: null,
+            claimRootHead: baseSha,
+            threadId: CHILD,
+            taskId: "task-lane-share",
+            worktreePath: wtDir,
+            baseCommitSha: baseSha,
+            baseSource: "manual",
+          });
+
+          const scanPaused = yield* Deferred.make<void>();
+          const resumeScan = yield* Deferred.make<void>();
+          const verifyFiber = yield* verifyPlanLane({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            planId,
+            nodeId: "lane",
+            markDone: true,
+            hooks: {
+              duringPolicyScan: () =>
+                Deferred.succeed(scanPaused, undefined).pipe(
+                  Effect.andThen(Deferred.await(resumeScan)),
+                ),
+            },
+          }).pipe(Effect.forkChild({ startImmediately: true }));
+
+          yield* Deferred.await(scanPaused);
+          const boundReview = yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "rev-share",
+            status: "running",
+            threadId: CHILD2,
+          });
+          expect(boundReview.node.status).toBe("running");
+          expect((yield* store.plans.getNode(planId, "rev-share"))?.worktreePath).toBe(wtDir);
+
+          const beforePlanRev = (yield* store.plans.get(planId))!.revision;
+          const beforeLaneRev = (yield* store.plans.getNode(planId, "lane"))!.revision;
+          yield* Deferred.succeed(resumeScan, undefined);
+          const res = yield* Fiber.join(verifyFiber);
+
+          expect(res.verify.ok).toBe(false);
+          expect(res.verify.stamped).toBe(false);
+          expect(res.verify.done).toBe(false);
+          expect(res.verify.policyErrors.some((e) => e.code === "shared_checkout")).toBe(true);
+          expect(res.planRevision).toBe(beforePlanRev);
+          expect(yield* store.plans.listStamps(planId, "lane")).toEqual([]);
+          expect((yield* store.plans.getNode(planId, "lane"))?.status).toBe("running");
+          expect((yield* store.plans.getNode(planId, "lane"))?.revision).toBe(beforeLaneRev);
+        }).pipe(Effect.provide(Layer.mergeAll(env(world), ThreadCommandExecutor.layer)));
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+          ),
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "returns PlanStale with zero writes when a late verification failure coincides with node mutation or plan replacement",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD);
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { repoDir, wtDir, baseSha } = yield* makeTempGitWorktree;
+        world.idle(ROOT, { worktreePath: repoDir } as never);
+        world.idle(CHILD, { worktreePath: wtDir } as never);
+
+        yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* member(CHILD, ROOT, ROOT, { taskId: "task-stale-late" });
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Late Failure Stale Plan",
+            nodes: [{ nodeId: "lane", title: "Lane", kind: "lane", ownedFiles: ["src/**"] }],
+          });
+          const planId = view.plan!.planId;
+
+          yield* fs.makeDirectory(path.join(wtDir, "src"), { recursive: true });
+          yield* fs.writeFileString(path.join(wtDir, "src/m.ts"), "export const m = 1;\n");
+          yield* git(wtDir, ["add", "src/m.ts"]);
+          yield* git(wtDir, ["commit", "-m", "add m"]);
+          yield* store.plans.claimNode(planId, "lane", {
+            launchAttemptId: "la_late_stale",
+            dispatchCommandId: "cmd-late-stale",
+            clientRequestAlias: null,
+            claimRootHead: baseSha,
+            threadId: CHILD,
+            taskId: "task-stale-late",
+            worktreePath: wtDir,
+            baseCommitSha: baseSha,
+            baseSource: "manual",
+          });
+
+          const dirtyFile = path.join(wtDir, "late-dirty.txt");
+          const pausedNodeMut = yield* Deferred.make<void>();
+          const resumeNodeMut = yield* Deferred.make<void>();
+          const nodeMutFiber = yield* verifyPlanLane({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            planId,
+            nodeId: "lane",
+            markDone: true,
+            hooks: {
+              afterFinalGitCheck: () =>
+                Deferred.succeed(pausedNodeMut, undefined).pipe(
+                  Effect.andThen(Deferred.await(resumeNodeMut)),
+                ),
+            },
+          }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+
+          yield* Deferred.await(pausedNodeMut);
+          yield* fs.writeFileString(dirtyFile, "dirty while node mutated\n");
+          const bumpedNode = yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane",
+            notes: "mutated during verify",
+          });
+          const revAfterMut = bumpedNode.planRevision;
+          yield* Deferred.succeed(resumeNodeMut, undefined);
+          const nodeMutExit = yield* Fiber.join(nodeMutFiber);
+          expect(Exit.isFailure(nodeMutExit)).toBe(true);
+          if (Exit.isFailure(nodeMutExit)) {
+            expect(String(nodeMutExit.cause)).toContain("PlanStale");
+          }
+          expect(yield* store.plans.listStamps(planId, "lane")).toEqual([]);
+          expect((yield* store.plans.get(planId))?.revision).toBe(revAfterMut);
+          yield* fs.remove(dirtyFile);
+
+          const pausedReplace = yield* Deferred.make<void>();
+          const resumeReplace = yield* Deferred.make<void>();
+          const replaceFiber = yield* verifyPlanLane({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            planId,
+            nodeId: "lane",
+            markDone: true,
+            hooks: {
+              afterFinalGitCheck: () =>
+                Deferred.succeed(pausedReplace, undefined).pipe(
+                  Effect.andThen(Deferred.await(resumeReplace)),
+                ),
+            },
+          }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+
+          yield* Deferred.await(pausedReplace);
+          yield* fs.writeFileString(dirtyFile, "dirty while plan replaced\n");
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane",
+            status: "pending",
+          });
+          const replaced = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Replacement Plan",
+            replace: true,
+            nodes: [{ nodeId: "lane", title: "Lane V2", kind: "lane", ownedFiles: ["src/**"] }],
+          });
+          const replacementRev = replaced.plan!.revision;
+          yield* Deferred.succeed(resumeReplace, undefined);
+          const replaceExit = yield* Fiber.join(replaceFiber);
+          expect(Exit.isFailure(replaceExit)).toBe(true);
+          if (Exit.isFailure(replaceExit)) {
+            expect(String(replaceExit.cause)).toContain("PlanStale");
+          }
+          expect(yield* store.plans.listStamps(planId, "lane")).toEqual([]);
+          expect((yield* store.plans.get(replaced.plan!.planId))?.revision).toBe(replacementRev);
+          expect((yield* store.plans.getNode(replaced.plan!.planId, "lane"))?.status).toBe(
+            "pending",
+          );
+          yield* fs.remove(dirtyFile);
         }).pipe(Effect.provide(Layer.mergeAll(env(world), ThreadCommandExecutor.layer)));
       }).pipe(
         Effect.scoped,

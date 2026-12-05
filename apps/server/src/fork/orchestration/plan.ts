@@ -2936,12 +2936,8 @@ export const verifyPlanLane = Effect.fn("OrchPlan.verifyPlanLane")(function* (
     };
   }
 
-  const preVerifySnap = (yield* store.plans.getSnapshot(current.plan.planId))!;
-  const preVerifyView = buildPlanView(preVerifySnap);
   const S = {
     planId: current.plan.planId,
-    planRevision: preVerifySnap.plan.revision,
-    nodeView: preVerifyView.nodes.find((n) => n.nodeId === current.node.nodeId)!,
     nodeId: current.node.nodeId,
     nodeRevision: current.node.revision,
     launchAttemptId: current.node.launchAttemptId!,
@@ -2999,6 +2995,13 @@ export const verifyPlanLane = Effect.fn("OrchPlan.verifyPlanLane")(function* (
     withChildCommandLock(
       S.threadId,
       Effect.gen(function* () {
+        let lateFailure: {
+          readonly code: "lane_active" | "checkout_changed" | "shared_checkout";
+          readonly detail: string;
+          readonly dirty?: ReadonlyArray<string>;
+          readonly dirtyCount?: number;
+        } | null = null;
+
         if (verifyResult.ok && verifyResult.head !== null && verifyResult.diffHash !== null) {
           const finalChild = yield* isChildQuiescent(S.threadId).pipe(
             Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
@@ -3008,81 +3011,73 @@ export const verifyPlanLane = Effect.fn("OrchPlan.verifyPlanLane")(function* (
               finalChild.reason === "shell_unreadable"
                 ? `Could not verify that ${linkOf(S.threadId)} has stopped before committing verification.`
                 : `${linkOf(S.threadId)} is still running; cancel it before verifying.`;
-            return {
-              planId: S.planId,
-              planRevision: S.planRevision,
-              changed: false,
-              verify: {
-                ...verifyResult,
-                ok: false,
-                stamped: false,
-                done: false,
-                policyErrors: [
-                  ...verifyResult.policyErrors,
-                  { code: "lane_active" as const, detail },
-                ],
-              } satisfies PlanVerifyResult,
-              node: S.nodeView,
-            };
+            lateFailure = { code: "lane_active", detail };
           }
-          const finalWorktree =
-            finalChild.worktreePath === null
-              ? null
-              : yield* resolveRealpathOrSelf(finalChild.worktreePath).pipe(
-                  Effect.provideService(FileSystem.FileSystem, fsOpt.value),
-                );
-          if (finalWorktree !== S.worktreePath) {
-            return {
-              planId: S.planId,
-              planRevision: S.planRevision,
-              changed: false,
-              verify: {
-                ...verifyResult,
-                ok: false,
-                stamped: false,
-                done: false,
-                policyErrors: [
-                  ...verifyResult.policyErrors,
-                  {
-                    code: "checkout_changed" as const,
-                    detail: "Child thread worktreePath changed before verification committed.",
-                  },
-                ],
-              } satisfies PlanVerifyResult,
-              node: S.nodeView,
-            };
+          if (lateFailure === null) {
+            const finalWorktree =
+              finalChild.worktreePath === null
+                ? null
+                : yield* resolveRealpathOrSelf(finalChild.worktreePath).pipe(
+                    Effect.provideService(FileSystem.FileSystem, fsOpt.value),
+                  );
+            if (finalWorktree !== S.worktreePath) {
+              lateFailure = {
+                code: "checkout_changed",
+                detail: "Child thread worktreePath changed before verification committed.",
+              };
+            }
           }
-          const fresh = yield* verifyWorktreeFreshness(S.worktreePath, verifyResult.head).pipe(
-            Effect.provideService(VcsProcess.VcsProcess, vcsOpt.value),
-            Effect.provideService(FileSystem.FileSystem, fsOpt.value),
-          );
-          if (!fresh.ok) {
-            const mergedDirty =
-              fresh.dirty === undefined
-                ? verifyResult.dirty
-                : [...verifyResult.dirty, ...fresh.dirty].slice(0, PLAN_LIMITS.maxVerifyListItems);
-            const mergedDirtyCount =
-              fresh.dirty === undefined
-                ? verifyResult.dirtyCount
-                : verifyResult.dirtyCount + fresh.dirty.length;
-            return {
-              planId: S.planId,
-              planRevision: S.planRevision,
-              changed: false,
-              verify: {
-                ...verifyResult,
-                ok: false,
-                stamped: false,
-                done: false,
-                dirty: mergedDirty,
-                dirtyCount: mergedDirtyCount,
-                policyErrors: [
-                  ...verifyResult.policyErrors,
-                  { code: "checkout_changed" as const, detail: fresh.detail },
-                ],
-              } satisfies PlanVerifyResult,
-              node: S.nodeView,
-            };
+          if (lateFailure === null) {
+            const lateExcludedRes = yield* collectExcludedCheckouts(
+              store,
+              args.rootThreadId,
+              S.planId,
+              S.nodeId,
+            );
+            if (!lateExcludedRes.ok) {
+              lateFailure = {
+                code: "shared_checkout",
+                detail:
+                  "Cannot verify checkout isolation because root or project checkout identity is unavailable.",
+              };
+            } else {
+              const lateIso = yield* isCheckoutIsolated(
+                S.worktreePath,
+                lateExcludedRes.excluded,
+              ).pipe(Effect.provideService(FileSystem.FileSystem, fsOpt.value));
+              if (!lateIso.isolated) {
+                lateFailure = {
+                  code: "shared_checkout",
+                  detail:
+                    "File-owning nodes require an isolated worktree distinct from root, project, and other running lanes.",
+                };
+              }
+            }
+          }
+          if (lateFailure === null) {
+            const fresh = yield* verifyWorktreeFreshness(S.worktreePath, verifyResult.head).pipe(
+              Effect.provideService(VcsProcess.VcsProcess, vcsOpt.value),
+              Effect.provideService(FileSystem.FileSystem, fsOpt.value),
+            );
+            if (!fresh.ok) {
+              const mergedDirty =
+                fresh.dirty === undefined
+                  ? undefined
+                  : [...verifyResult.dirty, ...fresh.dirty].slice(
+                      0,
+                      PLAN_LIMITS.maxVerifyListItems,
+                    );
+              const mergedDirtyCount =
+                fresh.dirty === undefined
+                  ? undefined
+                  : verifyResult.dirtyCount + fresh.dirty.length;
+              lateFailure = {
+                code: "checkout_changed",
+                detail: fresh.detail,
+                ...(mergedDirty === undefined ? {} : { dirty: mergedDirty }),
+                ...(mergedDirtyCount === undefined ? {} : { dirtyCount: mergedDirtyCount }),
+              };
+            }
           }
         }
 
@@ -3143,6 +3138,39 @@ export const verifyPlanLane = Effect.fn("OrchPlan.verifyPlanLane")(function* (
               }
 
               if (verifyResult.ok && verifyResult.head !== null && verifyResult.diffHash !== null) {
+                const commitFailure =
+                  lateFailure ??
+                  ((yield* hasConflictingRunningWorktree(store, S.planId, S.nodeId, S.worktreePath))
+                    ? {
+                        code: "shared_checkout" as const,
+                        detail:
+                          "File-owning nodes require an isolated worktree distinct from root, project, and other running lanes.",
+                      }
+                    : null);
+                if (commitFailure !== null) {
+                  const snap = (yield* store.plans.getSnapshot(S.planId))!;
+                  const view = buildPlanView(snap);
+                  return {
+                    planId: S.planId,
+                    planRevision: snap.plan.revision,
+                    changed: false,
+                    verify: {
+                      ...verifyResult,
+                      ok: false,
+                      stamped: false,
+                      done: false,
+                      ...(commitFailure.dirty === undefined ? {} : { dirty: commitFailure.dirty }),
+                      ...(commitFailure.dirtyCount === undefined
+                        ? {}
+                        : { dirtyCount: commitFailure.dirtyCount }),
+                      policyErrors: [
+                        ...verifyResult.policyErrors,
+                        { code: commitFailure.code, detail: commitFailure.detail },
+                      ],
+                    } satisfies PlanVerifyResult,
+                    node: view.nodes.find((n) => n.nodeId === S.nodeId)!,
+                  };
+                }
                 const existingStamps = yield* store.plans.listStamps(S.planId, S.nodeId);
                 const duplicate = existingStamps.some(
                   (st) =>
