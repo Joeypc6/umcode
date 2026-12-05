@@ -56,7 +56,6 @@ import { opsAtomFamily, rootEntryAtomFamily, saveModeOnceAtom } from "./clientAt
 import { CrewRail } from "./CrewRail";
 import {
   clampSplitterRatio,
-  COORD_MIN_WIDTH,
   DECK_MOBILE_MAX_WIDTH,
   DECK_WIDE_PORTRAIT_WIDTH,
   type DeckOrientationMode,
@@ -415,7 +414,7 @@ export function OrchestratorWorkspace({
     opsMaximized || isMobile
       ? { flex: "1 1 auto", width: "100%", height: "100%" }
       : portrait
-        ? { flex: "1 1 0%", minHeight: "240px", width: "100%" }
+        ? { flex: "1 1 0%", minHeight: `${bounds.opsMinPx}px`, width: "100%" }
         : { width: `${(splitterRatio * 100).toFixed(2)}%` };
 
   const coordStyle: CSSProperties | undefined =
@@ -426,7 +425,7 @@ export function OrchestratorWorkspace({
             height: `${(splitterRatio * 100).toFixed(2)}%`,
             width: "100%",
           }
-        : { flex: "1 1 0%", minWidth: `${COORD_MIN_WIDTH}px` };
+        : { flex: "1 1 0%", minWidth: `${bounds.coordMinPx}px` };
 
   return (
     <SidebarInset
@@ -927,7 +926,7 @@ export function OrchestratorWorkspace({
             </div>
           ) : activeDrawer?.kind === "shell" ? (
             <WorkspaceTerminalDrawer
-              key={activeDrawer.nonce}
+              key={`${activeDrawer.nonce}:${threadKey(activeDrawer.threadRef)}`}
               threadRef={activeDrawer.threadRef}
               command={activeDrawer.command}
             />

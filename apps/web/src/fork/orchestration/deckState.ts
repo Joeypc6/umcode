@@ -27,7 +27,7 @@ export const DECK_PORTRAIT_MIN_WIDTH = 980;
 export const DECK_WIDE_PORTRAIT_WIDTH = 1060;
 export const DECK_MOBILE_MAX_WIDTH = 640;
 const OPS_MIN_WIDTH = 380;
-export const COORD_MIN_WIDTH = 380;
+const COORD_MIN_WIDTH = 380;
 const COORD_MIN_HEIGHT = 220;
 
 const OrientationSchema = Schema.Literals(DECK_ORIENTATION_MODES);
@@ -183,9 +183,12 @@ const SPLITTER_RANGE = {
 export interface SplitterBounds {
   readonly min: number;
   readonly max: number;
+  /** Pixel minimums of the ops pane (first in horizontal, last in vertical) and the coordinator, shrunk to fit. */
+  readonly opsMinPx: number;
+  readonly coordMinPx: number;
 }
 
-/** Ratio limits of the measured split area that keep both panes at their minimum size. */
+/** Ratio limits of the measured split area that keep both panes at their minimum size, shrunk to fit tight stages. */
 export function splitterBounds(
   orientation: "horizontal" | "vertical",
   stage: { readonly width: number; readonly height: number },
@@ -193,11 +196,16 @@ export function splitterBounds(
   const portrait = orientation === "vertical";
   const total = Math.max(1, portrait ? stage.height : stage.width);
   const range = SPLITTER_RANGE[orientation];
-  const firstMin = portrait ? COORD_MIN_HEIGHT : OPS_MIN_WIDTH;
-  const otherMin = portrait ? OPS_MIN_HEIGHT : COORD_MIN_WIDTH;
-  const min = Math.min(1, Math.max(range.min, Math.ceil((firstMin / total) * 1000) / 1000));
+  const usable = Math.max(0, total - SPLITTER_THICKNESS[orientation]);
+  const half = Math.floor(usable / 2);
+  const coordMinPx = Math.min(portrait ? COORD_MIN_HEIGHT : COORD_MIN_WIDTH, half);
+  const opsMinPx = Math.min(portrait ? OPS_MIN_HEIGHT : OPS_MIN_WIDTH, half);
+  const firstMin = portrait ? coordMinPx : opsMinPx;
+  const otherMin = portrait ? opsMinPx : coordMinPx;
   const room = Math.floor(((total - SPLITTER_THICKNESS[orientation] - otherMin) / total) * 1000);
-  return { min, max: Math.max(min, Math.min(range.max, room / 1000)) };
+  const max = Math.max(0, Math.min(range.max, room / 1000));
+  const min = Math.min(max, Math.max(range.min, Math.ceil((firstMin / total) * 1000) / 1000));
+  return { min, max, opsMinPx, coordMinPx };
 }
 
 export const clampSplitterRatio = (value: number, bounds: SplitterBounds): number =>

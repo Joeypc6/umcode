@@ -1,5 +1,8 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { StrictMode } from "react";
+// oxlint-disable-next-line t3code/require-disposable-render -- render() mounts inside act(), which flushes the state update before the effect replay
+import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -17,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   operate: true,
   hasProject: true,
   launch: vi.fn(),
+  write: vi.fn(),
   nextId: 0,
 }));
 
@@ -36,7 +40,7 @@ vi.mock("~/components/terminal/useThreadTerminalActions", () => ({
     canWrite: () => mocks.operate,
     launchTerminal: mocks.launch,
     closeTerminalSession: vi.fn(),
-    writeToTerminal: vi.fn(),
+    writeToTerminal: mocks.write,
     allocateTerminalId: vi.fn(),
   }),
 }));
@@ -83,6 +87,7 @@ function freshDrawerState(): Disposable {
   mocks.hasProject = true;
   mocks.nextId = 0;
   mocks.launch.mockReset();
+  mocks.write.mockReset();
   mocks.launch.mockImplementation((input: { place: (id: string) => void }) => {
     const terminalId = `term-${++mocks.nextId}`;
     input.place(terminalId);
@@ -141,6 +146,28 @@ describe("WorkspaceTerminalDrawer", () => {
     await userEvent.click(page.getByRole("button", { name: "Open Terminal" }));
     expect(mocks.launch).toHaveBeenCalledTimes(2);
     await expect.element(page.getByTestId("panel")).toBeVisible();
+  });
+
+  it("launches and types the command once under StrictMode", async () => {
+    using _state = freshDrawerState();
+    // Outside act(), React replays the mount effect before the first state update lands.
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+      root.render(
+        <StrictMode>
+          <WorkspaceTerminalDrawer threadRef={THREAD} command="ls" />
+        </StrictMode>,
+      );
+      await expect.poll(() => container.querySelector("[data-testid=panel]")).not.toBeNull();
+      await expect.poll(() => mocks.write.mock.calls.length).toBeGreaterThan(0);
+      expect(mocks.launch).toHaveBeenCalledTimes(1);
+      expect(mocks.write.mock.calls).toEqual([["term-1", "ls\r"]]);
+    } finally {
+      root.unmount();
+      container.remove();
+    }
   });
 
   it("shows a muted reason instead of spinning when no terminal can launch", async () => {

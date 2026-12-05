@@ -4,6 +4,7 @@ import { threadKey } from "@t3tools/client-runtime/state/entities";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import type { ReactNode } from "react";
 
+import { useOpenThreadFamily } from "~/components/ThreadRouteView";
 import {
   useAnyEnvironmentHiding,
   useHiddenThreadKeys,
@@ -57,6 +58,11 @@ function ChromeForThread({
   const shell = useQuietThreadShell(shown);
   const hiddenKeys = useHiddenThreadKeys();
   const hidingAnywhere = useAnyEnvironmentHiding();
+  // Held here, in the one component both branches share, so the fallback hand-off never releases the family.
+  useOpenThreadFamily(
+    shown,
+    shown !== null && shell === null && (root !== undefined || member !== undefined),
+  );
   // ThreadRouteView owns redirects for hidden, deleted and off-shell threads, so those get its children.
   const unavailable =
     shown !== null &&

@@ -59,6 +59,24 @@ describe("splitterBounds", () => {
     expect(900 * tall.max).toBeLessThanOrEqual(900 - 8 - 240);
   });
 
+  it("fits both pane minimums inside a 700px horizontal stage", () => {
+    const bounds = splitterBounds("horizontal", { width: 700, height: 900 });
+    const opsPx = clampSplitterRatio(1, bounds) * 700;
+    expect(bounds.opsMinPx).toBeLessThan(380);
+    expect(bounds.coordMinPx).toBeLessThan(380);
+    expect(opsPx + bounds.coordMinPx + 4).toBeLessThanOrEqual(700);
+    expect(clampSplitterRatio(0, bounds) * 700).toBeGreaterThan(bounds.opsMinPx - 1);
+  });
+
+  it("fits both pane minimums inside a 400px vertical stage", () => {
+    const bounds = splitterBounds("vertical", { width: 900, height: 400 });
+    const coordPx = clampSplitterRatio(1, bounds) * 400;
+    expect(bounds.coordMinPx).toBeLessThan(220);
+    expect(bounds.opsMinPx).toBeLessThan(240);
+    expect(coordPx + bounds.opsMinPx + 8).toBeLessThanOrEqual(400);
+    expect(clampSplitterRatio(0, bounds) * 400).toBeGreaterThan(bounds.coordMinPx - 1);
+  });
+
   it("never inverts when the area is too small for both minimums", () => {
     const tiny = splitterBounds("horizontal", { width: 500, height: 500 });
     expect(tiny.max).toBeGreaterThanOrEqual(tiny.min);

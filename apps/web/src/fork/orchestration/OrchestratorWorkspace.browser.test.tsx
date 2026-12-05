@@ -10,6 +10,7 @@ import "~/index.css";
 import { act, render } from "../../../test/render";
 import { SidebarProvider } from "~/components/ui/sidebar";
 import type { DraftId } from "~/composerDraftStore";
+import { threadFamilies } from "~/state/threads";
 import type { ThreadRouteTarget } from "~/threadRoutes";
 import { requestDiffHandoff } from "./deckState";
 import { OrchestratorWorkspace } from "./OrchestratorWorkspace";
@@ -664,6 +665,42 @@ describe("OrchestratorWorkspace", () => {
     await expect
       .poll(() => screen.container.querySelector('[data-umcode-orch-workspace="root"]'))
       .not.toBeNull();
+  });
+
+  it("holds one thread family across the unlisted-member fallback and the workspace under tag hiding", async () => {
+    const rootId = nextRootId();
+    const memberId = `${rootId}-lead-2`;
+    using stub = installStub(rootId);
+    stub.modes.members = [{ threadId: memberId, rootThreadId: rootId, roleSlug: "reviewer" }];
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    const release = vi.fn();
+    const mount = vi.spyOn(threadFamilies, "mount").mockReturnValue(release);
+    try {
+      state.hiding = true;
+      const chrome = () => (
+        <SidebarProvider>
+          <ForkThreadChrome target={target(memberId)} hidden={false}>
+            <div data-testid="member-fallback">Fallback</div>
+          </ForkThreadChrome>
+        </SidebarProvider>
+      );
+      await using screen = await render(chrome());
+      await act(async () => stub.pushModes({ type: "changed", threadId: rootId, enabled: true }));
+      await expect.element(page.getByTestId("member-fallback")).toBeVisible();
+      expect(mount).toHaveBeenCalledTimes(1);
+
+      state.hiding = false;
+      await screen.rerender(chrome());
+      await expect
+        .poll(() => screen.container.querySelector('[data-umcode-orch-workspace="root"]'))
+        .not.toBeNull();
+      expect(mount).toHaveBeenCalledTimes(1);
+      expect(release).not.toHaveBeenCalled();
+    } finally {
+      mount.mockRestore();
+      state.hiding = false;
+    }
   });
 
   it("sends only changed settings with the loaded revision and rejects out-of-range values", async () => {

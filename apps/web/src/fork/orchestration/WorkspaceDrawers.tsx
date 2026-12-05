@@ -4,7 +4,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { AuthTerminalOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 
 import { PersistentThreadTerminalPanel } from "~/components/PersistentThreadTerminals";
 import { useThreadTerminalActions } from "~/components/terminal/useThreadTerminalActions";
@@ -90,11 +90,14 @@ export function WorkspaceTerminalDrawer({
   const hasTerminal = terminalSurface !== undefined;
   const canLaunch = canOperate && project !== null;
   const [autoStarted, setAutoStarted] = useState(false);
+  // StrictMode replays the effect before setAutoStarted lands, so the latch must be synchronous.
+  const autoStartedRef = useRef(false);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- opens the PTY session and types the command on the server once launching is possible
   useEffect(() => {
-    if (autoStarted || !canLaunch) return;
+    if (autoStartedRef.current || !canLaunch) return;
     if (command === null && hasTerminal) {
+      autoStartedRef.current = true;
       // oxlint-disable-next-line react/set-state-in-effect -- latches that this drawer already had its terminal
       setAutoStarted(true);
       return;
@@ -103,6 +106,7 @@ export function WorkspaceTerminalDrawer({
       place: (terminalId) => useRightPanelStore.getState().openTerminal(threadRef, terminalId),
     });
     if (!launched) return;
+    autoStartedRef.current = true;
     setAutoStarted(true);
     focusTerminal(threadRef, launched.terminalId);
     if (command === null) return;
@@ -110,7 +114,7 @@ export function WorkspaceTerminalDrawer({
       if (opened._tag === "Failure") return;
       void actions.writeToTerminal(launched.terminalId, `${command}\r`);
     });
-  }, [actions, autoStarted, canLaunch, command, hasTerminal, threadRef]);
+  }, [actions, canLaunch, command, hasTerminal, threadRef]);
 
   const openTerminal = () => {
     const launched = actions.launchTerminal({
