@@ -432,12 +432,14 @@ export function sectionTarget(
 export const hasNothingToShow = (sections: ReadonlyArray<GuidelineSection>) =>
   sections.every((section) => section.status === "missing");
 
+export type SharedGuidelines = NonNullable<RootRoles["shared"]>;
+
 /** Changes whenever either shared row does, so an open panel reads its preview again. */
-export const sharedStamp = (shared: RootRoles["shared"]) =>
+export const sharedStamp = (shared: SharedGuidelines) =>
   `${shared.global.bytes}.${shared.global.revision}|${shared.root.bytes}.${shared.root.revision}`;
 
 /** The All roles header: what each layer of the shared row holds, or null when both are empty. */
-export function sharedBadge(shared: RootRoles["shared"]): string | null {
+export function sharedBadge(shared: SharedGuidelines): string | null {
   const parts = [
     shared.global.bytes === 0 ? null : `global ~${approxTokens(shared.global.bytes)} tok`,
     shared.root.bytes === 0 ? null : `root ~${approxTokens(shared.root.bytes)} tok`,

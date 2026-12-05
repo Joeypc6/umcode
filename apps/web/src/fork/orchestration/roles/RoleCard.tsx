@@ -341,7 +341,8 @@ export function RoleCard(props: CardProps) {
   const hasModels = rows.length > 0 || view.inherited.length > 0;
   const canShowLimits = scope === "global" && (props.canEdit || hasLimit);
   const showLimits = limitsOpen ?? hasLimit;
-  const guidelinesCount = guidelinesBadge(role.guidelines);
+  const guidelines = role.guidelines;
+  const guidelinesCount = guidelines === undefined ? null : guidelinesBadge(guidelines);
   return (
     <article
       aria-label={role.label}
@@ -533,26 +534,28 @@ export function RoleCard(props: CardProps) {
             />
           </Button>
         ) : null}
-        <Button
-          size="compact"
-          variant="ghost-muted"
-          className="min-w-0"
-          aria-expanded={guidelinesOpen}
-          aria-label={`Guidelines for ${role.label}`}
-          onClick={() => setGuidelinesOpen((open) => !open)}
-        >
-          <ScrollTextIcon aria-hidden />
-          Guidelines
-          {guidelinesCount === null ? null : (
-            <span className="min-w-0 truncate font-normal text-muted-foreground">
-              · {guidelinesCount}
-            </span>
-          )}
-          <ChevronRightIcon
-            aria-hidden
-            className={cn("size-3 shrink-0 transition-transform", guidelinesOpen && "rotate-90")}
-          />
-        </Button>
+        {guidelines === undefined ? null : (
+          <Button
+            size="compact"
+            variant="ghost-muted"
+            className="min-w-0"
+            aria-expanded={guidelinesOpen}
+            aria-label={`Guidelines for ${role.label}`}
+            onClick={() => setGuidelinesOpen((open) => !open)}
+          >
+            <ScrollTextIcon aria-hidden />
+            Guidelines
+            {guidelinesCount === null ? null : (
+              <span className="min-w-0 truncate font-normal text-muted-foreground">
+                · {guidelinesCount}
+              </span>
+            )}
+            <ChevronRightIcon
+              aria-hidden
+              className={cn("size-3 shrink-0 transition-transform", guidelinesOpen && "rotate-90")}
+            />
+          </Button>
+        )}
       </div>
       {canShowLimits && showLimits ? (
         <LimitFields
@@ -562,7 +565,7 @@ export function RoleCard(props: CardProps) {
           onSave={(limits) => actions.edit(role, { kind: "setLimits", limits })}
         />
       ) : null}
-      {guidelinesOpen ? (
+      {guidelines !== undefined && guidelinesOpen ? (
         <GuidelinesPanel
           key={scope}
           slug={role.slug}
@@ -570,7 +573,7 @@ export function RoleCard(props: CardProps) {
           threadId={props.threadId}
           scope={scope}
           canEdit={props.canEdit}
-          stamp={`${role.guidelines.bytes}|${role.guidelines.sources.join(",")}|${props.sharedStamp}`}
+          stamp={`${guidelines.bytes}|${guidelines.sources.join(",")}|${guidelines.revision}|${props.sharedStamp}`}
           roles={roles}
           onSave={actions.saveGuidelines}
         />

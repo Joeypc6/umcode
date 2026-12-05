@@ -134,7 +134,7 @@ function Preview({
   );
 }
 
-/** Fetches on mount, so a collapsed card costs nothing; the draft lives here and survives refetches. */
+/** Fetches on mount, so a collapsed card costs nothing; the draft keeps the revision it started from, so a refetch never rebases it. */
 export function GuidelinesPanel({
   slug,
   label,
@@ -154,7 +154,10 @@ export function GuidelinesPanel({
   readonly roles: ReadonlyArray<RoleConfigView>;
   readonly onSave: (input: GuidelinesSaveInput) => Promise<GuidelinesSaveOutcome>;
 }) {
-  const [draft, setDraft] = useState<string | null>(null);
+  const [draft, setDraft] = useState<{
+    readonly text: string;
+    readonly baseRevision: number;
+  } | null>(null);
   const [reload, setReload] = useState(0);
   const [saving, setSaving] = useState(false);
   const result = useAtomValue(
@@ -186,14 +189,18 @@ export function GuidelinesPanel({
     (section) => section.layer === layer && section.applies === applies,
   );
   const saved = own?.text ?? "";
-  const value = draft ?? saved;
+  const value = draft?.text ?? saved;
   const check = checkGuidelineDraft(value);
   const dirty = value !== saved;
   const scopeLabel = scope === "global" ? "global defaults" : "this root";
 
   const submit = async (text: string) => {
     setSaving(true);
-    const outcome = await onSave({ slug, text, expectedRevision: own?.revision ?? 0 });
+    const outcome = await onSave({
+      slug,
+      text,
+      expectedRevision: draft?.baseRevision ?? own?.revision ?? 0,
+    });
     setSaving(false);
     if (outcome === "failed") return;
     setDraft(null);
@@ -215,7 +222,12 @@ export function GuidelinesPanel({
           disabled={!canEdit || saving}
           aria-invalid={!check.ok}
           value={value}
-          onChange={(event) => setDraft(event.target.value)}
+          onChange={(event) =>
+            setDraft({
+              text: event.target.value,
+              baseRevision: draft?.baseRevision ?? own?.revision ?? 0,
+            })
+          }
         />
       </label>
       <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">

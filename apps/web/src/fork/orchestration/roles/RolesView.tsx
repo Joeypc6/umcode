@@ -24,8 +24,8 @@ import {
   roleCreateAtom,
   roleDeleteAtom,
   roleEditAtom,
-  roleGuidelinesSaveAtom,
   roleOrderAtom,
+  saveRoleGuidelinesNow,
 } from "../clientAtoms";
 import type { Mutated } from "../client";
 import type { RoleChainEntry, RoleConfigView, RootRoles } from "../wire";
@@ -68,7 +68,6 @@ export function RolesView({
   const createRole = useAtomSet(roleCreateAtom, { mode: "promiseExit" });
   const editRole = useAtomSet(roleEditAtom, { mode: "promiseExit" });
   const deleteRole = useAtomSet(roleDeleteAtom, { mode: "promiseExit" });
-  const saveGuidelines = useAtomSet(roleGuidelinesSaveAtom, { mode: "promiseExit" });
   const orderRoles = useAtomSet(roleOrderAtom, { mode: "promiseExit" });
   const setCooldown = useAtomSet(cooldownSetAtom, { mode: "promiseExit" });
   const clearCooldown = useAtomSet(cooldownClearAtom, { mode: "promiseExit" });
@@ -78,18 +77,19 @@ export function RolesView({
   const canEdit = scope === "global" ? canGlobal : canOperate;
   const { core, other } = splitRoles(data.roles);
 
-  const settle = (exit: Exit.Exit<Mutated<unknown>, unknown>): boolean => {
-    if (exit._tag !== "Success") {
-      setMessage("Could not reach the server.");
-      return false;
-    }
-    const result = exit.value;
+  const settleResult = (result: Mutated<unknown>): boolean => {
     if (result._tag !== "Failed") onChanged();
     if (result._tag === "Done") {
       setMessage(result.retried === true ? CHANGED_ELSEWHERE : null);
       return true;
     }
     setMessage(result._tag === "Stale" ? CHANGED_ELSEWHERE : result.message);
+    return false;
+  };
+
+  const settle = (exit: Exit.Exit<Mutated<unknown>, unknown>): boolean => {
+    if (exit._tag === "Success") return settleResult(exit.value);
+    setMessage("Could not reach the server.");
     return false;
   };
 
@@ -118,15 +118,14 @@ export function RolesView({
         model: entry.model,
       }).then(settle),
     saveGuidelines: async ({ slug, text, expectedRevision }): Promise<GuidelinesSaveOutcome> => {
-      const exit = await saveGuidelines({
+      const result = await saveRoleGuidelinesNow({
         threadId: root.threadId,
         slug,
         scope,
         request: { text, expectedRevision },
       });
-      const done = settle(exit);
-      if (done) return "done";
-      return exit._tag === "Success" && exit.value._tag === "Stale" ? "stale" : "failed";
+      if (settleResult(result)) return "done";
+      return result._tag === "Stale" ? "stale" : "failed";
     },
   };
 
@@ -143,7 +142,7 @@ export function RolesView({
       now={now}
       environmentId={environmentId}
       threadId={root.threadId}
-      sharedStamp={sharedStamp(data.shared)}
+      sharedStamp={data.shared === undefined ? "" : sharedStamp(data.shared)}
       providers={providers}
       entries={entries}
       modelOptions={modelOptions}
@@ -187,14 +186,16 @@ export function RolesView({
         </p>
       )}
       <div className="flex min-w-0 flex-col gap-2">
-        <AllRolesCard
-          threadId={root.threadId}
-          scope={scope}
-          canEdit={canEdit}
-          shared={data.shared}
-          roles={data.roles}
-          onSave={actions.saveGuidelines}
-        />
+        {data.shared === undefined ? null : (
+          <AllRolesCard
+            threadId={root.threadId}
+            scope={scope}
+            canEdit={canEdit}
+            shared={data.shared}
+            roles={data.roles}
+            onSave={actions.saveGuidelines}
+          />
+        )}
         {core.map(card)}
       </div>
       <div className="flex min-w-0 flex-col gap-2">

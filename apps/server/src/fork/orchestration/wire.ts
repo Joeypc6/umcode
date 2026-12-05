@@ -445,6 +445,13 @@ export const GuidelinesSummary = Schema.Struct({
 });
 export type GuidelinesSummary = typeof GuidelinesSummary.Type;
 
+/** The roles list's per-role view; `revision` sums the rows behind it, so any edit moves it even at equal size. */
+export const RoleGuidelinesState = Schema.Struct({
+  ...GuidelinesSummary.fields,
+  revision: Schema.Int,
+});
+export type RoleGuidelinesState = typeof RoleGuidelinesState.Type;
+
 /** What a delegation attached; `skipped` lists layers that were left out for a reason other than being absent. */
 export const GuidelinesDelivery = Schema.Struct({
   ...GuidelinesSummary.fields,
@@ -516,7 +523,7 @@ export const RoleConfigView = Schema.Struct({
   poolName: Schema.NullOr(Schema.String),
   sortKey: Schema.Number,
   revision: Schema.Int,
-  guidelines: GuidelinesSummary,
+  guidelines: RoleGuidelinesState,
 });
 export type RoleConfigView = typeof RoleConfigView.Type;
 

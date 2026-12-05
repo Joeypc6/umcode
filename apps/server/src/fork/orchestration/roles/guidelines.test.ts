@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- temp checkout fixtures for repo-file guards.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -24,8 +25,8 @@ import {
 const encoder = new TextEncoder();
 const size = (text: string) => encoder.encode(text).length;
 
-const row = (scope: string, slug: string, text: string): RoleGuidelineRow => ({
-  scope,
+const row = (layer: "global" | "root", slug: string, text: string): RoleGuidelineRow => ({
+  layer,
   slug,
   text,
   revision: 1,
@@ -44,20 +45,18 @@ describe("renderRoleGuidelines", () => {
     row("global", "*", "G-all"),
     row("global", "implementer", "G-base"),
     row("global", "tester", "G-role"),
-    row("root-1", "*", "R-all"),
-    row("root-1", "implementer", "R-base"),
-    row("root-1", "tester", "R-role"),
-    row("root-2", "tester", "OTHER-ROOT"),
+    row("root", "*", "R-all"),
+    row("root", "implementer", "R-base"),
+    row("root", "tester", "R-role"),
   ];
   const files = [repo("implementer", "F-base"), repo("tester", "F-role")];
 
   it("orders eight sections repo, global, root and inherits the base at every layer", () => {
-    const out = renderRoleGuidelines({ role: tester, rows, root: "root-1", repo: files });
+    const out = renderRoleGuidelines({ role: tester, rows, repo: files });
     const order = ["F-base", "F-role", "G-all", "G-base", "G-role", "R-all", "R-base", "R-role"];
     const positions = order.map((marker) => out.text.indexOf(marker));
     expect(positions).toEqual(positions.toSorted((a, b) => a - b));
     expect(order.every((marker) => out.text.includes(marker))).toBe(true);
-    expect(out.text).not.toContain("OTHER-ROOT");
     expect(out.sections.map((section) => `${section.layer}:${section.applies}`)).toEqual([
       "repo:implementer",
       "repo:tester",
@@ -81,7 +80,6 @@ describe("renderRoleGuidelines", () => {
     const out = renderRoleGuidelines({
       role: { slug: "tester", base: null },
       rows,
-      root: "root-1",
       repo: files,
     });
     expect(out.sections.map((section) => `${section.layer}:${section.applies}`)).toEqual([
@@ -98,7 +96,6 @@ describe("renderRoleGuidelines", () => {
     const out = renderRoleGuidelines({
       role: { slug: "*", base: null },
       rows,
-      root: "root-1",
       repo: [],
     });
     expect(out.sections.map((section) => `${section.layer}:${section.applies}`)).toEqual([
@@ -109,7 +106,7 @@ describe("renderRoleGuidelines", () => {
   });
 
   it("renders nothing and reports zero bytes when no section has text", () => {
-    const out = renderRoleGuidelines({ role: tester, rows: [], root: null, repo: [] });
+    const out = renderRoleGuidelines({ role: tester, rows: [], repo: [] });
     expect(out).toMatchObject({ text: "", bytes: 0, summary: { bytes: 0, sources: [] } });
     expect(out.sections.every((section) => section.status === "missing")).toBe(true);
   });
@@ -117,8 +114,7 @@ describe("renderRoleGuidelines", () => {
   it("skips a section whose trimmed text repeats an earlier kept one", () => {
     const out = renderRoleGuidelines({
       role: tester,
-      rows: [row("global", "tester", "Same rule"), row("root-1", "tester", "Same rule")],
-      root: "root-1",
+      rows: [row("global", "tester", "Same rule"), row("root", "tester", "Same rule")],
       repo: [repo("tester", "  Same rule\n")],
     });
     const byLayer = Object.fromEntries(out.sections.map((s) => [s.layer, s.status]));
@@ -143,7 +139,6 @@ describe("renderRoleGuidelines", () => {
     const out = renderRoleGuidelines({
       role: tester,
       rows: [],
-      root: null,
       repo: [repo("tester", hostile)],
     });
     expect(out.text.match(/<section /g)).toHaveLength(1);
@@ -160,7 +155,6 @@ describe("renderRoleGuidelines", () => {
       const out = renderRoleGuidelines({
         role: tester,
         rows: [row("global", "tester", `é${"x".repeat(length)}`)],
-        root: null,
         repo: [],
       });
       expect(attrBytes(out.text)).toBe(size(out.text));
@@ -169,7 +163,7 @@ describe("renderRoleGuidelines", () => {
   });
 
   it("is deterministic", () => {
-    const input = { role: tester, rows, root: "root-1", repo: files };
+    const input = { role: tester, rows, repo: files };
     expect(renderRoleGuidelines(input).text).toBe(renderRoleGuidelines(input).text);
   });
 
@@ -181,9 +175,8 @@ describe("renderRoleGuidelines", () => {
         row("global", "*", big("a")),
         row("global", "implementer", big("b")),
         row("global", "tester", big("c")),
-        row("root-1", "*", big("d")),
+        row("root", "*", big("d")),
       ],
-      root: "root-1",
       repo: [repo("implementer", big("r")), repo("tester", big("s"))],
     });
     expect(out.bytes).toBeLessThanOrEqual(GUIDELINES_MAX_BYTES);
@@ -210,7 +203,6 @@ describe("renderRoleGuidelines", () => {
     const out = renderRoleGuidelines({
       role: tester,
       rows: [],
-      root: null,
       repo: [repo("tester", lines)],
     });
     expect(out.bytes).toBeLessThanOrEqual(GUIDELINES_MAX_BYTES);
@@ -226,7 +218,6 @@ describe("renderRoleGuidelines", () => {
     const out = renderRoleGuidelines({
       role: tester,
       rows: [row("global", "tester", "ok")],
-      root: null,
       repo: [repo("tester", null, "symlink")],
     });
     expect(out.delivery).toEqual({
@@ -360,6 +351,94 @@ describe("readRepoGuideline", () => {
     ),
   );
 
+  const readAfterSwap = (slug: string, swap: () => void, root: string) =>
+    readRepoGuideline(root, slug, swap);
+
+  it.effect("catches a .umcode swapped for a symlink after the checks and before the open", () =>
+    withCheckout(({ root, outside, write }) =>
+      Effect.gen(function* () {
+        write("tester.md", "inside");
+        NodeFS.mkdirSync(NodePath.join(outside, "roles"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(outside, "roles", "tester.md"), "outside");
+        const swapped = yield* readAfterSwap(
+          "tester",
+          () => {
+            NodeFS.renameSync(NodePath.join(root, ".umcode"), NodePath.join(root, ".moved"));
+            NodeFS.symlinkSync(outside, NodePath.join(root, ".umcode"));
+          },
+          root,
+        );
+        expect(swapped).toMatchObject({ status: "outside_root", text: null });
+      }),
+    ),
+  );
+
+  it.effect("catches a roles directory swapped for an in-checkout symlink before the open", () =>
+    withCheckout(({ root, rolesDir, write }) =>
+      Effect.gen(function* () {
+        write("tester.md", "inside");
+        const other = NodePath.join(root, "other");
+        NodeFS.mkdirSync(other);
+        NodeFS.writeFileSync(NodePath.join(other, "tester.md"), "elsewhere");
+        const swapped = yield* readAfterSwap(
+          "tester",
+          () => {
+            NodeFS.renameSync(rolesDir, NodePath.join(root, ".umcode", "moved"));
+            NodeFS.symlinkSync(other, rolesDir);
+          },
+          root,
+        );
+        expect(swapped).toMatchObject({ status: "symlink", text: null });
+      }),
+    ),
+  );
+
+  it.effect("refuses a file swapped for a symlink before the open", () =>
+    withCheckout(({ root, outside, rolesDir, write }) =>
+      Effect.gen(function* () {
+        write("tester.md", "inside");
+        NodeFS.writeFileSync(NodePath.join(outside, "secret.md"), "secret");
+        const swapped = yield* readAfterSwap(
+          "tester",
+          () => {
+            NodeFS.rmSync(NodePath.join(rolesDir, "tester.md"));
+            NodeFS.symlinkSync(
+              NodePath.join(outside, "secret.md"),
+              NodePath.join(rolesDir, "tester.md"),
+            );
+          },
+          root,
+        );
+        expect(swapped).toMatchObject({ status: "symlink", text: null });
+      }),
+    ),
+  );
+
+  it.effect.skipIf(NodePath.sep === "\\")(
+    "reports a FIFO as unreadable without blocking, before or after the checks",
+    () =>
+      withCheckout(({ root, rolesDir, write, read }) =>
+        Effect.gen(function* () {
+          write("tester.md", "inside");
+          const file = NodePath.join(rolesDir, "tester.md");
+          NodeFS.rmSync(file);
+          NodeChildProcess.execFileSync("mkfifo", [file]);
+          expect(yield* read()).toMatchObject({ status: "unreadable", text: null });
+          NodeFS.rmSync(file);
+          write("tester.md", "inside");
+          const swapped = yield* readAfterSwap(
+            "tester",
+            () => {
+              NodeFS.rmSync(file);
+              NodeChildProcess.execFileSync("mkfifo", [file]);
+            },
+            root,
+          );
+          expect(swapped).toMatchObject({ status: "unreadable", text: null });
+        }),
+      ),
+  );
+
   it.effect("follows a checkout root that is itself a link", () =>
     withCheckout(({ root, outside, write }) =>
       Effect.gen(function* () {
@@ -436,7 +515,7 @@ describe("guideline context", () => {
     withStore(
       Effect.gen(function* () {
         const store = yield* OrchStore;
-        yield* store.putRoleGuideline("global", "*", "G", 0);
+        yield* store.putRoleGuideline(null, "*", "G", 0);
         yield* store.putRoleGuideline("root-1", "tester", "R1", 0);
         yield* store.putRoleGuideline("root-2", "tester", "R2", 0);
         const out = yield* roleGuidelinesFor({
@@ -475,7 +554,7 @@ describe("guideline context", () => {
     withStore(
       Effect.gen(function* () {
         const store = yield* OrchStore;
-        yield* store.putRoleGuideline("global", "*", "all", 0);
+        yield* store.putRoleGuideline(null, "*", "all", 0);
         yield* store.putRoleGuideline("root-1", "*", "mine", 0);
         yield* store.putRoleGuideline("root-1", "*", "mine!", 1);
         const out = yield* guidelineSummaries({
@@ -490,7 +569,29 @@ describe("guideline context", () => {
         const summary = out.bySlug.get("tester")!;
         expect(summary.sources).toEqual(["global", "root"]);
         expect(summary.bytes).toBeGreaterThan(0);
-        expect(Object.keys(summary).sort()).toEqual(["bytes", "sources"]);
+        expect(Object.keys(summary).sort()).toEqual(["bytes", "revision", "sources"]);
+        expect(summary.revision).toBe(3);
+      }),
+    ),
+  );
+
+  it.effect("moves the summary revision on an edit of equal size and on a clear", () =>
+    withStore(
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const input = { root: null, cwd: null, roles: [{ slug: "tester", base: null }] };
+        const revisionOf = () =>
+          guidelineSummaries(input).pipe(Effect.map((out) => ({ ...out.bySlug.get("tester")! })));
+        yield* store.putRoleGuideline(null, "tester", "abcd", 0);
+        const first = yield* revisionOf();
+        yield* store.putRoleGuideline(null, "tester", "wxyz", 1);
+        const second = yield* revisionOf();
+        expect(second.bytes).toBe(first.bytes);
+        expect(second.revision).toBeGreaterThan(first.revision);
+        yield* store.putRoleGuideline(null, "tester", null, 2);
+        const cleared = yield* revisionOf();
+        expect(cleared).toMatchObject({ bytes: 0, sources: [] });
+        expect(cleared.revision).toBeGreaterThan(second.revision);
       }),
     ),
   );
@@ -499,7 +600,7 @@ describe("guideline context", () => {
     withStore(
       Effect.gen(function* () {
         const store = yield* OrchStore;
-        yield* store.putRoleGuideline("global", "tester", "Write tests first.", 0);
+        yield* store.putRoleGuideline(null, "tester", "Write tests first.", 0);
         const preview = yield* roleGuidelinesPreview({
           root: null,
           cwd: null,

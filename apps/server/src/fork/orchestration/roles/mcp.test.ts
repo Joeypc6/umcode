@@ -510,7 +510,7 @@ describe("role guidelines through the real OrchestratorMcpService", () => {
           expectedRevision: 1,
         });
         const store = yield* OrchStore;
-        yield* store.putRoleGuideline("global", "*", "GLOBAL-RULE", 0);
+        yield* store.putRoleGuideline(null, "*", "GLOBAL-RULE", 0);
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
         const tasks: Array<string> = [];
         const run = (next: OrchestratorMcpDelegateTaskInput) => {

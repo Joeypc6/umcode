@@ -358,7 +358,7 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
         ? input.task
         : `${guidelines.text}\n\n${input.task}`;
     const task =
-      at.maxDepth === undefined || hasBriefLine(body)
+      at.maxDepth === undefined || hasBriefLine(input.task)
         ? body
         : `${body}${briefLine({ childDepth, maxDepth: at.maxDepth })}`;
     const routed =

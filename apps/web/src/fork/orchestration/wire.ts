@@ -330,6 +330,13 @@ export const GuidelinesSummary = Schema.Struct({
 });
 export type GuidelinesSummary = typeof GuidelinesSummary.Type;
 
+/** The roles list's per-role view; `revision` moves on any edit behind it, even at equal size. */
+export const RoleGuidelinesState = Schema.Struct({
+  ...GuidelinesSummary.fields,
+  revision: Schema.Int,
+});
+export type RoleGuidelinesState = typeof RoleGuidelinesState.Type;
+
 export const GuidelineSection = Schema.Struct({
   layer: GuidelineLayer,
   applies: Schema.String,
@@ -392,7 +399,7 @@ export const RoleConfigView = Schema.Struct({
   poolName: Schema.NullOr(Schema.String),
   sortKey: Schema.Number,
   revision: Schema.Int,
-  guidelines: GuidelinesSummary,
+  guidelines: Schema.optionalKey(RoleGuidelinesState),
 });
 export type RoleConfigView = typeof RoleConfigView.Type;
 
@@ -413,7 +420,7 @@ export const RootRoles = Schema.Struct({
   roles: Schema.Array(RoleConfigView),
   routes: Schema.Record(Schema.String, RoleRoute),
   cooldowns: Schema.Array(CooldownView),
-  shared: Schema.Struct({ global: SharedGuideline, root: SharedGuideline }),
+  shared: Schema.optionalKey(Schema.Struct({ global: SharedGuideline, root: SharedGuideline })),
 });
 export type RootRoles = typeof RootRoles.Type;
 

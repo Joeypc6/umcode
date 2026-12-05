@@ -131,7 +131,7 @@ const role = (slug: string, label: string, over: Record<string, unknown> = {}) =
     poolName: null,
     sortKey: 0,
     revision: 7,
-    guidelines: { bytes: 0, sources: [] },
+    guidelines: { bytes: 0, sources: [], revision: 0 },
     ...over,
   };
 };
@@ -227,7 +227,9 @@ interface Stub {
   previews: Record<string, object>;
   reads: Array<string>;
   calls: Array<Call>;
-  responses: Array<{ status: number; body: unknown }>;
+  responses: Array<{ status: number; body: unknown; gate?: Promise<void> }>;
+  eventStreams: Array<ReadableStreamDefaultController<Uint8Array>>;
+  legacy?: boolean;
 }
 
 const json = (status: number, body: unknown) =>
@@ -241,6 +243,30 @@ const sse = () =>
     }),
     { headers: { "content-type": "text/event-stream" } },
   );
+
+const opsEvents = (stub: Stub) =>
+  new Response(
+    new ReadableStream<Uint8Array>({
+      start(started) {
+        stub.eventStreams.push(started);
+        started.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: "ready" })}\n\n`));
+      },
+    }),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+
+const emitRolesChanged = (stub: Stub) => {
+  const frame = new TextEncoder().encode(
+    `data: ${JSON.stringify({ type: "changed", sections: ["roles"] })}\n\n`,
+  );
+  for (const stream of stub.eventStreams) {
+    try {
+      stream.enqueue(frame);
+    } catch {
+      // A stream closed by an unmounted view has nothing to read.
+    }
+  }
+};
 
 let current: Stub | undefined;
 let installed = false;
@@ -269,6 +295,7 @@ function install(over: Partial<Stub> = {}): Stub & Disposable {
     reads: [],
     calls: [],
     responses: [],
+    eventStreams: [],
     ...over,
   };
   localStorage.clear();
@@ -285,7 +312,8 @@ function install(over: Partial<Stub> = {}): Stub & Disposable {
       if (url.pathname === "/api/fork/fronts/events") return sse();
       if (!url.pathname.startsWith(API)) return new Response("not found", { status: 404 });
       const path = url.pathname.slice(API.length);
-      if (path === "/modes/events" || /\/ops\/events$/.test(path)) return sse();
+      if (/\/ops\/events$/.test(path)) return opsEvents(active);
+      if (path === "/modes/events") return sse();
       if (path === "/modes") {
         return json(200, { version: 1, roots: [], members: [], roles: [], truncated: false });
       }
@@ -296,12 +324,18 @@ function install(over: Partial<Stub> = {}): Stub & Disposable {
           mode: mode(decodeURIComponent(ops[1]!)),
           summary: { active: 0, activeScripts: 0 },
           tree: [],
-          roles: {
-            roles: active.roles,
-            routes: active.routes,
-            cooldowns: active.cooldowns,
-            shared: active.shared,
-          },
+          roles: active.legacy
+            ? {
+                roles: active.roles.map(({ guidelines: _guidelines, ...rest }: any) => rest),
+                routes: active.routes,
+                cooldowns: active.cooldowns,
+              }
+            : {
+                roles: active.roles,
+                routes: active.routes,
+                cooldowns: active.cooldowns,
+                shared: active.shared,
+              },
           ...(active.burn === undefined ? {} : { burn: active.burn }),
         });
       }
@@ -321,7 +355,10 @@ function install(over: Partial<Stub> = {}): Stub & Disposable {
         body: text === "" ? null : (JSON.parse(text) as Record<string, unknown>),
       });
       const queued = active.responses.shift();
-      if (queued !== undefined) return json(queued.status, queued.body);
+      if (queued !== undefined) {
+        await queued.gate;
+        return json(queued.status, queued.body);
+      }
       if (guideline !== null && request.method === "PUT") {
         const saved = String(active.calls.at(-1)?.body?.text ?? "");
         return json(200, { version: 1, revision: saved === "" ? 0 : 9, bytes: saved.length });
@@ -1164,6 +1201,18 @@ describe("role guidelines", () => {
     document.querySelector(`[data-umcode-role='${slug}']`)?.textContent ?? "";
   const puts = (stub: Stub) => stub.calls.filter((call) => call.method === "PUT");
 
+  it("renders a server without guidelines support cleanly, with no guidelines controls", async () => {
+    const stub = install({ legacy: true });
+    using _s = stub;
+    await using _m = await mount();
+    await clickButton("Roles");
+    await expect.element(page.getByRole("article", { name: "Reviewer" })).toBeVisible();
+    expect(document.querySelector("[data-umcode-role='all']")).toBeNull();
+    expect(page.getByRole("button", { name: /^Guidelines for/ }).elements()).toHaveLength(0);
+    expect(page.getByText("Roles are not available on this server.").elements()).toHaveLength(0);
+    expect(stub.reads).toEqual([]);
+  });
+
   it("puts the All roles row first and fetches nothing until it opens", async () => {
     const { stub, screen } = await openRoles();
     using _s = stub;
@@ -1236,7 +1285,7 @@ describe("role guidelines", () => {
     upstreamRole: "review",
     sortKey: 1,
     effectiveChain: effective([entry("cursor")], "reviewer", true),
-    guidelines: { bytes: 561, sources: ["repo", "global"] },
+    guidelines: { bytes: 561, sources: ["repo", "global"], revision: 3 },
   });
 
   const GUIDED_PREVIEW = previewOf(
@@ -1335,6 +1384,93 @@ describe("role guidelines", () => {
     await expect.element(text).toHaveValue("Cite file:line.");
     await expect.poll(() => stub.reads.length).toBeGreaterThan(reads);
     expect(puts(stub)).toHaveLength(1);
+  });
+
+  const edited = (revision: number, text: string) => ({
+    ...GUIDED,
+    guidelines: { bytes: 561, sources: ["repo", "global"], revision },
+    text,
+  });
+
+  it("keeps a draft's own base revision across a background reload, so Save is refused as stale", async () => {
+    const { stub, screen } = await openGuided();
+    using _s = stub;
+    await using _m = screen;
+    await clickButton("Guidelines for Spec Reviewer");
+    const text = field("Spec Reviewer guidelines, global defaults");
+    await expect.element(text).toHaveValue("Cite file:line.");
+    await userEvent.fill(text, "Mine.");
+    const reads = stub.reads.length;
+    stub.previews["spec-reviewer"] = previewOf("spec-reviewer", [
+      slot("global", "spec-reviewer", { status: "ok", bytes: 7, text: "Theirs.", revision: 6 }),
+    ]);
+    stub.roles = [IMPLEMENTER, SPECCER, REVIEWER, edited(6, "Theirs."), TESTER];
+    emitRolesChanged(stub);
+    await expect.poll(() => stub.reads.length).toBeGreaterThan(reads);
+    await expect.element(text).toHaveValue("Mine.");
+    stub.responses.push({
+      status: 409,
+      body: { error: "stale", message: "Stale.", currentRevision: 6 },
+    });
+    await act(() => (save().element() as HTMLElement).click());
+    await expect.poll(() => puts(stub)).toHaveLength(1);
+    expect(puts(stub)[0]?.body).toEqual({ text: "Mine.", expectedRevision: 5 });
+    await expect.element(page.getByText(CHANGED)).toBeVisible();
+    await expect.element(text).toHaveValue("Theirs.");
+  });
+
+  it("settles overlapping saves on different roles each with its own result", async () => {
+    const { stub, screen } = await openGuided();
+    using _s = stub;
+    await using _m = screen;
+    stub.previews._all = previewOf("*", [
+      slot("global", "*", { status: "ok", bytes: 11, text: "Never push.", revision: 2 }),
+      slot("root", "*"),
+    ]);
+    await clickButton("Guidelines for All roles");
+    await clickButton("Guidelines for Spec Reviewer");
+    const everyone = field("All roles guidelines, global defaults");
+    const reviewer = field("Spec Reviewer guidelines, global defaults");
+    await expect.element(everyone).toHaveValue("Never push.");
+    await expect.element(reviewer).toHaveValue("Cite file:line.");
+    const gate = Promise.withResolvers<void>();
+    stub.responses.push(
+      { status: 200, body: { version: 1, revision: 3, bytes: 7 }, gate: gate.promise },
+      { status: 409, body: { error: "stale", message: "Stale.", currentRevision: 6 } },
+    );
+    await userEvent.fill(everyone, "Edited.");
+    await userEvent.fill(reviewer, "Mine.");
+    const saves = page.getByRole("button", { name: "Save", exact: true }).all();
+    await act(() => (saves[0]!.element() as HTMLElement).click());
+    await act(() => (saves[1]!.element() as HTMLElement).click());
+    await expect.poll(() => puts(stub)).toHaveLength(2);
+    await expect.element(page.getByText(CHANGED)).toBeVisible();
+    await expect.element(reviewer).toHaveValue("Cite file:line.");
+    await expect.element(everyone).toHaveValue("Edited.");
+    gate.resolve();
+    await expect.element(everyone).toHaveValue("Never push.");
+  });
+
+  it("refreshes an open preview when an edit leaves the byte count unchanged", async () => {
+    const { stub, screen } = await openGuided();
+    using _s = stub;
+    await using _m = screen;
+    await clickButton("Guidelines for Spec Reviewer");
+    const text = field("Spec Reviewer guidelines, global defaults");
+    await expect.element(text).toHaveValue("Cite file:line.");
+    const reads = stub.reads.length;
+    stub.previews["spec-reviewer"] = previewOf("spec-reviewer", [
+      slot("global", "spec-reviewer", {
+        status: "ok",
+        bytes: 15,
+        text: "Cite FILE:LINE.",
+        revision: 6,
+      }),
+    ]);
+    stub.roles = [IMPLEMENTER, SPECCER, REVIEWER, edited(4, "Cite FILE:LINE."), TESTER];
+    emitRolesChanged(stub);
+    await expect.poll(() => stub.reads.length).toBeGreaterThan(reads);
+    await expect.element(text).toHaveValue("Cite FILE:LINE.");
   });
 
   it("keeps the draft and shows the server's message when the save is refused", async () => {

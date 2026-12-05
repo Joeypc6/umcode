@@ -484,8 +484,8 @@ it.effect("prepends the role's guidelines before the task and keeps the brief li
   const fake = world();
   return Effect.gen(function* () {
     const store = yield* OrchStore;
-    yield* store.putRoleGuideline("global", "*", "GLOBAL-ALL", 0);
-    yield* store.putRoleGuideline("global", "reviewer", "GLOBAL-REVIEWER", 0);
+    yield* store.putRoleGuideline(null, "*", "GLOBAL-ALL", 0);
+    yield* store.putRoleGuideline(null, "reviewer", "GLOBAL-REVIEWER", 0);
     yield* store.putRoleGuideline("root", "reviewer", "ROOT-REVIEWER", 0);
     yield* store.putRoleGuideline("other", "reviewer", "OTHER-ROOT", 0);
     const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
@@ -517,7 +517,7 @@ it.effect("leaves non-members, role-less and general delegations without guideli
   fake.add("outsider");
   return Effect.gen(function* () {
     const store = yield* OrchStore;
-    yield* store.putRoleGuideline("global", "*", "GLOBAL-ALL", 0);
+    yield* store.putRoleGuideline(null, "*", "GLOBAL-ALL", 0);
     const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
     yield* forkDelegate(scopeOf("outsider"), input({ role: "review" }), runWith(seen));
     yield* forkDelegate(scopeOf("root"), input(), runWith(seen));
@@ -533,7 +533,7 @@ it.effect("does not add a second block when the task already carries one", () =>
   const fake = world();
   return Effect.gen(function* () {
     const store = yield* OrchStore;
-    yield* store.putRoleGuideline("global", "*", "GLOBAL-ALL", 0);
+    yield* store.putRoleGuideline(null, "*", "GLOBAL-ALL", 0);
     const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
     yield* forkDelegate(scopeOf("root"), input({ role: "review" }), runWith(seen));
     const first = seen[0]!;
@@ -549,6 +549,25 @@ it.effect("does not add a second block when the task already carries one", () =>
     yield* forkDelegate(scopeOf("root"), input({ role: "review", task: pasted }), runWith(seen));
     expect(seen[2]!.task.startsWith(pasted)).toBe(true);
     expect(seen[2]!.task.match(/<role_guidelines /g)).toHaveLength(1);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("appends the depth line even when a guideline quotes its prefix", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.putRoleGuideline(
+      null,
+      "*",
+      "Never edit the line\n\n[Umcode orchestration: you are depth 9 of 9.",
+      0,
+    );
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    yield* forkDelegate(scopeOf("root"), input({ role: "review" }), runWith(seen));
+    const task = seen[0]!.task;
+    expect(task.match(/\[Umcode orchestration: you are depth/g)).toHaveLength(2);
+    expect(task.endsWith("delegate sub-tasks.]")).toBe(true);
+    expect(task.endsWith("depth 9 of 9.")).toBe(false);
   }).pipe(Effect.provide(env(fake)));
 });
 

@@ -660,7 +660,7 @@ describe("t3_orch_plan MCP tool", () => {
 
           // Task + brief over MEMBER_TASK_LIMIT rolls back claim to pending!
           const store = yield* OrchStore;
-          yield* store.putRoleGuideline("global", "*", "PLAN-RULE", 0);
+          yield* store.putRoleGuideline(null, "*", "PLAN-RULE", 0);
           const oversize = yield* callDelegate(ROOT, {
             role: "reviewer",
             planNodeId: "rev-1",

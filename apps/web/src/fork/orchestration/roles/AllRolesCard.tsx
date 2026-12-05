@@ -5,13 +5,13 @@ import { useState } from "react";
 import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
 import { ALL_ROLES_SLUG } from "../clientAtoms";
-import type { RoleConfigView, RootRoles } from "../wire";
+import type { RoleConfigView } from "../wire";
 import {
   GuidelinesPanel,
   type GuidelinesSaveInput,
   type GuidelinesSaveOutcome,
 } from "./GuidelinesPanel";
-import { type ChainScope, sharedBadge, sharedStamp } from "./rolesLogic";
+import { type ChainScope, type SharedGuidelines, sharedBadge, sharedStamp } from "./rolesLogic";
 
 export function AllRolesCard({
   threadId,
@@ -24,7 +24,7 @@ export function AllRolesCard({
   readonly threadId: string;
   readonly scope: ChainScope;
   readonly canEdit: boolean;
-  readonly shared: RootRoles["shared"];
+  readonly shared: SharedGuidelines;
   readonly roles: ReadonlyArray<RoleConfigView>;
   readonly onSave: (input: GuidelinesSaveInput) => Promise<GuidelinesSaveOutcome>;
 }) {

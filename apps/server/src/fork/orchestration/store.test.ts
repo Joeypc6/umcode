@@ -736,12 +736,12 @@ it.effect("adds the role guidelines table at migration 6 and keeps an older file
     const seen = yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const store = yield* OrchStore;
-      yield* store.putRoleGuideline("global", "*", "Be brief.", 0);
+      yield* store.putRoleGuideline(null, "*", "Be brief.", 0);
       const [version] = yield* sql.unsafe<{ readonly user_version: number }>("PRAGMA user_version");
       return {
         version: version?.user_version,
         mode: yield* store.getMode("root"),
-        rows: yield* store.listRoleGuidelines(["global"]),
+        rows: yield* store.listRoleGuidelines(null),
       };
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
@@ -749,7 +749,7 @@ it.effect("adds the role guidelines table at migration 6 and keeps an older file
     expect(seen.version).toBe(6);
     expect(seen.mode).toMatchObject({ enabled: true });
     expect(seen.rows).toMatchObject([
-      { scope: "global", slug: "*", text: "Be brief.", revision: 1 },
+      { layer: "global", slug: "*", text: "Be brief.", revision: 1 },
     ]);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -758,44 +758,48 @@ it.effect("enforces the role guideline CHECKs", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
-    const insert = (scope: string, slug: string, text: string) =>
+    const insert = (kind: string, root: string, slug: string, text: string) =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         return yield* sql
           .unsafe(
-            `INSERT INTO fork_orch_role_guidelines (scope, slug, text, revision, updated_at) VALUES (?, ?, ?, 1, 'x')`,
-            [scope, slug, text],
+            `INSERT INTO fork_orch_role_guidelines (scope_kind, root_thread_id, slug, text, revision, updated_at) VALUES (?, ?, ?, ?, 1, 'x')`,
+            [kind, root, slug, text],
           )
           .pipe(Effect.result);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
     const results = yield* Effect.all([
-      insert("global", "*", "a".repeat(4097)),
-      insert("global", "*", "é".repeat(2049)),
-      insert("global", "*", "a\u0000b"),
-      insert("global", "*", ""),
-      insert("", "tester", "x"),
-      insert("root", "Tester", "x"),
-      insert("root", "t", "x"),
-      insert("root", "a_b", "x"),
+      insert("global", "", "*", "a".repeat(4097)),
+      insert("global", "", "*", "é".repeat(2049)),
+      insert("global", "", "*", "a\u0000b"),
+      insert("global", "root-1", "*", "x"),
+      insert("root", "", "tester", "x"),
+      insert("other", "", "tester", "x"),
+      insert("root", "root-1", "Tester", "x"),
+      insert("root", "root-1", "t", "x"),
+      insert("root", "root-1", "a_b", "x"),
     ]);
-    expect(results.map((result) => result._tag)).toEqual(Array(8).fill("Failure"));
+    expect(results.map((result) => result._tag)).toEqual(Array(9).fill("Failure"));
     const ok = yield* Effect.all([
-      insert("global", "*", "a".repeat(4096)),
-      insert("root-1", "tester", "é".repeat(2048)),
+      insert("global", "", "*", "a".repeat(4096)),
+      insert("global", "", "tester", ""),
+      insert("root", "root-1", "tester", "é".repeat(2048)),
+      insert("root", "global", "tester", "x"),
+      insert("root", "r".repeat(500), "tester", "x"),
     ]);
-    expect(ok.map((result) => result._tag)).toEqual(["Success", "Success"]);
+    expect(ok.map((result) => result._tag)).toEqual(Array(5).fill("Success"));
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
-it.effect("checks the guideline revision, deletes on empty text and scopes its reads", () =>
+it.effect("checks the guideline revision, keeps tombstones and scopes its reads", () =>
   inMemory(
     Effect.gen(function* () {
       const store = yield* OrchStore;
-      const created = yield* store.putRoleGuideline("global", "tester", "one", 0);
-      expect(created).toMatchObject({ revision: 1, text: "one" });
-      const updated = yield* store.putRoleGuideline("global", "tester", "two", 1);
+      const created = yield* store.putRoleGuideline(null, "tester", "one", 0);
+      expect(created).toMatchObject({ layer: "global", revision: 1, text: "one" });
+      const updated = yield* store.putRoleGuideline(null, "tester", "two", 1);
       expect(updated).toMatchObject({ revision: 2, text: "two" });
-      const stale = yield* Effect.flip(store.putRoleGuideline("global", "tester", "three", 1));
+      const stale = yield* Effect.flip(store.putRoleGuideline(null, "tester", "three", 1));
       expect(stale).toBeInstanceOf(OrchStale);
       expect(stale).toMatchObject({ currentRevision: 2 });
       const staleCreate = yield* Effect.flip(store.putRoleGuideline("root-1", "tester", "x", 3));
@@ -803,18 +807,46 @@ it.effect("checks the guideline revision, deletes on empty text and scopes its r
       yield* store.putRoleGuideline("root-1", "*", "mine", 0);
       yield* store.putRoleGuideline("root-2", "*", "theirs", 0);
       expect(
-        (yield* store.listRoleGuidelines(["global", "root-1"])).map(
-          (row) => `${row.scope}:${row.slug}`,
-        ),
-      ).toEqual(["global:tester", "root-1:*"]);
-      expect(yield* store.listRoleGuidelines([])).toEqual([]);
-      expect(yield* store.putRoleGuideline("global", "tester", null, 2)).toBeNull();
-      expect(yield* store.listRoleGuidelines(["global"])).toEqual([]);
-      expect(yield* store.putRoleGuideline("global", "tester", "", 0)).toBeNull();
-      expect(yield* store.putRoleGuideline("root-1", "*", "", 1)).toBeNull();
-      expect(yield* store.listRoleGuidelines(["root-1"])).toEqual([]);
-      const reborn = yield* store.putRoleGuideline("global", "tester", "again", 0);
-      expect(reborn).toMatchObject({ revision: 1 });
+        (yield* store.listRoleGuidelines("root-1")).map((row) => `${row.layer}:${row.slug}`),
+      ).toEqual(["global:tester", "root:*"]);
+      expect(
+        (yield* store.listRoleGuidelines(null)).map((row) => `${row.layer}:${row.slug}`),
+      ).toEqual(["global:tester"]);
+      const cleared = yield* store.putRoleGuideline(null, "tester", null, 2);
+      expect(cleared).toMatchObject({ text: "", revision: 3 });
+      expect(yield* store.listRoleGuidelines(null)).toMatchObject([{ text: "", revision: 3 }]);
+      expect(yield* store.putRoleGuideline(null, "tester", "", 3)).toMatchObject({ revision: 3 });
+      expect(yield* store.putRoleGuideline(null, "tester", "", 0).pipe(Effect.flip)).toMatchObject({
+        currentRevision: 3,
+      });
+      expect(yield* store.putRoleGuideline(null, "*", "", 0)).toBeNull();
+      expect(yield* store.putRoleGuideline("root-1", "*", "", 1)).toMatchObject({ revision: 2 });
+      const reborn = yield* store.putRoleGuideline(null, "tester", "again", 3);
+      expect(reborn).toMatchObject({ revision: 4 });
+      const missing = yield* Effect.flip(store.putRoleGuideline(null, "ghost", "x", 0));
+      expect(missing).toMatchObject({ _tag: "OrchRoleMissing", slug: "ghost" });
+    }),
+  ),
+);
+
+it.effect("keeps a root named global apart from the global row and has no thread id cap", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const long = "t".repeat(300);
+      yield* store.putRoleGuideline(null, "*", "GLOBAL", 0);
+      yield* store.putRoleGuideline("global", "*", "ROOT-NAMED-GLOBAL", 0);
+      yield* store.putRoleGuideline(long, "*", "LONG-ROOT", 0);
+      const rows = (root: string | null) =>
+        store
+          .listRoleGuidelines(root)
+          .pipe(Effect.map((list) => list.map((row) => `${row.layer}:${row.text}`)));
+      expect(yield* rows(null)).toEqual(["global:GLOBAL"]);
+      expect(yield* rows("global")).toEqual(["global:GLOBAL", "root:ROOT-NAMED-GLOBAL"]);
+      expect(yield* rows(long)).toEqual(["global:GLOBAL", "root:LONG-ROOT"]);
+      const edited = yield* store.putRoleGuideline("global", "*", "EDITED", 1);
+      expect(edited).toMatchObject({ layer: "root", revision: 2 });
+      expect(yield* rows(null)).toEqual(["global:GLOBAL"]);
     }),
   ),
 );

@@ -1274,10 +1274,12 @@ it.live("saves global and per-root guidelines behind their own scopes with revis
         const encoded = JSON.stringify(ops.roles);
         expect(encoded).not.toContain("Check the diff.");
         expect(encoded).not.toContain("Root note.");
-        expect(JSON.stringify(Object.keys(reviewer.guidelines))).toBe('["bytes","sources"]');
+        expect(JSON.stringify(Object.keys(reviewer.guidelines))).toBe(
+          '["bytes","sources","revision"]',
+        );
 
         const cleared = yield* save(client, "/roles/reviewer/guidelines", "  \n", 1);
-        expect(yield* cleared.json).toEqual({ version: 1, revision: 0, bytes: 0 });
+        expect(yield* cleared.json).toEqual({ version: 1, revision: 2, bytes: 0 });
         const again = (yield* (yield* client.get(`${G}/threads/${ROOT}/ops?sections=roles`))
           .json) as any;
         expect(
@@ -1348,7 +1350,7 @@ it.live("previews what a child would receive, with and without a root and its ch
   return run(fake, (client) =>
     Effect.gen(function* () {
       const store = yield* OrchStore;
-      yield* store.putRoleGuideline("global", "*", "GLOBAL-RULE", 0);
+      yield* store.putRoleGuideline(null, "*", "GLOBAL-RULE", 0);
       yield* store.putRoleGuideline(ROOT, "reviewer", "ROOT-RULE", 0);
 
       const bare = (yield* preview(client, "/roles/reviewer/guidelines")).preview;

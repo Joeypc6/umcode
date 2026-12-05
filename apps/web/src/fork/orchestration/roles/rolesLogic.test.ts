@@ -93,7 +93,7 @@ describe("applyRoleEdit", () => {
     poolName: null,
     sortKey: 0,
     revision: 7,
-    guidelines: { bytes: 0, sources: [] },
+    guidelines: { bytes: 0, sources: [], revision: 0 },
     ...over,
   });
   const chainOf = (write: ReturnType<typeof applyRoleEdit>) => write?.request.chain;

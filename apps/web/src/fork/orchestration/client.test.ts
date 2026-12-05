@@ -718,6 +718,7 @@ describe("putModeWithRetry", () => {
 const decodeOps = Schema.decodeUnknownSync(OpsResponse);
 const decodeOpsPartial = Schema.decodeUnknownSync(OpsPartialResponse);
 const decodeRole = Schema.decodeUnknownSync(RoleConfigView);
+const decodeRootRoles = Schema.decodeUnknownSync(RootRoles);
 const decodeCooldown = Schema.decodeUnknownSync(CooldownView);
 
 const ENTRY = { providerInstanceId: "codex", model: "gpt-6.2-sol" };
@@ -742,7 +743,7 @@ const ROLE_CONFIG = {
   poolName: null,
   sortKey: 0,
   revision: 3,
-  guidelines: { bytes: 0, sources: [] },
+  guidelines: { bytes: 0, sources: [], revision: 0 },
 };
 
 const SHARED = { global: { bytes: 0, revision: 0 }, root: { bytes: 0, revision: 0 } };
@@ -800,6 +801,21 @@ describe("phase 2 wire schemas", () => {
     expect(decodes(CooldownView, COOLDOWN)).toBe(true);
     expect(decodes(RootRoles, ROOT_ROLES)).toBe(true);
     expect(decodes(TreeBurn, BURN)).toBe(true);
+  });
+
+  it("still decodes a v1 roles snapshot from a server without guidelines", () => {
+    const { guidelines: _guidelines, ...legacyRole } = ROLE_CONFIG;
+    const { shared: _shared, ...legacyRoles } = ROOT_ROLES;
+    const decoded = decodeRootRoles({ ...legacyRoles, roles: [legacyRole] });
+    expect(decoded.shared).toBeUndefined();
+    expect(decoded.roles[0]?.guidelines).toBeUndefined();
+    const base = { version: 1, mode: MODE, summary: { active: 0, activeScripts: 0 }, tree: [NODE] };
+    expect(decodes(OpsResponse, { ...base, roles: { ...legacyRoles, roles: [legacyRole] } })).toBe(
+      true,
+    );
+    expect(decodes(RoleConfigView, { ...ROLE_CONFIG, guidelines: { bytes: 0, sources: [] } })).toBe(
+      false,
+    );
   });
 
   it("refuses values outside the closed sets", () => {

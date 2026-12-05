@@ -51,6 +51,7 @@ import type {
   OpsSection,
   RoleConfigView,
   RoleGuidelinesSaveRequest,
+  RoleGuidelinesSaveResponse,
   RoleSaveRequest,
   RoleView,
   RootEntry,
@@ -354,19 +355,32 @@ export interface RoleGuidelinesSaveInput {
   readonly request: RoleGuidelinesSaveRequest;
 }
 
-/** Empty text deletes the row; a stale revision is never replayed. */
-export const roleGuidelinesSaveAtom = orchestrationRuntime.fn<RoleGuidelinesSaveInput>()(
-  ({ threadId, slug, scope, request }) =>
-    scope === "global"
-      ? urlOrOff(
-          () => resolvePrimaryEnvironmentHttpUrl(`${API}/${guidelinesPath(slug)}`),
-          (url) => putGlobalRoleGuidelinesAt(url, request),
-        )
-      : urlOrOff(
-          () => threadUrl(threadId, guidelinesPath(slug)),
-          (url) => putRootRoleGuidelinesAt(url, request),
-        ),
-);
+const saveRoleGuidelinesEffect = ({ threadId, slug, scope, request }: RoleGuidelinesSaveInput) =>
+  scope === "global"
+    ? urlOrOff(
+        () => resolvePrimaryEnvironmentHttpUrl(`${API}/${guidelinesPath(slug)}`),
+        (url) => putGlobalRoleGuidelinesAt(url, request),
+      )
+    : urlOrOff(
+        () => threadUrl(threadId, guidelinesPath(slug)),
+        (url) => putRootRoleGuidelinesAt(url, request),
+      );
+
+/** One run per call, so overlapping saves each settle with their own result; a stale revision is never replayed. */
+export const saveRoleGuidelinesNow = (
+  input: RoleGuidelinesSaveInput,
+): Promise<Mutated<RoleGuidelinesSaveResponse>> =>
+  Effect.runPromise(
+    saveRoleGuidelinesEffect(input).pipe(
+      Effect.provide(PrimaryEnvironmentHttpLayer.layer),
+      Effect.catchCause(() =>
+        Effect.succeed<Mutated<RoleGuidelinesSaveResponse>>({
+          _tag: "Failed",
+          message: "Could not reach the server.",
+        }),
+      ),
+    ),
+  );
 
 export const roleDeleteAtom = orchestrationRuntime.fn<string>()((slug) =>
   urlOrOff(() => roleUrl(slug), deleteRoleAt),

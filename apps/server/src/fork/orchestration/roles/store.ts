@@ -17,7 +17,6 @@ import {
 } from "../wire.ts";
 import { ROLE_CATALOG, ROLE_GLYPH_KEYS, ROLE_TINT_KEYS, type RoleView } from "./catalog.ts";
 import {
-  ALL_ROLES,
   checkGuidelineText,
   EMPTY_SUMMARY,
   guidelineSummaries,
@@ -354,24 +353,22 @@ export const reorderRoles = Effect.fn("OrchRoles.reorder")(function* (
   publishRoles();
 });
 
-/** Saves one role's (or every role's, `*`) guideline text at global scope or for one root; empty text removes it. */
+/** Saves one role's (or every role's, `*`) guideline text at global scope or for one root; empty text clears it. */
 export const saveRoleGuideline = Effect.fn("OrchRoles.saveGuideline")(function* (
   rootThreadId: string | null,
   slug: string,
   body: RoleGuidelinesSaveRequest,
 ) {
   const store = yield* OrchStore;
-  if (slug !== ALL_ROLES && !(yield* loadRoles()).some((role) => role.slug === slug)) {
-    return yield* new RoleNotFound({ slug });
-  }
   const checked = checkGuidelineText(body.text);
   if (!checked.ok) return yield* invalid("text", checked.message);
-  const saved = yield* store.putRoleGuideline(
-    rootThreadId ?? "global",
-    slug,
-    checked.text,
-    body.expectedRevision,
-  );
+  const saved = yield* store
+    .putRoleGuideline(rootThreadId, slug, checked.text, body.expectedRevision)
+    .pipe(
+      Effect.catchTags({
+        OrchRoleMissing: (missing) => Effect.fail(new RoleNotFound({ slug: missing.slug })),
+      }),
+    );
   publishRoles(rootThreadId ?? undefined);
   return {
     revision: saved?.revision ?? 0,

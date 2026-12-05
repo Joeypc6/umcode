@@ -17,6 +17,7 @@ import type {
   GuidelinesDelivery,
   GuidelinesSummary,
   RoleGuidelinesPreview,
+  RoleGuidelinesState,
   SharedGuideline,
 } from "../wire.ts";
 
@@ -37,7 +38,7 @@ const escapeTags = (text: string): string =>
 
 const rolePath = (slug: string): string => `.umcode/roles/${slug}.md`;
 
-export const EMPTY_SUMMARY: GuidelinesSummary = { bytes: 0, sources: [] };
+export const EMPTY_SUMMARY: RoleGuidelinesState = { bytes: 0, sources: [], revision: 0 };
 
 /** One repository file as read; `text` is null unless `status` is `ok`. */
 export interface RepoSection {
@@ -58,7 +59,25 @@ const repoSection = (
   text,
 });
 
-const readGuarded = async (root: string, slug: string): Promise<RepoSection> => {
+const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = NodeFS.constants;
+
+/** Where an open descriptor really lives: /proc on Linux, elsewhere a realpath proven to be the same inode. */
+const pathOfHandle = async (handle: NodeFSP.FileHandle, file: string): Promise<string> => {
+  try {
+    return await NodeFSP.readlink(`/proc/self/fd/${handle.fd}`);
+  } catch {
+    const real = await NodeFSP.realpath(file);
+    const [opened, named] = await Promise.all([handle.stat(), NodeFSP.lstat(real)]);
+    return opened.dev === named.dev && opened.ino === named.ino ? real : "";
+  }
+};
+
+const readGuarded = async (
+  checkout: string,
+  slug: string,
+  afterChecks: (() => Promise<void> | void) | undefined,
+): Promise<RepoSection> => {
+  const root = await NodeFSP.realpath(checkout);
   const dir = NodePath.join(root, ".umcode");
   const roles = NodePath.join(dir, "roles");
   const file = NodePath.join(roles, `${slug}.md`);
@@ -68,10 +87,16 @@ const readGuarded = async (root: string, slug: string): Promise<RepoSection> => 
     if (path === file ? !stat.isFile() : !stat.isDirectory())
       return repoSection(slug, "unreadable");
   }
-  const [realRoot, realFile] = await Promise.all([NodeFSP.realpath(root), NodeFSP.realpath(file)]);
-  if (!realFile.startsWith(`${realRoot}${NodePath.sep}`)) return repoSection(slug, "outside_root");
-  const handle = await NodeFSP.open(file, NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW);
+  await afterChecks?.();
+  const handle = await NodeFSP.open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   try {
+    const opened = await pathOfHandle(handle, file);
+    if (opened !== file) {
+      return repoSection(
+        slug,
+        opened.startsWith(`${root}${NodePath.sep}`) ? "symlink" : "outside_root",
+      );
+    }
     const stat = await handle.stat();
     if (!stat.isFile()) return repoSection(slug, "unreadable");
     if (stat.size > GUIDELINE_FILE_MAX_BYTES) return repoSection(slug, "too_large");
@@ -96,12 +121,16 @@ class GuidelineReadError extends Schema.TaggedError<GuidelineReadError>()("Guide
   code: Schema.String,
 }) {}
 
-/** Reads `<checkout>/.umcode/roles/<slug>.md` inside the checkout only; every outcome is a status, never a failure. */
-export const readRepoGuideline = (checkout: string, slug: string): Effect.Effect<RepoSection> =>
+/** Reads `<checkout>/.umcode/roles/<slug>.md` inside the checkout only; every outcome is a status, never a failure. `afterChecks` is a test seam that runs before the open. */
+export const readRepoGuideline = (
+  checkout: string,
+  slug: string,
+  afterChecks?: () => Promise<void> | void,
+): Effect.Effect<RepoSection> =>
   !ROLE_SLUG_PATTERN.test(slug)
     ? Effect.succeed(repoSection(slug, "outside_root"))
     : Effect.tryPromise({
-        try: () => readGuarded(checkout, slug),
+        try: () => readGuarded(checkout, slug, afterChecks),
         catch: (error) => new GuidelineReadError({ code: codeOf(error) }),
       }).pipe(
         Effect.catch(({ code }) => {
@@ -135,6 +164,7 @@ export interface RenderedGuidelines {
   readonly bytes: number;
   readonly sections: ReadonlyArray<GuidelineSection>;
   readonly summary: GuidelinesSummary;
+  readonly revision: number;
   readonly delivery: GuidelinesDelivery;
 }
 
@@ -199,7 +229,6 @@ const prefixWithin = (text: string, maxBytes: number): string => {
 const slotsOf = (
   role: GuidelineRoleInput,
   rows: ReadonlyArray<RoleGuidelineRow>,
-  root: string | null,
   repo: ReadonlyArray<RepoSection>,
 ): Array<Slot> => {
   const base = role.base !== null && role.base !== role.slug ? role.base : null;
@@ -233,8 +262,7 @@ const slotsOf = (
         });
         continue;
       }
-      const scope = layer === "global" ? "global" : root;
-      const row = rows.find((candidate) => candidate.scope === scope && candidate.slug === target);
+      const row = rows.find((candidate) => candidate.layer === layer && candidate.slug === target);
       const text = row === undefined ? "" : row.text.trim();
       slots.push({
         layer,
@@ -254,10 +282,9 @@ const slotsOf = (
 export const renderRoleGuidelines = (input: {
   readonly role: GuidelineRoleInput;
   readonly rows: ReadonlyArray<RoleGuidelineRow>;
-  readonly root: string | null;
   readonly repo: ReadonlyArray<RepoSection>;
 }): RenderedGuidelines => {
-  const slots = slotsOf(input.role, input.rows, input.root, input.repo);
+  const slots = slotsOf(input.role, input.rows, input.repo);
   const seen = new Set<string>();
   for (const slot of slots) {
     if (slot.status !== "ok" || slot.text === null) continue;
@@ -326,6 +353,7 @@ export const renderRoleGuidelines = (input: {
       revision: slot.revision,
     })),
     summary,
+    revision: slots.reduce((sum, slot) => sum + slot.revision, 0),
     delivery: skipped.length === 0 ? summary : { ...summary, skipped },
   };
 };
@@ -336,8 +364,11 @@ export interface GuidelinesInput {
   readonly remote?: boolean | undefined;
 }
 
-const sharedOf = (rows: ReadonlyArray<RoleGuidelineRow>, scope: string | null): SharedGuideline => {
-  const row = rows.find((candidate) => candidate.scope === scope && candidate.slug === ALL_ROLES);
+const sharedOf = (
+  rows: ReadonlyArray<RoleGuidelineRow>,
+  layer: "global" | "root",
+): SharedGuideline => {
+  const row = rows.find((candidate) => candidate.layer === layer && candidate.slug === ALL_ROLES);
   return row === undefined
     ? { bytes: 0, revision: 0 }
     : { bytes: byteLength(row.text), revision: row.revision };
@@ -348,9 +379,7 @@ export const guidelineContext = Effect.fn("OrchGuidelines.context")(function* (
   input: GuidelinesInput,
 ) {
   const store = yield* OrchStore;
-  const rows = yield* store.listRoleGuidelines(
-    input.root === null ? ["global"] : ["global", input.root],
-  );
+  const rows = yield* store.listRoleGuidelines(input.root);
   const memo = new Map<string, RepoSection>();
   const repoOf = Effect.fn("OrchGuidelines.repo")(function* (slug: string) {
     if (input.remote === true) return repoSection(slug, "remote");
@@ -364,7 +393,7 @@ export const guidelineContext = Effect.fn("OrchGuidelines.context")(function* (
   return {
     shared: {
       global: sharedOf(rows, "global"),
-      root: sharedOf(rows, input.root),
+      root: sharedOf(rows, "root"),
     },
     render: Effect.fn("OrchGuidelines.render")(function* (role: GuidelineRoleInput) {
       const slugs =
@@ -373,7 +402,7 @@ export const guidelineContext = Effect.fn("OrchGuidelines.context")(function* (
           : [...new Set([...(role.base === null ? [] : [role.base]), role.slug])];
       const repo: Array<RepoSection> = [];
       for (const slug of slugs) repo.push(yield* repoOf(slug));
-      return renderRoleGuidelines({ role, rows, root: input.root, repo });
+      return renderRoleGuidelines({ role, rows, repo });
     }),
   };
 });
@@ -400,7 +429,7 @@ export const roleGuidelinesOrNull = (input: Parameters<typeof roleGuidelinesFor>
   );
 
 export interface GuidelineSummaries {
-  readonly bySlug: ReadonlyMap<string, GuidelinesSummary>;
+  readonly bySlug: ReadonlyMap<string, RoleGuidelinesState>;
   readonly shared: { readonly global: SharedGuideline; readonly root: SharedGuideline };
 }
 
@@ -413,8 +442,11 @@ const NO_SUMMARIES: GuidelineSummaries = {
 export const guidelineSummaries = Effect.fn("OrchGuidelines.summaries")(
   function* (input: GuidelinesInput & { readonly roles: ReadonlyArray<GuidelineRoleInput> }) {
     const context = yield* guidelineContext(input);
-    const bySlug = new Map<string, GuidelinesSummary>();
-    for (const role of input.roles) bySlug.set(role.slug, (yield* context.render(role)).summary);
+    const bySlug = new Map<string, RoleGuidelinesState>();
+    for (const role of input.roles) {
+      const { summary, revision } = yield* context.render(role);
+      bySlug.set(role.slug, { ...summary, revision });
+    }
     return { bySlug, shared: context.shared } satisfies GuidelineSummaries;
   },
   failSafe("Could not summarise role guidelines.", NO_SUMMARIES),
@@ -436,7 +468,7 @@ export const roleGuidelinesPreview = Effect.fn("OrchGuidelines.preview")(functio
   } satisfies RoleGuidelinesPreview;
 });
 
-/** Trailing whitespace goes; null means the text is empty and the row is removed. */
+/** Trailing whitespace goes; null means the text is empty and the row becomes a tombstone. */
 export const checkGuidelineText = (
   text: string,
 ):

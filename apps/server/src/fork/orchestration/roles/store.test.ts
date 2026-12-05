@@ -281,7 +281,7 @@ it.effect("extends a cooldown to the later until, replaces an expired one and pr
 );
 
 it.effect(
-  "saves guidelines at global and root scope with checks, and deleteRole removes a role's rows",
+  "saves guidelines at global and root scope with checks, and deleteRole tombstones a role's rows",
   () =>
     inMemory(
       Effect.gen(function* () {
@@ -302,13 +302,13 @@ it.effect(
           expectedRevision: 0,
         });
         expect(
-          (yield* store.listRoleGuidelines(["global", "root-1"])).map(
-            (row) => `${row.scope}:${row.slug}:${row.text}`,
+          (yield* store.listRoleGuidelines("root-1")).map(
+            (row) => `${row.layer}:${row.slug}:${row.text}`,
           ),
         ).toEqual([
           "global:*:All hands.",
           "global:db-expert:Use indexes.",
-          "root-1:db-expert:Root only.",
+          "root:db-expert:Root only.",
         ]);
         expect(
           yield* Effect.flip(saveRoleGuideline(null, "nobody", { text: "x", expectedRevision: 0 })),
@@ -330,16 +330,64 @@ it.effect(
         ).toBeInstanceOf(OrchStale);
         expect(
           yield* saveRoleGuideline(null, "db-expert", { text: "   ", expectedRevision: 1 }),
-        ).toEqual({ revision: 0, bytes: 0 });
-        yield* saveRoleGuideline(null, "db-expert", { text: "again", expectedRevision: 0 });
+        ).toEqual({ revision: 2, bytes: 0 });
+        expect(
+          yield* Effect.flip(
+            saveRoleGuideline(null, "db-expert", { text: "again", expectedRevision: 0 }),
+          ),
+        ).toMatchObject({ currentRevision: 2 });
+        yield* saveRoleGuideline(null, "db-expert", { text: "again", expectedRevision: 2 });
         expect(yield* deleteRole("db-expert")).toBe(true);
         expect(
-          (yield* store.listRoleGuidelines(["global", "root-1"])).map(
-            (row) => `${row.scope}:${row.slug}`,
+          (yield* store.listRoleGuidelines("root-1")).map(
+            (row) => `${row.layer}:${row.slug}:${row.text}:${row.revision}`,
           ),
-        ).toEqual(["global:*"]);
+        ).toEqual(["global:*:All hands.:1", "global:db-expert::4", "root:db-expert::2"]);
       }),
     ),
+);
+
+it.effect("never lets a guideline save outlive its role, even when it races deleteRole", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* saveRole("db-expert", { label: "DB expert", chain: [], expectedRevision: 0 });
+      yield* saveRoleGuideline(null, "db-expert", { text: "one", expectedRevision: 0 });
+      const [, put] = yield* Effect.all(
+        [
+          deleteRole("db-expert"),
+          Effect.result(saveRoleGuideline(null, "db-expert", { text: "two", expectedRevision: 1 })),
+        ],
+        { concurrency: "unbounded" },
+      );
+      expect(put._tag === "Success" || put.failure._tag === "RoleNotFound").toBe(true);
+      const late = yield* Effect.flip(
+        saveRoleGuideline("root-1", "db-expert", { text: "late", expectedRevision: 0 }),
+      );
+      expect(late).toMatchObject({ _tag: "RoleNotFound", slug: "db-expert" });
+      const rows = yield* store.listRoleGuidelines("root-1");
+      expect(rows.filter((row) => row.slug === "db-expert" && row.text !== "")).toEqual([]);
+    }),
+  ),
+);
+
+it.effect("keeps a recreated role's guideline revision above every revision it ever had", () =>
+  inMemory(
+    Effect.gen(function* () {
+      yield* saveRole("db-expert", { label: "DB expert", chain: [], expectedRevision: 0 });
+      yield* saveRoleGuideline(null, "db-expert", { text: "one", expectedRevision: 0 });
+      yield* deleteRole("db-expert");
+      yield* saveRole("db-expert", { label: "DB expert", chain: [], expectedRevision: 0 });
+      expect(
+        yield* Effect.flip(
+          saveRoleGuideline(null, "db-expert", { text: "stale", expectedRevision: 1 }),
+        ),
+      ).toMatchObject({ _tag: "OrchStale", currentRevision: 2 });
+      expect(
+        yield* saveRoleGuideline(null, "db-expert", { text: "fresh", expectedRevision: 2 }),
+      ).toMatchObject({ revision: 3 });
+    }),
+  ),
 );
 
 it.effect("shows global guideline sizes on the saved role and per-root sizes on the views", () =>
