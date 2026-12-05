@@ -452,19 +452,16 @@ const CascadeModes = Schema.Struct({
   interactionMode: ProviderInteractionMode,
 });
 const CascadeAction = Schema.Union([
-  Schema.Struct({
-    _tag: Schema.Literal("Script"),
+  Schema.TaggedStruct("Script", {
     runId: Schema.String,
     modes: Schema.NullOr(CascadeModes),
   }),
-  Schema.Struct({
-    _tag: Schema.Literal("Task"),
+  Schema.TaggedStruct("Task", {
     taskId: Schema.String,
     ownerThreadId: Schema.String,
     childThreadId: Schema.NullOr(Schema.String),
   }),
-  Schema.Struct({
-    _tag: Schema.Literal("Linked"),
+  Schema.TaggedStruct("Linked", {
     taskId: Schema.String,
     ownerThreadId: Schema.String,
   }),

@@ -39,7 +39,7 @@ const makeNotifier = Effect.gen(function* () {
   >();
   const store = Context.get(services, OrchStore);
   return FrontsNotifier.of({
-    deliver: (row) =>
+    deliver: Effect.fn("FrontsNotifier.deliver")((row: NotifyRow) =>
       store.getOutbox(row.commandId).pipe(
         Effect.flatMap((current) => (current === null ? Effect.succeed(null) : deliver(current))),
         Effect.map(unparkOnly),
@@ -51,6 +51,7 @@ const makeNotifier = Effect.gen(function* () {
         ),
         Effect.provideContext(services),
       ),
+    ),
   });
 });
 

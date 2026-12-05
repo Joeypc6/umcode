@@ -1,9 +1,10 @@
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import type {
-  OrchestratorMcpTaskCancelInput,
-  OrchestratorMcpTaskCancelResult,
+import {
+  OrchestratorMcpFailure,
+  type OrchestratorMcpTaskCancelInput,
+  type OrchestratorMcpTaskCancelResult,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -635,7 +636,7 @@ it.effect(
               });
               yield* jobs.transition(runId, ["running"], "ended");
               return yield* Effect.interrupt;
-            }),
+            }).pipe(Effect.orDie),
         });
         const fiber = yield* Effect.forkChild(
           forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
@@ -920,20 +921,19 @@ it.effect(
               .admit({
                 startKey: "k-elevated",
                 callerThreadId: "worker",
+                projectId: "project",
                 hostVersion: 1,
                 payloadJson: JSON.stringify({
                   runtimeMode: "full-access",
                   interactionMode: "default",
                 }),
-                doneToken: "t-elevated",
               })
               .pipe(Effect.orDie);
-            yield* jobs.running("k-elevated", "run-elevated").pipe(Effect.orDie);
-            return yield* Effect.fail({
-              _tag: "OrchestratorMcpFailure",
-              code: "internal_error",
+            yield* jobs.started("k-elevated", "run-elevated").pipe(Effect.orDie);
+            return yield* new OrchestratorMcpFailure({
+              code: "orchestration_error",
               message: "queued-run cleanup failed",
-            } as never);
+            });
           });
         const exit = yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
           Effect.exit,
@@ -1003,20 +1003,19 @@ it.effect(
               .admit({
                 startKey: "k-elevated-running",
                 callerThreadId: "worker",
+                projectId: "project",
                 hostVersion: 1,
                 payloadJson: JSON.stringify({
                   runtimeMode: "full-access",
                   interactionMode: "default",
                 }),
-                doneToken: "t-elevated-running",
               })
               .pipe(Effect.orDie);
-            yield* jobs.running("k-elevated-running", "run-elevated").pipe(Effect.orDie);
-            return yield* Effect.fail({
-              _tag: "OrchestratorMcpFailure",
-              code: "internal_error",
+            yield* jobs.started("k-elevated-running", "run-elevated").pipe(Effect.orDie);
+            return yield* new OrchestratorMcpFailure({
+              code: "orchestration_error",
               message: "queued-run cleanup failed",
-            } as never);
+            });
           });
         const exit = yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
           Effect.exit,

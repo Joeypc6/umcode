@@ -11,7 +11,7 @@ import { bubbledKey, reconcile } from "./bubbleUp.ts";
 import { deliver } from "./outbox.ts";
 import { putMember } from "./membershipCache.ts";
 import { endMember, member, Phase3World, seedTodos } from "./phase3.testkit.ts";
-import { layerMemory, OrchStore, OrchStoreError } from "./store.ts";
+import { layerMemory, OrchStore, OrchStoreError, type OutboxRow } from "./store.ts";
 import { statusNoteFor } from "./status.ts";
 import { layerWithRoots } from "./testkit.ts";
 import { isOpenTodo } from "./todoStore.ts";
@@ -492,7 +492,7 @@ it.effect(
       >();
       yield* member(CHILD, ROOT, ROOT, { taskId: "task-c" });
       yield* upsertTodo(store, CHILD, { id: "a", title: "A" });
-      let sending: Fiber.Fiber<unknown, unknown> | undefined;
+      let sending: Fiber.Fiber<OutboxRow | null, OrchStoreError> | undefined;
       let noteId = "";
       hook = Effect.gen(function* () {
         yield* upsertTodo(store, CHILD, { id: "late", title: "Late", front: FRONT });
@@ -555,7 +555,10 @@ it.effect(
   "an ended script worker without a terminal attempt row never bubbles, flags or records an episode",
   () => {
     const world = new Phase3World().idle(ROOT).idle(CHILD);
-    let attempts: Effect.Effect<ReadonlyArray<unknown>, unknown> = Effect.succeed([]);
+    let attempts: Effect.Effect<
+      ReadonlyArray<{ readonly attemptIndex: number; readonly status: string }>,
+      OrchStoreError
+    > = Effect.succeed([]);
     const jobs = Layer.mock(WorkflowsJobStore)({
       attemptsOf: () => attempts as never,
       openJobsByCallerThread: () => Effect.succeed([]),
@@ -626,8 +629,8 @@ it.effect(
     ended(world, CHILD, "task-c");
     world.idle(GRAND);
     let attempts: Effect.Effect<
-      ReadonlyArray<{ attemptIndex: number; status: string }>,
-      unknown
+      ReadonlyArray<{ readonly attemptIndex: number; readonly status: string }>,
+      OrchStoreError
     > = Effect.succeed([]);
     const jobs = Layer.mock(WorkflowsJobStore)({
       openJobs: () => Effect.succeed([]),
@@ -642,8 +645,8 @@ it.effect(
         scriptRunId: "wf-nested",
         callName: "leaf",
         attempt: 0,
-        endedAt: "2026-12-04T00:00:00.000Z",
       });
+      yield* store.markEnded(GRAND, "2026-12-04T00:00:00.000Z");
       yield* upsertTodo(store, GRAND, { id: "g", title: "Nested script work" });
       expect(yield* reconcile(ROOT)).toEqual([]);
       expect(yield* store.getMeta(bubbledKey(`${CHILD}:task-c`))).toBeNull();

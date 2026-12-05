@@ -8,6 +8,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../../serverActivation.ts";
@@ -168,11 +169,13 @@ export const evaluateQuiet = Effect.fn("OrchWatchdog.evaluate")(function* (
   return true;
 });
 
-interface LiveWork {
-  readonly run: boolean;
-  readonly tasks: ReadonlyArray<string>;
-  readonly prs: ReadonlyArray<string>;
-}
+const LiveWorkSchema = Schema.Struct({
+  run: Schema.Boolean,
+  tasks: Schema.Array(Schema.String),
+  prs: Schema.Array(Schema.String),
+});
+type LiveWork = typeof LiveWorkSchema.Type;
+const encodeLiveWork = Schema.encodeSync(Schema.fromJsonString(LiveWorkSchema));
 
 const liveWorkOf = (shell: OrchestrationV2ThreadShell | null): LiveWork | null => {
   if (shell === null || shell.deletedAt !== null) return null;
@@ -201,7 +204,7 @@ export const refreshLiveWork = Effect.fn("OrchWatchdog.refreshLiveWork")(functio
       .getThreadShell(ThreadId.make(threadId))
       .pipe(Effect.orElseSucceed(() => null));
     const work = liveWorkOf(shell);
-    const value = work === null ? null : JSON.stringify(work);
+    const value = work === null ? null : encodeLiveWork(work);
     if ((liveWorkWritten.get(threadId) ?? null) === value) continue;
     if (value === null) yield* store.deleteMeta(`${LIVE_WORK_PREFIX}${threadId}`);
     else yield* store.setMeta(`${LIVE_WORK_PREFIX}${threadId}`, value);

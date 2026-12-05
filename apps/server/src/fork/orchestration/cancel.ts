@@ -913,8 +913,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
                   if (checked.value) {
                     handoffPending = true;
                     return activatePreparedCascade(services.store, recorded.key).pipe(
-                      Effect.asVoid,
-                      Effect.catch(() => Effect.void),
+                      Effect.ignore,
                     );
                   }
                   return discardPreparedCascade(services.store, recorded.key).pipe(

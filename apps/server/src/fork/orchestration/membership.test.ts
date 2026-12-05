@@ -1235,7 +1235,7 @@ it.effect(
                 ],
               },
             });
-          }),
+          }).pipe(Effect.orDie),
       });
       yield* handleStoredEvent(
         stored(9, "subagent.updated", "root", {

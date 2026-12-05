@@ -476,7 +476,8 @@ const processChild = Effect.fn("OrchBubble.child")(function* (
         handOff(new Set(locked)),
       );
     if (outcome === null) return null;
-    if ("_tag" in outcome) locked = new Set([...locked, ...outcome.ids]);
+    if ("_tag" in outcome && outcome._tag === "Relock")
+      locked = new Set([...locked, ...outcome.ids]);
     else result = outcome;
   }
   yield* publishTodoChange(store, parentThreadId).pipe(Effect.ignore);
@@ -614,13 +615,7 @@ export const bubbleLayer = Layer.effectDiscard(
               if (queued.size > 0) wake();
             });
           }
-          yield* drainQueued.pipe(
-            Effect.catch((error: { readonly message?: string }) =>
-              Effect.logWarning("Orchestration bubble-up pass failed.", {
-                message: String(error.message ?? error),
-              }),
-            ),
-          );
+          yield* drainQueued;
         }),
       );
     }),

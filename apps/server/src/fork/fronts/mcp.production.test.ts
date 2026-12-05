@@ -17,6 +17,7 @@ import * as ServerConfig from "../../config.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import * as McpSessionRegistry from "../../mcp/McpSessionRegistry.ts";
 import * as MilestoneHub from "../../milestones/MilestoneHub.ts";
+import * as OrchestrationCommandReceipts from "../../persistence/OrchestrationCommandReceipts.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { applyMode } from "../orchestration/membership.ts";
 import { resetForTests } from "../orchestration/membershipCache.ts";
@@ -35,6 +36,14 @@ const sessions = (tokens: ReadonlyArray<string>) =>
   Layer.mock(McpSessionRegistry.McpSessionRegistry)({
     resolve: (token) => Effect.succeed(tokens.includes(token) ? scopeFor(token) : undefined),
   });
+
+const emptyReceipts = Layer.mock(
+  OrchestrationCommandReceipts.OrchestrationCommandReceiptRepository,
+)({
+  insertIfAbsent: () => Effect.succeed(true),
+  upsert: () => Effect.void,
+  getByCommandId: () => Effect.succeedNone,
+});
 
 const jsonLines = (text: string) =>
   text
@@ -67,6 +76,7 @@ it.live(
               MilestoneHub.layer,
               threads,
               auth,
+              emptyReceipts,
               Layer.succeed(SessionStore.SessionStore, {} as never),
               sessions(["direct", "deferred", "proxy", "outsider"]),
             ),
