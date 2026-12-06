@@ -8490,6 +8490,70 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     }).pipe(Effect.provide(compactionRefreshLayer)),
   );
 
+  it.effect(
+    "holds the turn's result while the compaction refresh is queued, then settles on its answer",
+    () =>
+      Effect.gen(function* () {
+        const { harness, note, runTurn, compact } = yield* compactionRefreshHarness();
+        yield* runTurn(0);
+        yield* compact(4);
+        const refreshUuid = harness.offeredMessages.at(-1)!.uuid!;
+        // Claude ends its native turn while the refresh is still queued.
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            ...makeResultFrame({ uuid: "compaction-refresh-held-result", result: "First answer." }),
+            user_message_uuid: harness.promptUuid(0),
+          }),
+        );
+        assert.lengthOf(harness.terminalEvents(), 0);
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "command_lifecycle",
+            command_uuid: refreshUuid,
+            state: "started",
+            uuid: "00000000-0000-4000-8000-000000038320",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        assert.lengthOf(harness.terminalEvents(), 0);
+        yield* harness.offerAndWait(
+          makeResultFrame({ uuid: "compaction-refresh-answer", result: "Noted." }),
+        );
+        yield* Queue.take(harness.terminalReceipts);
+        assert.equal(harness.terminalEvents().at(-1)?.status, "completed");
+        // Claude read the refresh, so the next turn does not send the note again.
+        assert.notInclude(yield* runTurn(1), note);
+      }).pipe(Effect.provide(compactionRefreshLayer)),
+  );
+
+  it.effect("settles a held result when Claude discards the queued compaction refresh", () =>
+    Effect.gen(function* () {
+      const { harness, note, runTurn, compact } = yield* compactionRefreshHarness();
+      yield* runTurn(0);
+      yield* compact(5);
+      const refreshUuid = harness.offeredMessages.at(-1)!.uuid!;
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          ...makeResultFrame({ uuid: "compaction-refresh-held-result-2", result: "First answer." }),
+          user_message_uuid: harness.promptUuid(0),
+        }),
+      );
+      assert.lengthOf(harness.terminalEvents(), 0);
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "command_lifecycle",
+          command_uuid: refreshUuid,
+          state: "discarded",
+          uuid: "00000000-0000-4000-8000-000000038321",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+      );
+      yield* Queue.take(harness.terminalReceipts);
+      assert.equal(harness.terminalEvents().at(-1)?.status, "completed");
+      assert.include(yield* runTurn(1), note);
+    }).pipe(Effect.provide(compactionRefreshLayer)),
+  );
+
   it.effect("does not resurrect a note a steer removed when compaction follows", () =>
     Effect.gen(function* () {
       const { harness, runTurn, compact } = yield* compactionRefreshHarness();

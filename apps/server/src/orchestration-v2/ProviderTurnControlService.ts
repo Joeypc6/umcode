@@ -461,7 +461,7 @@ export const layer: Layer.Layer<
               ...(input.modelSelection === undefined
                 ? {}
                 : { modelSelection: input.modelSelection }),
-              ...(appContext.length === 0 ? {} : { appContext }),
+              appContext,
               message: {
                 messageId: message.id,
                 text: withMessageSenderNote(

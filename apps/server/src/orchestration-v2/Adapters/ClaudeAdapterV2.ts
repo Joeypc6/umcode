@@ -10429,11 +10429,28 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               : lifecycle.state === "started"
                 ? [lifecycle.uuid]
                 : [];
+          // A result held for a steer or the refresh ends once nothing is left for Claude to answer.
+          const finalizeHeldResultIfIdle = Effect.gen(function* () {
+            if (
+              context.pendingSteers.size === 0 &&
+              context.pendingCompactionRefresh === undefined &&
+              context.heldResult !== undefined
+            ) {
+              yield* finalizeActiveTurn({
+                context,
+                status: "completed",
+                completedAt: yield* DateTime.now,
+                result: context.heldResult,
+              });
+            }
+          });
           const refresh = context.pendingCompactionRefresh;
           if (refresh !== undefined) {
             if (accepted.includes(refresh.uuid)) {
               context.pendingCompactionRefresh = undefined;
               context.appContextOffered = refresh.offered;
+              // Claude now answers the refresh, and that answer's result ends the turn.
+              absorbHeldResult(context);
             } else if (
               lifecycle !== null &&
               lifecycle.uuid === refresh.uuid &&
@@ -10442,6 +10459,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 lifecycle.state === "refused")
             ) {
               yield* discardCompactionRefresh(context);
+              yield* finalizeHeldResultIfIdle;
             }
           }
           for (const uuid of accepted) {
@@ -10480,14 +10498,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             dropped.pdfReservation.refund();
             yield* persistAttachmentBudget(context.nativeThreadId);
           }
-          if (context.pendingSteers.size === 0 && context.heldResult !== undefined) {
-            yield* finalizeActiveTurn({
-              context,
-              status: "completed",
-              completedAt: yield* DateTime.now,
-              result: context.heldResult,
-            });
-          }
+          yield* finalizeHeldResultIfIdle;
         });
 
         const reattachAppContextAfterCompaction = Effect.fnUntraced(
@@ -13495,7 +13506,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             if (
               status === "completed" &&
               terminalFailure === null &&
-              context.pendingSteers.size > 0 &&
+              (context.pendingSteers.size > 0 || context.pendingCompactionRefresh !== undefined) &&
               claudeEchoedPromptUuids(message).length > 0
             ) {
               context.heldResult = message;
