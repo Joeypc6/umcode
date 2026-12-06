@@ -27,10 +27,14 @@ import {
   ResolveDecisionResponse,
   computePlanViewMaxBytes,
   emptyPlanView,
-  type DecisionView,
-  type FindingView,
-  type PlanEdgeView,
-  type PlanNodeView,
+  DecisionPrerequisite,
+  DecisionView,
+  FindingView,
+  GateView,
+  PlanCounts,
+  PlanEdgeView,
+  PlanHeader,
+  PlanNodeView,
   type ValidationIssue,
 } from "./planWire.ts";
 import { HoldItem, HoldKind, OpsPartialResponse, OpsSection, OrchErrorResponse } from "./wire.ts";
@@ -94,7 +98,10 @@ const buildWorstCasePlanView = (
   const iface80 = `I${"a".repeat(79)}`;
 
   const nodes: PlanNodeView[] = Array.from({ length: PLAN_LIMITS.maxNodes }, (_, idx) => {
-    const ownedCount = idx < 5 ? PLAN_LIMITS.maxOwnedFilesPerNode : 0;
+    const ownedCount =
+      idx < PLAN_LIMITS.maxOwnedFilesPerPlan / PLAN_LIMITS.maxOwnedFilesPerNode
+        ? PLAN_LIMITS.maxOwnedFilesPerNode
+        : 0;
     const producesCount = idx < 6 ? PLAN_LIMITS.maxInterfacesPerList : idx === 6 ? 4 : 0;
     const consumesCount =
       idx >= 7 && idx < 13 ? PLAN_LIMITS.maxInterfacesPerList : idx === 13 ? 4 : 0;
@@ -281,14 +288,33 @@ describe("planWire parity and §2.6 bounds", () => {
 
   it("satisfies the §2.6 formula bound under ×6 JSON expansion", () => {
     const bound = computePlanViewMaxBytes(PLAN_LIMITS);
-    expect(bound.freeTextUnits).toBe(101_120);
-    expect(bound.freeTextBytes).toBe(606_720);
-    expect(bound.asciiStructureBytes).toBe(441_128);
-    expect(bound.totalBytes).toBe(1_047_848);
+    expect(bound.freeTextUnits).toBe(243_800);
+    expect(bound.freeTextBytes).toBe(1_462_800);
+    expect(bound.asciiStructureBytes).toBe(843_320);
+    expect(bound.totalBytes).toBe(2_306_120);
+    expect(PLAN_VIEW_MAX_BYTES).toBe(4_194_304);
     expect(bound.totalBytes).toBeLessThanOrEqual(PLAN_VIEW_MAX_BYTES);
 
-    const overflow = computePlanViewMaxBytes({ ...PLAN_LIMITS, maxNodes: 150 });
+    const overflow = computePlanViewMaxBytes({ ...PLAN_LIMITS, maxNodes: 1000 });
     expect(overflow.totalBytes).toBeGreaterThan(PLAN_VIEW_MAX_BYTES);
+  });
+
+  it("pins the raised plan caps", () => {
+    expect({
+      maxNodes: PLAN_LIMITS.maxNodes,
+      maxDependsOnPerNode: PLAN_LIMITS.maxDependsOnPerNode,
+      maxEdges: PLAN_LIMITS.maxEdges,
+      maxOwnedFilesPerNode: PLAN_LIMITS.maxOwnedFilesPerNode,
+      maxOwnedFilesPerPlan: PLAN_LIMITS.maxOwnedFilesPerPlan,
+      maxLeadingWildcardPatterns: PLAN_LIMITS.maxLeadingWildcardPatterns,
+    }).toEqual({
+      maxNodes: 250,
+      maxDependsOnPerNode: 64,
+      maxEdges: 1024,
+      maxOwnedFilesPerNode: 128,
+      maxOwnedFilesPerPlan: 1024,
+      maxLeadingWildcardPatterns: 16,
+    });
   });
 
   it("keeps worst-case JSON-escaped and multibyte PlanView strictly under 1 MiB across concentrated and spread threadId budgets", () => {
@@ -520,5 +546,128 @@ describe("planWire schemas and shared wire extensions", () => {
     });
     expect(conflict.reason).toBe("prerequisites");
     expect(conflict.prerequisites).toEqual([{ nodeId: "seam-1", status: "running" }]);
+  });
+});
+
+describe("planWire mixed-version decode", () => {
+  const frozenV9PlanView = Schema.Struct({
+    plan: Schema.NullOr(PlanHeader),
+    nodes: Schema.Array(
+      Schema.Struct({
+        ...PlanNodeView.fields,
+        ownedFiles: Schema.Array(Schema.String).check(Schema.isMaxLength(32)),
+      }),
+    ).check(Schema.isMaxLength(100)),
+    edges: Schema.Array(PlanEdgeView).check(Schema.isMaxLength(256)),
+    findings: Schema.Array(FindingView).check(Schema.isMaxLength(120)),
+    decisions: Schema.Array(
+      Schema.Struct({
+        ...DecisionView.fields,
+        prerequisites: Schema.Array(DecisionPrerequisite).check(Schema.isMaxLength(16)),
+      }),
+    ).check(Schema.isMaxLength(24)),
+    gate: GateView,
+    counts: PlanCounts,
+  });
+  const decodeFrozenV9 = Schema.decodeUnknownExit(frozenV9PlanView);
+
+  const nodeTemplate = buildWorstCasePlanView("x", "spread").nodes[0]!;
+  const decisionTemplate = buildWorstCasePlanView("x", "spread").decisions[0]!;
+  const edgeAt = (idx: number): PlanEdgeView => ({
+    nodeId: padId("n", idx % 100, 48),
+    dependsOn: padId("n", (idx + 1) % 100, 48),
+  });
+  const viewWith = (shape: {
+    readonly nodes?: number;
+    readonly owned?: number;
+    readonly edges?: number;
+    readonly prerequisites?: number;
+  }): PlanView => ({
+    ...emptyPlanView(),
+    nodes: Array.from({ length: shape.nodes ?? 1 }, (_, idx) => ({
+      ...nodeTemplate,
+      nodeId: padId("n", idx, 48),
+      threadId: null,
+      ownedFiles: Array.from({ length: shape.owned ?? 0 }, (__, o) => `src/f${o}.ts`),
+    })),
+    edges: Array.from({ length: shape.edges ?? 0 }, (_, idx) => edgeAt(idx)),
+    decisions: [
+      {
+        ...decisionTemplate,
+        prerequisites: Array.from({ length: shape.prerequisites ?? 0 }, (_, idx) => ({
+          nodeId: padId("n", idx, 48),
+          status: "done" as const,
+        })),
+      },
+    ],
+  });
+
+  it("decodes views within the v9 caps on both the frozen v9 and the current decoder", () => {
+    const view = viewWith({ nodes: 100, owned: 32, edges: 256, prerequisites: 16 });
+    expect(decodeFrozenV9(view)._tag).toBe("Success");
+    expect(decodePlanViewExit(view)._tag).toBe("Success");
+  });
+
+  it.each([
+    ["257 edges", { edges: 257 }],
+    ["33 owned patterns on one node", { owned: 33 }],
+    ["101 nodes", { nodes: 101 }],
+    ["17 decision prerequisites", { prerequisites: 17 }],
+  ] as const)(
+    "rejects %s on the frozen v9 decoder and accepts it on the current one",
+    (_, shape) => {
+      const view = viewWith(shape);
+      expect(decodeFrozenV9(view)._tag).toBe("Failure");
+      expect(decodePlanViewExit(view)._tag).toBe("Success");
+    },
+  );
+
+  it("accepts every new cap exactly and rejects one over each", () => {
+    const atCaps = viewWith({
+      nodes: PLAN_LIMITS.maxNodes,
+      owned: PLAN_LIMITS.maxOwnedFilesPerNode,
+      edges: PLAN_LIMITS.maxEdges,
+      prerequisites: PLAN_LIMITS.maxDependsOnPerNode,
+    });
+    expect(decodePlanViewExit(atCaps)._tag).toBe("Success");
+    for (const over of [
+      { nodes: PLAN_LIMITS.maxNodes + 1 },
+      { owned: PLAN_LIMITS.maxOwnedFilesPerNode + 1 },
+      { edges: PLAN_LIMITS.maxEdges + 1 },
+      { prerequisites: PLAN_LIMITS.maxDependsOnPerNode + 1 },
+    ]) {
+      expect(decodePlanViewExit(viewWith(over))._tag).toBe("Failure");
+    }
+  });
+
+  it("accepts and rejects plan_init input at the new node, dependency and owned-file caps", () => {
+    const node = (extra: Record<string, unknown>) => ({
+      nodeId: "n1",
+      title: "t",
+      kind: "lane",
+      ...extra,
+    });
+    const ids = (n: number) => Array.from({ length: n }, (_, i) => `n${i}`);
+    const files = (n: number) => Array.from({ length: n }, (_, i) => `src/f${i}.ts`);
+    const init = (nodes: ReadonlyArray<unknown>) =>
+      decodePlanToolInput({ action: "plan_init", title: "p", nodes });
+
+    expect(init([node({ dependsOn: ids(64), ownedFiles: files(128) })])._tag).toBe("Success");
+    expect(init([node({ dependsOn: ids(65) })])._tag).toBe("Failure");
+    expect(init([node({ ownedFiles: files(129) })])._tag).toBe("Failure");
+    expect(init(Array.from({ length: 250 }, (_, i) => node({ nodeId: `n${i}` })))._tag).toBe(
+      "Success",
+    );
+    expect(init(Array.from({ length: 251 }, (_, i) => node({ nodeId: `n${i}` })))._tag).toBe(
+      "Failure",
+    );
+    expect(
+      decodePlanToolInput({ action: "plan_update_node", nodeId: "n1", dependsOn: ids(64) })._tag,
+    ).toBe("Success");
+    expect(
+      decodePlanToolInput({ action: "plan_update_node", nodeId: "n1", dependsOn: ids(65) })._tag,
+    ).toBe("Failure");
+    expect(decodePlanToolInput({ action: "decision_add", gates: ids(64) })._tag).toBe("Success");
+    expect(decodePlanToolInput({ action: "decision_add", gates: ids(65) })._tag).toBe("Failure");
   });
 });

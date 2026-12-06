@@ -27,7 +27,7 @@ import {
 } from "./reviewContinuity.ts";
 import { renderPlanBrief, renderPlanTree } from "./planBrief.ts";
 import {
-  canonicalizeOwnedPatterns,
+  canonicalizeNewOwnedPatterns,
   compareUtf8,
   computeGateDelta,
   parseOwnedPattern,
@@ -144,6 +144,7 @@ const BASE_UNKNOWN_MSG =
   "Base commit could not be proven; supply an explicit baseRef via plan_update_node {nodeId, baseRef} or plan_verify_lane {nodeId, baseRef}, or release and relaunch.";
 const STALE_CLAIM_AGE_MS = 60_000;
 const POLICY_JSON_MAX_CHARS = 60_000;
+const OWNED_JSON_MAX_CHARS = 24_000;
 const SMALL_GIT_OUTPUT_BYTES = 64 * 1024;
 const isPlanThreadId = Schema.is(PlanThreadId);
 
@@ -316,9 +317,12 @@ const canonicalizeNodePatterns = (
   if (raw.length > PLAN_LIMITS.maxOwnedFilesPerNode) {
     return failInvalid(`ownedFiles exceeds ${PLAN_LIMITS.maxOwnedFilesPerNode} patterns per node.`);
   }
-  const canonical = canonicalizeOwnedPatterns(raw);
+  const canonical = canonicalizeNewOwnedPatterns(raw);
   if (!canonical.ok) {
     return failInvalid(`Invalid ownedFiles[${canonical.index}]: ${canonical.reason}.`);
+  }
+  if (JSON.stringify(canonical.patterns).length > OWNED_JSON_MAX_CHARS) {
+    return failInvalid(`ownedFiles serialize to more than ${OWNED_JSON_MAX_CHARS} characters.`);
   }
   return Effect.succeed(canonical.patterns);
 };

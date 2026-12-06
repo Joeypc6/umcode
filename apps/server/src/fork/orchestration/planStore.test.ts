@@ -1888,11 +1888,12 @@ it.effect(
       yield* store.putMode("root-checks", { enabled: true, source: "owner" }, null);
 
       const ownedFiles = Array.from(
-        { length: PLAN_LIMITS.maxOwnedFilesPerNode },
+        { length: 100 },
         (_, idx) =>
           `src/${String(idx).padStart(2, "0")}/${'"'.repeat(PLAN_LIMITS.maxPatternLength - 7)}`,
       );
-      expect(JSON.stringify(ownedFiles).length).toBeGreaterThan(7_500);
+      expect(JSON.stringify(ownedFiles).length).toBeGreaterThan(20_000);
+      expect(JSON.stringify(ownedFiles).length).toBeLessThanOrEqual(24_000);
 
       const policy = {
         rules: Array.from({ length: PLAN_LIMITS.maxPolicyRules }, (_, idx) => ({

@@ -720,7 +720,7 @@ describe("plan engine", () => {
     },
   );
 
-  it.effect("keeps worst-case multibyte and JSON-escaped PlanView under 1 MiB", () => {
+  it.effect("keeps worst-case multibyte and JSON-escaped PlanView under 4 MiB", () => {
     resetPlanRuntimeForTests();
     const world = new Phase3World().idle(ROOT);
     return Effect.gen(function* () {
@@ -746,7 +746,7 @@ describe("plan engine", () => {
       let remainingIfaces = PLAN_LIMITS.maxInterfaceRefsPerPlan;
       for (let i = 0; i < workCount; i++) {
         const pats: Array<string> = [];
-        for (let p = 0; p < 3 && remainingPatterns > 0; p++) {
+        for (let p = 0; p < 5 && remainingPatterns > 0; p++) {
           const prefix = `p${i}_${p}_`;
           pats.push(`${prefix}${"\u0800".repeat(PLAN_LIMITS.maxPatternLength - prefix.length)}`);
           remainingPatterns -= 1;
@@ -1170,13 +1170,13 @@ describe("plan engine", () => {
   );
 
   it.effect(
-    "refuses addPlanDecision gates that would push a target node past 16 prerequisites",
+    "refuses addPlanDecision gates that would push a target node past the prerequisite cap",
     () => {
       resetPlanRuntimeForTests();
       const world = new Phase3World().idle(ROOT);
       return Effect.gen(function* () {
         const store = yield* OrchStore;
-        const prereqs = Array.from({ length: 15 }, (_, idx) => ({
+        const prereqs = Array.from({ length: PLAN_LIMITS.maxDependsOnPerNode - 1 }, (_, idx) => ({
           nodeId: `p${idx + 1}`,
           title: `Prereq ${idx + 1}`,
           kind: "review" as const,
@@ -1197,35 +1197,35 @@ describe("plan engine", () => {
         });
         const planId = view.plan!.planId;
 
-        // 15 -> 16 prerequisites succeeds.
-        const sixteenth = yield* addPlanDecision({
+        // cap-1 -> cap prerequisites succeeds.
+        const atCap = yield* addPlanDecision({
           rootThreadId: ROOT,
           callerId: ROOT,
           canGate: true,
           planId,
-          question: "Gate number 16?",
+          question: "Gate at the cap?",
           gates: ["target"],
         });
-        expect(sixteenth.decision.decisionId).toBe("D1");
-        const edgesAt16 = (yield* store.plans.listEdges(planId)).filter(
+        expect(atCap.decision.decisionId).toBe("D1");
+        const edgesAtCap = (yield* store.plans.listEdges(planId)).filter(
           (e) => e.nodeId === "target",
         );
-        expect(edgesAt16).toHaveLength(PLAN_LIMITS.maxDependsOnPerNode);
+        expect(edgesAtCap).toHaveLength(PLAN_LIMITS.maxDependsOnPerNode);
 
-        // 16 -> 17 prerequisites MUST fail with PlanInvalid and leave edges unchanged.
-        const seventeenth = yield* Effect.exit(
+        // cap -> cap+1 prerequisites MUST fail with PlanInvalid and leave edges unchanged.
+        const overCap = yield* Effect.exit(
           addPlanDecision({
             rootThreadId: ROOT,
             callerId: ROOT,
             canGate: true,
             planId,
-            question: "Gate number 17?",
+            question: "Gate over the cap?",
             gates: ["target"],
           }),
         );
-        expect(Exit.isFailure(seventeenth)).toBe(true);
-        if (Exit.isFailure(seventeenth)) {
-          expect(String(seventeenth.cause)).toContain("PlanInvalid");
+        expect(Exit.isFailure(overCap)).toBe(true);
+        if (Exit.isFailure(overCap)) {
+          expect(String(overCap.cause)).toContain("PlanInvalid");
         }
         const edgesAfter = (yield* store.plans.listEdges(planId)).filter(
           (e) => e.nodeId === "target",
@@ -2590,4 +2590,228 @@ describe("plan engine", () => {
       );
     },
   );
+});
+
+describe("plan caps and ownership globs", () => {
+  const nodeId = (i: number) => `n${String(i).padStart(3, "0")}`;
+  const files = (owner: number, count: number) =>
+    Array.from({ length: count }, (_, j) => `src/m${owner}/f${j}.ts`);
+
+  const capPlanNodes = (
+    shape: {
+      readonly nodes?: number;
+      readonly fanNodes?: number;
+      readonly fanDeps?: number;
+      readonly ownerNodes?: number;
+      readonly ownedPerOwner?: number;
+    } = {},
+  ) => {
+    const total = shape.nodes ?? PLAN_LIMITS.maxNodes;
+    const fanNodes = shape.fanNodes ?? PLAN_LIMITS.maxEdges / PLAN_LIMITS.maxDependsOnPerNode;
+    const fanDeps = shape.fanDeps ?? PLAN_LIMITS.maxDependsOnPerNode;
+    const ownerNodes =
+      shape.ownerNodes ?? PLAN_LIMITS.maxOwnedFilesPerPlan / PLAN_LIMITS.maxOwnedFilesPerNode;
+    const ownedPerOwner = shape.ownedPerOwner ?? PLAN_LIMITS.maxOwnedFilesPerNode;
+    return Array.from({ length: total }, (_, i) => ({
+      nodeId: nodeId(i),
+      title: `Node ${i}`,
+      kind: "lane" as const,
+      ...(i >= 100 && i < 100 + fanNodes
+        ? { dependsOn: Array.from({ length: fanDeps }, (__, d) => nodeId(d)) }
+        : {}),
+      ...(i >= 120 && i < 120 + ownerNodes ? { ownedFiles: files(i, ownedPerOwner) } : {}),
+    }));
+  };
+
+  const expectInvalid = <A, E, R>(effect: Effect.Effect<A, E, R>, message: string) =>
+    Effect.gen(function* () {
+      const exit = yield* Effect.exit(effect);
+      expect(Exit.isFailure(exit)).toBe(true);
+      if (Exit.isFailure(exit)) {
+        expect(String(exit.cause)).toContain("PlanInvalid");
+        expect(String(exit.cause)).toContain(message);
+      }
+    });
+
+  it.effect("accepts a plan at every raised cap and rejects one over each", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT);
+    return Effect.gen(function* () {
+      const init = (
+        nodes: ReadonlyArray<ReturnType<typeof capPlanNodes>[number]>,
+        replace = false,
+      ) => initPlan({ rootThreadId: ROOT, callerId: ROOT, title: "Caps", replace, nodes });
+
+      yield* expectInvalid(init(capPlanNodes({ nodes: PLAN_LIMITS.maxNodes + 1 })), "250 nodes");
+      yield* expectInvalid(init(capPlanNodes({ fanNodes: 1, fanDeps: 65 })), "64 dependencies");
+      yield* expectInvalid(init(capPlanNodes({ ownedPerOwner: 129 })), "128 patterns per node");
+      yield* expectInvalid(
+        init(
+          capPlanNodes({
+            fanNodes: PLAN_LIMITS.maxEdges / PLAN_LIMITS.maxDependsOnPerNode + 1,
+            fanDeps: PLAN_LIMITS.maxDependsOnPerNode,
+          }).map((node, i) => (i === 116 ? { ...node, dependsOn: [nodeId(0)] } : node)),
+        ),
+        "1024 edges",
+      );
+      yield* expectInvalid(
+        init(
+          capPlanNodes({
+            ownerNodes: PLAN_LIMITS.maxOwnedFilesPerPlan / PLAN_LIMITS.maxOwnedFilesPerNode + 1,
+            ownedPerOwner: PLAN_LIMITS.maxOwnedFilesPerNode,
+          }),
+        ),
+        "1024 owned file patterns total",
+      );
+
+      const view = yield* init(capPlanNodes());
+      expect(view.nodes).toHaveLength(PLAN_LIMITS.maxNodes);
+      expect(view.edges).toHaveLength(PLAN_LIMITS.maxEdges);
+      expect(view.gate.valid).toBe(true);
+      expect(view.nodes.reduce((sum, node) => sum + node.ownedFiles.length, 0)).toBe(
+        PLAN_LIMITS.maxOwnedFilesPerPlan,
+      );
+      yield* decodePlanView(view);
+      expect(Buffer.byteLength(JSON.stringify(view), "utf8")).toBeLessThan(PLAN_VIEW_MAX_BYTES);
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("returns PlanInvalid for quote-heavy ownedFiles that overflow owned_json", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT);
+    return Effect.gen(function* () {
+      const quoteHeavy = (count: number, quotes: number) =>
+        Array.from(
+          { length: count },
+          (_, i) => `p${String(i).padStart(3, "0")}/${'"'.repeat(quotes)}`,
+        );
+      const tooBig = quoteHeavy(PLAN_LIMITS.maxOwnedFilesPerNode, 114);
+      expect(JSON.stringify(tooBig).length).toBeGreaterThan(24_000);
+      const fits = quoteHeavy(PLAN_LIMITS.maxOwnedFilesPerNode, 60);
+      expect(JSON.stringify(fits).length).toBeLessThanOrEqual(24_000);
+
+      yield* expectInvalid(
+        initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Quotes",
+          nodes: [{ nodeId: "big", title: "Big", kind: "lane", ownedFiles: tooBig }],
+        }),
+        "more than 24000 characters",
+      );
+
+      const view = yield* initPlan({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        title: "Quotes",
+        nodes: [{ nodeId: "ok", title: "Ok", kind: "lane", ownedFiles: fits }],
+      });
+      expect(view.nodes[0]!.ownedFiles).toHaveLength(PLAN_LIMITS.maxOwnedFilesPerNode);
+
+      yield* expectInvalid(
+        addPlanNode({
+          rootThreadId: ROOT,
+          node: { nodeId: "added", title: "Added", kind: "lane", ownedFiles: tooBig },
+        }),
+        "more than 24000 characters",
+      );
+      yield* expectInvalid(
+        updatePlanNode({ rootThreadId: ROOT, nodeId: "ok", ownedFiles: tooBig }),
+        "more than 24000 characters",
+      );
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("rejects whole-repo ownedFiles on new writes only", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT);
+    return Effect.gen(function* () {
+      for (const pattern of ["**", "*/**", "**/*"]) {
+        yield* expectInvalid(
+          initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Broad",
+            nodes: [{ nodeId: "broad", title: "Broad", kind: "lane", ownedFiles: [pattern] }],
+          }),
+          "whole repository",
+        );
+      }
+
+      const view = yield* initPlan({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        title: "Anchored",
+        nodes: [
+          {
+            nodeId: "cargo",
+            title: "Cargo",
+            kind: "lane",
+            ownedFiles: ["**/Cargo.toml", "crates/*/src/a.rs"],
+          },
+        ],
+      });
+      expect(view.nodes[0]!.ownedFiles).toEqual(["**/Cargo.toml", "crates/*/src/a.rs"]);
+
+      yield* expectInvalid(
+        addPlanNode({
+          rootThreadId: ROOT,
+          node: { nodeId: "added", title: "Added", kind: "lane", ownedFiles: ["**"] },
+        }),
+        "whole repository",
+      );
+      yield* expectInvalid(
+        updatePlanNode({ rootThreadId: ROOT, nodeId: "cargo", ownedFiles: ["*/**"] }),
+        "whole repository",
+      );
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("keeps stored whole-repo patterns and broad policy pathGlobs usable", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT);
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const planId = `plan_${"b".repeat(20)}`;
+      yield* store.plans.init({
+        planId,
+        rootThreadId: ROOT,
+        title: "Legacy",
+        createdBy: ROOT,
+        policy: { rules: [], builtins: [] },
+        nodes: [{ nodeId: "legacy", title: "Legacy", kind: "lane", ownedFiles: ["**"] }],
+        edges: [],
+      });
+
+      const snap = (yield* store.plans.getSnapshot(planId))!;
+      const decoded = yield* decodePlanView(buildPlanView(snap));
+      expect(decoded.nodes[0]!.ownedFiles).toEqual(["**"]);
+
+      const edited = yield* updatePlanNode({
+        rootThreadId: ROOT,
+        planId,
+        nodeId: "legacy",
+        notes: "still editable",
+      });
+      expect(edited.node.ownedFiles).toEqual(["**"]);
+
+      const updated = yield* updatePlanPolicy({
+        rootThreadId: ROOT,
+        planId,
+        policy: {
+          rules: [
+            {
+              id: "broad-glob",
+              description: "Applies everywhere",
+              pattern: "TODO",
+              pathGlob: "**",
+              scope: "added_lines",
+            },
+          ],
+          builtins: [],
+        },
+      });
+      expect(updated.policy.rules[0]!.pathGlob).toBe("**");
+    }).pipe(Effect.provide(env(world)));
+  });
 });

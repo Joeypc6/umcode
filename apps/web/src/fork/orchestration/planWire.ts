@@ -3,21 +3,21 @@ import * as Schema from "effect/Schema";
 /** @public */
 export const PLAN_API_VERSION = 1;
 /** @public */
-export const PLAN_VIEW_MAX_BYTES = 1_048_576;
+export const PLAN_VIEW_MAX_BYTES = 4 * 1024 * 1024;
 const PLAN_VIEW_JSON_EXPANSION = 6;
 
 /** @public */
 export const PLAN_LIMITS = {
-  maxNodes: 100,
+  maxNodes: 250,
   maxPlanTitle: 80,
   maxNodeTitle: 80,
   maxNodeNotesStored: 1000,
   maxNodeNotesView: 80,
   maxArtifactPath: 100,
-  maxDependsOnPerNode: 16,
-  maxEdges: 256,
-  maxOwnedFilesPerNode: 32,
-  maxOwnedFilesPerPlan: 160,
+  maxDependsOnPerNode: 64,
+  maxEdges: 1024,
+  maxOwnedFilesPerNode: 128,
+  maxOwnedFilesPerPlan: 1024,
   maxPatternLength: 120,
   maxPatternSegments: 16,
   maxWildcardsPerPattern: 6,
@@ -794,7 +794,7 @@ export const computePlanViewMaxBytes = (
     limits.maxOwnedFilesPerPlan * 4 +
     limits.maxInterfaceRefsPerPlan * 84 +
     limits.maxFindings * (392 + 2 * limits.maxViewIdBytes) +
-    limits.maxDecisions * (2560 + 2 * limits.maxViewIdBytes) +
+    limits.maxDecisions * (1216 + limits.maxDependsOnPerNode * 84 + 2 * limits.maxViewIdBytes) +
     (limits.maxGateErrors + limits.maxGateWarnings) * 1100 +
     limits.maxPolicyRules * 140;
 

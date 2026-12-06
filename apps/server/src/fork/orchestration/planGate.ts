@@ -63,7 +63,7 @@ export interface ParsedOwnedPattern {
   readonly kind: "file" | "directory" | "glob";
   readonly wildcardCount: number;
   readonly hasLeadingWildcard: boolean;
-  readonly firstLiteral: string | null;
+  readonly literalPrefix: readonly string[];
 }
 
 export type ParsePatternResult =
@@ -127,6 +127,7 @@ export interface ReadySetResult {
 }
 
 const WS_RE = /\s/u;
+const WILDCARD_ONLY_SEGMENT_RE = /^\*+$/;
 const SEG_INF = SEGMENT_MAX_LENGTH + 1;
 const PATH_INF = PATH_MAX_LENGTH + 1;
 
@@ -260,8 +261,8 @@ export const parseOwnedPattern = (raw: string): ParsePatternResult => {
     return { ok: false, reason: `pattern exceeds ${PATTERN_MAX_WILDCARDS} wildcards` };
   }
 
-  const firstSeg = segments[0]!;
-  const hasLeadingWildcard = hasWildcardChars(firstSeg);
+  const firstWildcard = segments.findIndex(hasWildcardChars);
+  const hasLeadingWildcard = firstWildcard === 0;
   const kind: ParsedOwnedPattern["kind"] =
     wildcardCount === 0 ? "file" : isDirShorthand ? "directory" : "glob";
 
@@ -273,9 +274,34 @@ export const parseOwnedPattern = (raw: string): ParsePatternResult => {
       kind,
       wildcardCount,
       hasLeadingWildcard,
-      firstLiteral: hasLeadingWildcard ? null : firstSeg,
+      literalPrefix: firstWildcard === -1 ? segments : segments.slice(0, firstWildcard),
     },
   };
+};
+
+export const isWholeRepoPattern = (pattern: ParsedOwnedPattern): boolean =>
+  pattern.segments.every((segment) => WILDCARD_ONLY_SEGMENT_RE.test(segment));
+
+export const canonicalizeNewOwnedPatterns = (
+  patterns: readonly string[],
+):
+  | { readonly ok: true; readonly patterns: readonly string[] }
+  | { readonly ok: false; readonly index: number; readonly reason: string } => {
+  for (let i = 0; i < patterns.length; i++) {
+    const parsed = parseOwnedPattern(patterns[i]!);
+    if (parsed.ok && isWholeRepoPattern(parsed.pattern)) {
+      return { ok: false, index: i, reason: "pattern matches the whole repository" };
+    }
+  }
+  return canonicalizeOwnedPatterns(patterns);
+};
+
+const literalPrefixesCompatible = (a: ParsedOwnedPattern, b: ParsedOwnedPattern): boolean => {
+  const shared = Math.min(a.literalPrefix.length, b.literalPrefix.length);
+  for (let i = 0; i < shared; i++) {
+    if (a.literalPrefix[i] !== b.literalPrefix[i]) return false;
+  }
+  return true;
 };
 
 export const canonicalizeOwnedPatterns = (
@@ -712,13 +738,7 @@ export const patternsOverlap = (
   const patA = resolvePattern(a);
   const patB = resolvePattern(b);
   if (patA === null || patB === null) return false;
-  if (
-    !patA.hasLeadingWildcard &&
-    !patB.hasLeadingWildcard &&
-    patA.firstLiteral !== patB.firstLiteral
-  ) {
-    return false;
-  }
+  if (!literalPrefixesCompatible(patA, patB)) return false;
   return pathMinLen(patA.segments, patB.segments, budget, memo) <= PATH_MAX_LENGTH;
 };
 
@@ -938,13 +958,7 @@ export const validatePlanGate1 = (
         for (let pj = 0; pj < patsB.length && !budget.exceeded; pj++) {
           const patB = patsB[pj];
           if (!patB) continue;
-          if (
-            !patA.hasLeadingWildcard &&
-            !patB.hasLeadingWildcard &&
-            patA.firstLiteral !== patB.firstLiteral
-          ) {
-            continue;
-          }
+          if (!literalPrefixesCompatible(patA, patB)) continue;
           if (pathMinLen(patA.segments, patB.segments, budget, segMemo) <= PATH_MAX_LENGTH) {
             collisions.push([pi, pj]);
             if (collisions.length >= GATE_COLLISION_PATTERNS_LIMIT) break;

@@ -4,11 +4,13 @@ import {
   GATE_DP_BUDGET,
   GATE_ERROR_LIMIT,
   GATE_WARNING_LIMIT,
+  canonicalizeNewOwnedPatterns,
   canonicalizeOwnedPatterns,
   compareUtf8,
   computeGateDelta,
   createGateBudget,
   gateDeltaAllowsWrite,
+  isWholeRepoPattern,
   matchesOwnedPattern,
   normalizeRepoPath,
   parseOwnedPattern,
@@ -39,7 +41,7 @@ describe("planGate grammar & paths", () => {
     if (bracketed.ok) {
       expect(bracketed.pattern.canonical).toBe("app/[id]/page.tsx");
       expect(bracketed.pattern.kind).toBe("file");
-      expect(bracketed.pattern.firstLiteral).toBe("app");
+      expect(bracketed.pattern.literalPrefix).toEqual(["app", "[id]", "page.tsx"]);
       expect(bracketed.pattern.hasLeadingWildcard).toBe(false);
     }
 
@@ -60,7 +62,7 @@ describe("planGate grammar & paths", () => {
     if (sixWildcards.ok) {
       expect(sixWildcards.pattern.wildcardCount).toBe(6);
       expect(sixWildcards.pattern.hasLeadingWildcard).toBe(true);
-      expect(sixWildcards.pattern.firstLiteral).toBeNull();
+      expect(sixWildcards.pattern.literalPrefix).toEqual([]);
     }
 
     expect(parseOwnedPattern("a/x *").ok).toBe(true);
@@ -522,5 +524,133 @@ describe("planGate budget, performance, and readySet", () => {
     const tiny = createGateBudget(5);
     expect(segMinLen("a*b", "a*b", tiny)).toBe(Infinity);
     expect(tiny.exceeded).toBe(true);
+  });
+});
+
+describe("planGate literal-prefix prefilter", () => {
+  it("records every leading wildcard-free segment", () => {
+    const prefixOf = (raw: string) => {
+      const parsed = parseOwnedPattern(raw);
+      if (!parsed.ok) throw new Error(parsed.reason);
+      return parsed.pattern.literalPrefix;
+    };
+    expect(prefixOf("crates/sunrise-sim/src/**")).toEqual(["crates", "sunrise-sim", "src"]);
+    expect(prefixOf("crates/*/src/a.rs")).toEqual(["crates"]);
+    expect(prefixOf("crates/sunrise-sim/")).toEqual(["crates", "sunrise-sim"]);
+    expect(prefixOf("**/Cargo.toml")).toEqual([]);
+    expect(prefixOf("Cargo.toml")).toEqual(["Cargo.toml"]);
+  });
+
+  it("separates patterns that share only a first segment without running the DP", () => {
+    const budget = createGateBudget();
+    expect(patternsOverlap("crates/a/src/lib.rs", "crates/b/src/lib.rs", budget)).toBe(false);
+    expect(budget.used).toBe(0);
+    expect(patternsOverlap("crates/a/**", "crates/*/src/lib.rs", budget)).toBe(true);
+    expect(patternsOverlap("crates/a/src/lib.rs", "crates/a/src/lib.rs/**", budget)).toBe(true);
+    expect(patternsOverlap("crates/a/**", "crates/a", budget)).toBe(true);
+  });
+
+  it("keeps a 100-node Rust-shaped plan with 320+ patterns inside GATE_DP_BUDGET", () => {
+    const crate = "crates/sunrise-sim";
+    const nodes: GateNodeInput[] = [];
+    let patterns = 0;
+    for (let i = 0; i < 100; i++) {
+      const ownedFiles = [
+        `${crate}/src/engine/world/m${i}/**`,
+        `${crate}/src/engine/world/m${i}.rs`,
+        `${crate}/tests/engine/m${i}/**`,
+        `${crate}/benches/engine/m${i}/**`,
+        `${crate}/docs/engine/m${i}.md`,
+      ];
+      patterns += ownedFiles.length;
+      nodes.push(makeNode(`lane-${String(i).padStart(3, "0")}`, { ownedFiles }));
+    }
+    expect(patterns).toBeGreaterThanOrEqual(320);
+
+    const res = validatePlanGate1(nodes);
+    expect(res.valid).toBe(true);
+    expect(res.budgetExceeded).toBe(false);
+    expect(res.cellsUsed).toBe(0);
+
+    const withCrateGlobs = validatePlanGate1(
+      nodes.map((node, i) => ({
+        ...node,
+        ownedFiles: [`crates/*/src/g${i}/**`, ...node.ownedFiles.slice(1)],
+      })),
+    );
+    expect(withCrateGlobs.valid).toBe(true);
+    expect(withCrateGlobs.budgetExceeded).toBe(false);
+    expect(withCrateGlobs.cellsUsed).toBeLessThan(GATE_DP_BUDGET * 0.1);
+  });
+});
+
+describe("planGate whole-repo pattern rejection on new writes", () => {
+  it("rejects wildcard-only patterns and accepts anchored ones", () => {
+    for (const raw of ["**", "*", "*/**", "**/*", "**/**", "*/*", "**/*/**"]) {
+      const res = canonicalizeNewOwnedPatterns(["src/a.ts", raw]);
+      expect(res.ok, raw).toBe(false);
+      if (!res.ok) expect(res.index).toBe(1);
+    }
+    for (const raw of ["**/Cargo.toml", "crates/*/src/a.rs", "**/*.rs", "src/**", "??/**"]) {
+      expect(canonicalizeNewOwnedPatterns([raw]).ok, raw).toBe(true);
+    }
+  });
+
+  it("leaves parsing, matching and legacy canonicalization of broad patterns untouched", () => {
+    const parsed = parseOwnedPattern("**");
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(isWholeRepoPattern(parsed.pattern)).toBe(true);
+    expect(matchesOwnedPattern("**", "any/where/file.ts")).toBe(true);
+    expect(canonicalizeOwnedPatterns(["**", "*/**"]).ok).toBe(true);
+    expect(validatePlanGate1([makeNode("legacy", { ownedFiles: ["**"] })]).valid).toBe(true);
+  });
+});
+
+describe("planGate overlap property", () => {
+  it("agrees with exhaustive witness search over a bounded path universe", () => {
+    const vocab = ["a", "b", "aa", "ab", "ba", "bb"];
+    const paths: string[] = [];
+    let layer: string[] = [""];
+    for (let depth = 1; depth <= 4; depth++) {
+      layer = layer.flatMap((prefix) =>
+        vocab.map((seg) => (prefix === "" ? seg : `${prefix}/${seg}`)),
+      );
+      paths.push(...layer);
+    }
+    const forms = ["a", "b", "ab", "?", "*", "**", "a*", "*b", "a?", "?b"];
+
+    let seed = 0x2545f491;
+    const next = (bound: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed % bound;
+    };
+    const patterns = new Set<string>();
+    while (patterns.size < 250) {
+      const len = 1 + next(3);
+      patterns.add(Array.from({ length: len }, () => forms[next(forms.length)]!).join("/"));
+    }
+
+    const words = Math.ceil(paths.length / 32);
+    const matched = [...patterns].map((pattern) => {
+      const bits = new Uint32Array(words);
+      for (let i = 0; i < paths.length; i++) {
+        if (matchesOwnedPattern(pattern, paths[i]!)) bits[i >> 5]! |= 1 << (i & 31);
+      }
+      return { pattern, bits };
+    });
+
+    let overlapping = 0;
+    for (let i = 0; i < matched.length; i++) {
+      for (let j = i; j < matched.length; j++) {
+        const a = matched[i]!;
+        const b = matched[j]!;
+        let witness = false;
+        for (let w = 0; w < words && !witness; w++) witness = (a.bits[w]! & b.bits[w]!) !== 0;
+        const gate = patternsOverlap(a.pattern, b.pattern);
+        expect(gate, `${a.pattern} vs ${b.pattern}`).toBe(witness);
+        if (witness) overlapping++;
+      }
+    }
+    expect(overlapping).toBeGreaterThan(1000);
   });
 });
