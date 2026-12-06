@@ -629,15 +629,24 @@ const guidelineMeta = (row: RoleGuidelineRow | undefined) => {
   return { bytes, revision, cleared: revision > 0 && bytes === 0 };
 };
 
-const guidelineRow = (
-  rows: ReadonlyArray<RoleGuidelineRow>,
-  layer: "global" | "root",
-  slug: string,
-) => rows.find((row) => row.layer === layer && row.slug === slug);
+interface GuidelineRowIndex {
+  readonly global: ReadonlyMap<string, RoleGuidelineRow>;
+  readonly root: ReadonlyMap<string, RoleGuidelineRow>;
+}
 
-const guidelineDetail = (rows: ReadonlyArray<RoleGuidelineRow>, slug: string) => {
-  const global = guidelineRow(rows, "global", slug);
-  const root = guidelineRow(rows, "root", slug);
+const indexGuidelineRows = (rows: ReadonlyArray<RoleGuidelineRow>): GuidelineRowIndex => {
+  const global = new Map<string, RoleGuidelineRow>();
+  const root = new Map<string, RoleGuidelineRow>();
+  for (const row of rows) {
+    if (row.layer === "global") global.set(row.slug, row);
+    else root.set(row.slug, row);
+  }
+  return { global, root };
+};
+
+const guidelineDetail = (index: GuidelineRowIndex, slug: string) => {
+  const global = index.global.get(slug);
+  const root = index.root.get(slug);
   const defaultText = defaultRoleGuideline(slug);
   return {
     slug,
@@ -654,8 +663,8 @@ const guidelineDetail = (rows: ReadonlyArray<RoleGuidelineRow>, slug: string) =>
   } satisfies typeof GuidelineDetailEntry.Type;
 };
 
-const guidelineListEntry = (rows: ReadonlyArray<RoleGuidelineRow>, slug: string) => {
-  const { global, root, builtInDefault } = guidelineDetail(rows, slug);
+const guidelineListEntry = (index: GuidelineRowIndex, slug: string) => {
+  const { global, root, builtInDefault } = guidelineDetail(index, slug);
   const { text: _globalText, ...globalMeta } = global;
   const { text: _rootText, ...rootMeta } = root;
   return {
@@ -682,12 +691,12 @@ const handleGuidelines = Effect.fn("orchestration.guidelines")(function* (
   const rootThreadId = ThreadId.make(root);
   const roles = yield* loadRoles();
   if (input.action === "list") {
-    const rows = yield* store.listRoleGuidelines(root);
+    const index = indexGuidelineRows(yield* store.listRoleGuidelines(root));
     return {
       action: "list",
       rootThreadId,
       entries: ["*", ...roles.map((role) => role.slug)].map((slug) =>
-        guidelineListEntry(rows, slug),
+        guidelineListEntry(index, slug),
       ),
     } satisfies OrchGuidelinesResult;
   }
@@ -706,7 +715,7 @@ const handleGuidelines = Effect.fn("orchestration.guidelines")(function* (
       Effect.logWarning("Could not reread role guidelines after a write.", { error }),
     ),
     Effect.option,
-    Effect.map(Option.map((rows) => guidelineDetail(rows, slug))),
+    Effect.map(Option.map((rows) => guidelineDetail(indexGuidelineRows(rows), slug))),
   );
   if (input.action === "get") {
     const rows = yield* store.listRoleGuidelines(root);
@@ -714,6 +723,7 @@ const handleGuidelines = Effect.fn("orchestration.guidelines")(function* (
     const preview = yield* roleGuidelinesPreview({
       root,
       cwd: launch?.cwd ?? null,
+      rows,
       role: { slug, base: slug === "*" ? null : (role?.inheritsFrom ?? null) },
     }).pipe(
       Effect.map((rendered): typeof GuidelinesPreviewView.Type => ({
@@ -741,7 +751,7 @@ const handleGuidelines = Effect.fn("orchestration.guidelines")(function* (
     return {
       action: "get",
       rootThreadId,
-      entry: guidelineDetail(rows, slug),
+      entry: guidelineDetail(indexGuidelineRows(rows), slug),
       ...(Option.isSome(preview) ? { preview: preview.value } : {}),
     } satisfies OrchGuidelinesResult;
   }

@@ -327,6 +327,7 @@ export interface GuidelinesInput {
   readonly root: string | null;
   readonly cwd: string | null;
   readonly remote?: boolean | undefined;
+  readonly rows?: ReadonlyArray<RoleGuidelineRow> | undefined;
 }
 
 const sharedOf = (
@@ -344,7 +345,7 @@ export const guidelineContext = Effect.fn("OrchGuidelines.context")(function* (
   input: GuidelinesInput,
 ) {
   const store = yield* OrchStore;
-  const rows = yield* store.listRoleGuidelines(input.root);
+  const rows = input.rows ?? (yield* store.listRoleGuidelines(input.root));
   const memo = new Map<string, RepoSection>();
   const repoOf = Effect.fn("OrchGuidelines.repo")(function* (slug: string) {
     if (input.remote === true) return repoSection(slug, "remote");

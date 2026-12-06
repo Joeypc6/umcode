@@ -16,6 +16,7 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 
@@ -165,6 +166,12 @@ const scopeLayer = (threadId: string | undefined, client?: Client) =>
   } as never);
 
 type Input = Record<string, unknown>;
+const decodeSuccess = Schema.decodeUnknownSync(
+  OrchRolesToolkit.tools.t3_orch_guidelines.successSchema,
+);
+const decodeFailure = Schema.decodeUnknownSync(
+  OrchRolesToolkit.tools.t3_orch_guidelines.failureSchema,
+);
 
 const call = (threadId: string | undefined, input: Input, client?: Client) =>
   Effect.gen(function* () {
@@ -173,12 +180,20 @@ const call = (threadId: string | undefined, input: Input, client?: Client) =>
       .handle("t3_orch_guidelines", input as never)
       .pipe(Stream.unwrap, Stream.runCollect);
     const last = parts.at(-1)!;
-    const result = last.result as Record<string, any>;
+    if (last.isFailure) {
+      const failure = decodeFailure(last.result);
+      return {
+        isFailure: true as const,
+        result: failure,
+        code: failure.code,
+        message: failure.message,
+      };
+    }
     return {
-      isFailure: last.isFailure,
-      result,
-      code: String(result.code ?? ""),
-      message: String(result.message ?? ""),
+      isFailure: false as const,
+      result: decodeSuccess(last.result),
+      code: "",
+      message: "",
     };
   }).pipe(Effect.provide(scopeLayer(threadId, client)));
 
@@ -186,6 +201,7 @@ const ok = (threadId: string, input: Input, client?: Client) =>
   call(threadId, input, client).pipe(
     Effect.map((outcome) => {
       expect(outcome.isFailure, JSON.stringify(outcome.result)).toBe(false);
+      if (outcome.isFailure) throw new Error(outcome.message);
       return outcome.result;
     }),
   );
@@ -219,15 +235,15 @@ describe("t3_orch_guidelines list", () => {
       const listed = yield* ok(ROOT, { action: "list" });
       expect(listed.action).toBe("list");
       expect(listed.rootThreadId).toBe(ROOT);
-      const entries = listed.entries as ReadonlyArray<Record<string, any>>;
+      const entries = listed.entries!;
       expect(entries.map((entry) => entry.slug)).toEqual(["*", ...CATALOG_SLUGS]);
       expect(entries).toHaveLength(9);
       expect(JSON.stringify(entries)).not.toContain('"text"');
       const withDefault = entries.filter((entry) => entry.builtInDefault !== null);
       expect(withDefault).toHaveLength(7);
       for (const entry of withDefault) {
-        expect(entry.builtInDefault.matchesGlobal, entry.slug).toBe(true);
-        expect(entry.builtInDefault.bytes, entry.slug).toBe(
+        expect(entry.builtInDefault!.matchesGlobal, entry.slug).toBe(true);
+        expect(entry.builtInDefault!.bytes, entry.slug).toBe(
           new TextEncoder().encode(defaultRoleGuideline(entry.slug)!).length,
         );
         expect(entry.global.revision, entry.slug).toBe(1);
@@ -265,16 +281,16 @@ describe("t3_orch_guidelines list", () => {
           text: "",
           expectedRevision: 1,
         });
-        const before = (yield* ok(ROOT, { action: "list" })).entries as ReadonlyArray<any>;
+        const before = (yield* ok(ROOT, { action: "list" })).entries!;
         expect(before.map((entry) => entry.slug)).toContain("db-expert");
         yield* deleteRole("db-expert");
-        const during = (yield* ok(ROOT, { action: "list" })).entries as ReadonlyArray<any>;
+        const during = (yield* ok(ROOT, { action: "list" })).entries!;
         expect(during.map((entry) => entry.slug)).not.toContain("db-expert");
         expect((yield* rowsOf).some((row) => row.slug === "db-expert" && row.revision === 2)).toBe(
           true,
         );
         yield* saveRole("db-expert", { label: "DB expert", chain: [], expectedRevision: 0 });
-        const after = (yield* ok(ROOT, { action: "list" })).entries as ReadonlyArray<any>;
+        const after = (yield* ok(ROOT, { action: "list" })).entries!;
         expect(after.find((entry) => entry.slug === "db-expert")).toMatchObject({
           root: { bytes: 0, revision: 2, cleared: true },
           builtInDefault: null,
@@ -298,10 +314,10 @@ describe("t3_orch_guidelines get", () => {
           root: { text: "", bytes: 0, revision: 0, cleared: false },
           builtInDefault: { text: lead, matchesGlobal: true },
         });
-        expect(got.preview.role).toBe("lead");
-        expect(got.preview.rendered).toContain('<role_guidelines role="lead"');
-        expect(got.preview.rendered).toContain(lead.split("\n")[0]);
-        const sections = got.preview.sections as ReadonlyArray<Record<string, any>>;
+        expect(got.preview!.role).toBe("lead");
+        expect(got.preview!.rendered).toContain('<role_guidelines role="lead"');
+        expect(got.preview!.rendered).toContain(lead.split("\n")[0]);
+        const sections = got.preview!.sections;
         for (const section of sections) {
           expect(Object.keys(section).toSorted()).toEqual(
             ["applies", "bytes", "inherited", "layer", "path", "revision", "status"].toSorted(),
@@ -324,11 +340,11 @@ describe("t3_orch_guidelines get", () => {
     Effect.gen(function* () {
       yield* setup;
       const got = yield* ok(NESTED, { action: "get", slug: "implementer" });
-      const repo = (got.preview.sections as ReadonlyArray<Record<string, any>>).find(
+      const repo = got.preview!.sections.find(
         (section) => section.layer === "repo" && section.applies === "implementer",
       );
       expect(repo).toMatchObject({ status: "ok", path: ".umcode/roles/implementer.md" });
-      expect(got.preview.rendered).toContain(REPO_MARKER);
+      expect(got.preview!.rendered).toContain(REPO_MARKER);
     }).pipe(provide(world())),
   );
 
@@ -336,16 +352,16 @@ describe("t3_orch_guidelines get", () => {
     Effect.gen(function* () {
       yield* setup;
       const got = yield* ok(ROOT, { action: "get", slug: "*" });
-      expect(got.entry.slug).toBe("*");
-      expect(got.entry.builtInDefault).toMatchObject({ text: defaultRoleGuideline("*") });
-      const sections = got.preview.sections as ReadonlyArray<Record<string, any>>;
+      expect(got.entry!.slug).toBe("*");
+      expect(got.entry!.builtInDefault).toMatchObject({ text: defaultRoleGuideline("*") });
+      const sections = got.preview!.sections;
       expect(sections.length).toBeGreaterThan(0);
       for (const section of sections) {
         expect(["global", "root"]).toContain(section.layer);
         expect(section.applies).toBe("*");
         expect(section.inherited).toBe(false);
       }
-      expect(got.preview.rendered).not.toContain(REPO_MARKER);
+      expect(got.preview!.rendered).not.toContain(REPO_MARKER);
     }).pipe(provide(world())),
   );
 
@@ -386,13 +402,13 @@ describe("t3_orch_guidelines set", () => {
         expectedRevision: 0,
       });
       expect(root.written).toEqual({ scope: "root", slug: "implementer", bytes: 12, revision: 1 });
-      expect(root.entry.root).toEqual({
+      expect(root.entry?.root).toEqual({
         text: "- Tree rule.",
         bytes: 12,
         revision: 1,
         cleared: false,
       });
-      expect(root.entry.global.revision).toBe(1);
+      expect(root.entry?.global.revision).toBe(1);
       const global = yield* ok(ROOT, {
         action: "set",
         slug: "implementer",
@@ -406,9 +422,9 @@ describe("t3_orch_guidelines set", () => {
         bytes: 14,
         revision: 2,
       });
-      expect(global.entry.global.text).toBe("- Global rule.");
-      expect(global.entry.builtInDefault.matchesGlobal).toBe(false);
-      expect(global.entry.root.text).toBe("- Tree rule.");
+      expect(global.entry?.global.text).toBe("- Global rule.");
+      expect(global.entry?.builtInDefault?.matchesGlobal).toBe(false);
+      expect(global.entry?.root.text).toBe("- Tree rule.");
     }).pipe(provide(world())),
   );
 
@@ -452,7 +468,7 @@ describe("t3_orch_guidelines set", () => {
         expectedRevision: 1,
       });
       expect(cleared.written).toEqual({ scope: "root", slug: "tester", bytes: 0, revision: 2 });
-      expect(cleared.entry.root).toEqual({ text: "", bytes: 0, revision: 2, cleared: true });
+      expect(cleared.entry?.root).toEqual({ text: "", bytes: 0, revision: 2, cleared: true });
     }).pipe(provide(world())),
   );
 
@@ -535,7 +551,7 @@ describe("t3_orch_guidelines reset_default", () => {
           expectedRevision: 1,
         });
         const edited = yield* ok(ROOT, { action: "get", slug: "implementer" });
-        expect(edited.entry.builtInDefault.matchesGlobal).toBe(false);
+        expect(edited.entry?.builtInDefault?.matchesGlobal).toBe(false);
         const reset = yield* ok(ROOT, {
           action: "reset_default",
           slug: "implementer",
@@ -548,8 +564,8 @@ describe("t3_orch_guidelines reset_default", () => {
           bytes: new TextEncoder().encode(text).length,
           revision: 3,
         });
-        expect(reset.entry.global).toMatchObject({ text, revision: 3 });
-        expect(reset.entry.builtInDefault.matchesGlobal).toBe(true);
+        expect(reset.entry?.global).toMatchObject({ text, revision: 3 });
+        expect(reset.entry?.builtInDefault?.matchesGlobal).toBe(true);
         const stale = yield* refused(ROOT, {
           action: "reset_default",
           slug: "implementer",
@@ -563,7 +579,7 @@ describe("t3_orch_guidelines reset_default", () => {
           scope: "global",
           expectedRevision: 3,
         });
-        expect(again.written.revision).toBe(4);
+        expect(again.written?.revision).toBe(4);
       }).pipe(provide(world())),
   );
 
@@ -845,6 +861,22 @@ const jsonLines = (text: string) =>
     .filter((line) => line.startsWith("data: ") || line.startsWith("{"))
     .map((line) => JSON.parse(line.replace(/^data: /u, "")) as { id?: number });
 
+interface RpcEnvelope {
+  readonly id?: unknown;
+  readonly error?: unknown;
+  readonly result?: {
+    readonly isError?: boolean;
+    readonly tools?: ReadonlyArray<{ readonly name: string }>;
+    readonly structuredContent?: Record<string, unknown>;
+  };
+}
+
+const rpcEnvelope = (text: string): RpcEnvelope => {
+  const message = jsonLines(text).find((entry) => entry.id === 2);
+  if (message === undefined) throw new Error(`Missing JSON-RPC response 2 in ${text}`);
+  return message as RpcEnvelope;
+};
+
 const mcpSession = (httpClient: HttpClient.HttpClient, token: string, exposure?: string) =>
   Effect.gen(function* () {
     const headers = {
@@ -874,19 +906,17 @@ const mcpSession = (httpClient: HttpClient.HttpClient, token: string, exposure?:
         })
         .pipe(
           Effect.flatMap((response) => response.text),
-          Effect.map((text): any => jsonLines(text).find((message) => message.id === 2)),
+          Effect.map(rpcEnvelope),
         );
     const call = (name: string, args: object) => rpc("tools/call", { name, arguments: args });
     return {
       tools: rpc("tools/list", {}).pipe(
-        Effect.map((body) =>
-          (body.result.tools as ReadonlyArray<{ name: string }>).map((tool) => tool.name),
-        ),
+        Effect.map((body) => (body.result?.tools ?? []).map((tool) => tool.name)),
       ),
       call,
       search: call("tool_search", { query: "role guidelines" }).pipe(
         Effect.map((body) =>
-          (body.result.structuredContent.tools as ReadonlyArray<{ name: string }>).map(
+          ((body.result?.structuredContent?.tools as ReadonlyArray<{ name: string }>) ?? []).map(
             (tool) => tool.name,
           ),
         ),
@@ -988,7 +1018,7 @@ const serveMcp = HttpRouter.serve(McpHttpServer.layer, {
   Layer.build,
 );
 
-const rejected = (outcome: any) => {
+const rejected = (outcome: RpcEnvelope) => {
   expect(outcome.error !== undefined || outcome.result?.isError === true).toBe(true);
   expect(JSON.stringify(outcome)).toMatch(/not found|Orchestration Mode/i);
 };
@@ -1021,9 +1051,9 @@ describe("t3_orch_guidelines through the real MCP server", () => {
           expect(yield* proxying.search, token).toContain("t3_orch_guidelines");
 
           const listed = yield* eager.call("t3_orch_guidelines", { action: "list" });
-          expect(listed.result.structuredContent.entries, token).toHaveLength(9);
+          expect(decodeSuccess(listed.result?.structuredContent).entries, token).toHaveLength(9);
           const viaProxy = yield* proxying.proxy({ action: "get", slug: "lead" });
-          expect(viaProxy.result.structuredContent.entry.slug, token).toBe("lead");
+          expect(decodeSuccess(viaProxy.result?.structuredContent).entry?.slug, token).toBe("lead");
         }
         const root = yield* mcpSession(httpClient, "root");
         const direct = yield* root.call("t3_orch_guidelines", {
@@ -1033,7 +1063,7 @@ describe("t3_orch_guidelines through the real MCP server", () => {
           text: "- Direct.",
           expectedRevision: 0,
         });
-        expect(direct.result.structuredContent.written).toMatchObject({
+        expect(decodeSuccess(direct.result?.structuredContent).written).toMatchObject({
           scope: "root",
           revision: 1,
         });
@@ -1045,7 +1075,9 @@ describe("t3_orch_guidelines through the real MCP server", () => {
           text: "- Deferred.",
           expectedRevision: 1,
         });
-        expect(deferredSet.result.structuredContent.written).toMatchObject({ revision: 2 });
+        expect(decodeSuccess(deferredSet.result?.structuredContent).written).toMatchObject({
+          revision: 2,
+        });
         const rows = yield* guidelineRows;
         expect(rows.find((row) => row.layer === "root" && row.slug === "tester")).toMatchObject({
           text: "- Deferred.",

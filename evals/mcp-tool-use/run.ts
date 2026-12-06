@@ -240,6 +240,8 @@ const McpToolUseExpect = Schema.Struct({
   notCalls: Schema.optional(Schema.Array(Schema.String)),
   /** First calls of these tools happen in this order. */
   order: Schema.optional(Schema.Array(Schema.String)),
+  /** First matching calls (tool + args + optional success) happen in this order. */
+  callOrder: Schema.optional(Schema.Array(McpToolUseExpectedCall)),
   /**
    * One `args`-style value per new top-level thread the agent asks for, by `t3_thread_launch` or a
    * `create_threads` entry. Each matches a different thread's request; no other thread is asked for.
@@ -354,10 +356,7 @@ export const McpToolUseCase = Schema.Struct({
     role: Schema.Literals(["top", "delegated-child", "native-subagent"]),
     /** Runs only on this harness, for cases whose right answer depends on it. */
     harness: Schema.optional(Schema.Literals(["claude", "codex"])),
-    /**
-     * The thread leads an orchestration tree (Claude only): T3 appends the lead's instructions
-     * and lists the tree tools (`t3_orch_roles`, `t3_orch_delegate`, `t3_orch_guidelines`).
-     */
+    /** Claude-only lead tree mode: appends lead instructions and lists the tree tools. */
     tree: Schema.optional(Schema.Literal("lead")),
     /** The Linked environments beta is on, so T3 lists its link tools. */
     linkedEnvironments: Schema.optional(Schema.Boolean),
@@ -2620,15 +2619,16 @@ export const gradeSample = (
   // `tool` may list alternatives, as in "link_pull_request|watch_pull_request"; counts add up.
   const count = (tool: string) =>
     calls.filter((call) => tool.split("|").includes(call.tool)).length;
-  const found = ({ tool, args = {}, argsAnyOf, success }: McpToolUseCall, among = calls) =>
-    among.some(
-      (call) =>
-        tool.split("|").includes(call.tool) &&
-        (success === undefined || call.failed === false) &&
-        matches(args, call.input) &&
-        (argsAnyOf === undefined ||
-          argsAnyOf.some((alternative) => matches(alternative, call.input))),
-    );
+  const matchesCall = (
+    { tool, args = {}, argsAnyOf, success }: McpToolUseCall,
+    call: (typeof calls)[number],
+  ) =>
+    tool.split("|").includes(call.tool) &&
+    (success === undefined || call.failed === false) &&
+    matches(args, call.input) &&
+    (argsAnyOf === undefined || argsAnyOf.some((alternative) => matches(alternative, call.input)));
+  const found = (expected: McpToolUseCall, among = calls) =>
+    among.some((call) => matchesCall(expected, call));
   const label = ({ tool, args }: McpToolUseCall) => (args ? `${tool} ${valueText(args)}` : tool);
   for (const call of expect.calls ?? []) add(`calls ${label(call)}`, found(call));
   if (expect.distinctCalls !== undefined) {
@@ -2667,6 +2667,13 @@ export const gradeSample = (
     const firsts = expect.order.map((tool) => calls.findIndex((call) => call.tool === tool));
     const inOrder = firsts.every((at, i) => at > (firsts[i - 1] ?? -1));
     add(`order ${expect.order.join(" > ")}`, inOrder);
+  }
+  if (expect.callOrder !== undefined) {
+    const firsts = expect.callOrder.map((expected) =>
+      calls.findIndex((call) => matchesCall(expected, call)),
+    );
+    const inOrder = firsts.every((at, i) => at > (firsts[i - 1] ?? -1));
+    add(`callOrder ${expect.callOrder.map(label).join(" > ")}`, inOrder);
   }
   for (const [t, n] of Object.entries(expect.minCalls ?? {}))
     add(`minCalls ${t} >= ${n}`, count(t) >= n);

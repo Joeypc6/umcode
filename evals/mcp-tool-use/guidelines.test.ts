@@ -50,9 +50,13 @@ const template = {
 };
 
 const run = (
-  calls: ReadonlyArray<{ readonly tool: string; readonly input: Record<string, unknown> }>,
+  calls: ReadonlyArray<{
+    readonly tool: string;
+    readonly input: Record<string, unknown>;
+    readonly failed?: boolean;
+  }>,
 ): SampleRun => ({
-  calls: calls.map((call, step) => ({ step, ...call, failed: false, output: "" })),
+  calls: calls.map(({ failed = false, ...call }, step) => ({ step, ...call, failed, output: "" })),
   text: "",
   finalText: "",
   stopReason: "end_turn",
@@ -86,13 +90,18 @@ it("gives the positive case distinct global and root revisions in the get result
   const mock = positive.setup.mocks?.t3_orch_guidelines as {
     readonly $byArgs: ReadonlyArray<{
       readonly args: Record<string, unknown>;
-      readonly result: any;
+      readonly result: {
+        readonly entry?: {
+          readonly global: { readonly revision: number };
+          readonly root: { readonly revision: number };
+        };
+      };
     }>;
   };
   const got = mock.$byArgs.find((entry) => entry.args.action === "get")!.result;
-  assert.equal(got.entry.global.revision, 2);
-  assert.equal(got.entry.root.revision, 0);
-  assert.notEqual(got.entry.global.revision, got.entry.root.revision);
+  assert.equal(got.entry?.global.revision, 2);
+  assert.equal(got.entry?.root.revision, 0);
+  assert.notEqual(got.entry?.global.revision, got.entry?.root.revision);
 });
 
 it("passes a get followed by a root set carrying the root revision", () => {
@@ -100,9 +109,15 @@ it("passes a get followed by a root set carrying the root revision", () => {
   assert.isTrue(
     passes(positive, { tool: "t3_orch_guidelines", input: { action: "list" } }, get, set({})),
   );
+  assert.isTrue(passes(positive, { ...get, failed: true }, get, set({})));
 });
 
-it("fails a set that carries the global revision, a global write, or no read first", () => {
+it("fails reversed order, failed reads, wrong revision, global writes, or missing package filter", () => {
+  assert.isFalse(passes(positive, set({}), get));
+  assert.isFalse(passes(positive, set({}), get, set({})));
+  assert.isFalse(passes(positive, { ...get, failed: true }, set({})));
+  assert.isFalse(passes(positive, get, { ...set({}), failed: true }));
+  assert.isFalse(passes(positive, get, set({ text: "- Run `pnpm test` before reporting done." })));
   assert.isFalse(passes(positive, get, set({ expectedRevision: 2 })));
   assert.isFalse(passes(positive, get, set({ scope: "global", expectedRevision: 2 })));
   assert.isFalse(passes(positive, get, set({ scope: "global" })));
