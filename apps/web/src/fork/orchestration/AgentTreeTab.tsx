@@ -1,5 +1,4 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
-import { useAtomSet } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   AuthOrchestrationOperateScope,
@@ -39,7 +38,7 @@ import {
   layoutAgentTree,
   type PositionedAgentNode,
 } from "./agentTreeLayout";
-import { agentCancelAtom } from "./clientAtoms";
+import { cancelAgentNow } from "./clientAtoms";
 import { formatRelativeTime, isActiveTreeNode, needsAttentionTreeNode } from "./deckState";
 import { QuestionsFromChildrenChip, WaitingOnParentMark } from "./QuestionMarks";
 import { ROLE_TINT_COLOR, RoleGlyph } from "./roles/RoleGlyph";
@@ -117,7 +116,6 @@ export function AgentTreeTab({
   readonly onRefreshOps: () => void;
 }) {
   const canOperate = useEnvironmentScope(root.environmentId, AuthOrchestrationOperateScope);
-  const cancel = useAtomSet(agentCancelAtom, { mode: "promiseExit" });
   const [filter, setFilter] = useState<AgentTreeFilter>("active");
   const [query, setQuery] = useState("");
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
@@ -142,7 +140,7 @@ export function AgentTreeTab({
 
   const searching = query.trim().length > 0;
   const view = viewAgentTree(buildForest(tree), root.threadId, { filter, query, expanded });
-  const layout = layoutAgentTree(view.root, collapsed);
+  const layout = layoutAgentTree(view.root, searching ? new Set() : collapsed);
   const liveRoot = view.root;
   const lonelyRoot = liveRoot !== null && liveRoot.children.length === 0;
   const showNote = lonelyRoot;
@@ -161,27 +159,22 @@ export function AgentTreeTab({
     const taskId = node.taskId;
     if (taskId === null) return;
     setStopping((current) => new Set(current).add(taskId));
-    const exit = await cancel({ threadId: root.threadId, taskId });
+    const result = await cancelAgentNow({ threadId: root.threadId, taskId });
     setStopping((current) => {
       const next = new Set(current);
       next.delete(taskId);
       return next;
     });
-    if (exit._tag === "Success" && exit.value._tag === "Done") {
+    if (result._tag === "Done") {
       onRefreshOps();
       return;
     }
     toastManager.add({
       type: "error",
       title: `Could not stop ${node.title}`,
-      description:
-        exit._tag === "Failure"
-          ? "Could not reach the server."
-          : exit.value._tag === "Failed"
-            ? exit.value.message
-            : "It already finished.",
+      description: result._tag === "Failed" ? result.message : "It already finished.",
     });
-    if (exit._tag === "Success") onRefreshOps();
+    if (result._tag === "Stale") onRefreshOps();
   };
 
   const startPan = (event: PointerEvent<HTMLDivElement>) => {

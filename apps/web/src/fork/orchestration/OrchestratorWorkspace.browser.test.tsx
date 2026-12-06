@@ -147,6 +147,7 @@ interface Stub {
   puts: Array<Record<string, unknown>>;
   cancels: Array<string>;
   cancelReply: { status: number; body: object };
+  cancelHold: Promise<void> | undefined;
   pushModes: (event: object) => void;
 }
 
@@ -208,6 +209,7 @@ function installStub(rootId: string): Stub & Disposable {
     puts: [],
     cancels: [],
     cancelReply: { status: 200, body: { version: 1, ok: true } },
+    cancelHold: undefined,
     pushModes: (event) =>
       modesController?.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`)),
   };
@@ -284,6 +286,7 @@ function installStub(rootId: string): Stub & Disposable {
     );
     if (cancelMatch !== null && request.method === "POST") {
       active.cancels.push(decodeURIComponent(cancelMatch[2]!));
+      await active.cancelHold;
       return json(active.cancelReply.status, active.cancelReply.body);
     }
     const modeMatch = new RegExp(`^${API}/threads/([^/]+)/mode$`).exec(url.pathname);
@@ -477,6 +480,27 @@ describe("OrchestratorWorkspace", () => {
     await expect.poll(() => card("worker-1")).toBeNull();
   });
 
+  it("searches under a collapsed ancestor without losing the saved collapse", async () => {
+    const rootId = nextRootId();
+    using _stub = installStub(rootId);
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    const card = (id: string) =>
+      document.querySelector(`[data-umcode-tree-node="${rootId}-${id}"]`);
+    await userEvent.click(page.getByRole("button", { name: "All (3)" }));
+    await expect.poll(() => card("worker-1")).not.toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Collapse Lead One" }));
+    await expect.poll(() => card("worker-1")).toBeNull();
+
+    await page.getByPlaceholder("Search all 3 agents…").fill("worker");
+    await expect.poll(() => card("worker-1")).not.toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Clear search" }));
+    await expect.poll(() => card("worker-1")).toBeNull();
+    await expect.element(page.getByRole("button", { name: "Expand Lead One" })).toBeVisible();
+  });
+
   it("collapses and expands a parent and zooms and fits the canvas", async () => {
     const rootId = nextRootId();
     using stub = installStub(rootId);
@@ -572,6 +596,32 @@ describe("OrchestratorWorkspace", () => {
     await userEvent.click(stopButton());
     await expect.poll(() => stub.cancels).toEqual(["task-lead-1", "task-lead-1"]);
     await expect.element(stopButton()).toBeEnabled();
+  });
+
+  it("lets overlapping Stops on different agents both complete without an error", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    stub.tree = stub.tree.map((entry) =>
+      (entry as { threadId: string }).threadId === `${rootId}-lead-2`
+        ? { ...entry, status: "working", endedAt: null, taskId: "task-lead-2" }
+        : entry,
+    );
+    let release = () => {};
+    stub.cancelHold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    await userEvent.click(page.getByRole("button", { name: "Stop Lead One" }));
+    await userEvent.click(page.getByRole("button", { name: "Stop Lead Two" }));
+    await expect.poll(() => stub.cancels.toSorted()).toEqual(["task-lead-1", "task-lead-2"]);
+    expect(page.getByRole("button", { name: "Stop Lead One" }).element()).toBeDisabled();
+    release();
+    await expect.element(page.getByRole("button", { name: "Stop Lead One" })).toBeEnabled();
+    await expect.element(page.getByRole("button", { name: "Stop Lead Two" })).toBeEnabled();
+    expect(document.body.textContent).not.toContain("Could not stop");
   });
 
   it("disables Stop without the operate scope", async () => {

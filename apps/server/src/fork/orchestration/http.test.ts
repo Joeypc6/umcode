@@ -1638,3 +1638,23 @@ it.live("answers 404 when cancelling an unknown, foreign or non-root agent", () 
     ),
   );
 });
+
+it.live("answers 409 and stops nothing when the live task already finished", () => {
+  const fake = world();
+  fake.child("thread-kid", "thread-grand", "task-grand");
+  fake.threads.get(ROOT)!.tasks.find((task) => task.id === "task-kid")!.status = "interrupted";
+  fake.threads.get("thread-kid")!.tasks.find((task) => task.id === "task-grand")!.status =
+    "completed";
+  return withCancelRunner((seen) =>
+    run(fake, (client) =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* seedMember(store, "thread-kid", ROOT, ROOT, 1, "task-kid");
+        yield* seedMember(store, "thread-grand", ROOT, "thread-kid", 2, "task-grand");
+        expect((yield* post(client, agentCancel(ROOT, "task-kid"), {})).status).toBe(409);
+        expect((yield* post(client, agentCancel(ROOT, "task-grand"), {})).status).toBe(409);
+        expect(seen).toEqual([]);
+      }),
+    ),
+  );
+});

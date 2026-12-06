@@ -477,13 +477,19 @@ export interface AgentCancelInput {
   readonly taskId: string;
 }
 
-/** Stops an agent and everything under it; a 409 means it already finished. */
-export const agentCancelAtom = orchestrationRuntime.fn<AgentCancelInput>()(({ threadId, taskId }) =>
-  urlOrOff(
-    () => threadUrl(threadId, `agents/${encodeURIComponent(taskId)}/cancel`),
-    postAgentCancelAt,
-  ),
-);
+/** One run per call, so Stops on different agents never interrupt each other; a 409 (Stale) means it already finished. */
+export const cancelAgentNow = ({ threadId, taskId }: AgentCancelInput) =>
+  Effect.runPromise(
+    urlOrOff(
+      () => threadUrl(threadId, `agents/${encodeURIComponent(taskId)}/cancel`),
+      postAgentCancelAt,
+    ).pipe(
+      Effect.provide(PrimaryEnvironmentHttpLayer.layer),
+      Effect.catchCause(() =>
+        Effect.succeed({ _tag: "Failed", message: "Could not reach the server." } as const),
+      ),
+    ),
+  );
 
 export interface CooldownClearInput {
   readonly providerInstanceId: string;

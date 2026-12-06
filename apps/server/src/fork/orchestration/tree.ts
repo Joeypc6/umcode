@@ -90,8 +90,27 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
     request.focus === "leads"
       ? ordered.filter((id) => id === request.scopeThreadId || (children.get(id)?.length ?? 0) > 0)
       : ordered;
+  const asked = new Map<string, QuestionRow>();
+  const toAnswer = new Map<string, number>();
+  for (const question of yield* store.questions.openForRoot(
+    request.rootThreadId,
+    QUESTION_OPEN_PER_ROOT,
+  )) {
+    if (question.escalatedFrom === null && !asked.has(question.askerThreadId)) {
+      asked.set(question.askerThreadId, question);
+    }
+    toAnswer.set(question.targetThreadId, (toAnswer.get(question.targetThreadId) ?? 0) + 1);
+  }
   const truncated = wanted.length > TREE_NODE_LIMIT;
-  const picked = wanted.slice(0, TREE_NODE_LIMIT);
+  const picked = truncated
+    ? yield* pickWithinLimit({
+        store,
+        wanted,
+        scopeThreadId: request.scopeThreadId,
+        byThread,
+        questioned: new Set([...asked.keys(), ...toAnswer.keys()]),
+      })
+    : wanted;
   const owners = new Map<string, ReadonlyMap<string, string>>();
   const records = new Map<string, string>();
   for (const id of picked) {
@@ -119,17 +138,6 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
     { concurrency: 8, discard: true },
   );
   const marks = yield* treeMarks(picked);
-  const asked = new Map<string, QuestionRow>();
-  const toAnswer = new Map<string, number>();
-  for (const question of yield* store.questions.openForRoot(
-    request.rootThreadId,
-    QUESTION_OPEN_PER_ROOT,
-  )) {
-    if (question.escalatedFrom === null && !asked.has(question.askerThreadId)) {
-      asked.set(question.askerThreadId, question);
-    }
-    toAnswer.set(question.targetThreadId, (toAnswer.get(question.targetThreadId) ?? 0) + 1);
-  }
   const nodes = yield* Effect.forEach(
     picked,
     (id) =>
@@ -152,6 +160,39 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
   );
   const active = yield* store.activeCount(request.rootThreadId);
   return { nodes: nodes.filter((node): node is TreeNode => node !== null), truncated, active };
+});
+
+/** Live members, members with open questions or flags and their ancestors go first; history fills what is left, shallow and newest first. */
+const pickWithinLimit = Effect.fn("OrchTree.pick")(function* (input: {
+  readonly store: OrchStore["Service"];
+  readonly wanted: ReadonlyArray<string>;
+  readonly scopeThreadId: string;
+  readonly byThread: ReadonlyMap<string, MemberRow>;
+  readonly questioned: ReadonlySet<string>;
+}) {
+  const { store, wanted, scopeThreadId, byThread, questioned } = input;
+  const inScope = new Set(wanted);
+  const flagged = new Set((yield* store.todos.openFlags(wanted)).map((flag) => flag.threadId));
+  const keep = new Set<string>([scopeThreadId]);
+  for (const id of wanted) {
+    const row = byThread.get(id);
+    if (row?.endedAt !== null && !questioned.has(id) && !flagged.has(id)) continue;
+    let cursor: string | undefined = id;
+    while (cursor !== undefined && inScope.has(cursor) && !keep.has(cursor)) {
+      keep.add(cursor);
+      cursor = byThread.get(cursor)?.parentThreadId;
+    }
+  }
+  const chosen = new Set<string>();
+  for (const id of wanted) {
+    if (chosen.size >= TREE_NODE_LIMIT) break;
+    if (keep.has(id)) chosen.add(id);
+  }
+  for (const id of wanted) {
+    if (chosen.size >= TREE_NODE_LIMIT) break;
+    chosen.add(id);
+  }
+  return wanted.filter((id) => chosen.has(id));
 });
 
 /** Each member's open assigned todo (in progress first) and its open flags. */

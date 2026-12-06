@@ -1595,3 +1595,58 @@ it.effect("abandons a queued answer note to a cancelled child", () => {
     expect(yield* store.getOutbox(note)).toMatchObject({ state: "abandoned" });
   }).pipe(Effect.provide(env(fake)));
 });
+
+it.effect(
+  "stops the script under a directly cancelled child even when upstream settles it as interrupted",
+  () => {
+    const fake = tree();
+    const stopped: Array<string> = [];
+    const run = (
+      _scope: McpInvocationContext.McpInvocationScope,
+      _input: OrchestratorMcpTaskCancelInput,
+    ) =>
+      Effect.sync(() => {
+        const task = fake.threads.get("root")!.tasks.find((entry) => entry.id === "task-lead")!;
+        task.status = "interrupted";
+        task.cancelledRunId = "run-1";
+        return cancelled;
+      });
+    return Effect.gen(function* () {
+      yield* seed;
+      yield* withScript("lead", { runtimeMode: "full-access", interactionMode: "default" });
+      yield* forkCancelTask(scopeOf("root"), cancelInput("task-lead"), run);
+      expect(stopped).toEqual(["run-lead"]);
+    }).pipe(Effect.provide(Layer.mergeAll(env(fake, true), workflowsSpy(stopped))));
+  },
+);
+
+it.effect("refuses to stop a descendant task whose live record already finished", () => {
+  const fake = tree();
+  fake.threads.get("lead")!.tasks.find((task) => task.id === "task-worker")!.status = "completed";
+  const { seen, run } = recorder();
+  return Effect.gen(function* () {
+    yield* seed;
+    const refused = yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run).pipe(
+      Effect.flip,
+    );
+    expect(refused.code).toBe("task_not_cancellable");
+    expect(seen).toHaveLength(0);
+    expect(fake.sent).toHaveLength(0);
+    expect(barrierOver("worker")).toBeUndefined();
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("refuses to stop a direct child whose live record already finished", () => {
+  const fake = tree();
+  fake.threads.get("root")!.tasks.find((task) => task.id === "task-lead")!.status = "interrupted";
+  const { seen, run } = recorder();
+  return Effect.gen(function* () {
+    yield* seed;
+    const refused = yield* forkCancelTask(scopeOf("root"), cancelInput("task-lead"), run).pipe(
+      Effect.flip,
+    );
+    expect(refused.code).toBe("task_not_cancellable");
+    expect(seen).toHaveLength(0);
+    expect(barrierOver("lead")).toBeUndefined();
+  }).pipe(Effect.provide(env(fake)));
+});

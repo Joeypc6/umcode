@@ -636,7 +636,7 @@ const cascadesPending = Latch.makeUnsafe(false);
 export const wakeCascades: Effect.Effect<void> = cascadesPending.open;
 
 /** Runs one persisted cascade using atomic action acknowledgments; never executes a prepared row without durable stop evidence. */
-const runCascade = Effect.fn("OrchMembership.runCascade")(
+export const runCascade = Effect.fn("OrchMembership.runCascade")(
   function* (key: string, fallback: CascadeIntent) {
     const store = yield* OrchStore;
     const raw = yield* store.getMeta(key);
@@ -1002,7 +1002,7 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         "terminal",
       );
       if (
-        task.status === "cancelled" &&
+        (task.status === "cancelled" || task.cancelledRunId != null) &&
         task.childThreadId !== null &&
         owner !== undefined &&
         !superseded

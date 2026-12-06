@@ -31,6 +31,7 @@ import {
   discardPreparedCascade,
   recordCascadeIntent,
   resolveMembership,
+  runCascade,
   wakeCascades,
 } from "./membership.ts";
 import {
@@ -427,6 +428,27 @@ const assertNoReceiptCollision = Effect.fn("OrchCancel.assertNoReceiptCollision"
   }
 });
 
+/** Refuses a stop for a task the live projection no longer shows active, unless an accepted stop for it is being replayed. */
+const assertTaskLive = Effect.fn("OrchCancel.assertTaskLive")(function* (
+  services: Services,
+  ownerId: string,
+  childThreadId: string,
+  taskId: string,
+  stopCommandId: string | undefined,
+) {
+  if (yield* taskActive(services, ownerId, taskId).pipe(Effect.mapError(unexpected))) return;
+  if (stopCommandId !== undefined) {
+    const receipt = yield* lookupStopReceipt(services, stopCommandId).pipe(
+      Effect.mapError(unexpected),
+    );
+    if (isAcceptedStopFor(receipt, childThreadId)) return;
+  }
+  return yield* failure(
+    "task_not_cancellable",
+    `Task ${taskId} already finished or was replaced by a newer turn. Nothing was stopped.`,
+  );
+});
+
 const taskStopCommitted = Effect.fn("OrchCancel.taskStopCommitted")(function* (
   services: Services,
   ownerId: string,
@@ -778,6 +800,15 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
           for (const id of directIds) {
             yield* services.store.withThreadLock(id, Effect.void);
           }
+          yield* assertTaskLive(
+            services,
+            callerId,
+            ownChild,
+            input.taskId,
+            input.clientRequestId === undefined
+              ? undefined
+              : cancelCommandId(caller.requestNamespace, input.clientRequestId),
+          );
           const stopped =
             input.clientRequestId !== undefined
               ? yield* withCommandLock(
@@ -793,6 +824,14 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
           yield* provided(closeSubtree(ownChild, directIds, QUESTIONS_CANCELLED)).pipe(
             Effect.catch(warnQuestions),
           );
+          const cascade = yield* provided(
+            recordCascadeIntent(services.store, {
+              ownerThreadId: callerId,
+              childThreadId: ownChild,
+              taskId: input.taskId,
+            }),
+          ).pipe(Effect.mapError(unexpected));
+          yield* provided(runCascade(cascade.key, cascade.intent));
           return stopped;
         }),
       () => Effect.sync(() => lowerBarrier(directIds, directToken)),
@@ -872,6 +911,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
         membership.rootThreadId,
         Effect.gen(function* () {
           yield* assertNoReceiptCollision(services, stopCommandId, target.threadId, cancelKey);
+          yield* assertTaskLive(services, ownerId, target.threadId, input.taskId, stopCommandId);
           const live = yield* services.store
             .liveReservations(membership.rootThreadId)
             .pipe(Effect.mapError(unexpected));
