@@ -47,6 +47,7 @@ import {
 import {
   buildPlanTree,
   layoutPlanDag,
+  planNodeTone,
   PLAN_DAG_HORIZONTAL_MIN_WIDTH,
   PLAN_NODE_HEIGHT,
   PLAN_NODE_WIDTH,
@@ -806,6 +807,7 @@ function PlanDagGraph({
           {layout.nodes.map((placed) => {
             const { node } = placed;
             const selected = selectedNodeId === node.nodeId;
+            const tone = planNodeTone(node.status, node.kind);
             const openCount = openFindingsByNode.get(node.nodeId) ?? 0;
             const metaParts = [
               `${NODE_KIND_LABEL[node.kind]} · ${node.status}`,
@@ -834,8 +836,17 @@ function PlanDagGraph({
                   width={PLAN_NODE_WIDTH}
                   height={PLAN_NODE_HEIGHT}
                   rx={10}
-                  className={cn("fill-card", selected ? "stroke-primary" : "stroke-border")}
+                  className={cn(tone.card, selected && "stroke-primary")}
                   strokeWidth={selected ? 2 : 1}
+                />
+                <rect
+                  x={0}
+                  y={10}
+                  width={3}
+                  height={PLAN_NODE_HEIGHT - 20}
+                  rx={1.5}
+                  className={tone.accent}
+                  data-umcode-plan-node-accent={node.status}
                 />
                 <text x={12} y={22} fontSize={12} fontWeight={600} className="fill-foreground">
                   {clipText(node.title, 22)}
