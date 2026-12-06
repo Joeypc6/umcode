@@ -757,6 +757,44 @@ describe("OrchestratorWorkspace", () => {
     expect(page.getByRole("button", { name: /^Open panes/ }).elements()).toHaveLength(0);
   });
 
+  it("explains a bloat flag badge in a keyboard-reachable tooltip and still opens the card", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    stub.tree = [
+      treeNode(rootId, null, 0, { title: "Workspace Root", status: "idle" }),
+      treeNode(`${rootId}-lead-1`, rootId, 1, {
+        title: "Lead One",
+        flags: [{ kind: "worker_bloat", tokens: 412_000, items: 183 }],
+      }),
+    ];
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    const badge = () =>
+      document.querySelector<HTMLElement>(
+        `[data-umcode-tree-node="${rootId}-lead-1"] [data-umcode-tree-flags]`,
+      );
+    await expect.poll(badge).not.toBeNull();
+    expect(badge()?.textContent).toBe("1 flag");
+    const wrapper = badge()!.parentElement!;
+    expect(wrapper.tabIndex).toBe(0);
+    expect(wrapper.getAttribute("aria-label")).toBe("Bloated · 412k tokens · 183 items");
+
+    for (let presses = 0; presses < 40 && document.activeElement !== wrapper; presses += 1) {
+      await userEvent.tab();
+    }
+    expect(document.activeElement).toBe(wrapper);
+    await expect
+      .poll(() => document.querySelector('[data-slot="tooltip-popup"]')?.textContent)
+      .toContain("Bloated · 412k tokens · 183 items");
+
+    await userEvent.click(badge()!);
+    await expect
+      .poll(() => document.querySelector(`[data-umcode-agent-pane="${rootId}-lead-1"]`))
+      .not.toBeNull();
+  });
+
   it("stops an agent through the cancel route and keeps Stop usable after a failure", async () => {
     const rootId = nextRootId();
     using stub = installStub(rootId);

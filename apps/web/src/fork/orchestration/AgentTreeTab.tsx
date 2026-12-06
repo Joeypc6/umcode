@@ -44,6 +44,7 @@ import {
   isStoppedTreeNode,
   needsAttentionTreeNode,
 } from "./deckState";
+import { flagLabel } from "./holds";
 import { QuestionsFromChildrenChip, WaitingOnParentMark } from "./QuestionMarks";
 import { ROLE_TINT_COLOR, RoleGlyph } from "./roles/RoleGlyph";
 import {
@@ -647,6 +648,7 @@ function AgentNodeCard({
   const stopBusy = stopping.has(node.threadId);
   const resumeBusy = resuming.has(node.threadId);
   const flagCount = node.flags.length;
+  const flagSummary = node.flags.map(flagLabel).join(" · ");
 
   return (
     <article
@@ -715,9 +717,21 @@ function AgentNodeCard({
           <WaitingOnParentMark node={node} titleOf={titleOf} />
           <QuestionsFromChildrenChip node={node} tree={tree} onFocusAsker={onFocusAsker} />
           {flagCount > 0 ? (
-            <Badge size="sm" variant="warning" data-umcode-tree-flags>
-              {flagCount} {flagCount === 1 ? "flag" : "flags"}
-            </Badge>
+            <SharedTooltipTrigger
+              render={
+                <span
+                  tabIndex={0}
+                  aria-label={flagSummary}
+                  className="inline-flex shrink-0 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                />
+              }
+              side="bottom"
+              label={flagSummary}
+            >
+              <Badge size="sm" variant="warning" data-umcode-tree-flags>
+                {flagCount} {flagCount === 1 ? "flag" : "flags"}
+              </Badge>
+            </SharedTooltipTrigger>
           ) : null}
           {historyPill}
           <div className="ml-auto flex shrink-0 items-center">

@@ -85,14 +85,25 @@ const quietMinutes = (sinceMs: number | undefined) =>
 const quietLabel = (flag: { readonly sinceMs?: number; readonly bgUnknown?: true }) =>
   `Quiet${quietMinutes(flag.sinceMs)}${flag.bgUnknown === true ? " · background unknown" : ""}`;
 
-type FlagText = Pick<TreeFlag, "kind" | "sinceMs" | "bgUnknown">;
+type FlagText = Pick<TreeFlag, "kind" | "sinceMs" | "bgUnknown" | "tokens" | "items">;
+
+const bloatLabel = (flag: FlagText) =>
+  [
+    "Bloated",
+    flag.tokens === undefined ? null : `${Math.round(flag.tokens / 1000)}k tokens`,
+    flag.items === undefined ? null : `${flag.items} items`,
+  ]
+    .filter((part) => part !== null)
+    .join(" · ");
 
 export const flagLabel = (flag: FlagText) =>
   flag.kind === "silent_exit"
     ? "Silent exit"
     : flag.kind === "needs_recheck"
       ? "Needs recheck"
-      : quietLabel(flag);
+      : flag.kind === "worker_bloat"
+        ? bloatLabel(flag)
+        : quietLabel(flag);
 
 interface HoldSection {
   readonly id: "running" | "waiting";

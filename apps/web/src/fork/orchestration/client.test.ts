@@ -1379,6 +1379,23 @@ describe("phase 3 wire schemas", () => {
     expect(decodes(FlagView, { ...FLAG, kind: "other" })).toBe(false);
     expect(decodes(HoldsView, HOLDS)).toBe(true);
     expect(decodes(TreeNode, { ...NODE, flags: [{ kind: "needs_recheck" }] })).toBe(true);
+    expect(
+      decodes(TreeNode, {
+        ...NODE,
+        flags: [{ kind: "worker_bloat", tokens: 412_000, items: 183 }],
+      }),
+    ).toBe(true);
+    expect(decodes(TreeNode, { ...NODE, flags: [{ kind: "worker_bloat", items: 1.5 }] })).toBe(
+      false,
+    );
+    expect(
+      decodes(FlagView, {
+        ...FLAG,
+        kind: "worker_bloat",
+        episode: "b1",
+        detail: { tokens: 412_000, items: 183, message: "412k tokens · 183 items" },
+      }),
+    ).toBe(true);
     const ops = decodeOps({
       version: 1,
       mode: MODE,

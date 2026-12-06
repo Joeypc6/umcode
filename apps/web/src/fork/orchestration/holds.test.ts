@@ -136,6 +136,14 @@ describe("flag labels", () => {
     expect(flagLabel({ kind: "quiet" })).toBe("Quiet");
   });
 
+  it("names a bloated worker with its tokens and items when known", () => {
+    expect(flagLabel({ kind: "worker_bloat", tokens: 412_000, items: 183 })).toBe(
+      "Bloated · 412k tokens · 183 items",
+    );
+    expect(flagLabel({ kind: "worker_bloat", items: 183 })).toBe("Bloated · 183 items");
+    expect(flagLabel({ kind: "worker_bloat" })).toBe("Bloated");
+  });
+
   it("rounds to whole minutes with a one minute floor", () => {
     expect(flagLabel({ kind: "quiet", sinceMs: 20_000 })).toBe("Quiet 1m");
     expect(flagLabel({ kind: "quiet", sinceMs: 89_000 })).toBe("Quiet 1m");

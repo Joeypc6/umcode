@@ -119,13 +119,15 @@ export const TreeStatus = Schema.Literals([
 ]);
 export type TreeStatus = typeof TreeStatus.Type;
 
-export const FlagKind = Schema.Literals(["silent_exit", "quiet", "needs_recheck"]);
+export const FlagKind = Schema.Literals(["silent_exit", "quiet", "needs_recheck", "worker_bloat"]);
 export type FlagKind = typeof FlagKind.Type;
 
 export const TreeFlag = Schema.Struct({
   kind: FlagKind,
   sinceMs: Schema.optionalKey(Schema.Number),
   bgUnknown: Schema.optionalKey(Schema.Literal(true)),
+  tokens: Schema.optionalKey(Schema.Int),
+  items: Schema.optionalKey(Schema.Int),
 });
 export type TreeFlag = typeof TreeFlag.Type;
 
@@ -177,6 +179,8 @@ export const FlagView = Schema.Struct({
     count: Schema.optionalKey(Schema.Int),
     todoId: Schema.optionalKey(Schema.String),
     message: Schema.optionalKey(Schema.String),
+    tokens: Schema.optionalKey(Schema.Int),
+    items: Schema.optionalKey(Schema.Int),
   }),
   raisedAt: Schema.String,
 });
