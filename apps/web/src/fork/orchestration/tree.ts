@@ -1,3 +1,5 @@
+import { isActiveTreeNode } from "./deckState";
+import { needsOwnerInput } from "./questionsLogic";
 import type { TreeNode } from "./wire";
 
 export type TreeFocus = "root" | "leads" | "all";
@@ -117,4 +119,162 @@ export function formatTokens(tokens: {
   if (total < 1000) return `${total}`;
   if (total < 1_000_000) return `${(total / 1000).toFixed(1).replace(/\.0$/, "")}k`;
   return `${(total / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+}
+
+export type AgentTreeFilter = "active" | "failed" | "all";
+
+export type AgentViewNode =
+  | {
+      readonly kind: "thread";
+      readonly key: string;
+      readonly node: TreeNode;
+      readonly children: ReadonlyArray<AgentViewNode>;
+      readonly hasChildren: boolean;
+      readonly hidden: number;
+    }
+  | {
+      readonly kind: "script";
+      readonly key: string;
+      readonly scriptRunId: string;
+      readonly children: ReadonlyArray<AgentViewNode>;
+      readonly hasChildren: boolean;
+      readonly hidden: number;
+    };
+
+export interface AgentTreeTotals {
+  readonly all: number;
+  readonly active: number;
+  readonly failed: number;
+}
+
+export interface AgentTreeView {
+  readonly root: AgentViewNode | null;
+  readonly totals: AgentTreeTotals;
+}
+
+export interface AgentTreeViewOptions {
+  readonly filter: AgentTreeFilter;
+  readonly query: string;
+  readonly expanded: ReadonlySet<string>;
+}
+
+const entryKey = (entry: ForestNode) => (entry.kind === "thread" ? entry.node.threadId : entry.key);
+
+const needsAttention = (node: TreeNode) =>
+  needsOwnerInput(node) || node.pendingQuestion || (node.questionsToAnswer ?? 0) > 0;
+
+const isFailedNode = (node: TreeNode) => node.status === "failed" || node.flags.length > 0;
+
+function countThreads(entries: ReadonlyArray<ForestNode>): number {
+  let total = 0;
+  for (const entry of entries) {
+    if (entry.kind === "thread") total += 1;
+    total += countThreads(entry.children);
+  }
+  return total;
+}
+
+function matchesQuery(node: TreeNode, needle: string): boolean {
+  return (
+    node.title.toLowerCase().includes(needle) ||
+    (node.role?.label.toLowerCase().includes(needle) ?? false) ||
+    (node.model?.toLowerCase().includes(needle) ?? false) ||
+    (node.todo?.title.toLowerCase().includes(needle) ?? false) ||
+    node.threadId.toLowerCase().includes(needle)
+  );
+}
+
+/** Active keeps live work, open questions and flags; a query searches every agent; kept nodes pull in their ancestors. */
+export function viewAgentTree(
+  forest: ReadonlyArray<ForestNode>,
+  rootThreadId: string,
+  options: AgentTreeViewOptions,
+): AgentTreeView {
+  const rootEntry = forest.find(
+    (entry): entry is Extract<ForestNode, { kind: "thread" }> =>
+      entry.kind === "thread" && entry.node.threadId === rootThreadId,
+  );
+  if (rootEntry === undefined) return { root: null, totals: { all: 0, active: 0, failed: 0 } };
+  const top: ReadonlyArray<ForestNode> = [
+    ...rootEntry.children,
+    ...forest.filter((entry) => entry !== rootEntry),
+  ];
+  const needle = options.query.trim().toLowerCase();
+  const searching = needle.length > 0;
+  const keeps = (node: TreeNode) =>
+    searching
+      ? matchesQuery(node, needle)
+      : options.filter === "all" ||
+        (options.filter === "active"
+          ? isActiveTreeNode(node) || needsAttention(node) || node.flags.length > 0
+          : isFailedNode(node));
+
+  const totals = { all: 0, active: 0, failed: 0 };
+  const tally = (entries: ReadonlyArray<ForestNode>) => {
+    for (const entry of entries) {
+      if (entry.kind === "thread") {
+        totals.all += 1;
+        if (isActiveTreeNode(entry.node)) totals.active += 1;
+        if (isFailedNode(entry.node)) totals.failed += 1;
+      }
+      tally(entry.children);
+    }
+  };
+  tally(top);
+
+  const prune = (entry: ForestNode, forced: boolean): AgentViewNode | null => {
+    const key = entryKey(entry);
+    const forceChildren =
+      !searching && (options.expanded.has(key) || (entry.kind === "script" && forced));
+    const views: Array<AgentViewNode> = [];
+    let hidden = 0;
+    for (const child of entry.children) {
+      const view = prune(child, forceChildren);
+      if (view === null)
+        hidden +=
+          child.kind === "thread" ? 1 + countThreads(child.children) : countThreads(child.children);
+      else views.push(view);
+    }
+    const own = entry.kind === "thread" && (forced || keeps(entry.node));
+    if (!own && views.length === 0) return null;
+    return entry.kind === "thread"
+      ? {
+          kind: "thread",
+          key,
+          node: entry.node,
+          children: views,
+          hasChildren: entry.children.length > 0,
+          hidden,
+        }
+      : {
+          kind: "script",
+          key,
+          scriptRunId: entry.scriptRunId,
+          children: views,
+          hasChildren: entry.children.length > 0,
+          hidden,
+        };
+  };
+
+  const children: Array<AgentViewNode> = [];
+  let hidden = 0;
+  const rootForced = !searching && options.expanded.has(rootThreadId);
+  for (const entry of top) {
+    const view = prune(entry, rootForced);
+    if (view === null)
+      hidden +=
+        entry.kind === "thread" ? 1 + countThreads(entry.children) : countThreads(entry.children);
+    else children.push(view);
+  }
+  return {
+    root: {
+      kind: "thread",
+      key: rootThreadId,
+      node: rootEntry.node,
+      children,
+      hasChildren: top.length > 0,
+      hidden,
+    },
+    totals,
+  };
 }

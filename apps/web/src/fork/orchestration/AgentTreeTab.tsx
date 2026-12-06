@@ -1,0 +1,757 @@
+/* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import { useAtomSet } from "@effect/atom-react";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  AuthOrchestrationOperateScope,
+  type ScopedThreadRef,
+  type ThreadId,
+} from "@t3tools/contracts";
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  DiffIcon,
+  LayoutGridIcon,
+  NetworkIcon,
+  PinIcon,
+  PlayIcon,
+  ScanIcon,
+  SearchIcon,
+  SquareIcon,
+  TerminalIcon,
+  XIcon,
+  ZoomInIcon,
+  ZoomOutIcon,
+} from "lucide-react";
+import { type PointerEvent, useRef, useState } from "react";
+
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import { Input } from "~/components/ui/input";
+import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
+import { toastManager } from "~/components/ui/toast";
+import { useStableCallback } from "~/hooks/useStableCallback";
+import { observeResize } from "~/lib/observeResize";
+import { cn } from "~/lib/utils";
+import { useEnvironmentScope } from "~/state/session";
+import {
+  AGENT_NODE_WIDTH,
+  fitScale,
+  layoutAgentTree,
+  type PositionedAgentNode,
+} from "./agentTreeLayout";
+import { agentCancelAtom } from "./clientAtoms";
+import { formatRelativeTime, isActiveTreeNode, needsAttentionTreeNode } from "./deckState";
+import { QuestionsFromChildrenChip, WaitingOnParentMark } from "./QuestionMarks";
+import { ROLE_TINT_COLOR, RoleGlyph } from "./roles/RoleGlyph";
+import {
+  type AgentTreeFilter,
+  type AgentViewNode,
+  buildForest,
+  formatTokens,
+  viewAgentTree,
+} from "./tree";
+import type { TreeNode } from "./wire";
+
+const FILTERS: ReadonlyArray<{ readonly id: AgentTreeFilter; readonly label: string }> = [
+  { id: "active", label: "Active" },
+  { id: "failed", label: "Failed" },
+  { id: "all", label: "All" },
+];
+
+const STATUS_TEXT: Record<TreeNode["status"], string> = {
+  starting: "Starting",
+  working: "Working",
+  waiting: "Waiting",
+  input: "Needs input",
+  idle: "Idle",
+  completed: "Done",
+  failed: "Failed",
+  cancelled: "Stopped",
+  interrupted: "Interrupted",
+};
+
+const STATUS_VARIANT: Record<
+  TreeNode["status"],
+  "info" | "warning" | "success" | "error" | "secondary" | "outline"
+> = {
+  starting: "info",
+  working: "info",
+  waiting: "warning",
+  input: "warning",
+  idle: "secondary",
+  completed: "success",
+  failed: "error",
+  cancelled: "outline",
+  interrupted: "outline",
+};
+
+const ZOOM = { min: 0.4, max: 1.5, step: 1.2 } as const;
+const EMPTY_NOTE_WIDTH = 264;
+const EMPTY_NOTE_GAP = 32;
+
+const clampZoom = (value: number) => Math.min(ZOOM.max, Math.max(ZOOM.min, value));
+
+export function AgentTreeTab({
+  root,
+  tree,
+  openPaneCount,
+  onOpenAgent,
+  onOpenCoordinator,
+  onAddSplit,
+  onOpenPanes,
+  onOpenScripts,
+  onFocusAsker,
+  onOpenUtilityDrawer,
+  onRefreshOps,
+}: {
+  readonly root: ScopedThreadRef;
+  readonly tree: ReadonlyArray<TreeNode>;
+  readonly openPaneCount: number;
+  readonly onOpenAgent: (threadId: string) => void;
+  readonly onOpenCoordinator: () => void;
+  readonly onAddSplit: (threadId: string) => void;
+  readonly onOpenPanes: () => void;
+  readonly onOpenScripts: () => void;
+  readonly onFocusAsker: (threadId: string) => void;
+  readonly onOpenUtilityDrawer: (threadRef: ScopedThreadRef, kind: "diff" | "shell") => void;
+  readonly onRefreshOps: () => void;
+}) {
+  const canOperate = useEnvironmentScope(root.environmentId, AuthOrchestrationOperateScope);
+  const cancel = useAtomSet(agentCancelAtom, { mode: "promiseExit" });
+  const [filter, setFilter] = useState<AgentTreeFilter>("active");
+  const [query, setQuery] = useState("");
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  const [stopping, setStopping] = useState<ReadonlySet<string>>(() => new Set());
+  const [zoom, setZoom] = useState<"fit" | number>("fit");
+  const [viewport, setViewport] = useState({ width: 0, height: 0 });
+  const pan = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
+
+  const attachViewport = useStableCallback((node: HTMLDivElement | null) => {
+    if (node === null) return undefined;
+    const measure = () => setViewport({ width: node.clientWidth, height: node.clientHeight });
+    measure();
+    return observeResize(node, measure);
+  });
+
+  const toggle = (set: ReadonlySet<string>, key: string) => {
+    const next = new Set(set);
+    if (!next.delete(key)) next.add(key);
+    return next;
+  };
+
+  const searching = query.trim().length > 0;
+  const view = viewAgentTree(buildForest(tree), root.threadId, { filter, query, expanded });
+  const layout = layoutAgentTree(view.root, collapsed);
+  const liveRoot = view.root;
+  const lonelyRoot = liveRoot !== null && liveRoot.children.length === 0;
+  const showNote = lonelyRoot;
+  const placedByKey = new Map(layout.nodes.map((placed) => [placed.key, placed]));
+  const rootPlaced = placedByKey.get(root.threadId);
+  const noteGap = showNote ? EMPTY_NOTE_WIDTH + EMPTY_NOTE_GAP : 0;
+  const contentWidth = layout.width + noteGap;
+  const scale =
+    zoom === "fit"
+      ? Math.max(ZOOM.min, fitScale({ width: contentWidth, height: layout.height }, viewport))
+      : zoom;
+  const titles = new Map(tree.map((node) => [node.threadId as string, node.title]));
+  const titleOf = (threadId: string) => titles.get(threadId) ?? "Agent";
+
+  const stop = async (node: TreeNode) => {
+    const taskId = node.taskId;
+    if (taskId === null) return;
+    setStopping((current) => new Set(current).add(taskId));
+    const exit = await cancel({ threadId: root.threadId, taskId });
+    setStopping((current) => {
+      const next = new Set(current);
+      next.delete(taskId);
+      return next;
+    });
+    if (exit._tag === "Success" && exit.value._tag === "Done") {
+      onRefreshOps();
+      return;
+    }
+    toastManager.add({
+      type: "error",
+      title: `Could not stop ${node.title}`,
+      description:
+        exit._tag === "Failure"
+          ? "Could not reach the server."
+          : exit.value._tag === "Failed"
+            ? exit.value.message
+            : "It already finished.",
+    });
+    if (exit._tag === "Success") onRefreshOps();
+  };
+
+  const startPan = (event: PointerEvent<HTMLDivElement>) => {
+    const onControl = (event.target as Element).closest(
+      "[data-umcode-tree-node], [data-umcode-tree-empty]",
+    );
+    if (event.button !== 0 || onControl !== null) return;
+    const { scrollLeft, scrollTop } = event.currentTarget;
+    pan.current = { x: event.clientX, y: event.clientY, left: scrollLeft, top: scrollTop };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+  const movePan = (event: PointerEvent<HTMLDivElement>) => {
+    const start = pan.current;
+    if (start === null) return;
+    event.currentTarget.scrollLeft = start.left - (event.clientX - start.x);
+    event.currentTarget.scrollTop = start.top - (event.clientY - start.y);
+  };
+  const endPan = () => {
+    pan.current = null;
+  };
+
+  const zoomBy = (factor: number) => setZoom(clampZoom(scale * factor));
+  const pillCount = (id: AgentTreeFilter) =>
+    id === "active" ? view.totals.active : id === "failed" ? view.totals.failed : view.totals.all;
+
+  return (
+    <div data-umcode-agent-tree className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border/60 px-2.5 py-1.5">
+        <div
+          role="group"
+          aria-label="Filter agents"
+          className="flex items-center gap-0.5 rounded-md border border-border/70 p-0.5"
+        >
+          {FILTERS.map((option) => {
+            const count = pillCount(option.id);
+            return (
+              <button
+                key={option.id}
+                type="button"
+                aria-pressed={filter === option.id}
+                className={cn(
+                  "rounded px-2 py-0.5 text-2xs font-medium transition-colors",
+                  filter === option.id
+                    ? "bg-secondary text-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => setFilter(option.id)}
+              >
+                {option.id === "all"
+                  ? `All (${count})`
+                  : count > 0
+                    ? `${option.label} ${count}`
+                    : option.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex min-w-32 flex-1 items-center gap-1.5 rounded-md border border-border/70 bg-secondary/20 px-2">
+          <SearchIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+          <Input
+            size="sm"
+            unstyled
+            aria-label="Search agents"
+            placeholder={`Search all ${view.totals.all} agents…`}
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+          {searching ? (
+            <button
+              type="button"
+              aria-label="Clear search"
+              className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-foreground"
+              onClick={() => setQuery("")}
+            >
+              <XIcon className="size-3" />
+            </button>
+          ) : null}
+        </div>
+
+        {openPaneCount > 0 ? (
+          <Button size="xs" variant="outline" onClick={onOpenPanes}>
+            <LayoutGridIcon className="size-3.5" />
+            Open panes ({openPaneCount})
+          </Button>
+        ) : null}
+
+        <div className="flex items-center gap-0.5" role="group" aria-label="Zoom">
+          <SharedTooltipTrigger
+            render={
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                aria-label="Zoom out"
+                disabled={scale <= ZOOM.min}
+                onClick={() => zoomBy(1 / ZOOM.step)}
+              />
+            }
+            side="bottom"
+            label="Zoom out"
+          >
+            <ZoomOutIcon className="size-3.5" />
+          </SharedTooltipTrigger>
+          <button
+            type="button"
+            aria-label="Reset zoom to 100%"
+            className="min-w-9 rounded px-1 text-center font-mono text-2xs text-muted-foreground tabular-nums hover:text-foreground"
+            onClick={() => setZoom(1)}
+          >
+            {Math.round(scale * 100)}%
+          </button>
+          <SharedTooltipTrigger
+            render={
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                aria-label="Zoom in"
+                disabled={scale >= ZOOM.max}
+                onClick={() => zoomBy(ZOOM.step)}
+              />
+            }
+            side="bottom"
+            label="Zoom in"
+          >
+            <ZoomInIcon className="size-3.5" />
+          </SharedTooltipTrigger>
+          <SharedTooltipTrigger
+            render={
+              <Button
+                size="icon-xs"
+                variant={zoom === "fit" ? "secondary" : "ghost"}
+                aria-label="Fit tree to view"
+                onClick={() => setZoom("fit")}
+              />
+            }
+            side="bottom"
+            label="Fit to view"
+          >
+            <ScanIcon className="size-3.5" />
+          </SharedTooltipTrigger>
+        </div>
+      </div>
+
+      <div
+        ref={attachViewport}
+        data-umcode-tree-canvas
+        className="relative min-h-0 flex-1 cursor-grab touch-none overflow-auto bg-muted/20 active:cursor-grabbing"
+        onPointerDown={startPan}
+        onPointerMove={movePan}
+        onPointerUp={endPan}
+        onPointerCancel={endPan}
+        onLostPointerCapture={endPan}
+      >
+        {view.root === null ? (
+          <p role="status" className="p-6 text-center text-xs text-muted-foreground">
+            Loading the agent tree…
+          </p>
+        ) : (
+          <div
+            style={{ width: contentWidth * scale, height: layout.height * scale }}
+            className="relative"
+          >
+            <div
+              className="absolute top-0 left-0"
+              style={{
+                width: contentWidth,
+                height: layout.height,
+                transform: `scale(${scale})`,
+                transformOrigin: "0 0",
+              }}
+            >
+              <svg
+                aria-hidden
+                width={layout.width}
+                height={layout.height}
+                viewBox={`0 0 ${layout.width} ${layout.height}`}
+                className="pointer-events-none absolute top-0 left-0 max-w-none overflow-visible"
+              >
+                {layout.edges.map((edge) => {
+                  const child = placedByKey.get(edge.to)?.view;
+                  const live = child?.kind === "thread" && isActiveTreeNode(child.node);
+                  return (
+                    <path
+                      key={edge.id}
+                      d={edge.path}
+                      fill="none"
+                      strokeWidth={live ? 2 : 1.5}
+                      strokeLinecap="round"
+                      stroke={live ? "var(--umcode-orch-accent)" : "var(--border)"}
+                      data-umcode-tree-edge={edge.id}
+                    />
+                  );
+                })}
+              </svg>
+
+              {layout.nodes.map((placed) => (
+                <AgentNodeCard
+                  key={placed.key}
+                  placed={placed}
+                  root={root}
+                  rootThreadId={root.threadId}
+                  tree={tree}
+                  titleOf={titleOf}
+                  filter={filter}
+                  searching={searching}
+                  expanded={expanded}
+                  canOperate={canOperate}
+                  stopping={stopping}
+                  onOpen={(threadId) =>
+                    threadId === root.threadId ? onOpenCoordinator() : onOpenAgent(threadId)
+                  }
+                  onToggleCollapse={(key) => setCollapsed((current) => toggle(current, key))}
+                  onToggleHistory={(key) => setExpanded((current) => toggle(current, key))}
+                  onStop={(node) => void stop(node)}
+                  onAddSplit={onAddSplit}
+                  onOpenScripts={onOpenScripts}
+                  onFocusAsker={onFocusAsker}
+                  onOpenUtilityDrawer={onOpenUtilityDrawer}
+                />
+              ))}
+
+              {showNote && liveRoot !== null ? (
+                <EmptyNote
+                  left={(rootPlaced?.x ?? 0) + AGENT_NODE_WIDTH + EMPTY_NOTE_GAP}
+                  top={(rootPlaced?.y ?? 0) + (rootPlaced?.height ?? 0) / 2}
+                  total={view.totals.all}
+                  searching={searching}
+                  query={query.trim()}
+                  filter={filter}
+                  onShowHistory={() => {
+                    setQuery("");
+                    setFilter("all");
+                  }}
+                  onClearSearch={() => setQuery("")}
+                />
+              ) : null}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function EmptyNote({
+  left,
+  top,
+  total,
+  searching,
+  query,
+  filter,
+  onShowHistory,
+  onClearSearch,
+}: {
+  readonly left: number;
+  readonly top: number;
+  readonly total: number;
+  readonly searching: boolean;
+  readonly query: string;
+  readonly filter: AgentTreeFilter;
+  readonly onShowHistory: () => void;
+  readonly onClearSearch: () => void;
+}) {
+  return (
+    <div
+      role="status"
+      data-umcode-tree-empty
+      className="absolute flex -translate-y-1/2 flex-col items-start gap-1.5 rounded-lg border border-dashed border-border bg-background/70 px-3 py-2.5 text-xs"
+      style={{ left, top, width: EMPTY_NOTE_WIDTH }}
+    >
+      {total === 0 ? (
+        <>
+          <p className="font-medium text-foreground">No delegated agents yet</p>
+          <p className="text-muted-foreground">
+            Ask the Coordinator to delegate work or create a Plan. Agents appear here as they start.
+          </p>
+        </>
+      ) : searching ? (
+        <>
+          <p className="font-medium text-foreground">No agents match “{query}”</p>
+          <Button size="xs" variant="outline" onClick={onClearSearch}>
+            Clear search
+          </Button>
+        </>
+      ) : (
+        <>
+          <p className="font-medium text-foreground">
+            {filter === "failed" ? "No failed agents" : `All caught up · ${total} completed`}
+          </p>
+          <Button size="xs" variant="outline" onClick={onShowHistory}>
+            Show history ({total})
+          </Button>
+        </>
+      )}
+    </div>
+  );
+}
+
+function AgentNodeCard({
+  placed,
+  root,
+  rootThreadId,
+  tree,
+  titleOf,
+  filter,
+  searching,
+  expanded,
+  canOperate,
+  stopping,
+  onOpen,
+  onToggleCollapse,
+  onToggleHistory,
+  onStop,
+  onAddSplit,
+  onOpenScripts,
+  onFocusAsker,
+  onOpenUtilityDrawer,
+}: {
+  readonly placed: PositionedAgentNode;
+  readonly root: ScopedThreadRef;
+  readonly rootThreadId: string;
+  readonly tree: ReadonlyArray<TreeNode>;
+  readonly titleOf: (threadId: string) => string;
+  readonly filter: AgentTreeFilter;
+  readonly searching: boolean;
+  readonly expanded: ReadonlySet<string>;
+  readonly canOperate: boolean;
+  readonly stopping: ReadonlySet<string>;
+  readonly onOpen: (threadId: string) => void;
+  readonly onToggleCollapse: (key: string) => void;
+  readonly onToggleHistory: (key: string) => void;
+  readonly onStop: (node: TreeNode) => void;
+  readonly onAddSplit: (threadId: string) => void;
+  readonly onOpenScripts: () => void;
+  readonly onFocusAsker: (threadId: string) => void;
+  readonly onOpenUtilityDrawer: (threadRef: ScopedThreadRef, kind: "diff" | "shell") => void;
+}) {
+  const { view } = placed;
+  const style = { left: placed.x, top: placed.y, width: AGENT_NODE_WIDTH, height: placed.height };
+  const canCollapse = view.children.length > 0;
+  const chevron = canCollapse ? (
+    <button
+      type="button"
+      aria-label={`${placed.collapsed ? "Expand" : "Collapse"} ${view.kind === "thread" ? view.node.title : "script workers"}`}
+      aria-expanded={!placed.collapsed}
+      className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded px-0.5 text-muted-foreground hover:text-foreground"
+      onClick={() => onToggleCollapse(view.key)}
+    >
+      {placed.collapsed ? (
+        <ChevronRightIcon className="size-3.5" />
+      ) : (
+        <ChevronDownIcon className="size-3.5" />
+      )}
+      {placed.collapsed ? <span className="font-mono text-3xs">{view.children.length}</span> : null}
+    </button>
+  ) : null;
+  const historyPill = historyPillOf(view, filter, searching, expanded, onToggleHistory);
+
+  if (view.kind === "script") {
+    const workers = view.children.filter((child) => child.kind === "thread");
+    const live = workers.filter(
+      (child) => child.kind === "thread" && isActiveTreeNode(child.node),
+    ).length;
+    return (
+      <article
+        data-umcode-tree-node={view.key}
+        data-umcode-tree-script={view.scriptRunId}
+        className="absolute flex cursor-pointer flex-col justify-center gap-1 rounded-lg border border-dashed border-border bg-card/80 px-2 py-1.5 hover:border-solid hover:bg-card"
+        style={style}
+        onClick={(event) => {
+          if ((event.target as Element).closest("button") === null) onOpenScripts();
+        }}
+      >
+        <div className="flex items-center gap-1.5">
+          {chevron}
+          <PlayIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+          <button
+            type="button"
+            className="min-w-0 flex-1 truncate text-left font-mono text-xs"
+            onClick={onOpenScripts}
+          >
+            script {view.scriptRunId.slice(0, 8)}
+          </button>
+          <span className="shrink-0 font-mono text-3xs text-muted-foreground tabular-nums">
+            {live > 0 ? `${live} live` : `${workers.length} workers`}
+          </span>
+        </div>
+        {historyPill === null ? null : <div className="flex items-center">{historyPill}</div>}
+      </article>
+    );
+  }
+
+  const { node } = view;
+  const isRoot = node.threadId === rootThreadId;
+  const paneRef = scopeThreadRef(root.environmentId, node.threadId as ThreadId);
+  const accent = isRoot
+    ? "var(--umcode-orch-accent)"
+    : node.role === null
+      ? "var(--border)"
+      : ROLE_TINT_COLOR[node.role.tint];
+  const active = isActiveTreeNode(node);
+  const rel = formatRelativeTime(active ? node.startedAt : (node.endedAt ?? node.startedAt));
+  const canStop = !isRoot && active && node.taskId !== null;
+  const stopBusy = node.taskId !== null && stopping.has(node.taskId);
+  const flagCount = node.flags.length;
+
+  return (
+    <article
+      data-umcode-tree-node={node.threadId}
+      data-umcode-tree-root={isRoot ? "" : undefined}
+      data-status={node.status}
+      className={cn(
+        "absolute flex cursor-pointer flex-col overflow-hidden rounded-lg border bg-card text-card-foreground shadow-xs/5 transition-colors hover:bg-accent/30",
+        active ? "border-border" : "border-border/60",
+        needsAttentionTreeNode(node) && "border-warning/60",
+      )}
+      style={style}
+      onClick={(event) => {
+        if ((event.target as Element).closest("button") === null) onOpen(node.threadId);
+      }}
+    >
+      <div className="h-0.5 w-full shrink-0" style={{ background: accent }} />
+      <div className="flex min-h-0 flex-1 flex-col justify-between gap-1 px-2 py-1.5">
+        <div className="flex items-center gap-1.5">
+          {chevron}
+          {isRoot ? (
+            <NetworkIcon aria-hidden className="size-4 shrink-0" style={{ color: accent }} />
+          ) : (
+            <RoleGlyph role={node.role} />
+          )}
+          <SharedTooltipTrigger
+            render={
+              <button
+                type="button"
+                className="min-w-0 flex-1 truncate text-left text-xs font-medium"
+                onClick={() => onOpen(node.threadId)}
+              />
+            }
+            side="top"
+            label={node.title}
+          >
+            {isRoot ? `Coordinator · ${node.title}` : node.title}
+          </SharedTooltipTrigger>
+          <Badge size="sm" variant={STATUS_VARIANT[node.status]} data-umcode-tree-status>
+            {STATUS_TEXT[node.status]}
+          </Badge>
+        </div>
+
+        <div className="flex items-center gap-1.5 font-mono text-3xs text-muted-foreground tabular-nums">
+          <span className="min-w-0 truncate">{node.model ?? "agent"}</span>
+          <span>· {formatTokens(node.tokens)}</span>
+          {rel === null ? null : (
+            <span className="ml-auto shrink-0">
+              {active ? rel : rel === "now" ? "just now" : `${rel} ago`}
+            </span>
+          )}
+        </div>
+
+        {node.todo === null ? null : (
+          <SharedTooltipTrigger
+            render={<p className="truncate text-2xs text-muted-foreground" />}
+            side="bottom"
+            label={node.todo.title}
+          >
+            ▸ {node.todo.title}
+          </SharedTooltipTrigger>
+        )}
+
+        <div className="flex min-h-5 items-center gap-1.5">
+          <WaitingOnParentMark node={node} titleOf={titleOf} />
+          <QuestionsFromChildrenChip node={node} tree={tree} onFocusAsker={onFocusAsker} />
+          {flagCount > 0 ? (
+            <Badge size="sm" variant="warning" data-umcode-tree-flags>
+              {flagCount} {flagCount === 1 ? "flag" : "flags"}
+            </Badge>
+          ) : null}
+          {historyPill}
+          <div className="ml-auto flex shrink-0 items-center">
+            {canStop ? (
+              <SharedTooltipTrigger
+                render={
+                  <Button
+                    size="icon-xs"
+                    variant="ghost-destructive"
+                    aria-label={`Stop ${node.title}`}
+                    disabled={!canOperate || stopBusy}
+                    onClick={() => onStop(node)}
+                  />
+                }
+                side="bottom"
+                label={stopBusy ? "Stopping…" : "Stop agent and its subtree"}
+              >
+                <SquareIcon className="size-3.5" />
+              </SharedTooltipTrigger>
+            ) : null}
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label={`Diff for ${node.title}`}
+                  onClick={() => onOpenUtilityDrawer(paneRef, "diff")}
+                />
+              }
+              side="bottom"
+              label="Diff"
+            >
+              <DiffIcon className="size-3.5" />
+            </SharedTooltipTrigger>
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label={`Terminal for ${node.title}`}
+                  onClick={() => onOpenUtilityDrawer(paneRef, "shell")}
+                />
+              }
+              side="bottom"
+              label="Terminal"
+            >
+              <TerminalIcon className="size-3.5" />
+            </SharedTooltipTrigger>
+            {isRoot ? null : (
+              <SharedTooltipTrigger
+                render={
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={`Add ${node.title} to multi-pane split`}
+                    onClick={() => onAddSplit(node.threadId)}
+                  />
+                }
+                side="bottom"
+                label="Add to split"
+              >
+                <PinIcon className="size-3.5" />
+              </SharedTooltipTrigger>
+            )}
+          </div>
+        </div>
+      </div>
+    </article>
+  );
+}
+
+function historyPillOf(
+  view: AgentViewNode,
+  filter: AgentTreeFilter,
+  searching: boolean,
+  expanded: ReadonlySet<string>,
+  onToggle: (key: string) => void,
+) {
+  if (searching || filter === "all") return null;
+  const open = expanded.has(view.key);
+  if (view.hidden === 0 && !open) return null;
+  const label = open ? "hide done" : `+${view.hidden} ${filter === "active" ? "done" : "hidden"}`;
+  return (
+    <button
+      type="button"
+      data-umcode-tree-history={view.key}
+      aria-label={
+        open
+          ? "Hide completed agents under this node"
+          : `Show ${view.hidden} ${filter === "active" ? "completed" : "hidden"} agents under this node`
+      }
+      className="shrink-0 rounded-full bg-secondary px-1.5 py-0.5 text-3xs leading-none text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+      onClick={() => onToggle(view.key)}
+    >
+      {label}
+    </button>
+  );
+}

@@ -619,6 +619,9 @@ export const postTodoActionAt = (url: string, body: TodoActionRequest) =>
 export const postFlagDismissAt = (url: string) =>
   mutateAt(HttpClientRequest.post(url), FlagDismissResponse);
 
+export const postAgentCancelAt = (url: string) =>
+  mutateAt(HttpClientRequest.post(url), RoleOrderResponse);
+
 export type PlanMutation<A> =
   | { readonly _tag: "Done"; readonly value: A }
   | {

@@ -27,6 +27,7 @@ import {
   planStreamAt,
   type QuestionsState,
   questionsStreamAt,
+  postAgentCancelAt,
   postFlagDismissAt,
   postTodoActionAt,
   putCooldownAt,
@@ -469,6 +470,19 @@ export const flagDismissAtom = orchestrationRuntime.fn<FlagDismissInput>()(
       () => threadUrl(threadId, `flags/${kind}/${encodeURIComponent(episode)}/dismiss`),
       postFlagDismissAt,
     ),
+);
+
+export interface AgentCancelInput {
+  readonly threadId: string;
+  readonly taskId: string;
+}
+
+/** Stops an agent and everything under it; a 409 means it already finished. */
+export const agentCancelAtom = orchestrationRuntime.fn<AgentCancelInput>()(({ threadId, taskId }) =>
+  urlOrOff(
+    () => threadUrl(threadId, `agents/${encodeURIComponent(taskId)}/cancel`),
+    postAgentCancelAt,
+  ),
 );
 
 export interface CooldownClearInput {

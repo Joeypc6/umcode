@@ -1,5 +1,6 @@
 import {
   CommandId,
+  EnvironmentId,
   NodeId,
   OrchestratorMcpFailure,
   ThreadId,
@@ -1057,4 +1058,36 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
     ),
   );
   return result;
+});
+
+const OWNER_NAMESPACE = "umcode-orch-owner";
+
+/** Stops a member's task on the root's behalf, so an owner click cascades through the same plan as `task_cancel`. */
+export const cancelTaskAsRoot = Effect.fn("OrchCancel.cancelAsRoot")(function* (
+  rootThreadId: string,
+  input: OrchestratorMcpTaskCancelInput,
+) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const shell = yield* threads
+    .getThreadShell(ThreadId.make(rootThreadId))
+    .pipe(Effect.mapError(unexpected));
+  const run = cancelRunner;
+  const environmentId = environmentIdOf();
+  if (shell === null || run === undefined || environmentId === undefined) {
+    return yield* failure("orchestration_error", "Stopping agents is not ready yet.");
+  }
+  const at = yield* DateTime.now;
+  const scope: McpInvocationContext.McpThreadInvocationScope = {
+    environmentId: EnvironmentId.make(environmentId),
+    requestNamespace: OWNER_NAMESPACE,
+    thread: {
+      threadId: ThreadId.make(rootThreadId),
+      providerSessionId: OWNER_NAMESPACE,
+      providerInstanceId: shell.providerInstanceId,
+    },
+    client: undefined,
+    capabilities: new Set(["orchestration"]),
+    issuedAt: at.epochMilliseconds,
+  };
+  return yield* forkCancelTask(scope, input, run);
 });

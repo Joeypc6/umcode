@@ -2,7 +2,9 @@ import type { ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  type AgentViewNode,
   buildForest,
+  viewAgentTree,
   filterFocus,
   type ForestNode,
   formatTokens,
@@ -153,5 +155,139 @@ describe("formatTokens", () => {
 
   it("shows what is known even when some usage is not", () => {
     expect(formatTokens({ total: 4_200, unknown: true })).toBe("4.2k");
+  });
+});
+
+describe("viewAgentTree", () => {
+  const history = [
+    node("root", null, 0),
+    node("lead-live", "root", 1, { status: "working", startedAt: "2026-01-01T00:00:01.000Z" }),
+    node("worker-done", "lead-live", 2, {
+      status: "completed",
+      startedAt: "2026-01-01T00:00:02.000Z",
+    }),
+    node("lead-done", "root", 1, { status: "completed", startedAt: "2026-01-01T00:00:03.000Z" }),
+    node("mid-done", "lead-done", 2, {
+      status: "completed",
+      startedAt: "2026-01-01T00:00:04.000Z",
+    }),
+    node("lead-failed", "root", 1, { status: "failed", startedAt: "2026-01-01T00:00:05.000Z" }),
+  ];
+  const view = (
+    nodes: ReadonlyArray<TreeNode>,
+    over: Partial<{
+      filter: "active" | "failed" | "all";
+      query: string;
+      expanded: Set<string>;
+    }> = {},
+  ) =>
+    viewAgentTree(buildForest(nodes), "root", {
+      filter: "active",
+      query: "",
+      expanded: new Set(),
+      ...over,
+    });
+  const keys = (entry: AgentViewNode | null): Array<string> =>
+    entry === null ? [] : [entry.key, ...entry.children.flatMap((child) => keys(child))];
+
+  it("hides completed history by default and counts it on the parent", () => {
+    const result = view(history);
+    expect(keys(result.root)).toEqual(["root", "lead-live"]);
+    expect(result.root?.hidden).toBe(3);
+    const lead = result.root?.children[0];
+    expect(lead?.hidden).toBe(1);
+    expect(result.totals).toEqual({ all: 5, active: 1, failed: 1 });
+  });
+
+  it("keeps the whole ancestor chain of a live agent under done parents", () => {
+    const nodes = history.map((entry) =>
+      entry.threadId === "mid-done" ? { ...entry, status: "working" as const } : entry,
+    );
+    expect(keys(view(nodes).root)).toEqual(["root", "lead-live", "lead-done", "mid-done"]);
+  });
+
+  it("keeps done agents with open questions, owner input or flags", () => {
+    const nodes = history.map((entry) => {
+      if (entry.threadId === "worker-done") return { ...entry, pendingQuestion: true };
+      if (entry.threadId === "lead-done") return { ...entry, questionsToAnswer: 2 };
+      return entry;
+    });
+    expect(keys(view(nodes).root)).toEqual(["root", "lead-live", "worker-done", "lead-done"]);
+    const flagged = history.map((entry) =>
+      entry.threadId === "mid-done"
+        ? { ...entry, flags: [{ kind: "quiet", episode: "e1" } as never] }
+        : entry,
+    );
+    expect(keys(view(flagged).root)).toContain("mid-done");
+  });
+
+  it("shows only the failed branch and its ancestors under the Failed filter", () => {
+    expect(keys(view(history, { filter: "failed" }).root)).toEqual(["root", "lead-failed"]);
+  });
+
+  it("shows everything under All", () => {
+    expect(keys(view(history, { filter: "all" }).root)).toHaveLength(6);
+    expect(view(history, { filter: "all" }).root?.hidden).toBe(0);
+  });
+
+  it("reveals the hidden children of an expanded parent only", () => {
+    const result = view(history, { expanded: new Set(["root"]) });
+    expect(keys(result.root)).toEqual(["root", "lead-live", "lead-done", "lead-failed"]);
+    expect(result.root?.hidden).toBe(0);
+    expect(result.root?.children[1]?.hidden).toBe(1);
+  });
+
+  it("searches completed agents across every filter and pulls in their ancestors", () => {
+    const result = view(history, { query: "MID-done" });
+    expect(keys(result.root)).toEqual(["root", "lead-done", "mid-done"]);
+    expect(keys(view(history, { filter: "failed", query: "worker" }).root)).toEqual([
+      "root",
+      "lead-live",
+      "worker-done",
+    ]);
+    expect(keys(view(history, { query: "nothing-matches" }).root)).toEqual(["root"]);
+  });
+
+  it("matches a query on role label, model and todo title", () => {
+    const nodes = history.map((entry) =>
+      entry.threadId === "mid-done"
+        ? {
+            ...entry,
+            model: "claude-haiku",
+            role: {
+              slug: "reviewer",
+              label: "Reviewer",
+              glyph: "scan-eye",
+              tint: "amber",
+            } as never,
+            todo: { id: "t1", title: "Tidy the parser", status: "open" },
+          }
+        : entry,
+    );
+    for (const query of ["haiku", "reviewer", "parser"]) {
+      expect(keys(view(nodes, { query }).root)).toContain("mid-done");
+    }
+  });
+
+  it("groups script workers and hides a finished script until a worker is live", () => {
+    const worker = (id: string, status: TreeNode["status"]) =>
+      node(id, "lead-live", 2, {
+        kind: "script_worker",
+        scriptRunId: "run-1234",
+        status,
+        startedAt: "2026-01-01T00:00:09.000Z",
+      });
+    const base = [node("root", null, 0), node("lead-live", "root", 1), worker("w1", "completed")];
+    const done = view(base);
+    expect(keys(done.root)).toEqual(["root", "lead-live"]);
+    expect(done.root?.children[0]?.hidden).toBe(1);
+    const live = view([...base, worker("w2", "working")]);
+    expect(keys(live.root)).toEqual(["root", "lead-live", "lead-live:run-1234", "w2"]);
+    const group = live.root?.children[0]?.children[0];
+    expect(group).toMatchObject({ kind: "script", scriptRunId: "run-1234", hidden: 1 });
+  });
+
+  it("returns no root when the root is absent from the tree", () => {
+    expect(view([node("lead", "root", 1)]).root).toBeNull();
   });
 });

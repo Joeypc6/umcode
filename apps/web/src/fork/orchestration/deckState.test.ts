@@ -350,10 +350,38 @@ describe("readDeckPrefs and writeDeckPrefs", () => {
       opsTab: "plan",
       opsRatio: 0.52,
       coordHeightRatio: 0.4,
-      crewRailOpen: false,
     };
     writeDeckPrefs("root-1", custom);
     expect(readDeckPrefs("root-1")).toEqual(custom);
+  });
+
+  it("migrates the retired agents tab to tree and ignores the removed crewRailOpen key", () => {
+    const { map, storage } = memoryStorage();
+    vi.stubGlobal("window", { localStorage: storage });
+    map.set(
+      "umcode:orch:deck-v3:legacy",
+      JSON.stringify({
+        pinnedIds: ["a"],
+        dismissedIds: [],
+        orientation: "horizontal",
+        opsTab: "agents",
+        opsRatio: 0.5,
+        coordHeightRatio: 0.4,
+        crewRailOpen: false,
+      }),
+    );
+    const read = readDeckPrefs("legacy");
+    expect(read).toEqual({
+      pinnedIds: ["a"],
+      dismissedIds: [],
+      orientation: "horizontal",
+      opsTab: "tree",
+      opsRatio: 0.5,
+      coordHeightRatio: 0.4,
+    });
+    expect("crewRailOpen" in read).toBe(false);
+    writeDeckPrefs("legacy", read);
+    expect(JSON.parse(map.get("umcode:orch:deck-v3:legacy") ?? "{}").opsTab).toBe("tree");
   });
 
   it("falls back to DEFAULT_DECK_PREFS on corrupt JSON, schema mismatch, or storage errors", () => {

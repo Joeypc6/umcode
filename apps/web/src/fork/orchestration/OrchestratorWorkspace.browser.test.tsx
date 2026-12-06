@@ -145,6 +145,8 @@ interface Stub {
   questionDetails: Map<string, object>;
   detailGets: Array<string>;
   puts: Array<Record<string, unknown>>;
+  cancels: Array<string>;
+  cancelReply: { status: number; body: object };
   pushModes: (event: object) => void;
 }
 
@@ -181,6 +183,7 @@ function installStub(rootId: string): Stub & Disposable {
       treeNode(`${rootId}-lead-1`, rootId, 1, {
         title: "Lead One",
         status: "working",
+        taskId: "task-lead-1",
         role: { slug: "implementer", label: "Implementer", glyph: "hammer", tint: "blue" },
         startedAt: "2026-01-01T00:05:00.000Z",
       }),
@@ -203,6 +206,8 @@ function installStub(rootId: string): Stub & Disposable {
     questionDetails: new Map(),
     detailGets: [],
     puts: [],
+    cancels: [],
+    cancelReply: { status: 200, body: { version: 1, ok: true } },
     pushModes: (event) =>
       modesController?.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`)),
   };
@@ -274,6 +279,13 @@ function installStub(rootId: string): Stub & Disposable {
         ? json(404, { error: "not_found", message: "That question does not exist." })
         : json(200, { version: 1, question });
     }
+    const cancelMatch = new RegExp(`^${API}/threads/([^/]+)/agents/([^/]+)/cancel$`).exec(
+      url.pathname,
+    );
+    if (cancelMatch !== null && request.method === "POST") {
+      active.cancels.push(decodeURIComponent(cancelMatch[2]!));
+      return json(active.cancelReply.status, active.cancelReply.body);
+    }
     const modeMatch = new RegExp(`^${API}/threads/([^/]+)/mode$`).exec(url.pathname);
     if (modeMatch !== null && request.method === "PUT") {
       const body = (await request.json()) as Record<string, unknown>;
@@ -317,7 +329,7 @@ const workspace = (rootId: string, initialFocusThreadId: string | null = null) =
 );
 
 describe("OrchestratorWorkspace", () => {
-  it("renders 3-zone landscape layout with CrewRail, Coordinator, and OpsStage at 1440x900", async () => {
+  it("renders the 2-zone landscape layout without a crew rail, landing on the Tree at 1440x900", async () => {
     const rootId = nextRootId();
     using _stub = installStub(rootId);
     localStorage.clear();
@@ -331,13 +343,35 @@ describe("OrchestratorWorkspace", () => {
           ?.getAttribute("data-umcode-deck-orientation"),
       )
       .toBe("horizontal");
-    await expect
-      .element(page.getByRole("complementary", { name: "Crew hierarchy and roles" }))
-      .toBeVisible();
     await expect.element(page.getByRole("region", { name: "Coordinator" })).toBeVisible();
     await expect
       .element(page.getByRole("region", { name: "Operations and live agents" }))
       .toBeVisible();
+    expect(document.querySelector('aside[aria-label="Crew hierarchy and roles"]')).toBeNull();
+    expect(
+      page.getByRole("button", { name: "Toggle crew and roles rail" }).elements(),
+    ).toHaveLength(0);
+    expect(
+      [...document.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent?.trim()),
+    ).toEqual([expect.stringMatching(/^Tree/), "Plan", "Todos", "Scripts", "Roles & Limits"]);
+    await expect
+      .element(page.getByRole("tab", { name: /^Tree/ }))
+      .toHaveAttribute("aria-selected", "true");
+
+    await expect.poll(() => document.querySelector("[data-umcode-agent-tree]")).not.toBeNull();
+    expect(document.querySelector("[data-umcode-agent-pane]")).toBeNull();
+    const nodes = () =>
+      [...document.querySelectorAll("[data-umcode-tree-node]")].map((el) =>
+        el.getAttribute("data-umcode-tree-node"),
+      );
+    expect(nodes().toSorted()).toEqual([rootId, `${rootId}-lead-1`].toSorted());
+    expect([...document.querySelectorAll("[data-umcode-tree-edge]")]).toHaveLength(1);
+    expect(document.querySelector(`[data-umcode-tree-node="${rootId}"]`)?.textContent).toContain(
+      "Coordinator",
+    );
+    expect(
+      document.querySelector(`[data-umcode-tree-node="${rootId}-lead-1"]`)?.textContent,
+    ).toContain("Working");
   });
 
   it("auto-flips to vertical orientation on portrait 900x1400 viewport", async () => {
@@ -387,59 +421,234 @@ describe("OrchestratorWorkspace", () => {
     expect(document.querySelector('section[aria-label="Operations and live agents"]')).toBeNull();
   });
 
-  it("supports CrewRail nested Tree expand/collapse, Tree/List toggle, search filter, and + multi-pane split", async () => {
+  it("hides completed agents behind +N done pills, reveals them via All, search or Show history", async () => {
     const rootId = nextRootId();
     using _stub = installStub(rootId);
     localStorage.clear();
     await page.viewport(1440, 900);
     await using _screen = await render(workspace(rootId));
 
-    const tree = page.getByRole("tree", { name: "Agent delegation tree" });
-    await expect.element(tree).toBeVisible();
-    await expect.element(tree.getByText("Lead One")).toBeVisible();
-    await expect.element(tree.getByText("Worker One")).toBeVisible();
-    await expect.element(tree.getByText("Lead Two")).toBeVisible();
-
-    await clickElement(page.getByRole("button", { name: "Collapse Lead One" }).element());
-    await expect.element(tree.getByText("Worker One")).not.toBeInTheDocument();
-
-    await clickElement(page.getByRole("button", { name: "Expand Lead One" }).element());
-    await expect.element(tree.getByText("Worker One")).toBeVisible();
-
-    await clickElement(page.getByRole("button", { name: "Flat list view" }).element());
-    expect(document.querySelector('ul[role="tree"]')).toBeNull();
+    const card = (id: string) =>
+      document.querySelector(`[data-umcode-tree-node="${rootId}-${id}"]`);
+    await expect.poll(() => card("lead-1")).not.toBeNull();
+    expect(card("lead-2")).toBeNull();
+    expect(card("worker-1")).toBeNull();
+    const pills = [...document.querySelectorAll("[data-umcode-tree-history]")].map((el) => [
+      el.getAttribute("data-umcode-tree-history"),
+      el.textContent,
+    ]);
+    expect(pills).toEqual([
+      [rootId, "+1 done"],
+      [`${rootId}-lead-1`, "+1 done"],
+    ]);
+    expect(page.getByRole("button", { name: "All (3)" }).elements()).toHaveLength(1);
     await expect
-      .element(
-        page
-          .getByRole("complementary", { name: "Crew hierarchy and roles" })
-          .getByText("Worker One"),
-      )
-      .toBeVisible();
+      .element(page.getByRole("button", { name: "Active 1" }))
+      .toHaveAttribute("aria-pressed", "true");
 
-    await clickElement(page.getByRole("button", { name: "Hierarchy tree view" }).element());
-    await expect.element(tree).toBeVisible();
-
-    const search = page.getByPlaceholder("Search 3 agents…");
+    const search = page.getByPlaceholder("Search all 3 agents…");
     await search.fill("Reviewer");
-    await expect.element(tree.getByText("Lead Two")).toBeVisible();
-    await expect.element(tree.getByText("Lead One")).not.toBeInTheDocument();
+    await expect.poll(() => card("lead-2")).not.toBeNull();
+    expect(card("lead-1")).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Clear search" }));
+    await expect.poll(() => card("lead-2")).toBeNull();
+    await search.fill("worker one");
+    await expect.poll(() => card("worker-1")).not.toBeNull();
+    expect(card("lead-1")).not.toBeNull();
+    expect(card("lead-2")).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Clear search" }));
+    await expect.poll(() => card("worker-1")).toBeNull();
 
-    await search.fill("");
-    await expect.element(tree.getByText("Lead One")).toBeVisible();
-
-    expect(document.querySelector(`[data-umcode-agent-pane="${rootId}-lead-1"]`)).not.toBeNull();
-    expect(document.querySelector(`[data-umcode-agent-pane="${rootId}-lead-2"]`)).toBeNull();
-
-    await clickElement(
-      page.getByRole("button", { name: "Add Lead Two to multi-pane split" }).element(),
+    await userEvent.click(
+      page.getByRole("button", { name: "Show 1 completed agents under this node" }).first(),
     );
-    await expect
-      .poll(() => document.querySelector(`[data-umcode-agent-pane="${rootId}-lead-2"]`))
-      .not.toBeNull();
-    expect(document.querySelector(`[data-umcode-agent-pane="${rootId}-lead-1"]`)).not.toBeNull();
+    await expect.poll(() => card("lead-2")).not.toBeNull();
+    expect(card("worker-1")).toBeNull();
+    await userEvent.click(
+      page.getByRole("button", { name: "Hide completed agents under this node" }),
+    );
+    await expect.poll(() => card("lead-2")).toBeNull();
+
+    await userEvent.click(page.getByRole("button", { name: "All (3)" }));
+    await expect.poll(() => card("worker-1")).not.toBeNull();
+    expect(document.querySelector("[data-umcode-tree-history]")).toBeNull();
+
+    await userEvent.click(page.getByRole("button", { name: "Active 1" }));
+    await expect.poll(() => card("worker-1")).toBeNull();
   });
 
-  it("switches OpsStage tabs across Agents, Plan, Todos, Scripts, and Roles & Limits and toggles expand", async () => {
+  it("collapses and expands a parent and zooms and fits the canvas", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    stub.tree = stub.tree.map((entry) =>
+      (entry as { threadId: string }).threadId === `${rootId}-worker-1`
+        ? { ...entry, status: "working" }
+        : entry,
+    );
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    const card = (id: string) =>
+      document.querySelector(`[data-umcode-tree-node="${rootId}-${id}"]`);
+    await expect.poll(() => card("worker-1")).not.toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Collapse Lead One" }));
+    await expect.poll(() => card("worker-1")).toBeNull();
+    expect(card("lead-1")).not.toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Expand Lead One" }));
+    await expect.poll(() => card("worker-1")).not.toBeNull();
+
+    const readout = page.getByRole("button", { name: "Reset zoom to 100%" });
+    await userEvent.click(page.getByRole("button", { name: "Zoom out" }));
+    await expect.poll(() => readout.element().textContent).not.toBe("100%");
+    await userEvent.click(readout);
+    await expect.poll(() => readout.element().textContent).toBe("100%");
+    await userEvent.click(page.getByRole("button", { name: "Zoom in" }));
+    await expect.poll(() => readout.element().textContent).toBe("120%");
+    await userEvent.click(page.getByRole("button", { name: "Fit tree to view" }));
+    await expect
+      .poll(() => Number.parseInt(readout.element().textContent ?? "0", 10))
+      .toBeLessThanOrEqual(100);
+  });
+
+  it("opens an agent's chat with Back to Tree, splits panes and returns to the Tree", async () => {
+    const rootId = nextRootId();
+    using _stub = installStub(rootId);
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    const pane = (id: string) =>
+      document.querySelector(`[data-umcode-agent-pane="${rootId}-${id}"]`);
+    await expect
+      .poll(() => document.querySelector(`[data-umcode-tree-node="${rootId}-lead-1"]`))
+      .not.toBeNull();
+    expect(page.getByRole("button", { name: /^Open panes/ }).elements()).toHaveLength(0);
+
+    await userEvent.click(page.getByRole("button", { name: "Lead One", exact: true }));
+    await expect.poll(() => pane("lead-1")).not.toBeNull();
+    expect(document.querySelector("[data-umcode-agent-tree]")).toBeNull();
+    await expect.element(page.getByRole("button", { name: "Back to Tree" })).toBeVisible();
+
+    await userEvent.click(page.getByRole("button", { name: "Back to Tree" }));
+    await expect.poll(() => document.querySelector("[data-umcode-agent-tree]")).not.toBeNull();
+    expect(pane("lead-1")).toBeNull();
+
+    await userEvent.click(page.getByRole("button", { name: "All (3)" }));
+    await userEvent.click(page.getByRole("button", { name: "Add Lead Two to multi-pane split" }));
+    await expect.poll(() => pane("lead-2")).not.toBeNull();
+    expect(pane("lead-1")).not.toBeNull();
+
+    await userEvent.click(page.getByRole("button", { name: "Back to Tree" }));
+    await expect.element(page.getByRole("button", { name: "Open panes (1)" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Open panes (1)" }));
+    await expect.poll(() => pane("lead-2")).not.toBeNull();
+
+    await userEvent.click(page.getByRole("button", { name: "Close Lead One pane" }));
+    await userEvent.click(page.getByRole("button", { name: "Close Lead Two pane" }));
+    await expect.poll(() => document.querySelector("[data-umcode-agent-tree]")).not.toBeNull();
+    expect(document.querySelector("[data-umcode-agent-pane]")).toBeNull();
+    expect(page.getByRole("button", { name: /^Open panes/ }).elements()).toHaveLength(0);
+  });
+
+  it("stops an agent through the cancel route and keeps Stop usable after a failure", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    const stopButton = () => page.getByRole("button", { name: "Stop Lead One" });
+    await expect.element(stopButton()).toBeEnabled();
+    expect(page.getByRole("button", { name: /^Stop Workspace Root/ }).elements()).toHaveLength(0);
+    await userEvent.click(stopButton());
+    await expect.poll(() => stub.cancels).toEqual(["task-lead-1"]);
+    await expect.element(stopButton()).toBeEnabled();
+
+    stub.cancelReply = {
+      status: 409,
+      body: { error: "conflict", message: "That agent already finished." },
+    };
+    await userEvent.click(stopButton());
+    await expect.poll(() => stub.cancels).toEqual(["task-lead-1", "task-lead-1"]);
+    await expect.element(stopButton()).toBeEnabled();
+  });
+
+  it("disables Stop without the operate scope", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    state.operate = false;
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    await expect.element(page.getByRole("button", { name: "Stop Lead One" })).toBeDisabled();
+    expect(stub.cancels).toEqual([]);
+  });
+
+  it("opens diff and terminal drawers from a node and restores the Coordinator from the root card", async () => {
+    const rootId = nextRootId();
+    using _stub = installStub(rootId);
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    await userEvent.click(page.getByRole("button", { name: "Diff for Lead One" }));
+    await expect.element(page.getByText("Workspace Diff")).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+    await userEvent.click(page.getByRole("button", { name: "Terminal for Lead One" }));
+    await expect
+      .element(page.getByRole("dialog").getByText("Terminal", { exact: true }).first())
+      .toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+
+    await userEvent.click(page.getByRole("button", { name: "Expand operations stage" }));
+    expect(document.querySelector('[data-umcode-pane="coordinator"]')).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: /^Coordinator · / }));
+    await expect.element(page.getByRole("region", { name: "Coordinator" })).toBeVisible();
+    await expect
+      .poll(() => document.activeElement?.getAttribute("data-umcode-pane"))
+      .toBe("coordinator");
+  });
+
+  it("shows a compact all-caught-up state with Show history when no agent is live", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    stub.tree = stub.tree.map((entry) =>
+      (entry as { threadId: string }).threadId === `${rootId}-lead-1`
+        ? { ...entry, status: "completed" }
+        : (entry as { threadId: string }).threadId === rootId
+          ? { ...entry, status: "idle" }
+          : entry,
+    );
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    await expect.element(page.getByText("All caught up · 3 completed")).toBeVisible();
+    expect(document.querySelector(`[data-umcode-tree-node="${rootId}-lead-1"]`)).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Show history (3)" }));
+    await expect
+      .poll(() => document.querySelector(`[data-umcode-tree-node="${rootId}-lead-1"]`))
+      .not.toBeNull();
+    expect(document.querySelector("[data-umcode-tree-empty]")).toBeNull();
+  });
+
+  it("shows No delegated agents yet beside the Coordinator when the tree has no members", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    stub.tree = stub.tree.slice(0, 1);
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    await expect.element(page.getByText("No delegated agents yet")).toBeVisible();
+    expect(document.querySelector(`[data-umcode-tree-node="${rootId}"]`)).not.toBeNull();
+  });
+
+  it("switches OpsStage tabs across Tree, Plan, Todos, Scripts, and Roles & Limits and toggles expand", async () => {
     const rootId = nextRootId();
     using _stub = installStub(rootId);
     localStorage.clear();
@@ -461,20 +670,14 @@ describe("OrchestratorWorkspace", () => {
     await selectTab(/^Roles & Limits/);
     await expect.element(page.getByRole("group", { name: "Usage view" })).toBeVisible();
 
-    await selectTab(/^Agents/);
-    await expect
-      .poll(() => document.querySelector(`[data-umcode-agent-pane="${rootId}-lead-1"]`))
-      .not.toBeNull();
+    await selectTab(/^Tree/);
+    await expect.poll(() => document.querySelector("[data-umcode-agent-tree]")).not.toBeNull();
 
     await clickElement(page.getByRole("button", { name: "Expand operations stage" }).element());
     expect(document.querySelector('[data-umcode-pane="coordinator"]')).toBeNull();
-    expect(document.querySelector('aside[aria-label="Crew hierarchy and roles"]')).toBeNull();
 
     await clickElement(page.getByRole("button", { name: "Restore split workspace" }).element());
     await expect.element(page.getByRole("region", { name: "Coordinator" })).toBeVisible();
-    await expect
-      .element(page.getByRole("complementary", { name: "Crew hierarchy and roles" }))
-      .toBeVisible();
   });
 
   it("opens one drawer at a time with the real diff and terminal bodies and closes on Escape", async () => {
@@ -486,11 +689,6 @@ describe("OrchestratorWorkspace", () => {
 
     await userEvent.click(page.getByRole("button", { name: "Orchestrator settings" }));
     await expect.element(page.getByText("Orchestrator Settings")).toBeVisible();
-    await userEvent.keyboard("{Escape}");
-    await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
-
-    await userEvent.click(page.getByRole("button", { name: "Toggle crew and roles rail" }));
-    await expect.element(page.getByText("Crew & Roles")).toBeVisible();
     await userEvent.keyboard("{Escape}");
     await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
 
@@ -807,7 +1005,7 @@ describe("OrchestratorWorkspace", () => {
     expect(stub.puts).toEqual([{ enabled: true, expectedRevision: 3, maxDepth: 2 }]);
   });
 
-  it("opens a Todos owner in the Agents stage instead of the right panel", async () => {
+  it("opens a Todos owner in the Tree stage instead of the right panel", async () => {
     const rootId = nextRootId();
     using stub = installStub(rootId);
     stub.todos = [
@@ -839,7 +1037,7 @@ describe("OrchestratorWorkspace", () => {
     await userEvent.click(page.getByRole("tab", { name: /^Todos/ }));
     await userEvent.click(page.getByRole("button", { name: "Open owner Lead Two" }));
     await expect
-      .element(page.getByRole("tab", { name: /^Agents/ }))
+      .element(page.getByRole("tab", { name: /^Tree/ }))
       .toHaveAttribute("aria-selected", "true");
     await expect
       .poll(() => document.querySelector(`[data-umcode-agent-pane="${rootId}-lead-2"]`))
@@ -943,17 +1141,11 @@ describe("OrchestratorWorkspace", () => {
       await page.viewport(1440, 900);
       await using _screen = await render(workspace(rootId));
 
-      await expect
-        .element(page.getByRole("tree", { name: "Agent delegation tree" }).getByText("Deep Input"))
-        .toBeVisible();
+      const deep = () => document.querySelector(`[data-umcode-tree-node="${rootId}-deep-input"]`);
+      await expect.poll(deep).not.toBeNull();
       expect(strip()).toBeNull();
       expect(document.body.textContent).not.toMatch(/\d+ holds?\b/);
-      expect(
-        document.querySelector(`[data-umcode-agent-pane="${rootId}-deep-input"]`),
-      ).not.toBeNull();
-      expect(
-        document.querySelector(`[data-umcode-agent-pane="${rootId}-deep-input"]`)?.className,
-      ).not.toContain("border-warning");
+      expect(deep()?.className).not.toContain("border-warning");
     });
 
     it("keeps a depth 3 approval and a depth 1 user input as owner attention", async () => {
@@ -1050,7 +1242,7 @@ describe("OrchestratorWorkspace", () => {
       await page.viewport(1440, 900);
       await using _screen = await render(workspace(rootId));
 
-      const rail = () => document.querySelector('aside[aria-label="Crew hierarchy and roles"]');
+      const rail = () => document.querySelector("[data-umcode-agent-tree]");
       await expect
         .poll(() => rail()?.querySelectorAll("[data-umcode-waiting-on-parent]").length)
         .toBe(3);

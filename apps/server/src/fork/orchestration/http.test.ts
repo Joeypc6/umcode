@@ -15,6 +15,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpBody, HttpClient, HttpRouter } from "effect/http";
@@ -22,7 +23,8 @@ import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
 import * as Bus from "./bus.ts";
-import { putMember } from "./membershipCache.ts";
+import { rememberCancelRunner } from "./cancel.ts";
+import { putMember, setEnvironmentId } from "./membershipCache.ts";
 import { addPlanDecision, initPlan, resetPlanRuntimeForTests } from "./plan.ts";
 import { seedTodos } from "./phase3.testkit.ts";
 import { routesLayer } from "./http.ts";
@@ -1521,3 +1523,118 @@ it.live(
     );
   },
 );
+
+const seedMember = (
+  store: OrchStore["Service"],
+  threadId: string,
+  rootThreadId: string,
+  parentThreadId: string,
+  depth: number,
+  taskId: string,
+) =>
+  Effect.gen(function* () {
+    yield* store.upsertMember({
+      threadId,
+      rootThreadId,
+      parentThreadId,
+      depth,
+      kind: "subagent",
+      taskId,
+      source: "delegate",
+    });
+    putMember(threadId, { rootThreadId, depth, kind: "subagent", parentThreadId });
+  });
+
+const agentCancel = (threadId: string, taskId: string) =>
+  `/api/fork/orchestration/threads/${threadId}/agents/${taskId}/cancel`;
+
+const withCancelRunner = <A, E, R>(
+  body: (
+    seen: Array<{ readonly threadId: string; readonly taskId: string }>,
+  ) => Effect.Effect<A, E, R>,
+) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const seen: Array<{ readonly threadId: string; readonly taskId: string }> = [];
+      rememberCancelRunner((scope, input) => {
+        seen.push({ threadId: scope.thread!.threadId, taskId: input.taskId });
+        return Effect.succeed({ taskId: input.taskId, status: "cancel_requested" } as never);
+      });
+      setEnvironmentId("environment:local");
+      return seen;
+    }),
+    body,
+    () =>
+      Effect.sync(() => {
+        rememberCancelRunner(undefined);
+        setEnvironmentId(undefined);
+      }),
+  );
+
+it.live("cancels an agent for its root through the cascade and publishes an ops change", () => {
+  const fake = world();
+  fake.child("thread-kid", "thread-grand", "task-grand");
+  return withCancelRunner((seen) =>
+    run(fake, (client) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* seedMember(store, "thread-kid", ROOT, ROOT, 1, "task-kid");
+          yield* seedMember(store, "thread-grand", ROOT, "thread-kid", 2, "task-grand");
+          const stream = yield* Bus.subscribe;
+          const changed = yield* stream.pipe(
+            Stream.filter((event) => event.type === "ops"),
+            Stream.runHead,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          const direct = yield* post(client, agentCancel(ROOT, "task-kid"), {});
+          expect(direct).toMatchObject({ status: 200, body: { ok: true } });
+          expect(seen).toEqual([{ threadId: ROOT, taskId: "task-kid" }]);
+          const nested = yield* post(client, agentCancel(ROOT, "task-grand"), {});
+          expect(nested.status).toBe(200);
+          expect(seen[1]).toEqual({ threadId: "thread-kid", taskId: "task-grand" });
+          expect(Option.getOrUndefined(yield* Fiber.join(changed))).toMatchObject({
+            type: "ops",
+            rootThreadId: ROOT,
+            sections: ["tree", "holds", "todos"],
+          });
+        }),
+      ),
+    ),
+  );
+});
+
+it.live("needs the operate scope to cancel an agent", () => {
+  const fake = world();
+  return withCancelRunner((seen) =>
+    run(
+      fake,
+      (client) =>
+        Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* seedMember(store, "thread-kid", ROOT, ROOT, 1, "task-kid");
+          expect((yield* post(client, agentCancel(ROOT, "task-kid"), {})).status).toBe(403);
+          expect(seen).toEqual([]);
+        }),
+      [AuthOrchestrationReadScope],
+    ),
+  );
+});
+
+it.live("answers 404 when cancelling an unknown, foreign or non-root agent", () => {
+  const fake = world();
+  return withCancelRunner((seen) =>
+    run(fake, (client) =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* seedMember(store, "thread-kid", ROOT, ROOT, 1, "task-kid");
+        yield* seedMember(store, "thread-foreign", "other-root", "other-root", 1, "task-foreign");
+        expect((yield* post(client, agentCancel(ROOT, "task-missing"), {})).status).toBe(404);
+        expect((yield* post(client, agentCancel(ROOT, "task-foreign"), {})).status).toBe(404);
+        expect((yield* post(client, agentCancel("thread-kid", "task-kid"), {})).status).toBe(404);
+        expect((yield* post(client, agentCancel("thread-plain", "task-kid"), {})).status).toBe(404);
+        expect(seen).toEqual([]);
+      }),
+    ),
+  );
+});

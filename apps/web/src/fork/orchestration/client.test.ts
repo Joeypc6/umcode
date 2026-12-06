@@ -27,6 +27,7 @@ import {
   type QuestionsState,
   questionsStreamAt,
   putModeAt,
+  postAgentCancelAt,
   postFlagDismissAt,
   postTodoActionAt,
   putGlobalRoleGuidelinesAt,
@@ -1560,6 +1561,22 @@ describe("todo and flag mutations", () => {
       );
       expect(seen[0]).toMatchObject({ method: "POST", url: "http://x/flags/quiet/e1/dismiss" });
       expect(result._tag === "Done" && result.value.dismissed).toBe(true);
+    }),
+  );
+
+  it.effect("posts an agent cancel with no body and reads a finished agent as stale", () =>
+    Effect.gen(function* () {
+      const done = request(200, { version: 1, ok: true });
+      const stopped = yield* postAgentCancelAt("http://x/agents/task-a/cancel").pipe(
+        Effect.provideService(HttpClient.HttpClient, done.client),
+      );
+      expect(done.seen[0]).toMatchObject({ method: "POST", url: "http://x/agents/task-a/cancel" });
+      expect(stopped._tag).toBe("Done");
+      const finished = request(409, { error: "conflict", message: "That agent already finished." });
+      const refused = yield* postAgentCancelAt("http://x/agents/task-a/cancel").pipe(
+        Effect.provideService(HttpClient.HttpClient, finished.client),
+      );
+      expect(refused._tag).toBe("Stale");
     }),
   );
 });

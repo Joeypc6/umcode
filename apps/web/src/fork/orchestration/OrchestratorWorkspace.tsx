@@ -17,11 +17,9 @@ import {
   Maximize2Icon,
   Minimize2Icon,
   NetworkIcon,
-  PanelLeftIcon,
   Rows2Icon,
   Settings2Icon,
   TerminalIcon,
-  UsersIcon,
 } from "lucide-react";
 import {
   type CSSProperties,
@@ -53,8 +51,8 @@ import { useFrontsBadgeCount } from "../fronts/FrontsDrawer";
 import { frontsLiveAtomFamily } from "../fronts/liveAtom";
 import { useScriptRunsSummary } from "../workflows/ScriptRunsPanel";
 import { opsAtomFamily, rootEntryAtomFamily, saveModeOnceAtom } from "./clientAtoms";
-import { CrewRail } from "./CrewRail";
 import {
+  chatPanesOf,
   clampSplitterRatio,
   DECK_MOBILE_MAX_WIDTH,
   DECK_WIDE_PORTRAIT_WIDTH,
@@ -104,7 +102,6 @@ const inRange = (value: number, range: { readonly min: number; readonly max: num
 const minutesOf = (mode: Mode) => Math.round(mode.quietAfterMs / 60_000);
 
 type ActiveDrawer =
-  | { readonly kind: "crew" }
   | { readonly kind: "settings" }
   | { readonly kind: "diff"; readonly threadRef: ScopedThreadRef }
   | {
@@ -128,10 +125,11 @@ export function OrchestratorWorkspace({
 }) {
   const [prefs, setPrefsState] = useState<DeckPrefs>(() => {
     const stored = readDeckPrefs(root.threadId);
-    return initialFocusThreadId !== null ? { ...stored, opsTab: "agents" } : stored;
+    return initialFocusThreadId !== null ? { ...stored, opsTab: "tree" } : stored;
   });
   const [focusedPaneId, setFocusedPaneId] = useState<string | null>(initialFocusThreadId);
   const [seenFocusThreadId, setSeenFocusThreadId] = useState(initialFocusThreadId);
+  const [treeChatOpen, setTreeChatOpen] = useState(initialFocusThreadId !== null);
   const [opsExpanded, setOpsExpanded] = useState(false);
   const [coordExpanded, setCoordExpanded] = useState(false);
   const [activeDrawer, setActiveDrawer] = useState<ActiveDrawer>(null);
@@ -143,12 +141,15 @@ export function OrchestratorWorkspace({
   const [dragging, setDragging] = useState(false);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const drawerNonce = useRef(0);
+  const coordRef = useRef<HTMLElement | null>(null);
+  const focusCoordOnMount = useRef(false);
 
   if (seenFocusThreadId !== initialFocusThreadId) {
     setSeenFocusThreadId(initialFocusThreadId);
     setFocusedPaneId(initialFocusThreadId);
     if (initialFocusThreadId !== null) {
-      setPrefsState((current) => ({ ...current, opsTab: "agents" }));
+      setPrefsState((current) => ({ ...current, opsTab: "tree" }));
+      setTreeChatOpen(true);
       setCoordExpanded(false);
       setMobileView("ops");
     }
@@ -167,6 +168,15 @@ export function OrchestratorWorkspace({
     return observeResize(node, measure);
   });
 
+  const attachCoord = useStableCallback((node: HTMLElement | null) => {
+    coordRef.current = node;
+    if (node !== null && focusCoordOnMount.current) {
+      focusCoordOnMount.current = false;
+      node.focus();
+    }
+    return undefined;
+  });
+
   const attachStage = useStableCallback((node: HTMLDivElement | null) => {
     stageRef.current = node;
     if (node === null) return undefined;
@@ -182,6 +192,10 @@ export function OrchestratorWorkspace({
 
   const selectOpsTab = useStableCallback((tab: OpsPaneTab) => {
     setCoordExpanded(false);
+    if (tab === "tree") {
+      setTreeChatOpen(false);
+      setFocusedPaneId(null);
+    }
     updatePrefs({ ...prefs, opsTab: tab });
     if (size.width <= DECK_MOBILE_MAX_WIDTH) setMobileView("ops");
   });
@@ -244,7 +258,7 @@ export function OrchestratorWorkspace({
   );
   const selection = selectDeckPanes(deckTree, root.threadId, prefs, focusedPaneId);
   const pinnedSet = new Set(prefs.pinnedIds);
-  const openPaneIds = new Set(selection.panes.map((pane) => pane.threadId));
+  const chatPanes = chatPanesOf(selection);
 
   const rootNode = tree.find((node) => node.threadId === root.threadId);
   const decisionCount = planBadgeCount(ops?.holds);
@@ -258,7 +272,7 @@ export function OrchestratorWorkspace({
   const planDone = planNodes.filter((node) => node.status === "done").length;
 
   const tabCounts: Record<OpsPaneTab, number> = {
-    agents: selection.activeCount > 0 ? selection.activeCount : selection.panes.length,
+    tree: selection.activeCount,
     plan: decisionCount,
     todos:
       ops?.todos === undefined
@@ -273,42 +287,50 @@ export function OrchestratorWorkspace({
   const isMobile = size.width > 0 && size.width <= DECK_MOBILE_MAX_WIDTH;
   const opsMaximized = opsExpanded && !isMobile;
   const coordMaximized = coordExpanded && !isMobile;
-  const canShowInlineRail = !portrait && size.width >= 1220;
-  const showInlineRail =
-    canShowInlineRail && prefs.crewRailOpen && !opsMaximized && !coordMaximized;
 
-  const selectAgent = (threadId: string) => {
+  const openAgent = (threadId: string) => {
     setCoordExpanded(false);
-    setFocusedPaneId(null);
+    setFocusedPaneId(threadId);
+    setTreeChatOpen(true);
     updatePrefs({
       ...prefs,
-      opsTab: "agents",
-      pinnedIds: [threadId],
+      opsTab: "tree",
       dismissedIds: prefs.dismissedIds.filter((id) => id !== threadId),
     });
     setActiveDrawer(null);
     if (isMobile) setMobileView("ops");
-  };
-
-  const focusAsker = (threadId: string) => {
-    selectAgent(threadId);
-    setFocusedPaneId(threadId);
   };
 
   const addSplitAgent = (threadId: string) => {
     setCoordExpanded(false);
     setFocusedPaneId(null);
-    const base = selection.autoSelectedIdle
-      ? selection.panes.map((pane) => pane.threadId)
-      : prefs.pinnedIds;
+    setTreeChatOpen(true);
     updatePrefs({
       ...prefs,
-      opsTab: "agents",
-      pinnedIds: pinLatest(base, threadId),
+      opsTab: "tree",
+      pinnedIds: pinLatest(prefs.pinnedIds, threadId),
       dismissedIds: prefs.dismissedIds.filter((id) => id !== threadId),
     });
     setActiveDrawer(null);
     if (isMobile) setMobileView("ops");
+  };
+
+  const openPanes = () => {
+    setFocusedPaneId(null);
+    setTreeChatOpen(true);
+  };
+
+  const backToTree = () => {
+    setFocusedPaneId(null);
+    setTreeChatOpen(false);
+  };
+
+  const openCoordinator = () => {
+    setOpsExpanded(false);
+    setCoordExpanded(false);
+    if (isMobile) setMobileView("coord");
+    if (coordRef.current === null) focusCoordOnMount.current = true;
+    else coordRef.current.focus();
   };
 
   const togglePin = (threadId: string) => {
@@ -324,6 +346,7 @@ export function OrchestratorWorkspace({
 
   const dismissPane = (threadId: string) => {
     if (focusedPaneId === threadId) setFocusedPaneId(null);
+    if (chatPanes.every((pane) => pane.threadId === threadId)) setTreeChatOpen(false);
     updatePrefs({
       ...prefs,
       pinnedIds: prefs.pinnedIds.filter((id) => id !== threadId),
@@ -334,8 +357,7 @@ export function OrchestratorWorkspace({
   };
 
   const openThreadInStage = (threadId: string) => {
-    selectAgent(threadId);
-    if (!tree.some((node) => node.threadId === threadId)) setFocusedPaneId(threadId);
+    openAgent(threadId);
   };
 
   const openToolDiff = (target: ToolCallDiffTarget, threadRef: ScopedThreadRef) => {
@@ -449,33 +471,6 @@ export function OrchestratorWorkspace({
           )}
         >
           <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden [-webkit-app-region:no-drag]">
-            <SharedTooltipTrigger
-              render={
-                <Button
-                  size="icon-xs"
-                  variant={showInlineRail || activeDrawer?.kind === "crew" ? "secondary" : "ghost"}
-                  aria-label="Toggle crew and roles rail"
-                  onClick={() => {
-                    if (canShowInlineRail) {
-                      updatePrefs({ ...prefs, crewRailOpen: !prefs.crewRailOpen });
-                    } else {
-                      setActiveDrawer((current) =>
-                        current?.kind === "crew" ? null : { kind: "crew" },
-                      );
-                    }
-                  }}
-                />
-              }
-              side="bottom"
-              label={canShowInlineRail ? "Toggle Crew rail" : "Open Crew & Roles"}
-            >
-              {canShowInlineRail ? (
-                <PanelLeftIcon className="size-3.5" />
-              ) : (
-                <UsersIcon className="size-3.5" />
-              )}
-            </SharedTooltipTrigger>
-
             <NetworkIcon
               aria-hidden
               className="size-4 shrink-0"
@@ -489,7 +484,7 @@ export function OrchestratorWorkspace({
           <div className="hidden shrink-0 items-center gap-1 rounded-lg border border-border/70 bg-secondary/25 px-1.5 py-1 text-2xs font-mono tabular-nums lg:flex [-webkit-app-region:no-drag]">
             <button
               type="button"
-              onClick={() => selectOpsTab("agents")}
+              onClick={() => selectOpsTab("tree")}
               className="inline-flex items-center gap-1.5 rounded px-2 py-0.5 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
             >
               <span
@@ -672,8 +667,7 @@ export function OrchestratorWorkspace({
                       if (isMobile) setMobileView("coord");
                       return;
                     }
-                    selectAgent(firstInput.threadId);
-                    setFocusedPaneId(firstInput.threadId);
+                    openAgent(firstInput.threadId);
                   }}
                 >
                   {firstInput.threadId === root.threadId ? "Open chat" : "Focus agent"}
@@ -688,21 +682,6 @@ export function OrchestratorWorkspace({
         ) : null}
 
         <div ref={attachBody} className="flex min-h-0 flex-1 overflow-hidden">
-          {showInlineRail ? (
-            <CrewRail
-              rootThreadId={root.threadId}
-              tree={tree}
-              members={selection.sortedMembers}
-              openPaneIds={openPaneIds}
-              ops={ops}
-              onSelectAgent={selectAgent}
-              onAddSplitAgent={addSplitAgent}
-              onFocusAsker={focusAsker}
-              onOpenScripts={() => selectOpsTab("scripts")}
-              onOpenRoles={() => selectOpsTab("usage")}
-            />
-          ) : null}
-
           <div
             ref={attachStage}
             className={cn(
@@ -712,9 +691,11 @@ export function OrchestratorWorkspace({
           >
             {showCoord ? (
               <section
+                ref={attachCoord}
+                tabIndex={-1}
                 aria-label="Coordinator"
                 data-umcode-pane="coordinator"
-                className="flex min-h-0 min-w-0 shrink-0 flex-col bg-background"
+                className="flex min-h-0 min-w-0 shrink-0 flex-col bg-background outline-none"
                 style={coordStyle}
               >
                 <div
@@ -766,7 +747,7 @@ export function OrchestratorWorkspace({
                             size="icon-xs"
                             variant="ghost"
                             aria-label={
-                              coordExpanded ? "Restore 3-zone workspace" : "Maximize coordinator"
+                              coordExpanded ? "Restore workspace" : "Maximize coordinator"
                             }
                             onClick={() => {
                               setOpsExpanded(false);
@@ -839,6 +820,7 @@ export function OrchestratorWorkspace({
                   tabCounts={tabCounts}
                   pinnedSet={pinnedSet}
                   focusedPaneId={focusedPaneId}
+                  chatOpen={treeChatOpen}
                   opsExpanded={opsMaximized}
                   canExpand={!isMobile}
                   portrait={portrait}
@@ -851,11 +833,14 @@ export function OrchestratorWorkspace({
                     setOpsExpanded((current) => !current);
                   }}
                   onOpenThread={openThreadInStage}
+                  onOpenCoordinator={openCoordinator}
                   onTogglePin={togglePin}
                   onFocusPane={setFocusedPaneId}
-                  onFocusAsker={focusAsker}
+                  onFocusAsker={openAgent}
                   onDismissPane={dismissPane}
-                  onSwapInPane={addSplitAgent}
+                  onAddSplit={addSplitAgent}
+                  onBackToTree={backToTree}
+                  onOpenPanes={openPanes}
                   onRefreshOps={refreshOps}
                   onOpenToolDiff={openToolDiff}
                   onRunShellCommand={runShellCommand}
@@ -874,7 +859,7 @@ export function OrchestratorWorkspace({
         }}
       >
         <SheetPopup
-          side={activeDrawer?.kind === "crew" ? "left" : "right"}
+          side="right"
           className={
             activeDrawer?.kind === "diff" || activeDrawer?.kind === "shell"
               ? "max-w-[min(96vw,1040px)]"
@@ -883,13 +868,11 @@ export function OrchestratorWorkspace({
         >
           <SheetHeader>
             <SheetTitle>
-              {activeDrawer?.kind === "crew"
-                ? "Crew & Roles"
-                : activeDrawer?.kind === "settings"
-                  ? "Orchestrator Settings"
-                  : activeDrawer?.kind === "shell"
-                    ? "Terminal"
-                    : "Workspace Diff"}
+              {activeDrawer?.kind === "settings"
+                ? "Orchestrator Settings"
+                : activeDrawer?.kind === "shell"
+                  ? "Terminal"
+                  : "Workspace Diff"}
             </SheetTitle>
             {activeDrawer?.kind === "diff" || activeDrawer?.kind === "shell" ? (
               <div className="flex items-center gap-1">
@@ -912,28 +895,7 @@ export function OrchestratorWorkspace({
               </div>
             ) : null}
           </SheetHeader>
-          {activeDrawer?.kind === "crew" ? (
-            <div className="flex min-h-0 flex-1 overflow-hidden">
-              <CrewRail
-                rootThreadId={root.threadId}
-                tree={tree}
-                members={selection.sortedMembers}
-                openPaneIds={openPaneIds}
-                ops={ops}
-                onSelectAgent={selectAgent}
-                onAddSplitAgent={addSplitAgent}
-                onFocusAsker={focusAsker}
-                onOpenScripts={() => {
-                  setActiveDrawer(null);
-                  selectOpsTab("scripts");
-                }}
-                onOpenRoles={() => {
-                  setActiveDrawer(null);
-                  selectOpsTab("usage");
-                }}
-              />
-            </div>
-          ) : activeDrawer?.kind === "settings" ? (
+          {activeDrawer?.kind === "settings" ? (
             <div className="min-h-0 flex-1 overflow-y-auto p-4">
               <WorkspaceSettingsBody root={root} mode={ops?.mode} onChanged={refreshOps} />
             </div>

@@ -2,13 +2,14 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import {
+  ArrowLeftIcon,
   DiffIcon,
   GaugeIcon,
-  LayoutGridIcon,
   ListTodoIcon,
   type LucideIcon,
   Maximize2Icon,
   Minimize2Icon,
+  NetworkIcon,
   PinIcon,
   TerminalIcon,
   WaypointsIcon,
@@ -23,7 +24,13 @@ import type { ToolCallDiffTarget } from "~/diffPanelStore";
 import { cn } from "~/lib/utils";
 import { FrontsList } from "../fronts/FrontsDrawer";
 import { ScriptRunsList, type useScriptRunsSummary } from "../workflows/ScriptRunsPanel";
-import { type DeckSelection, needsAttentionTreeNode, type OpsPaneTab } from "./deckState";
+import { AgentTreeTab } from "./AgentTreeTab";
+import {
+  chatPanesOf,
+  type DeckSelection,
+  needsAttentionTreeNode,
+  type OpsPaneTab,
+} from "./deckState";
 import { EmbeddedPaneChat } from "./EmbeddedPaneChat";
 import { PlanTab } from "./PlanTab";
 import { QuestionsFromChildrenChip, WaitingOnParentMark } from "./QuestionMarks";
@@ -39,7 +46,7 @@ const OPS_TABS: ReadonlyArray<{
   readonly label: string;
   readonly Icon: LucideIcon;
 }> = [
-  { id: "agents", label: "Agents", Icon: LayoutGridIcon },
+  { id: "tree", label: "Tree", Icon: NetworkIcon },
   { id: "plan", label: "Plan", Icon: WaypointsIcon },
   { id: "todos", label: "Todos", Icon: ListTodoIcon },
   { id: "scripts", label: "Scripts", Icon: WorkflowIcon },
@@ -67,6 +74,7 @@ export function OpsStage({
   tabCounts,
   pinnedSet,
   focusedPaneId,
+  chatOpen,
   opsExpanded,
   canExpand,
   portrait,
@@ -76,11 +84,14 @@ export function OpsStage({
   onSelectTab,
   onToggleExpand,
   onOpenThread,
+  onOpenCoordinator,
   onTogglePin,
   onFocusPane,
   onFocusAsker,
   onDismissPane,
-  onSwapInPane,
+  onAddSplit,
+  onBackToTree,
+  onOpenPanes,
   onRefreshOps,
   onOpenToolDiff,
   onRunShellCommand,
@@ -94,6 +105,7 @@ export function OpsStage({
   readonly tabCounts: Record<OpsPaneTab, number>;
   readonly pinnedSet: ReadonlySet<string>;
   readonly focusedPaneId: string | null;
+  readonly chatOpen: boolean;
   readonly opsExpanded: boolean;
   readonly canExpand: boolean;
   readonly portrait: boolean;
@@ -103,20 +115,24 @@ export function OpsStage({
   readonly onSelectTab: (tab: OpsPaneTab) => void;
   readonly onToggleExpand: () => void;
   readonly onOpenThread: (threadId: string) => void;
+  readonly onOpenCoordinator: () => void;
   readonly onTogglePin: (threadId: string) => void;
   readonly onFocusPane: (threadId: string | null) => void;
   readonly onFocusAsker: (threadId: string) => void;
   readonly onDismissPane: (threadId: string) => void;
-  readonly onSwapInPane: (threadId: string) => void;
+  readonly onAddSplit: (threadId: string) => void;
+  readonly onBackToTree: () => void;
+  readonly onOpenPanes: () => void;
   readonly onRefreshOps: () => void;
   readonly onOpenToolDiff: (target: ToolCallDiffTarget, threadRef: ScopedThreadRef) => void;
   readonly onRunShellCommand: (command: string, threadRef: ScopedThreadRef) => void;
   readonly onOpenUtilityDrawer: (threadRef: ScopedThreadRef, kind: "diff" | "shell") => void;
 }) {
+  const panes = chatPanesOf(selection);
   const visiblePanes =
-    focusedPaneId !== null
-      ? selection.panes.filter((pane) => pane.threadId === focusedPaneId)
-      : selection.panes;
+    focusedPaneId !== null ? panes.filter((pane) => pane.threadId === focusedPaneId) : panes;
+  const showChat = chatOpen && visiblePanes.length > 0;
+  const openPaneCount = panes.filter((pane) => pinnedSet.has(pane.threadId)).length;
   const openFlags = ops?.flags ?? [];
   const tree = ops?.tree ?? [];
 
@@ -194,42 +210,40 @@ export function OpsStage({
         ) : null}
       </div>
 
-      {activeTab === "agents" ? (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {selection.overflowActive.length > 0 || focusedPaneId !== null ? (
+      {activeTab === "tree" ? (
+        showChat ? (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <div className="flex h-8 shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border/60 px-2.5 text-2xs text-muted-foreground">
-              {focusedPaneId === null ? null : (
+              <button
+                type="button"
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border bg-secondary px-2 py-0.5 font-medium text-foreground hover:bg-accent"
+                onClick={onBackToTree}
+              >
+                <ArrowLeftIcon aria-hidden className="size-3" />
+                Back to Tree
+              </button>
+              {focusedPaneId !== null && panes.length > 1 ? (
                 <button
                   type="button"
-                  className="shrink-0 rounded-md border border-border bg-secondary px-2 py-0.5 font-medium text-foreground hover:bg-accent"
+                  className="shrink-0 rounded-md border border-border px-2 py-0.5 font-medium text-foreground hover:bg-secondary"
                   onClick={() => onFocusPane(null)}
                 >
-                  Back to grid ({selection.panes.length})
+                  Back to grid ({panes.length})
                 </button>
-              )}
+              ) : null}
               {selection.overflowActive.map((extra) => (
                 <button
                   key={extra.threadId}
                   type="button"
                   className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-dashed border-border px-2 py-0.5 text-foreground hover:border-solid hover:bg-secondary"
-                  onClick={() => onSwapInPane(extra.threadId)}
+                  onClick={() => onAddSplit(extra.threadId)}
                 >
                   <span className={cn("size-1.5 rounded-full", statusDotClass(extra.status))} />+
                   {extra.role?.label ?? extra.title}
                 </button>
               ))}
             </div>
-          ) : null}
 
-          {visiblePanes.length === 0 ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs text-muted-foreground">
-              <p className="font-medium text-foreground">No delegated agents yet</p>
-              <p className="max-w-sm">
-                Ask the Coordinator to delegate work or create a Plan. Live agent streams will dock
-                here automatically.
-              </p>
-            </div>
-          ) : (
             <div
               className={cn(
                 "grid min-h-0 flex-1 gap-2 p-2",
@@ -248,8 +262,6 @@ export function OpsStage({
                   root={root}
                   pinned={pinnedSet.has(pane.threadId)}
                   focused={focusedPaneId === pane.threadId}
-                  autoPreview={selection.autoSelectedIdle}
-                  canDismiss={!selection.autoSelectedIdle}
                   onTogglePin={() => onTogglePin(pane.threadId)}
                   onToggleFocus={() =>
                     onFocusPane(focusedPaneId === pane.threadId ? null : pane.threadId)
@@ -262,8 +274,22 @@ export function OpsStage({
                 />
               ))}
             </div>
-          )}
-        </div>
+          </div>
+        ) : (
+          <AgentTreeTab
+            root={root}
+            tree={tree}
+            openPaneCount={openPaneCount}
+            onOpenAgent={onOpenThread}
+            onOpenCoordinator={onOpenCoordinator}
+            onAddSplit={onAddSplit}
+            onOpenPanes={onOpenPanes}
+            onOpenScripts={() => onSelectTab("scripts")}
+            onFocusAsker={onFocusAsker}
+            onOpenUtilityDrawer={onOpenUtilityDrawer}
+            onRefreshOps={onRefreshOps}
+          />
+        )
       ) : activeTab === "plan" ? (
         <div className="min-h-0 flex-1 overflow-y-auto p-4">
           <PlanTab
@@ -316,8 +342,6 @@ function AgentPaneCard({
   root,
   pinned,
   focused,
-  autoPreview,
-  canDismiss,
   onTogglePin,
   onToggleFocus,
   onFocusAsker,
@@ -331,8 +355,6 @@ function AgentPaneCard({
   readonly root: ScopedThreadRef;
   readonly pinned: boolean;
   readonly focused: boolean;
-  readonly autoPreview: boolean;
-  readonly canDismiss: boolean;
   readonly onTogglePin: () => void;
   readonly onToggleFocus: () => void;
   readonly onFocusAsker: (threadId: string) => void;
@@ -363,11 +385,6 @@ function AgentPaneCard({
         <span className="hidden shrink-0 @[280px]:inline">
           <QuestionsFromChildrenChip node={pane} tree={tree} onFocusAsker={onFocusAsker} />
         </span>
-        {autoPreview ? (
-          <span className="hidden shrink-0 text-3xs text-muted-foreground @[360px]:inline">
-            Latest
-          </span>
-        ) : null}
         {pane.role === null ? null : (
           <span className="hidden shrink-0 @[320px]:inline">
             <Badge size="sm" variant="outline">
@@ -438,22 +455,20 @@ function AgentPaneCard({
             <Maximize2Icon className="size-3.5" />
           )}
         </SharedTooltipTrigger>
-        {canDismiss ? (
-          <SharedTooltipTrigger
-            render={
-              <Button
-                size="icon-xs"
-                variant="ghost"
-                aria-label={`Close ${pane.title} pane`}
-                onClick={onDismiss}
-              />
-            }
-            side="bottom"
-            label="Close pane"
-          >
-            <XIcon className="size-3.5" />
-          </SharedTooltipTrigger>
-        ) : null}
+        <SharedTooltipTrigger
+          render={
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              aria-label={`Close ${pane.title} pane`}
+              onClick={onDismiss}
+            />
+          }
+          side="bottom"
+          label="Close pane"
+        >
+          <XIcon className="size-3.5" />
+        </SharedTooltipTrigger>
       </header>
       <EmbeddedPaneChat
         threadRef={paneRef}

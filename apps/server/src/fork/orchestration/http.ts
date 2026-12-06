@@ -3,6 +3,7 @@ import {
   AuthOrchestrationReadScope,
   AuthRelayConfigureScope,
   AuthSettingsWriteScope,
+  NodeId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as ByteSize from "effect/ByteSize";
@@ -34,6 +35,7 @@ import { ACHAT_IDENTITY_PATTERN } from "../achat/wire.ts";
 import { publicNotifyError } from "../fronts/notify.ts";
 import { WorkflowsJobStore, storeLayer as workflowsStoreLayer } from "../workflows/store.ts";
 import * as Bus from "./bus.ts";
+import { cancelTaskAsRoot } from "./cancel.ts";
 import { computeHolds } from "./holds.ts";
 import { daemonsLayer } from "./mcp.ts";
 import { deliver } from "./outbox.ts";
@@ -856,6 +858,48 @@ const flagDismissRoute = (services: Services) =>
     ),
   );
 
+const agentCancelRoute = (services: Services) =>
+  HttpRouter.add(
+    "POST",
+    `${ORCH_ROUTE}/threads/:threadId/agents/:taskId/cancel`,
+    guarded(services)(
+      Effect.gen(function* () {
+        yield* authorize(AuthOrchestrationOperateScope);
+        const threadId = yield* pathThreadId();
+        const taskId = yield* pathParam("taskId");
+        const membership = yield* rootOf(threadId);
+        const root = membership.rootThreadId;
+        if (root !== threadId) {
+          return yield* Effect.fail(fail(404, "member_not_found", "That thread is not a root."));
+        }
+        const store = yield* OrchStore;
+        const target = yield* store
+          .memberByTask(taskId)
+          .pipe(Effect.mapError(internal("Could not read the agent.")));
+        if (target === null || target.rootThreadId !== root || target.kind !== "subagent") {
+          return yield* Effect.fail(
+            fail(404, "member_not_found", "That agent is not in this tree."),
+          );
+        }
+        yield* cancelTaskAsRoot(root, {
+          taskId: NodeId.make(taskId),
+          reason: "stopped by the owner from the orchestrator tree",
+        }).pipe(
+          Effect.mapError((error) =>
+            error.code === "task_not_found"
+              ? fail(404, "member_not_found", "That agent is not in this tree.")
+              : error.code === "task_not_cancellable"
+                ? fail(409, "conflict", "That agent already finished.")
+                : fail(500, "internal", "Could not stop the agent."),
+          ),
+        );
+        Bus.publish({ type: "ops", rootThreadId: root, sections: ["tree", "holds", "todos"] });
+        Bus.publish({ type: "summary", rootThreadId: root });
+        return ok({ version: ORCH_API_VERSION, ok: true });
+      }),
+    ),
+  );
+
 const modesEventsRoute = (services: Services) =>
   HttpRouter.add(
     "GET",
@@ -1327,6 +1371,7 @@ export const routesLayer = Layer.unwrap(
       todoActionRoute(services),
       questionRoute(services),
       flagDismissRoute(services),
+      agentCancelRoute(services),
       modesEventsRoute(services),
       opsEventsRoute(services),
       roleOrderRoute(services),

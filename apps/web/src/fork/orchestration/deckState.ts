@@ -5,10 +5,10 @@ import { getLocalStorageItem, setLocalStorageItem } from "~/hooks/useLocalStorag
 import { needsOwnerInput } from "./questionsLogic";
 import type { TreeNode } from "./wire";
 
-export type OpsPaneTab = "agents" | "plan" | "todos" | "scripts" | "usage";
+export type OpsPaneTab = "tree" | "plan" | "todos" | "scripts" | "usage";
 
 export const OPS_PANE_TABS: ReadonlyArray<OpsPaneTab> = [
-  "agents",
+  "tree",
   "plan",
   "todos",
   "scripts",
@@ -41,28 +41,32 @@ const DeckPrefsSchema = Schema.Struct({
   opsTab: OpsTabSchema,
   opsRatio: Schema.Finite,
   coordHeightRatio: Schema.Finite,
-  crewRailOpen: Schema.Boolean,
 });
 
 export type DeckPrefs = typeof DeckPrefsSchema.Type;
+
+// Stored prefs may still name the retired "agents" tab; the removed crewRailOpen key is ignored on decode.
+const StoredDeckPrefsSchema = Schema.Struct({
+  ...DeckPrefsSchema.fields,
+  opsTab: Schema.Literals([...OPS_PANE_TABS, "agents"]),
+});
 
 export const DEFAULT_DECK_PREFS: DeckPrefs = {
   pinnedIds: [],
   dismissedIds: [],
   orientation: "auto",
-  opsTab: "agents",
+  opsTab: "tree",
   opsRatio: 0.45,
   coordHeightRatio: 0.44,
-  crewRailOpen: true,
 };
 
 const prefsStorageKey = (rootThreadId: string) => `umcode:orch:deck-v3:${rootThreadId}`;
 
 export function readDeckPrefs(rootThreadId: string): DeckPrefs {
   try {
-    return (
-      getLocalStorageItem(prefsStorageKey(rootThreadId), DeckPrefsSchema) ?? DEFAULT_DECK_PREFS
-    );
+    const stored = getLocalStorageItem(prefsStorageKey(rootThreadId), StoredDeckPrefsSchema);
+    if (stored === null) return DEFAULT_DECK_PREFS;
+    return { ...stored, opsTab: stored.opsTab === "agents" ? "tree" : stored.opsTab };
   } catch {
     return DEFAULT_DECK_PREFS;
   }
@@ -239,6 +243,10 @@ export interface DeckSelection {
   readonly sortedMembers: ReadonlyArray<TreeNode>;
   readonly autoSelectedIdle: boolean;
 }
+
+/** The panes the chat view shows; a latest-idle auto preview is never opened on its own. */
+export const chatPanesOf = (selection: DeckSelection): ReadonlyArray<TreeNode> =>
+  selection.autoSelectedIdle ? [] : selection.panes;
 
 export function selectDeckPanes(
   tree: ReadonlyArray<TreeNode>,
