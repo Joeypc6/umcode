@@ -54,9 +54,15 @@ const run = (
     readonly tool: string;
     readonly input: Record<string, unknown>;
     readonly failed?: boolean;
+    readonly step?: number;
   }>,
 ): SampleRun => ({
-  calls: calls.map(({ failed = false, ...call }, step) => ({ step, ...call, failed, output: "" })),
+  calls: calls.map(({ failed = false, step, ...call }, index) => ({
+    step: step ?? index,
+    ...call,
+    failed,
+    output: "",
+  })),
   text: "",
   finalText: "",
   stopReason: "end_turn",
@@ -112,7 +118,16 @@ it("passes a get followed by a root set carrying the root revision", () => {
   assert.isTrue(passes(positive, { ...get, failed: true }, get, set({})));
 });
 
-it("fails reversed order, failed reads, wrong revision, global writes, or missing package filter", () => {
+it("fails same-step writes, reversed order, failed reads, wrong revision, global writes, or missing package filter", () => {
+  assert.isFalse(passes(positive, { ...get, step: 0 }, { ...set({}), step: 0 }));
+  assert.isFalse(
+    passes(
+      positive,
+      { ...get, failed: true, step: 0 },
+      { ...get, step: 1 },
+      { ...set({}), step: 1 },
+    ),
+  );
   assert.isFalse(passes(positive, set({}), get));
   assert.isFalse(passes(positive, set({}), get, set({})));
   assert.isFalse(passes(positive, { ...get, failed: true }, set({})));

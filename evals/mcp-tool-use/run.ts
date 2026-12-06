@@ -240,7 +240,7 @@ const McpToolUseExpect = Schema.Struct({
   notCalls: Schema.optional(Schema.Array(Schema.String)),
   /** First calls of these tools happen in this order. */
   order: Schema.optional(Schema.Array(Schema.String)),
-  /** First matching calls (tool + args + optional success) happen in this order. */
+  /** First matching calls (tool + args + optional success) occur in strictly later model steps. */
   callOrder: Schema.optional(Schema.Array(McpToolUseExpectedCall)),
   /**
    * One `args`-style value per new top-level thread the agent asks for, by `t3_thread_launch` or a
@@ -2670,9 +2670,11 @@ export const gradeSample = (
   }
   if (expect.callOrder !== undefined) {
     const firsts = expect.callOrder.map((expected) =>
-      calls.findIndex((call) => matchesCall(expected, call)),
+      calls.find((call) => matchesCall(expected, call)),
     );
-    const inOrder = firsts.every((at, i) => at > (firsts[i - 1] ?? -1));
+    const inOrder = firsts.every(
+      (call, i) => call !== undefined && (i === 0 || call.step > firsts[i - 1]!.step),
+    );
     add(`callOrder ${expect.callOrder.map(label).join(" > ")}`, inOrder);
   }
   for (const [t, n] of Object.entries(expect.minCalls ?? {}))
