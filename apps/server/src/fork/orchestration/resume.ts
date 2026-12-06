@@ -51,8 +51,9 @@ export const resumeTreeMember = Effect.fn("OrchResume.resumeTreeMember")(functio
     }
   }
   const id = ThreadId.make(threadId);
-  const primaryId = CommandId.make(`command:umcode-orch:resume:msg:${threadId}:${clientRequestId}`);
-  const queueId = CommandId.make(`command:umcode-orch:resume:queue:${threadId}:${clientRequestId}`);
+  const keyPart = `${encodeURIComponent(threadId)}:${encodeURIComponent(clientRequestId)}`;
+  const primaryId = CommandId.make(`command:umcode-orch:resume:msg:${keyPart}`);
+  const queueId = CommandId.make(`command:umcode-orch:resume:queue:${keyPart}`);
   const queueResume = (commandId: CommandId) =>
     threads.dispatch({ type: "queue.resume", commandId, threadId: id, requireIdle: true });
 
@@ -114,7 +115,7 @@ export const resumeTreeMember = Effect.fn("OrchResume.resumeTreeMember")(functio
           createdBy: "user",
           creationSource: "web",
           threadId: id,
-          messageId: MessageId.make(`message:umcode-orch:resume:${threadId}:${clientRequestId}`),
+          messageId: MessageId.make(`message:umcode-orch:resume:${keyPart}`),
           manualContinuationOfRunId: resumableRunId,
           text: MANUAL_CONTINUATION_FALLBACK_TEXT,
           attachments: [],

@@ -10,6 +10,7 @@ import {
   CheckpointId,
   CommandId,
   EventId,
+  isOrchestrationV2WorkActive,
   MessageId,
   type ModelSelection,
   NodeId,
@@ -7142,3 +7143,342 @@ it.layer(layerSteerable(false))("keep-Stop wakes for a resumed parent that canno
     }),
   );
 });
+
+const realDelegatedChild = (key: string) =>
+  Effect.gen(function* () {
+    const projects = yield* ProjectService.ProjectService;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const parentThreadId = ThreadId.make(`${key}-parent`);
+    const projectId = ProjectId.make(`${key}-project`);
+    yield* projects.create({
+      commandId: CommandId.make(`${key}-project`),
+      projectId,
+      title: key,
+      workspaceRoot: `/workspace/${key}`,
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      createdBy: "user",
+      creationSource: "web",
+      commandId: CommandId.make(`${key}-create`),
+      threadId: parentThreadId,
+      projectId,
+      title: key,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+    });
+    const userMessage = (
+      threadId: ThreadId,
+      name: string,
+      mode: "start_immediately" | "queue_after_active",
+    ) =>
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`${key}-${name}`),
+        threadId,
+        messageId: MessageId.make(`message:${key}-${name}`),
+        text: name,
+        attachments: [],
+        dispatchMode: { type: mode },
+      });
+    yield* userMessage(parentThreadId, "coordinate", "start_immediately");
+    const origin = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+    yield* orchestrator.dispatch({
+      type: "delegated_task.request",
+      createdBy: "agent",
+      creationSource: "mcp",
+      commandId: CommandId.make(`${key}-delegate`),
+      parentThreadId,
+      parentRunId: origin.id,
+      parentNodeId: origin.rootNodeId!,
+      task: `Child work ${key}`,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      completionWake: "always",
+    });
+    const original = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
+    const childThreadId = original.childThreadId!;
+    const parent = Effect.gen(function* () {
+      yield* settleAsyncWork;
+      return yield* orchestrator.getThreadProjection(parentThreadId);
+    });
+    const child = Effect.gen(function* () {
+      yield* settleAsyncWork;
+      return yield* orchestrator.getThreadProjection(childThreadId);
+    });
+    const endRun = (
+      run: OrchestrationV2Run,
+      status: "completed" | "interrupted",
+      text: string | null,
+    ) =>
+      sink
+        .write({
+          events: [
+            ...(text === null
+              ? []
+              : [
+                  {
+                    id: EventId.make(`event:${key}:${run.id}:answer`),
+                    type: "message.updated" as const,
+                    threadId: childThreadId,
+                    runId: run.id,
+                    occurredAt: now,
+                    payload: {
+                      id: MessageId.make(`message:${key}:${run.id}:answer`),
+                      threadId: childThreadId,
+                      runId: run.id,
+                      nodeId: null,
+                      role: "assistant" as const,
+                      text,
+                      attachments: [],
+                      streaming: false,
+                      createdBy: "agent" as const,
+                      creationSource: "server" as const,
+                      createdAt: now,
+                      updatedAt: now,
+                    },
+                  },
+                ]),
+            {
+              ...runEvent({
+                threadId: childThreadId,
+                runId: run.id,
+                ordinal: run.ordinal,
+                status,
+                now,
+              }),
+              id: EventId.make(`event:${key}:${run.id}:${status}`),
+              payload: { ...run, status, startedAt: now, completedAt: now },
+            },
+          ],
+        })
+        .pipe(Effect.andThen(orchestrator.recoverDelegatedTask(childThreadId)));
+    const cancel = (taskId: NodeId, name: string) =>
+      orchestrator.cancelDelegatedTask({
+        parentThreadId,
+        taskId,
+        requireLive: true,
+        command: {
+          type: "thread.stop",
+          commandId: CommandId.make(`${key}-${name}`),
+          threadId: childThreadId,
+          stopDelegatedTasks: false,
+        },
+        stopDescendants: () => Effect.void,
+      });
+    return {
+      orchestrator,
+      sink,
+      now,
+      key,
+      parentThreadId,
+      childThreadId,
+      origin,
+      original,
+      userMessage,
+      parent,
+      child,
+      endRun,
+      cancel,
+    };
+  });
+
+it.layer(layerContinuationWorkerTest)(
+  "delegated child Stop and Resume on the real orchestrator",
+  (it) => {
+    it.effect("a manual Resume of a stopped child registers a follow-up and wakes the parent", () =>
+      Effect.gen(function* () {
+        const ctx = yield* realDelegatedChild("real-resume");
+        yield* ctx.orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("real-resume-parent-stop"),
+          threadId: ctx.parentThreadId,
+          stopDelegatedTasks: false,
+        });
+        yield* ctx.cancel(ctx.original.id, "child-stop");
+        const stopped = yield* ctx.child;
+        const interrupted = stopped.runs[0]!;
+        assert.equal(interrupted.status, "interrupted");
+        const stoppedParent = yield* ctx.parent;
+        assert.equal(
+          stoppedParent.runs.find((run) => run.id === ctx.origin.id)?.delegatedCompletion
+            ?.disposition,
+          "stopped",
+        );
+        assert.equal(stoppedParent.subagents.length, 1);
+
+        const resumeMessageId = MessageId.make("message:real-resume:resume");
+        yield* ctx.orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("real-resume-resume"),
+          threadId: ctx.childThreadId,
+          messageId: resumeMessageId,
+          text: "",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          manualContinuationOfRunId: interrupted.id,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const resumed = (yield* ctx.child).runs.find(
+          (run) => run.userMessageId === resumeMessageId,
+        )!;
+        assert.equal(resumed.manualContinuationOfRunId, interrupted.id);
+        assert.isDefined(resumed.delegatedTaskId);
+        assert.notEqual(resumed.delegatedTaskId, ctx.original.id);
+
+        const reopened = yield* ctx.parent;
+        const followup = reopened.subagents.find((task) => task.id === resumed.delegatedTaskId);
+        assert.equal(followup?.childThreadId, ctx.childThreadId);
+        assert.equal(followup?.status, "running");
+        const owner = reopened.runs.find((run) => run.id === ctx.origin.id);
+        assert.equal(owner?.delegatedCompletion?.disposition, "open");
+        assert.isTrue(owner?.delegatedCompletion?.reopenedAfterStop === true);
+        assert.isTrue(owner?.delegatedCompletion?.delivery == null);
+
+        yield* ctx.endRun(resumed, "completed", "RESUMED_DONE");
+        const woken = yield* ctx.parent;
+        const settled = woken.subagents.find((task) => task.id === resumed.delegatedTaskId);
+        assert.equal(settled?.status, "completed");
+        assert.notEqual(settled?.completionDelivery?.state, "disposed");
+        const delivery = woken.runs.find((run) => run.id === ctx.origin.id)?.delegatedCompletion
+          ?.delivery;
+        assert.deepEqual(delivery?.taskIds, [resumed.delegatedTaskId]);
+        assert.equal(
+          woken.runs.find((run) => run.userMessageId === delivery?.messageId)?.status,
+          "starting",
+        );
+      }),
+    );
+
+    it.effect.each(["queued", "executing"] as const)(
+      "stopping one of two active follow-ups on a child leaves the %s sibling's own outcome",
+      (variant) =>
+        Effect.gen(function* () {
+          const ctx = yield* realDelegatedChild(`real-two-tasks-${variant}`);
+          const originalRun = (yield* ctx.child).runs[0]!;
+          yield* ctx.endRun(originalRun, "completed", "ORIGINAL_DONE");
+          assert.equal(
+            (yield* ctx.parent).subagents.find((task) => task.id === ctx.original.id)?.status,
+            "completed",
+          );
+
+          yield* ctx.userMessage(ctx.childThreadId, "first-follow-up", "start_immediately");
+          yield* ctx.userMessage(ctx.childThreadId, "second-follow-up", "queue_after_active");
+          const registered = yield* ctx.parent;
+          const [first, second] = registered.subagents
+            .filter((task) => task.id !== ctx.original.id)
+            .toSorted((a, b) => a.prompt.localeCompare(b.prompt)) as [
+            (typeof registered.subagents)[number],
+            (typeof registered.subagents)[number],
+          ];
+          assert.equal(first.prompt, "first-follow-up");
+          assert.equal(second.prompt, "second-follow-up");
+          assert.equal(first.status, "running");
+          assert.equal(second.status, "pending");
+          const runs = (yield* ctx.child).runs;
+          const firstRun = runs.find((run) => run.delegatedTaskId === first.id)!;
+          const secondRun = runs.find((run) => run.delegatedTaskId === second.id)!;
+          assert.equal(secondRun.status, "queued");
+
+          if (variant === "executing") {
+            // The first follow-up's run ended but awaits background work, so its task stays active.
+            const providerThread = (yield* ctx.child).providerThreads.find(
+              (thread) => thread.id === firstRun.providerThreadId,
+            )!;
+            yield* ctx.sink.write({
+              events: [
+                {
+                  id: EventId.make(`event:real-two-tasks-${variant}:background`),
+                  type: "provider-thread.updated",
+                  threadId: ctx.childThreadId,
+                  driver,
+                  providerInstanceId: modelSelection.instanceId,
+                  occurredAt: ctx.now,
+                  payload: {
+                    ...providerThread,
+                    pendingBackgroundTasks: [
+                      { taskId: "background-wait", kind: "background_task", runId: firstRun.id },
+                    ],
+                  },
+                },
+              ],
+            });
+            yield* ctx.endRun(firstRun, "completed", "FIRST_RAN");
+            yield* ctx.orchestrator.resumeQueuedRuns;
+            const afterFirst = yield* ctx.child;
+            assert.equal(
+              afterFirst.runs.find((run) => run.id === secondRun.id)?.status,
+              "starting",
+            );
+            const parentBefore = yield* ctx.parent;
+            assert.equal(
+              parentBefore.subagents.find((task) => task.id === first.id)?.status,
+              "running",
+            );
+            assert.equal(
+              parentBefore.subagents.find((task) => task.id === second.id)?.status,
+              "running",
+            );
+          }
+
+          yield* ctx.cancel(first.id, "stop-first");
+          const child = yield* ctx.child;
+          const parent = yield* ctx.parent;
+          const firstAfter = parent.subagents.find((task) => task.id === first.id)!;
+          const secondAfter = parent.subagents.find((task) => task.id === second.id)!;
+          const wakesFor = (taskId: NodeId) =>
+            parent.messages.filter((message) =>
+              message.delegatedCompletion?.taskIds.includes(taskId),
+            );
+          assert.equal(firstAfter.completionDelivery?.state, "disposed");
+          assert.notEqual(firstAfter.status, "running");
+          assert.isFalse(isOrchestrationV2WorkActive(firstAfter.status));
+          assert.lengthOf(wakesFor(first.id), 0);
+
+          if (variant === "queued") {
+            assert.equal(child.runs.find((run) => run.id === firstRun.id)?.status, "interrupted");
+            const held = child.runs.find((run) => run.id === secondRun.id);
+            assert.equal(held?.status, "queued");
+            assert.isTrue(held?.queueHeld === true);
+            assert.equal(secondAfter.status, "idle");
+            assert.isNull(secondAfter.result);
+            assert.notEqual(secondAfter.completionDelivery?.state, "disposed");
+            assert.lengthOf(wakesFor(second.id), 0);
+            assert.isFalse(
+              parent.contextTransfers.some(
+                (transfer) =>
+                  transfer.type === "subagent_result" &&
+                  transfer.sourcePoint.runId === secondRun.id,
+              ),
+            );
+          } else {
+            assert.equal(child.runs.find((run) => run.id === secondRun.id)?.status, "interrupted");
+            assert.equal(secondAfter.status, "interrupted");
+            assert.notEqual(secondAfter.completionDelivery?.state, "disposed");
+            const results = parent.contextTransfers.filter(
+              (transfer) =>
+                transfer.type === "subagent_result" && transfer.sourcePoint.runId === secondRun.id,
+            );
+            assert.lengthOf(results, 1);
+            const delivery = parent.runs.find((run) => run.id === ctx.origin.id)
+              ?.delegatedCompletion?.delivery;
+            assert.lengthOf(delivery?.taskIds.filter((taskId) => taskId === second.id) ?? [], 1);
+            assert.isFalse(delivery?.taskIds.includes(first.id) ?? true);
+            assert.lengthOf(
+              parent.runs.filter((run) => run.userMessageId === delivery?.messageId),
+              1,
+            );
+          }
+        }),
+    );
+  },
+);

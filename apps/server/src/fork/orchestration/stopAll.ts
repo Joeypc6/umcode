@@ -55,7 +55,8 @@ const encodeRecord = Schema.encodeSync(RecordJson);
 
 const REASON = "stopped by Stop all";
 
-const recordKey = (root: string, clientRequestId: string) => `stop-all:${root}:${clientRequestId}`;
+const recordKey = (root: string, clientRequestId: string) =>
+  `stop-all:${encodeURIComponent(root)}:${encodeURIComponent(clientRequestId)}`;
 
 const readRecord = (raw: string | null): StopAllRecord | null =>
   raw === null ? null : Option.getOrNull(decodeRecord(raw));
@@ -188,7 +189,7 @@ const stopTree = Effect.fn("OrchStopAll.stopTree")(function* (
   }
   yield* awaitWakeInflight(treeThreads);
 
-  const base = `command:umcode-orch:stop-all:${root}:${clientRequestId}:${yield* newId}`;
+  const base = `command:umcode-orch:stop-all:${encodeURIComponent(root)}:${encodeURIComponent(clientRequestId)}:${yield* newId}`;
   const failures: Array<unknown> = [];
   const attempt = <A, E, R>(step: Effect.Effect<A, E, R>) =>
     Effect.exit(step).pipe(
@@ -224,7 +225,7 @@ const stopTree = Effect.fn("OrchStopAll.stopTree")(function* (
     yield* attempt(
       threads.dispatch({
         type: "thread.stop",
-        commandId: CommandId.make(`${base}:worker:${workerThread}`),
+        commandId: CommandId.make(`${base}:worker:${encodeURIComponent(workerThread)}`),
         threadId: ThreadId.make(workerThread),
         reason: REASON,
         stopDelegatedTasks: false,

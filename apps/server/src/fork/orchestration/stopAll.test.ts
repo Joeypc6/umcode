@@ -194,6 +194,28 @@ it.effect(
   },
 );
 
+it.effect("never replays one root's completed record for a different root with colons", () => {
+  const fake = new FakeWorld();
+  fake.add("thread:a");
+  fake.add("thread:a:b");
+  const stopped: Array<string> = [];
+  return Effect.gen(function* () {
+    const first = yield* stopAllUnderRoot("thread:a", "b:c");
+    expect(first.replay).toBe(false);
+    const second = yield* stopAllUnderRoot("thread:a:b", "c");
+    expect(second.replay).toBe(false);
+    expect(fake.dispatched.map((command) => (command as { threadId?: string }).threadId)).toEqual([
+      "thread:a",
+      "thread:a:b",
+    ]);
+    const commandIds = fake.dispatched.map(
+      (command) => (command as { commandId?: string }).commandId,
+    );
+    expect(new Set(commandIds).size).toBe(2);
+    expect((yield* stopAllUnderRoot("thread:a", "b:c")).replay).toBe(true);
+  }).pipe(Effect.provide(env(fake, stopped)));
+});
+
 it.effect("stops script workers in the tree and the tasks they own", () => {
   const fake = tree();
   fake.add("sw", { parent: "leaf", relationship: null, workflowRunId: "child-run" });

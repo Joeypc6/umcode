@@ -260,7 +260,7 @@ it.effect("keeps the queue-only id and the continuation id disjoint for any requ
     yield* resume("x:queue");
     expect(commandIds(fake)).toEqual([
       "command:umcode-orch:resume:queue:kid:x",
-      "command:umcode-orch:resume:msg:kid:x:queue",
+      "command:umcode-orch:resume:msg:kid:x%3Aqueue",
     ]);
     expect(new Set(commandIds(fake)).size).toBe(2);
   }).pipe(Effect.provide(env(fake, known)));
@@ -309,6 +309,42 @@ it.effect("replays an accepted queue-only resume after a later Stop re-held the 
     expect(yield* outcome(resume("r-1"))).toBe("ok");
     expect(commandIds(fake)).toEqual(["command:umcode-orch:resume:queue:kid:r-1"]);
     expect(fake.dispatched.map((command) => command.type)).toEqual(["queue.resume"]);
+  }).pipe(Effect.provide(env(fake, known)));
+});
+
+it.effect("never lets colon-containing thread and request ids share a continuation id", () => {
+  const fake = world();
+  fake.child(ROOT, "thread:a:b", "task-thread:a:b");
+  fake.records.set("thread:a:b", { runs: [interrupted] });
+  const known = new Map([["command:umcode-orch:resume:msg:thread%3Aa:b%3Ac", "accepted" as const]]);
+  return Effect.gen(function* () {
+    yield* seed("thread:a");
+    yield* seed("thread:a:b");
+    expect(yield* outcome(resume("b:c", "thread:a"))).toBe("ok");
+    expect(fake.dispatched).toEqual([]);
+    expect(yield* outcome(resume("c", "thread:a:b"))).toBe("ok");
+    expect(commandIds(fake)).toEqual(["command:umcode-orch:resume:msg:thread%3Aa%3Ab:c"]);
+  }).pipe(Effect.provide(env(fake, known)));
+});
+
+it.effect("never lets colon-containing thread and request ids share a queue-only id", () => {
+  const fake = world();
+  fake.child(ROOT, "thread:a:b", "task-thread:a:b");
+  const held = { runs: [mkRun("run-done", 1, "completed"), heldRun] };
+  fake.records.set("thread:a:b", held);
+  const known = new Map([
+    ["command:umcode-orch:resume:queue:thread%3Aa:b%3Ac", "accepted" as const],
+  ]);
+  return Effect.gen(function* () {
+    yield* seed("thread:a");
+    yield* seed("thread:a:b");
+    fake.records.set("thread:a", held);
+    yield* resume("b:c", "thread:a");
+    yield* resume("c", "thread:a:b");
+    expect(commandIds(fake)).toEqual([
+      "command:umcode-orch:resume:queue:thread%3Aa:b%3Ac",
+      "command:umcode-orch:resume:queue:thread%3Aa%3Ab:c",
+    ]);
   }).pipe(Effect.provide(env(fake, known)));
 });
 

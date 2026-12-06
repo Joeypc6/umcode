@@ -2687,3 +2687,105 @@ it.effect(
       );
     }).pipe(Effect.provide(layerTest)),
 );
+
+it.effect(
+  "a manual Resume of a run that never got its worktree queues held behind the earlier held run",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:stop-worktree-resume");
+      yield* createWatchingThread(threadId, 8);
+      yield* send(threadId, "needs a worktree", "start_immediately");
+      yield* send(threadId, "held earlier", "queue_after_active");
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make("stop-worktree-resume"),
+        threadId,
+      });
+      const stopped = yield* orchestrator.getThreadProjection(threadId);
+      const setupRun = stopped.runs[0]!;
+      assert.equal(setupRun.status, "interrupted");
+      assert.isNull(stopped.thread.worktreePath);
+      const now = yield* DateTime.now;
+      yield* projections.apply({
+        id: EventId.make("event:stop-worktree-resume:setup-run"),
+        type: "run.updated",
+        threadId,
+        runId: setupRun.id,
+        occurredAt: now,
+        payload: {
+          ...setupRun,
+          startedAt: null,
+          workspacePreparation: { type: "worktree", baseRef: "main" },
+        },
+      });
+      assert.deepEqual((yield* threadState(threadId)).runs, ["interrupted", "queued:held"]);
+
+      const resumeMessageId = MessageId.make("message:stop-worktree-resume:resume");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("resume:stop-worktree-resume"),
+        threadId,
+        messageId: resumeMessageId,
+        text: "",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        manualContinuationOfRunId: setupRun.id,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      assert.deepEqual((yield* threadState(threadId)).runs, [
+        "interrupted",
+        "queued:held",
+        "queued:held",
+      ]);
+      const continuation = after.runs.find((run) => run.userMessageId === resumeMessageId)!;
+      assert.equal(continuation.status, "queued");
+      assert.equal(continuation.manualContinuationOfRunId, setupRun.id);
+      assert.isFalse(
+        after.runs.some((run) =>
+          ["preparing", "starting", "running", "waiting"].includes(run.status),
+        ),
+      );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["active", "idle"] as const)(
+  "a wake queued just before a keep-tasks Stop leaves the %s thread with no live run",
+  (before) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make(`thread:stop-wake-before-${before}`);
+      yield* createWatchingThread(threadId, 9);
+      if (before === "active") yield* send(threadId, "working", "start_immediately");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`wake:${threadId}`),
+        threadId,
+        messageId: MessageId.make(`message:${threadId}:wake`),
+        text: "A delegated task finished",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const wakeMessageId = MessageId.make(`message:${threadId}:wake`);
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make(`stop:${threadId}`),
+        threadId,
+        stopDelegatedTasks: false,
+      });
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      assert.isFalse(
+        after.runs.some((run) =>
+          ["preparing", "starting", "running", "waiting"].includes(run.status),
+        ),
+      );
+      const wake = after.runs.find((run) => run.userMessageId === wakeMessageId);
+      assert.equal(wake?.status, before === "active" ? "queued" : "interrupted");
+      assert.equal(wake?.queueHeld === true, before === "active");
+    }).pipe(Effect.provide(layerTest)),
+);
