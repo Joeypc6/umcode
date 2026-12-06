@@ -482,46 +482,28 @@ const CascadeIntent = Schema.Struct({
   sweepPending: Schema.optional(Schema.Boolean),
   /** The plan is a snapshot taken under the cancel's own barrier; retries never re-scan the subtree for newer work. */
   bound: Schema.optional(Schema.Boolean),
-  state: Schema.optional(Schema.Literals(["prepared", "active"])),
+  /** prepared: written before the Stop; active: the Stop committed; settled: the plan ran, the record stays as the marker. */
+  state: Schema.optional(Schema.Literals(["prepared", "active", "settled"])),
   stopCommandId: Schema.optional(Schema.String),
+  cancelledRunId: Schema.optional(Schema.String),
 });
 type CascadeIntent = typeof CascadeIntent.Type;
 const decodeIntent = Schema.decodeUnknownEffect(Schema.fromJsonString(CascadeIntent));
 const encodeIntent = Schema.encodeEffect(Schema.fromJsonString(CascadeIntent));
 
-const FORK_STOP_PREFIX = "fork-stopped:";
-
-const forkStopKey = (childThreadId: string, taskId: string) =>
-  `${FORK_STOP_PREFIX}${childThreadId}:${taskId}`;
-
-/** Marks a Stop whose cascade the fork cancel runs itself, so a late task event for it never starts a second, unbound one. */
-export const claimForkStop = (
-  store: OrchStore["Service"],
-  input: {
-    readonly childThreadId: string;
-    readonly taskId: string;
-    readonly cancelledRunId: string | null | undefined;
-  },
-) => store.setMeta(forkStopKey(input.childThreadId, input.taskId), input.cancelledRunId ?? "");
-
-const forkStopClaimed = Effect.fn("OrchMembership.forkStopClaimed")(function* (
-  store: OrchStore["Service"],
-  task: {
-    readonly id: string;
-    readonly childThreadId: string | null;
-    readonly cancelledRunId?: string | null | undefined;
-  },
-) {
-  if (task.childThreadId === null) return false;
-  const claimed = yield* store.getMeta(forkStopKey(task.childThreadId, task.id));
-  return (
-    claimed !== null &&
-    (claimed === "" || task.cancelledRunId == null || claimed === task.cancelledRunId)
-  );
-});
-
 const cascadeKey = (intent: Pick<CascadeIntent, "childThreadId" | "taskId">) =>
   `${CASCADE_PREFIX}${intent.childThreadId}:${intent.taskId}`;
+
+/** The one journal record of a task's cancel, whatever its state. */
+export const readCascade = Effect.fn("OrchMembership.readCascade")(function* (
+  store: OrchStore["Service"],
+  childThreadId: string,
+  taskId: string,
+) {
+  const raw = yield* store.getMeta(cascadeKey({ childThreadId, taskId }));
+  if (raw === null) return undefined;
+  return Option.getOrUndefined(yield* decodeIntent(raw).pipe(Effect.option));
+});
 
 /** Atomically merges a cascade intent into fork_orch_meta without dropping previously persisted unresolved actions. */
 export const recordCascadeIntent = Effect.fn("OrchMembership.recordCascade")(function* (
@@ -532,7 +514,8 @@ export const recordCascadeIntent = Effect.fn("OrchMembership.recordCascade")(fun
   const merged = yield* store.transaction(
     Effect.gen(function* () {
       const raw = yield* store.getMeta(key);
-      const prior = raw === null ? Option.none() : yield* decodeIntent(raw).pipe(Effect.option);
+      const stored = raw === null ? Option.none() : yield* decodeIntent(raw).pipe(Effect.option);
+      const prior = Option.filter(stored, (record) => record.state !== "settled");
       const priorPlan = Option.isSome(prior) ? prior.value.plan : undefined;
       const priorSweep = Option.isSome(prior) ? prior.value.sweepPending === true : false;
       const priorActive = Option.isSome(prior) ? prior.value.state !== "prepared" : false;
@@ -541,6 +524,8 @@ export const recordCascadeIntent = Effect.fn("OrchMembership.recordCascade")(fun
         (Option.isNone(prior) || prior.value.bound === true || prior.value.plan === undefined);
       const stopCommandId =
         intent.stopCommandId ?? (Option.isSome(prior) ? prior.value.stopCommandId : undefined);
+      const cancelledRunId =
+        intent.cancelledRunId ?? (Option.isSome(prior) ? prior.value.cancelledRunId : undefined);
       const plan =
         priorPlan === undefined
           ? intent.plan
@@ -561,6 +546,7 @@ export const recordCascadeIntent = Effect.fn("OrchMembership.recordCascade")(fun
         ...(bound ? { bound: true } : {}),
         ...(state === "prepared" ? { state: "prepared" } : {}),
         ...(stopCommandId === undefined ? {} : { stopCommandId }),
+        ...(cancelledRunId === undefined ? {} : { cancelledRunId }),
       };
       yield* store.setMeta(key, yield* encodeIntent(next).pipe(Effect.mapError(storeFailure)));
       return next;
@@ -590,7 +576,11 @@ export const discardPreparedCascade = Effect.fn("OrchMembership.discardPreparedC
 
 /** Promotes a prepared cancel anchor to active while preserving its original ceiling and actions. */
 export const activatePreparedCascade = Effect.fn("OrchMembership.activatePreparedCascade")(
-  function* (store: OrchStore["Service"], key: string) {
+  function* (
+    store: OrchStore["Service"],
+    key: string,
+    stopped?: { readonly cancelledRunId?: string | null | undefined },
+  ) {
     return yield* store.transaction(
       Effect.gen(function* () {
         const raw = yield* store.getMeta(key);
@@ -601,7 +591,9 @@ export const activatePreparedCascade = Effect.fn("OrchMembership.activatePrepare
           return false;
         }
         const current = decoded.value;
-        if (current.state !== "prepared") return true;
+        if (current.state === "settled") return true;
+        const cancelledRunId = stopped?.cancelledRunId ?? current.cancelledRunId;
+        if (current.state !== "prepared" && cancelledRunId === current.cancelledRunId) return true;
         const active: CascadeIntent = {
           ownerThreadId: current.ownerThreadId,
           childThreadId: current.childThreadId,
@@ -610,6 +602,7 @@ export const activatePreparedCascade = Effect.fn("OrchMembership.activatePrepare
           ...(current.sweepPending ? { sweepPending: true } : {}),
           ...(current.bound === true ? { bound: true } : {}),
           ...(current.stopCommandId === undefined ? {} : { stopCommandId: current.stopCommandId }),
+          ...(cancelledRunId == null ? {} : { cancelledRunId }),
         };
         yield* store.setMeta(key, yield* encodeIntent(active).pipe(Effect.mapError(storeFailure)));
         return true;
@@ -636,10 +629,25 @@ export const acknowledgeCascadeActions = Effect.fn("OrchMembership.acknowledgeCa
         return 0;
       }
       const current = decoded.value;
+      if (current.state === "settled") return 0;
       const sweepPending = clearSweep ? false : current.sweepPending === true;
+      // A bound record stays as a settled marker, so a late task event never starts a second cascade.
+      const retire = Effect.gen(function* () {
+        if (current.bound !== true) return yield* store.deleteMeta(key);
+        const settled: CascadeIntent = {
+          ownerThreadId: current.ownerThreadId,
+          childThreadId: current.childThreadId,
+          taskId: current.taskId,
+          state: "settled",
+          ...(current.cancelledRunId === undefined
+            ? {}
+            : { cancelledRunId: current.cancelledRunId }),
+        };
+        yield* store.setMeta(key, yield* encodeIntent(settled).pipe(Effect.mapError(storeFailure)));
+      });
       if (current.plan === undefined) {
         if (deleteIfEmpty && !sweepPending) {
-          yield* store.deleteMeta(key);
+          yield* retire;
           return 0;
         }
         return sweepPending ? 1 : 0;
@@ -648,7 +656,7 @@ export const acknowledgeCascadeActions = Effect.fn("OrchMembership.acknowledgeCa
         (action) => !resolvedKeys.has(actionKey(action)),
       );
       if (remaining.length === 0 && deleteIfEmpty && !sweepPending) {
-        yield* store.deleteMeta(key);
+        yield* retire;
         return 0;
       }
       const updated: CascadeIntent = {
@@ -660,6 +668,7 @@ export const acknowledgeCascadeActions = Effect.fn("OrchMembership.acknowledgeCa
         ...(current.bound === true ? { bound: true } : {}),
         ...(current.state === "prepared" ? { state: "prepared" } : {}),
         ...(current.stopCommandId === undefined ? {} : { stopCommandId: current.stopCommandId }),
+        ...(current.cancelledRunId === undefined ? {} : { cancelledRunId: current.cancelledRunId }),
       };
       yield* store.setMeta(key, yield* encodeIntent(updated).pipe(Effect.mapError(storeFailure)));
       return remaining.length + (sweepPending ? 1 : 0);
@@ -682,6 +691,7 @@ export const runCascade = Effect.fn("OrchMembership.runCascade")(
     if (raw === null) return true;
     const decoded = yield* decodeIntent(raw).pipe(Effect.option);
     const intent = Option.isSome(decoded) ? decoded.value : fallback;
+    if (intent.state === "settled") return true;
     const recordPlan = (plan: PersistedCascadePlan) =>
       recordCascadeIntent(store, {
         ownerThreadId: intent.ownerThreadId,
@@ -1046,15 +1056,30 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         (task.status === "cancelled" || task.cancelledRunId != null) &&
         task.childThreadId !== null &&
         owner !== undefined &&
-        !superseded &&
-        !(yield* forkStopClaimed(store, task))
+        !superseded
       ) {
-        const recorded = yield* recordCascadeIntent(store, {
-          ownerThreadId: task.threadId,
-          childThreadId: task.childThreadId,
-          taskId: task.id,
-        });
-        defer(runCascade(recorded.key, recorded.intent));
+        const existing = yield* readCascade(store, task.childThreadId, task.id);
+        const settledHere =
+          existing?.state === "settled" &&
+          (existing.cancelledRunId === undefined ||
+            task.cancelledRunId == null ||
+            existing.cancelledRunId === task.cancelledRunId);
+        if (!settledHere) {
+          const plain = {
+            ownerThreadId: task.threadId,
+            childThreadId: task.childThreadId,
+            taskId: task.id,
+          };
+          if (existing === undefined || existing.state === "settled") {
+            const recorded = yield* recordCascadeIntent(store, plain);
+            defer(runCascade(recorded.key, recorded.intent));
+          } else {
+            // A fork cancel already journaled this Stop; its snapshot is the plan, never a rescan.
+            const key = cascadeKey(plain);
+            yield* activatePreparedCascade(store, key, task);
+            defer(runCascade(key, existing));
+          }
+        }
       }
     }
     publish({ type: "summary", rootThreadId });

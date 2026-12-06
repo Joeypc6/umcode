@@ -18,6 +18,7 @@ import * as Path from "effect/Path";
 
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import { CommandReceiptStoreV2 } from "../../orchestration-v2/CommandReceiptStore.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { Workflows } from "../../workflows/Workflows.ts";
 import { layerMemory as workflowsLayer, WorkflowsJobStore } from "../workflows/store.ts";
 import { barrierOver } from "./admission.ts";
@@ -27,7 +28,13 @@ import {
   forkCancelTask,
   rememberCancelRunner,
 } from "./cancel.ts";
-import { applyMode, drainPendingCascades, handleStoredEvent, pumpCascades } from "./membership.ts";
+import {
+  applyMode,
+  drainPendingCascades,
+  handleStoredEvent,
+  pumpCascades,
+  recordCascadeIntent,
+} from "./membership.ts";
 import { openFallback, putMember, readStopReceipt } from "./membershipCache.ts";
 import { OrchStore, OrchStoreError } from "./store.ts";
 import { FakeWorld, layerWithRoots, withProjection } from "./testkit.ts";
@@ -1651,6 +1658,15 @@ it.effect("refuses to stop a direct child whose live record already finished", (
   }).pipe(Effect.provide(env(fake)));
 });
 
+const journalStates = (store: OrchStore["Service"]) =>
+  store
+    .metaWithPrefix("cascade:")
+    .pipe(
+      Effect.map((rows) =>
+        rows.map((row) => (JSON.parse(row.value) as { state?: string }).state ?? "active"),
+      ),
+    );
+
 const startScript = (callerThreadId: string, key: string) =>
   Effect.gen(function* () {
     const jobs = yield* WorkflowsJobStore;
@@ -1665,7 +1681,7 @@ const startScript = (callerThreadId: string, key: string) =>
   });
 
 it.effect(
-  "retires the cascade journal after a direct Stop and spares a script started later",
+  "settles the cascade journal after a direct Stop and spares a script started later",
   () => {
     const fake = tree();
     const stopped: Array<string> = [];
@@ -1675,7 +1691,7 @@ it.effect(
       yield* withScript("lead", { runtimeMode: "full-access", interactionMode: "default" });
       yield* forkCancelTask(scopeOf("root"), cancelInput("task-lead"), run);
       expect(stopped).toEqual(["run-lead"]);
-      expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+      expect(yield* journalStates(store)).toEqual(["settled"]);
       yield* startScript("lead", "later");
       expect(yield* drainPendingCascades()).toBe(0);
       expect(stopped).toEqual(["run-lead"]);
@@ -1697,12 +1713,12 @@ it.effect("retries a failed direct-Stop cascade against its snapshot only", () =
     yield* withScript("lead", { runtimeMode: "full-access", interactionMode: "default" });
     yield* forkCancelTask(scopeOf("root"), cancelInput("task-lead"), run);
     expect(stopped).toEqual([]);
-    expect((yield* store.metaWithPrefix("cascade:")).length).toBe(1);
+    expect(yield* journalStates(store)).toEqual(["active"]);
     yield* startScript("lead", "later");
     failing = false;
     expect(yield* drainPendingCascades()).toBe(0);
     expect(stopped).toEqual(["run-lead"]);
-    expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+    expect(yield* journalStates(store)).toEqual(["settled"]);
   }).pipe(Effect.provide(Layer.mergeAll(env(fake, true), flaky)));
 });
 
@@ -1731,7 +1747,7 @@ it.effect("hands requireLive to upstream and leaves nothing behind when upstream
       expect(refused.code).toBe("task_not_cancellable");
     }
     expect(options).toEqual([{ requireLive: true }, { requireLive: true }]);
-    expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+    expect(yield* journalStates(store)).toEqual([]);
     expect(fake.sent).toHaveLength(0);
     expect(barrierOver("lead")).toBeUndefined();
     expect(barrierOver("worker")).toBeUndefined();
@@ -1755,7 +1771,7 @@ it.effect(
       yield* withScript("lead", { runtimeMode: "full-access", interactionMode: "default" });
       yield* forkCancelTask(scopeOf("root"), cancelInput("task-lead"), run);
       expect(stopped).toEqual(["run-lead"]);
-      expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+      expect(yield* journalStates(store)).toEqual(["settled"]);
       yield* startScript("lead", "later");
       yield* handleStoredEvent({
         sequence: 1,
@@ -1774,7 +1790,7 @@ it.effect(
           },
         },
       } as never);
-      expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+      expect(yield* journalStates(store)).toEqual(["settled"]);
       expect(yield* drainPendingCascades()).toBe(0);
       expect(stopped).toEqual(["run-lead"]);
     }).pipe(Effect.provide(Layer.mergeAll(env(fake, true), workflowsSpy(stopped))));
@@ -1799,3 +1815,104 @@ it.effect(
     }).pipe(Effect.provide(env(fake)));
   },
 );
+
+const interruptedEvent = {
+  sequence: 1,
+  commandId: null,
+  event: {
+    eventId: "e-during-stop",
+    occurredAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+    type: "subagent.updated",
+    payload: {
+      id: "task-lead",
+      threadId: "root",
+      childThreadId: "lead",
+      origin: "app_owned",
+      status: "interrupted",
+      cancelledRunId: "run-1",
+    },
+  },
+} as never;
+
+it.effect(
+  "keeps the bound plan when the completion event lands before the post-Stop promote",
+  () => {
+    const fake = tree();
+    const stopped: Array<string> = [];
+    let failing = true;
+    const flaky = Layer.mock(Workflows)({
+      cancel: (runId: string) =>
+        failing ? Effect.die("workflow engine down") : Effect.sync(() => void stopped.push(runId)),
+    });
+    return Effect.gen(function* () {
+      const store = yield* seed;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const run = () =>
+        Effect.gen(function* () {
+          const task = fake.threads.get("root")!.tasks.find((entry) => entry.id === "task-lead")!;
+          task.status = "interrupted";
+          task.cancelledRunId = "run-1";
+          yield* handleStoredEvent(interruptedEvent).pipe(
+            Effect.provideService(OrchStore, store),
+            Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+            Effect.orDie,
+          );
+          return cancelled;
+        });
+      yield* withScript("lead", { runtimeMode: "full-access", interactionMode: "default" });
+      yield* forkCancelTask(scopeOf("root"), cancelInput("task-lead"), run);
+      const [journal] = yield* store.metaWithPrefix("cascade:");
+      expect(JSON.parse(journal!.value)).toMatchObject({
+        bound: true,
+        cancelledRunId: "run-1",
+        plan: { actions: [{ _tag: "Script", runId: "run-lead" }] },
+      });
+      yield* startScript("lead", "later");
+      failing = false;
+      expect(yield* drainPendingCascades()).toBe(0);
+      expect(stopped).toEqual(["run-lead"]);
+      expect(yield* journalStates(store)).toEqual(["settled"]);
+    }).pipe(Effect.provide(Layer.mergeAll(env(fake, true), flaky)));
+  },
+);
+
+const preparedPlan = {
+  ownerThreadId: "root",
+  childThreadId: "lead",
+  taskId: "task-lead",
+  state: "prepared" as const,
+  bound: true,
+  plan: {
+    effectiveCeiling: { runtimeMode: "full-access", interactionMode: "default" },
+    actions: [{ _tag: "Script", runId: "run-lead", modes: null }],
+  },
+} as never;
+
+it.effect("recovers a journaled Stop that committed before the promote write", () => {
+  const fake = tree();
+  const stopped: Array<string> = [];
+  return Effect.gen(function* () {
+    const store = yield* seed;
+    yield* withScript("lead", { runtimeMode: "full-access", interactionMode: "default" });
+    yield* recordCascadeIntent(store, preparedPlan);
+    const task = fake.threads.get("root")!.tasks.find((entry) => entry.id === "task-lead")!;
+    task.status = "interrupted";
+    task.cancelledRunId = "run-1";
+    expect(yield* drainPendingCascades()).toBe(0);
+    expect(stopped).toEqual(["run-lead"]);
+    expect(yield* journalStates(store)).toEqual(["settled"]);
+  }).pipe(Effect.provide(Layer.mergeAll(env(fake, true), workflowsSpy(stopped))));
+});
+
+it.effect("discards a journaled Stop that never committed", () => {
+  const fake = tree();
+  const stopped: Array<string> = [];
+  return Effect.gen(function* () {
+    const store = yield* seed;
+    yield* withScript("lead", { runtimeMode: "full-access", interactionMode: "default" });
+    yield* recordCascadeIntent(store, preparedPlan);
+    expect(yield* drainPendingCascades()).toBe(0);
+    expect(stopped).toEqual([]);
+    expect(yield* journalStates(store)).toEqual([]);
+  }).pipe(Effect.provide(Layer.mergeAll(env(fake, true), workflowsSpy(stopped))));
+});

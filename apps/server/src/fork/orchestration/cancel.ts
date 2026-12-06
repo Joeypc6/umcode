@@ -28,7 +28,6 @@ import { linkOf } from "./context.ts";
 import {
   acknowledgeCascadeActions,
   activatePreparedCascade,
-  claimForkStop,
   discardPreparedCascade,
   recordCascadeIntent,
   resolveMembership,
@@ -757,14 +756,21 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
   return unresolved.length === 0;
 });
 
-/** Records what the stopped child's subtree runs right now, while the cancel's barrier keeps anything newer out. */
-const snapshotCascade = Effect.fn("OrchCancel.snapshotCascade")(function* (
+/** Journals the Stop before it runs: what the child's subtree runs right now, while the barrier keeps anything newer out. */
+const prepareCascade = Effect.fn("OrchCancel.prepareCascade")(function* (
   services: Services,
   ownerThreadId: string,
   childThreadId: string,
   taskId: string,
+  stopCommandId: string | undefined,
 ) {
-  const plain = { ownerThreadId, childThreadId, taskId };
+  const plain = {
+    ownerThreadId,
+    childThreadId,
+    taskId,
+    state: "prepared" as const,
+    ...(stopCommandId === undefined ? {} : { stopCommandId }),
+  };
   const bound = yield* Effect.gen(function* () {
     const owner = yield* services.threads.getThreadShell(ThreadId.make(ownerThreadId));
     const child = yield* services.threads.getThreadShell(ThreadId.make(childThreadId));
@@ -775,10 +781,13 @@ const snapshotCascade = Effect.fn("OrchCancel.snapshotCascade")(function* (
     return { effectiveCeiling, actions: planCancellation(collected, effectiveCeiling).actions };
   }).pipe(
     Effect.catch((error) =>
-      Effect.logWarning("Could not snapshot a cancelled task's subtree; its cascade rescans.", {
-        taskId,
-        message: String(error),
-      }).pipe(Effect.as(undefined)),
+      Effect.logWarning(
+        "Could not snapshot a task's subtree before stopping; its cascade rescans.",
+        {
+          taskId,
+          message: String(error),
+        },
+      ).pipe(Effect.as(undefined)),
     ),
   );
   return yield* recordCascadeIntent(
@@ -859,21 +868,54 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
               ? undefined
               : cancelCommandId(caller.requestNamespace, input.clientRequestId),
           );
-          const result =
-            input.clientRequestId !== undefined
-              ? yield* withCommandLock(
-                  cancelCommandId(caller.requestNamespace, input.clientRequestId),
+          const stopCommandId =
+            input.clientRequestId === undefined
+              ? undefined
+              : cancelCommandId(caller.requestNamespace, input.clientRequestId);
+          const journaledStop = Effect.gen(function* () {
+            const journal = yield* prepareCascade(
+              services,
+              callerId,
+              ownChild,
+              input.taskId,
+              stopCommandId,
+            ).pipe(
+              Effect.catch((error) =>
+                Effect.logWarning("Could not journal a Stop before running it.", {
+                  taskId: input.taskId,
+                  message: String(error),
+                }).pipe(Effect.as(undefined)),
+              ),
+            );
+            const result = yield* run(scope, input, options).pipe(
+              Effect.onExit((exit) => {
+                if (Exit.isSuccess(exit) || journal === undefined) return Effect.void;
+                return exitUnlessInterrupted(
+                  taskStopCommitted(services, callerId, ownChild, input.taskId, stopCommandId),
+                ).pipe(
+                  Effect.flatMap((checked) =>
+                    Exit.isSuccess(checked) && !checked.value
+                      ? discardPreparedCascade(services.store, journal.key)
+                      : wakeCascades,
+                  ),
+                  Effect.ignore,
+                );
+              }),
+            );
+            return { result, journal };
+          });
+          const { result, journal } =
+            stopCommandId === undefined
+              ? yield* journaledStop
+              : yield* withCommandLock(
+                  stopCommandId,
                   assertNoReceiptCollision(
                     services,
-                    cancelCommandId(caller.requestNamespace, input.clientRequestId),
+                    stopCommandId,
                     ownChild,
-                    input.clientRequestId,
-                  ).pipe(Effect.andThen(() => run(scope, input, options))),
-                )
-              : yield* run(scope, input, options);
-          yield* provided(closeSubtree(ownChild, directIds, QUESTIONS_CANCELLED)).pipe(
-            Effect.catch(warnQuestions),
-          );
+                    input.clientRequestId!,
+                  ).pipe(Effect.andThen(() => journaledStop)),
+                );
           const settled = yield* services.threads
             .getThreadRecords(ThreadId.make(callerId), ["subagents"], {
               subagentIds: [NodeId.make(input.taskId)],
@@ -882,27 +924,32 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
               Effect.map(({ subagents }) => subagents.find((task) => task.id === input.taskId)),
               Effect.orElseSucceed(() => undefined),
             );
-          yield* claimForkStop(services.store, {
-            childThreadId: ownChild,
-            taskId: input.taskId,
-            cancelledRunId: settled?.cancelledRunId,
-          }).pipe(
-            Effect.catch((error) =>
-              Effect.logWarning("Could not mark a direct Stop as owned by its cascade.", {
-                taskId: input.taskId,
-                message: String(error),
-              }),
-            ),
+          if (journal !== undefined) {
+            yield* activatePreparedCascade(services.store, journal.key, settled).pipe(
+              Effect.catch((error) =>
+                Effect.logWarning("Could not mark a journaled Stop as committed.", {
+                  taskId: input.taskId,
+                  message: String(error),
+                }),
+              ),
+            );
+          }
+          yield* provided(closeSubtree(ownChild, directIds, QUESTIONS_CANCELLED)).pipe(
+            Effect.catch(warnQuestions),
           );
-          return {
-            result,
-            cascade: yield* provided(snapshotCascade(services, callerId, ownChild, input.taskId)),
-          };
+          return { result, journal };
         }),
       () => Effect.sync(() => lowerBarrier(directIds, directToken)),
     );
-    // Run once the barrier is down, so the journal retires as soon as the snapshot is settled.
-    yield* provided(runCascade(stopped.cascade.key, stopped.cascade.intent));
+    // Run once the barrier is down, so the journal settles as soon as its snapshot has run.
+    const cascade =
+      stopped.journal ??
+      (yield* recordCascadeIntent(services.store, {
+        ownerThreadId: callerId,
+        childThreadId: ownChild,
+        taskId: input.taskId,
+      }).pipe(Effect.mapError(unexpected)));
+    yield* provided(runCascade(cascade.key, cascade.intent));
     return stopped.result;
   }
   if (membership === null) return yield* run(scope, input, options);
