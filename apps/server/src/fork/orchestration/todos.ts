@@ -4,9 +4,11 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { formatUnparkText } from "../fronts/summary.ts";
+import { liveDelegation } from "./agentPolicy.ts";
 import * as Bus from "./bus.ts";
 import type { OrchStore, OrchStoreError, OutboxRow } from "./store.ts";
 import { isHandedUpTombstone, isOpenTodo, type FlagRow, type TodoRow } from "./todoStore.ts";
+import { refusalText } from "./visibility.ts";
 import {
   TODO_JOURNAL_LIMIT,
   TODO_OPEN_LIMIT,
@@ -308,28 +310,52 @@ export interface UpsertInput {
 const DEEP_OWNER_FRONT =
   "At depth ≥ 2, owner questions go through your parent: t3_orch_question ask_parent. Park it with front parked if it waits on something else.";
 
-/** Depth 2+ members never raise owner fronts; their questions climb through the parent. */
-const refuseDeepOwnerFront = Effect.fn("OrchTodos.refuseDeepOwnerFront")(function* (
+export interface OwnerFrontOptions {
+  readonly requireEnabledTree?: boolean;
+}
+
+/** Only the root and depth-1 leads raise owner fronts; non-tree writes pass unless the caller requires an enabled tree. */
+const refuseOwnerFront = Effect.fn("OrchTodos.refuseOwnerFront")(function* (
   store: Store,
   threadId: string,
   state: TodoFrontState,
+  options?: OwnerFrontOptions,
 ) {
   if (state !== "needs_owner") return;
   const row = yield* store.getMember(threadId);
-  if (row === null || row.deletedAt !== null || row.depth < 2) return;
-  const mode = yield* store.getMode(row.rootThreadId);
-  if (mode?.enabled === true) return yield* new TodoInvalid({ message: DEEP_OWNER_FRONT });
+  const subject =
+    row === null || row.deletedAt !== null
+      ? ({ rootThreadId: threadId, kind: "root", depth: 0, roleSlug: null } as const)
+      : {
+          rootThreadId: row.rootThreadId,
+          kind: row.kind,
+          depth: row.depth,
+          roleSlug: row.roleSlug,
+        };
+  const live = yield* liveDelegation(store, subject);
+  if (live === null) {
+    if (options?.requireEnabledTree === true) {
+      return yield* new TodoInvalid({ message: refusalText("t3_todos") });
+    }
+    return;
+  }
+  if (!live.canAskUser) return yield* new TodoInvalid({ message: DEEP_OWNER_FRONT });
 });
 
 /** Creates or edits a todo; a closed one is revived (the fronts rule). `front` makes or keeps it a front. */
-export const upsertTodo = (store: Store, threadId: string, input: UpsertInput) =>
+export const upsertTodo = (
+  store: Store,
+  threadId: string,
+  input: UpsertInput,
+  options?: OwnerFrontOptions,
+) =>
   locked(
     store,
     threadId,
     input.id,
     Effect.gen(function* () {
       if (input.front !== undefined)
-        yield* refuseDeepOwnerFront(store, threadId, input.front.state);
+        yield* refuseOwnerFront(store, threadId, input.front.state, options);
       const at = yield* now;
       const existing = yield* store.todos.get(threadId, input.id);
       const fronting = input.front !== undefined;
@@ -409,13 +435,19 @@ export const setStatus = (store: Store, threadId: string, id: string, status: To
     }),
   );
 
-export const setFront = (store: Store, threadId: string, id: string, front: FrontInput | null) =>
+export const setFront = (
+  store: Store,
+  threadId: string,
+  id: string,
+  front: FrontInput | null,
+  options?: OwnerFrontOptions,
+) =>
   locked(
     store,
     threadId,
     id,
     Effect.gen(function* () {
-      if (front !== null) yield* refuseDeepOwnerFront(store, threadId, front.state);
+      if (front !== null) yield* refuseOwnerFront(store, threadId, front.state, options);
       const at = yield* now;
       const row = yield* requireRow(store, threadId, id);
       if (!isOpenTodo(row)) {

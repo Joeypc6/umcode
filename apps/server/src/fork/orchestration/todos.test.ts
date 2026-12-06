@@ -13,6 +13,7 @@ import * as ThreadManagement from "../../orchestration-v2/ThreadManagementServic
 import { FrontsNotifier, notifierLayer } from "../fronts/notify.ts";
 import { unparkOnly } from "./frontsFacade.ts";
 import { deliver } from "./outbox.ts";
+import { applyMode } from "./membership.ts";
 import { member, Phase3World, scopeFor, seedTodos } from "./phase3.testkit.ts";
 import { OrchStore } from "./store.ts";
 import { layerWithRoots } from "./testkit.ts";
@@ -460,37 +461,144 @@ it.effect("handed-up tombstones reject reopen/status/log and reuse cleanly only 
   }).pipe(Effect.provide(layerWithRoots([ROOT]))),
 );
 
-it.effect("refuses a needs_owner front for a depth-2 member and still allows parked", () =>
+const LEAD1 = "thread:todo-lead1";
+const LEAD_N = "thread:todo-lead-n";
+const WORKER1 = "thread:todo-worker1";
+const OUTSIDER = "thread:todo-outsider";
+const OWNER_FRONT = { state: "needs_owner", why: "w", unparkCondition: "u" } as const;
+const MODE_OFF = "t3_todos works only in Umcode Orchestration Mode threads";
+
+const seedTierMembers = Effect.gen(function* () {
+  yield* member(LEAD1, ROOT, ROOT, { roleSlug: "lead", roleSource: "orch_delegate" });
+  yield* member(LEAD_N, LEAD1, ROOT, { roleSlug: "lead", roleSource: "orch_delegate" });
+  yield* member(WORKER1, ROOT, ROOT, { roleSlug: "implementer", roleSource: "orch_delegate" });
+});
+
+const message = (error: unknown) => String((error as { message: string }).message);
+
+const modeOffAfterFirstRead = (store: OrchStore["Service"]) => {
+  const state = { reads: 0 };
+  const flipping = {
+    ...store,
+    getMode: (threadId: string) =>
+      store.getMode(threadId).pipe(
+        Effect.map((row) => {
+          state.reads += 1;
+          return row === null || state.reads === 1 ? row : { ...row, enabled: false };
+        }),
+      ),
+  } as typeof store;
+  return { flipping, state };
+};
+
+it.effect("keeps needs_owner for the root and depth-1 leads", () =>
   run(freshWorld(), () =>
     Effect.gen(function* () {
       const store = yield* OrchStore;
-      const owner = { state: "needs_owner", why: "w", unparkCondition: "u" } as const;
-      const parked = { state: "parked", why: "w", unparkCondition: "u" } as const;
-      const refused = yield* upsertTodo(store, GRANDCHILD, {
-        id: "deep",
-        title: "Deep",
-        front: owner,
-      }).pipe(Effect.flip);
-      expect(String((refused as { message: string }).message)).toContain("ask_parent");
-      yield* upsertTodo(store, GRANDCHILD, { id: "deep", title: "Deep" });
-      const viaFront = yield* setFront(store, GRANDCHILD, "deep", owner).pipe(Effect.flip);
-      expect(String((viaFront as { message: string }).message)).toContain("ask_parent");
-      yield* setFront(store, GRANDCHILD, "deep", parked);
-      expect((yield* store.todos.get(GRANDCHILD, "deep"))?.frontState).toBe("parked");
-      yield* setFront(store, GRANDCHILD, "deep", null);
+      yield* seedTierMembers;
+      yield* upsertTodo(store, LEAD1, { id: "lead-front", title: "Lead", front: OWNER_FRONT });
+      yield* upsertTodo(store, ROOT, { id: "root-front", title: "Root", front: OWNER_FRONT });
+      expect((yield* store.todos.get(LEAD1, "lead-front"))?.frontState).toBe("needs_owner");
+      expect((yield* store.todos.get(ROOT, "root-front"))?.frontState).toBe("needs_owner");
     }),
   ),
 );
 
-it.effect("keeps needs_owner for the root and depth-1 members", () =>
+it.effect(
+  "refuses needs_owner for a depth-1 worker, a role-less depth-1 member and a depth-2 lead",
+  () =>
+    run(freshWorld(), () =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* seedTierMembers;
+        for (const thread of [WORKER1, CHILD, LEAD_N]) {
+          const viaUpsert = yield* upsertTodo(store, thread, {
+            id: "ask",
+            title: "Ask",
+            front: OWNER_FRONT,
+          }).pipe(Effect.flip);
+          expect(message(viaUpsert), thread).toContain("ask_parent");
+          yield* upsertTodo(store, thread, { id: "ask", title: "Ask" });
+          const viaFront = yield* setFront(store, thread, "ask", OWNER_FRONT).pipe(Effect.flip);
+          expect(message(viaFront), thread).toContain("ask_parent");
+          yield* setFront(store, thread, "ask", {
+            state: "parked",
+            why: "w",
+            unparkCondition: "u",
+          });
+        }
+      }),
+    ),
+);
+
+it.effect("reads the live mode and roles, not the caches, when it grants needs_owner", () =>
   run(freshWorld(), () =>
     Effect.gen(function* () {
       const store = yield* OrchStore;
-      const owner = { state: "needs_owner", why: "w", unparkCondition: "u" } as const;
-      yield* upsertTodo(store, CHILD, { id: "lead-front", title: "Lead", front: owner });
-      yield* upsertTodo(store, ROOT, { id: "root-front", title: "Root", front: owner });
-      expect((yield* store.todos.get(CHILD, "lead-front"))?.frontState).toBe("needs_owner");
-      expect((yield* store.todos.get(ROOT, "root-front"))?.frontState).toBe("needs_owner");
+      yield* seedTierMembers;
+      const live = (yield* store.getMode(ROOT))!;
+      applyMode({ ...live, unassignedCanDelegate: true });
+      const overGrant = yield* upsertTodo(store, CHILD, {
+        id: "ask",
+        title: "Ask",
+        front: OWNER_FRONT,
+      }).pipe(Effect.flip);
+      expect(message(overGrant)).toContain("ask_parent");
+      applyMode({ ...live, maxDepth: 1 });
+      yield* upsertTodo(store, LEAD1, { id: "ask", title: "Ask", front: OWNER_FRONT });
+      expect((yield* store.todos.get(LEAD1, "ask"))?.frontState).toBe("needs_owner");
+    }),
+  ),
+);
+
+it.effect("refuses a front-carrying upsert with requireEnabledTree once the mode is off", () =>
+  run(freshWorld(), () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const { flipping, state } = modeOffAfterFirstRead(store);
+      yield* flipping.getMode(ROOT);
+      const refused = yield* upsertTodo(
+        flipping,
+        ROOT,
+        { id: "ask", title: "Ask", front: OWNER_FRONT },
+        { requireEnabledTree: true },
+      ).pipe(Effect.flip);
+      expect(message(refused)).toContain(MODE_OFF);
+      expect(state.reads).toBeGreaterThan(1);
+      expect(yield* store.todos.get(ROOT, "ask")).toBeNull();
+    }),
+  ),
+);
+
+it.effect("refuses the MCP front action when the mode goes off after requireMember", () =>
+  run(freshWorld(), (call) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* call({ action: "upsert", id: "ask", title: "Ask" });
+      const { flipping, state } = modeOffAfterFirstRead(store);
+      const exit = yield* call({ action: "front", id: "ask", front: OWNER_FRONT }).pipe(
+        Effect.provideService(OrchStore, flipping),
+        Effect.exit,
+      );
+      expect(state.reads).toBeGreaterThan(1);
+      expect(JSON.stringify(exit)).toContain(MODE_OFF);
+      expect((yield* store.todos.get(ROOT, "ask"))?.frontState).toBeNull();
+    }),
+  ),
+);
+
+it.effect("lets owner-UI and facade writes raise needs_owner on a thread outside any tree", () =>
+  run(freshWorld(), () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* upsertTodo(store, OUTSIDER, { id: "ask", title: "Ask", front: OWNER_FRONT });
+      expect((yield* store.todos.get(OUTSIDER, "ask"))?.frontState).toBe("needs_owner");
+      yield* setFront(store, OUTSIDER, "ask", null);
+      yield* setFront(store, OUTSIDER, "ask", OWNER_FRONT);
+      const strict = yield* setFront(store, OUTSIDER, "ask", OWNER_FRONT, {
+        requireEnabledTree: true,
+      }).pipe(Effect.flip);
+      expect(message(strict)).toContain(MODE_OFF);
     }),
   ),
 );

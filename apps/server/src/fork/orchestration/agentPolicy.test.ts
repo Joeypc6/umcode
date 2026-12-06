@@ -6,13 +6,17 @@ import * as Effect from "effect/Effect";
 import { AgentPolicyService } from "../../orchestration-v2/AgentPolicy.ts";
 import {
   agentPolicyOf,
+  canAskUserWith,
+  canDelegateWith,
   delegationRefusal,
   effectiveCanDelegate,
   layer,
+  liveDelegation,
   memberCanDelegate,
 } from "./agentPolicy.ts";
 import { putMember, putRoot, resetForTests } from "./membershipCache.ts";
 import { resetRolesSnapshotForTests } from "./roles/store.ts";
+import type { OrchStore } from "./store.ts";
 
 const mode = (
   over: { maxDepth?: number; unassignedCanDelegate?: boolean; scripts?: boolean } = {},
@@ -51,14 +55,23 @@ it("resolves the root, a lead and a worker to their policy kinds", () => {
     maxDepth: 3,
     nativeSubagents: false,
     nativeTodos: false,
-    deepMember: false,
+    canAskUser: true,
+    key: "v2:root:0/3:s1:t0:u1",
   });
-  expect(agentPolicyOf("lead")).toMatchObject({ kind: "lead", depth: 1, nativeTodos: false });
+  expect(agentPolicyOf("lead")).toMatchObject({
+    kind: "lead",
+    depth: 1,
+    nativeTodos: false,
+    canAskUser: true,
+    key: "v2:lead:1/3:s1:t0:u1",
+  });
   expect(agentPolicyOf("implementer")).toMatchObject({
     kind: "worker",
     depth: 1,
     nativeTodos: true,
     nativeSubagents: false,
+    canAskUser: false,
+    key: "v2:worker:1/3:s1:t1:u0",
   });
 });
 
@@ -83,7 +96,7 @@ it("never lets a script worker or a member at the depth limit delegate", () => {
   seed({ unassignedCanDelegate: true });
   expect(agentPolicyOf("script")?.kind).toBe("worker");
   expect(agentPolicyOf("edge-lead")).toMatchObject({ kind: "worker", depth: 3 });
-  expect(agentPolicyOf("edge-lead")?.deepMember).toBe(true);
+  expect(agentPolicyOf("edge-lead")?.canAskUser).toBe(false);
   expect(
     memberCanDelegate({ rootThreadId: "root", kind: "subagent", depth: 3, roleSlug: "lead" }),
   ).toBe(false);
@@ -135,4 +148,121 @@ it.effect("serves the same policies through the service layer", () =>
     expect(service.forThread("lead" as ThreadId)?.kind).toBe("lead");
     expect(service.forThread("stranger" as ThreadId)).toBeNull();
   }).pipe(Effect.provide(layer)),
+);
+
+const subject = (
+  kind: "root" | "subagent" | "script_worker",
+  depth: number,
+  roleSlug: string | null = null,
+) => ({ rootThreadId: "root", kind, depth, roleSlug });
+
+const liveMode = { maxDepth: 3, unassignedCanDelegate: false };
+
+it("grants nothing, not even to the root, when no enabled mode exists", () => {
+  for (const s of [subject("root", 0), subject("subagent", 1, "lead"), subject("subagent", 1)]) {
+    expect(canDelegateWith(s, undefined, { canDelegate: true })).toBe(false);
+    expect(canAskUserWith(s, undefined, true)).toBe(false);
+  }
+});
+
+it("applies the pure delegation and ask-user rules to the given mode and role", () => {
+  const lead = { canDelegate: true };
+  const worker = { canDelegate: false };
+  expect(canDelegateWith(subject("root", 0), liveMode, undefined)).toBe(true);
+  expect(canDelegateWith(subject("subagent", 1, "lead"), liveMode, lead)).toBe(true);
+  expect(canDelegateWith(subject("subagent", 1, "implementer"), liveMode, worker)).toBe(false);
+  expect(canDelegateWith(subject("subagent", 3, "lead"), liveMode, lead)).toBe(false);
+  expect(canDelegateWith(subject("script_worker", 1), liveMode, lead)).toBe(false);
+  expect(canDelegateWith(subject("subagent", 1), liveMode, undefined)).toBe(false);
+  expect(
+    canDelegateWith(
+      subject("subagent", 1),
+      { ...liveMode, unassignedCanDelegate: true },
+      undefined,
+    ),
+  ).toBe(true);
+  expect(canAskUserWith(subject("root", 0), liveMode, true)).toBe(true);
+  expect(canAskUserWith(subject("subagent", 1, "lead"), liveMode, true)).toBe(true);
+  expect(canAskUserWith(subject("subagent", 2, "lead"), liveMode, true)).toBe(false);
+  expect(canAskUserWith(subject("subagent", 1, "implementer"), liveMode, false)).toBe(false);
+});
+
+it("keeps the cached root grant true on a cold mode cache", () => {
+  resetForTests();
+  expect(memberCanDelegate(subject("root", 0))).toBe(true);
+  expect(memberCanDelegate(subject("subagent", 1, "lead"))).toBe(false);
+});
+
+const modeRow = (
+  over: { enabled?: boolean; deletedAt?: string | null; maxDepth?: number } = {},
+) => ({
+  threadId: "root",
+  enabled: over.enabled ?? true,
+  maxDepth: over.maxDepth ?? 3,
+  maxActive: 24,
+  scriptsForLeads: true,
+  unassignedCanDelegate: false,
+  quietAfterMs: 540_000,
+  source: "owner" as const,
+  revision: 1,
+  enabledAt: "2026-01-01T00:00:00.000Z",
+  disabledAt: null,
+  deletedAt: over.deletedAt ?? null,
+  updatedAt: "2026-01-01T00:00:00.000Z",
+});
+
+const fakeStore = (
+  mode: ReturnType<typeof modeRow> | null,
+  roles: ReadonlyArray<{ slug: string; canDelegate: boolean }>,
+) =>
+  ({
+    getMode: () => Effect.succeed(mode),
+    listRoles: () => Effect.succeed(roles),
+  }) as unknown as OrchStore["Service"];
+
+it.effect("reads the live mode and role rows instead of the caches", () =>
+  Effect.gen(function* () {
+    resetForTests();
+    resetRolesSnapshotForTests();
+    const store = fakeStore(modeRow(), [
+      { slug: "lead", canDelegate: true },
+      { slug: "implementer", canDelegate: false },
+    ]);
+    expect(yield* liveDelegation(store, subject("root", 0))).toMatchObject({
+      canDelegate: true,
+      canAskUser: true,
+    });
+    expect(yield* liveDelegation(store, subject("subagent", 1, "lead"))).toMatchObject({
+      canDelegate: true,
+      canAskUser: true,
+    });
+    expect(yield* liveDelegation(store, subject("subagent", 2, "lead"))).toMatchObject({
+      canDelegate: true,
+      canAskUser: false,
+    });
+    expect(yield* liveDelegation(store, subject("subagent", 1, "implementer"))).toMatchObject({
+      canDelegate: false,
+      canAskUser: false,
+    });
+    expect(yield* liveDelegation(store, subject("subagent", 1, "deleted-role"))).toMatchObject({
+      canDelegate: false,
+      canAskUser: false,
+    });
+  }),
+);
+
+it.effect("returns null for a missing, disabled or deleted mode row", () =>
+  Effect.gen(function* () {
+    const roles = [{ slug: "lead", canDelegate: true }];
+    for (const row of [
+      null,
+      modeRow({ enabled: false }),
+      modeRow({ deletedAt: "2026-02-01T00:00:00.000Z" }),
+    ]) {
+      expect(yield* liveDelegation(fakeStore(row, roles), subject("root", 0))).toBeNull();
+      expect(
+        yield* liveDelegation(fakeStore(row, roles), subject("subagent", 1, "lead")),
+      ).toBeNull();
+    }
+  }),
 );

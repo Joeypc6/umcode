@@ -30,6 +30,7 @@ import * as ServerSettings from "../../serverSettings.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import { MEMBER_TASK_LIMIT } from "./instructions.ts";
+import { memberCanDelegate } from "./agentPolicy.ts";
 import { applyMode } from "./membership.ts";
 import { putMember } from "./membershipCache.ts";
 import { resetPlanRuntimeForTests } from "./plan.ts";
@@ -936,6 +937,174 @@ describe("t3_orch_plan decision_add depth gate", () => {
       }).pipe(Effect.provide(baseLayer(world)));
     },
   );
+});
+
+describe("t3_orch_plan decision_add live gate", () => {
+  const D1_WORKER = "thread:pt-d1-worker";
+  const LEAD_N = "thread:pt-lead-n";
+  const PLAIN = "thread:pt-plain";
+  const lineage = (parent: string) =>
+    ({
+      lineage: {
+        rootThreadId: ThreadId.make(ROOT),
+        parentThreadId: ThreadId.make(parent),
+        relationshipToParent: "subagent",
+      },
+    }) as never;
+  const buildWorld = () => {
+    resetPlanRuntimeForTests();
+    return new Phase3World()
+      .thread(ROOT)
+      .thread(LEAD, lineage(ROOT))
+      .thread(WORKER, lineage(LEAD))
+      .thread(D1_WORKER, lineage(ROOT))
+      .thread(LEAD_N, lineage(LEAD))
+      .thread(PLAIN, lineage(ROOT));
+  };
+  const setupMembers = Effect.gen(function* () {
+    yield* setupTree;
+    yield* member(D1_WORKER, ROOT, ROOT, {
+      depth: 1,
+      kind: "subagent",
+      taskId: "task-d1",
+      roleSlug: "implementer",
+      roleSource: "orch_delegate",
+    });
+    yield* member(LEAD_N, LEAD, ROOT, {
+      depth: 2,
+      kind: "subagent",
+      taskId: "task-lead-n",
+      roleSlug: "lead",
+      roleSource: "orch_delegate",
+    });
+    yield* member(PLAIN, ROOT, ROOT, { depth: 1, kind: "subagent", taskId: "task-plain" });
+    const cached = (threadId: string, depth: number, parent: string, roleSlug: string | null) =>
+      putMember(threadId, {
+        rootThreadId: ROOT,
+        depth,
+        kind: "subagent",
+        parentThreadId: parent,
+        roleSlug,
+      });
+    cached(D1_WORKER, 1, ROOT, "implementer");
+    cached(LEAD_N, 2, LEAD, "lead");
+    cached(PLAIN, 1, ROOT, null);
+  });
+  const initPlan = Effect.gen(function* () {
+    const init = yield* invokePlan(ROOT, {
+      action: "plan_init",
+      title: "Gate Plan",
+      nodes: [{ nodeId: "a", title: "Node A", kind: "review" }],
+    });
+    return (init.result as PlanToolResult).planId!;
+  });
+  const ask = (threadId: string, planId: string) =>
+    invokePlan(threadId, { action: "decision_add", planId, question: "Ask?" });
+
+  it.effect(
+    "refuses a depth-1 worker and a depth-2 lead and allows the root and a depth-1 lead",
+    () => {
+      const world = buildWorld();
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* setupMembers;
+        applyMode(yield* store.putMode(ROOT, { enabled: true, maxDepth: 3, source: "owner" }, 2));
+        const planId = yield* initPlan;
+        for (const refused of [D1_WORKER, LEAD_N, WORKER]) {
+          const result = yield* ask(refused, planId);
+          expect(result.isFailure, refused).toBe(true);
+          expect(JSON.stringify(result.result)).toContain("Only the orchestration root");
+        }
+        expect((yield* ask(LEAD, planId)).isFailure).toBe(false);
+        expect((yield* ask(ROOT, planId)).isFailure).toBe(false);
+      }).pipe(Effect.provide(baseLayer(world)));
+    },
+  );
+
+  it.effect("refuses a role-less caller the cache still lets delegate (over-grant)", () => {
+    const world = buildWorld();
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* setupMembers;
+      const live = yield* store.putMode(
+        ROOT,
+        { enabled: true, maxDepth: 3, unassignedCanDelegate: false, source: "owner" },
+        2,
+      );
+      applyMode({ ...live, unassignedCanDelegate: true });
+      expect(
+        memberCanDelegate({ rootThreadId: ROOT, kind: "subagent", depth: 1, roleSlug: null }),
+      ).toBe(true);
+      const planId = yield* initPlan;
+      const result = yield* ask(PLAIN, planId);
+      expect(result.isFailure).toBe(true);
+      expect(JSON.stringify(result.result)).toContain("Only the orchestration root");
+    }).pipe(Effect.provide(baseLayer(world)));
+  });
+
+  it.effect(
+    "refuses a lead whose role row is gone from the store though the snapshot keeps it",
+    () => {
+      const world = buildWorld();
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* setupMembers;
+        applyMode(yield* store.putMode(ROOT, { enabled: true, maxDepth: 3, source: "owner" }, 2));
+        const planId = yield* initPlan;
+        expect(
+          memberCanDelegate({ rootThreadId: ROOT, kind: "subagent", depth: 1, roleSlug: "lead" }),
+        ).toBe(true);
+        const withoutRoles = { ...store, listRoles: () => Effect.succeed([]) } as typeof store;
+        const result = yield* ask(LEAD, planId).pipe(
+          Effect.provideService(OrchStore, withoutRoles),
+        );
+        expect(result.isFailure).toBe(true);
+        expect(JSON.stringify(result.result)).toContain("Only the orchestration root");
+      }).pipe(Effect.provide(baseLayer(world)));
+    },
+  );
+
+  it.effect("allows a depth-1 lead the cache would deny at the handler (under-grant)", () => {
+    const world = buildWorld();
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* setupMembers;
+      const live = yield* store.putMode(ROOT, { enabled: true, maxDepth: 3, source: "owner" }, 2);
+      applyMode({ ...live, maxDepth: 1 });
+      expect(
+        memberCanDelegate({ rootThreadId: ROOT, kind: "subagent", depth: 1, roleSlug: "lead" }),
+      ).toBe(false);
+      const planId = yield* initPlan;
+      expect((yield* ask(LEAD, planId)).isFailure).toBe(false);
+    }).pipe(Effect.provide(baseLayer(world)));
+  });
+
+  it.effect("refuses with the mode-off text when the mode goes off after requireMember", () => {
+    const world = buildWorld();
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* setupMembers;
+      applyMode(yield* store.putMode(ROOT, { enabled: true, maxDepth: 3, source: "owner" }, 2));
+      const planId = yield* initPlan;
+      let reads = 0;
+      const flipping = {
+        ...store,
+        getMode: (threadId: string) =>
+          store.getMode(threadId).pipe(
+            Effect.map((row) => {
+              reads += 1;
+              return row === null || reads === 1 ? row : { ...row, enabled: false };
+            }),
+          ),
+      } as typeof store;
+      const result = yield* ask(ROOT, planId).pipe(Effect.provideService(OrchStore, flipping));
+      expect(reads).toBeGreaterThan(1);
+      expect(result.isFailure).toBe(true);
+      expect(JSON.stringify(result.result)).toContain(
+        "t3_orch_plan works only in Umcode Orchestration Mode threads",
+      );
+    }).pipe(Effect.provide(baseLayer(world)));
+  });
 });
 
 describe("t3_orch_plan shared workspace", () => {

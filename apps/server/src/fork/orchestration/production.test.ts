@@ -357,7 +357,8 @@ it.live(
         const leadDeferred = yield* mcpSession(httpClient, "lead", "deferred");
         const leadProxy = yield* mcpSession(httpClient, "lead", "deferred-proxy");
         expect(yield* leadSession.tools).toContain("t3_orch_tree");
-        expect(yield* deepSession.tools).toContain("t3_orch_tree");
+        expect(yield* deepSession.tools).toContain("t3_todos");
+        expect(yield* deepSession.tools).not.toContain("t3_orch_tree");
         expect(yield* deepSession.tools).not.toContain("t3_fronts");
         expect(
           (yield* leadDeferred.call("tool_search", {
@@ -899,7 +900,8 @@ it.live(
         expect(cachedMembership("thread-sw")).toBeUndefined();
         const worker = yield* mcpSession(httpClient, "sw");
         const listed = yield* worker.tools;
-        expect(listed).toContain("t3_orch_tree");
+        expect(listed).toContain("t3_todos");
+        expect(listed).not.toContain("t3_orch_tree");
         expect(listed).not.toContain("t3_fronts");
         expect(cachedMembership("thread-sw")).toMatchObject({
           rootThreadId: "thread-lead",
@@ -1673,8 +1675,9 @@ it.live("scopes MCP tools to the caller's role through list, call, proxy and sea
       for (const token of ["worker", "plain"]) {
         const tools = yield* (yield* mcpSession(httpClient, token)).tools;
         for (const tool of DELEGATING) expect(tools, `${token} lists ${tool}`).not.toContain(tool);
-        expect(tools).toContain("t3_orch_tree");
-        expect(tools).toContain("t3_thread_wait");
+        expect(tools).toContain("t3_todos");
+        expect(tools).not.toContain("t3_orch_tree");
+        expect(tools).not.toContain("t3_thread_wait");
         const direct = yield* (yield* mcpSession(httpClient, token)).call("delegate_task", {
           task: "Go deeper",
         });

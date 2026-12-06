@@ -854,14 +854,24 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
       ClaudeAdapterV2.claudeDisallowedTools(policy("lead", 1, false)),
       [...subagents, ...todos].toSorted(),
     );
-    assert.deepEqual(ClaudeAdapterV2.claudeDisallowedTools(policy("worker", 1, true)), subagents);
+    const withoutAsk = ["AskUserQuestion", ...subagents].toSorted();
+    assert.deepEqual(ClaudeAdapterV2.claudeDisallowedTools(policy("worker", 1, true)), withoutAsk);
+    assert.deepEqual(ClaudeAdapterV2.claudeDisallowedTools(policy("worker", 2, true)), withoutAsk);
     assert.deepEqual(
-      ClaudeAdapterV2.claudeDisallowedTools(policy("worker", 2, true)),
-      ["AskUserQuestion", ...subagents].toSorted(),
+      ClaudeAdapterV2.claudeDisallowedTools(policy("lead", 2, false)),
+      [...withoutAsk, ...todos].toSorted(),
+    );
+    assert.notInclude(
+      ClaudeAdapterV2.claudeDisallowedTools(policy("root", 0, false)),
+      "AskUserQuestion",
+    );
+    assert.notInclude(
+      ClaudeAdapterV2.claudeDisallowedTools(policy("lead", 1, false)),
+      "AskUserQuestion",
     );
     assert.deepEqual(
       ClaudeAdapterV2.claudeDisallowedTools(policy("worker", 1, true), ["Agent", "Bash"]),
-      ["Agent", "Bash", "Workflow"],
+      ["Agent", "AskUserQuestion", "Bash", "Workflow"],
     );
   });
 

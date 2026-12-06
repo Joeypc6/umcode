@@ -6,7 +6,7 @@ import { McpSchema, Tool, Toolkit } from "effect/ai";
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
-import { memberCanDelegate } from "./agentPolicy.ts";
+import { liveDelegation } from "./agentPolicy.ts";
 import { requireMember } from "./gate.ts";
 import {
   addPlanDecision,
@@ -34,7 +34,7 @@ import {
   type PlanToolAction,
 } from "./planWire.ts";
 import { OrchStore } from "./store.ts";
-import { orchestrationMembersOnly } from "./visibility.ts";
+import { orchestrationMembersOnly, refusalText } from "./visibility.ts";
 
 const READ_ACTIONS: ReadonlySet<PlanToolAction> = new Set([
   "plan_tree",
@@ -401,12 +401,9 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
     }
 
     case "decision_add": {
-      const isRoot = callerKind === "root";
-      const isLead =
-        callerKind === "subagent" &&
-        caller.membership.depth === 1 &&
-        memberCanDelegate(caller.membership);
-      if (!isRoot && !isLead) {
+      const live = yield* liveDelegation(yield* OrchStore, caller.membership);
+      if (live === null) return yield* invalid(refusalText("t3_orch_plan"));
+      if (!live.canAskUser) {
         return yield* invalid(
           "Only the orchestration root and depth-1 leads add owner decisions. Ask your parent with t3_orch_question ask_parent; it escalates if the owner must decide.",
         );
@@ -415,7 +412,7 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
       const res = yield* addPlanDecision({
         rootThreadId,
         callerId,
-        canGate: isRoot,
+        canGate: callerKind === "root",
         planId: input.planId,
         expectedRevision: input.expectedRevision,
         question,

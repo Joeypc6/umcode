@@ -2625,7 +2625,7 @@ export function claudeDisallowedTools(
     ...new Set([
       ...CLAUDE_NATIVE_SUBAGENT_TOOLS,
       ...(agentPolicy && !agentPolicy.nativeTodos ? CLAUDE_NATIVE_TODO_TOOLS : []),
-      ...(agentPolicy?.deepMember ? ["AskUserQuestion"] : []),
+      ...(agentPolicy && !agentPolicy.canAskUser ? ["AskUserQuestion"] : []),
       ...extra,
     ]),
   ].toSorted();

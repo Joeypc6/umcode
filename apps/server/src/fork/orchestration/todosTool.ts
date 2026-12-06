@@ -119,6 +119,7 @@ const write = Effect.fn("orchestration.todos.write")(function* (
         callerId,
         yield* needs(input.id, "front needs id."),
         yield* needs(input.front, "front needs front (or null to clear it)."),
+        { requireEnabledTree: true },
       );
     case "assign": {
       const id = yield* needs(input.id, "assign needs id.");

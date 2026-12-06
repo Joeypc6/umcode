@@ -206,17 +206,16 @@ describe("T3 orchestration instructions by agent policy", () => {
     assert.notInclude(root, "ask_parent");
   });
 
-  it("tells workers to do the work themselves and routes questions by depth", () => {
+  it("tells workers at every depth to do the work themselves and never ask the user", () => {
     const [shallow] = t3CodeOrchestrationSections({ agentPolicy: policyFor("worker", 1) });
     const [deep] = t3CodeOrchestrationSections({ agentPolicy: policyFor("worker", 2) });
     for (const section of [shallow, deep]) {
       assert.include(section, "Do the work yourself. You cannot start subagents");
+      assert.include(section, "never ask the user directly");
+      assert.notInclude(section, "before asking the user");
       assert.notInclude(section, "t3_orch_delegate");
       assert.notInclude(section, "task_cancel");
     }
-    assert.include(shallow, "ask root with `t3_orch_question ask_parent` before asking the user");
-    assert.include(deep, "never ask the user directly");
-    assert.notInclude(shallow, "never ask the user directly");
   });
 
   it("carries the policy into every prompt channel", () => {
@@ -283,8 +282,12 @@ describe("T3 orchestration instructions by agent policy", () => {
     assert.notEqual(base.key, policyFor("lead", 2).key);
     assert.notEqual(base.key, makeAgentPolicy({ ...base, scriptsForLeads: false }).key);
     assert.equal(base.key, policyFor("lead", 1).key);
-    assert.isTrue(policyFor("worker", 2).deepMember);
-    assert.isFalse(policyFor("worker", 1).deepMember);
+    assert.isFalse(policyFor("worker", 2).canAskUser);
+    assert.isFalse(policyFor("worker", 1).canAskUser);
+    assert.isFalse(policyFor("lead", 2).canAskUser);
+    assert.isTrue(base.canAskUser);
+    assert.isTrue(policyFor("root", 0).canAskUser);
+    assert.match(base.key, /^v2:lead:1\/3:s1:t0:u1$/);
     assert.isFalse(base.nativeSubagents);
   });
 });

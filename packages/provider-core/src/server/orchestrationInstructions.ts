@@ -27,7 +27,7 @@ const rootBullets = (policy: AgentPolicy): ReadonlyArray<string> =>
 
 const workerBullets = (policy: AgentPolicy): ReadonlyArray<string> => [
   "- Do the work yourself. You cannot start subagents: native subagent tools, Workflow and `delegate_task` are unavailable to you.",
-  policy.deepMember
+  !policy.canAskUser
     ? "- Questions go to your parent with `t3_orch_question ask_parent`; never ask the user directly. Don't re-decide what your brief, parent or root already settled."
     : "- If blocked, ask root with `t3_orch_question ask_parent` before asking the user. Don't re-decide what your brief or root already settled.",
   "- Track your steps with `t3_todos`; unfinished todos are handed to your parent.",

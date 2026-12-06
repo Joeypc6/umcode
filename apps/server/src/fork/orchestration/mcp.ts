@@ -22,6 +22,7 @@ import { PlanToolkit, planHandlersLayer } from "./planTool.ts";
 import { promotionLayer } from "./promotion.ts";
 import { QuestionToolkit, questionHandlersLayer } from "./questionTool.ts";
 import { OrchRolesToolkit, rolesHandlersLayer } from "./roles/mcp.ts";
+import { sendGuardLayer } from "./sendGuard.ts";
 import { OrchStore, storeLayer } from "./store.ts";
 import { TodosToolkit, todosHandlersLayer } from "./todosTool.ts";
 import { buildTree } from "./tree.ts";
@@ -49,7 +50,7 @@ const OrchTreeTool = Tool.make("t3_orch_tree", {
   .annotate(Tool.Idempotent, true)
   .annotate(McpSchema.EnabledWhen, orchestrationMembersOnly);
 
-const OrchToolkit = Toolkit.make(OrchTreeTool);
+export const OrchToolkit = Toolkit.make(OrchTreeTool);
 
 const isFailure = Schema.is(OrchestratorMcpFailure);
 
@@ -132,7 +133,7 @@ export const withForkTools =
   (register: typeof McpHttpServer.toolkitRegistration) =>
   <A, E, R>(upstream: Layer.Layer<A, E, R>) =>
     Layer.mergeAll(
-      upstream,
+      upstream.pipe(Layer.provide(sendGuardLayer)),
       register(OrchToolkit, handlersLayer),
       register(TodosToolkit, todosHandlersLayer),
       register(QuestionToolkit, questionHandlersLayer),
