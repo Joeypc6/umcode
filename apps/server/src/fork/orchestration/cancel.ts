@@ -205,6 +205,8 @@ const ownerScopeOf = (
 
 export interface CancelOptions {
   readonly requireLive?: boolean;
+  /** False stops only the named task; the caller already holds every descendant it means to stop. */
+  readonly stopDescendants?: boolean;
 }
 
 export type RunCancel = (
@@ -864,6 +866,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
       "Orchestration is no longer on for this thread. Nothing was stopped.",
     );
   }
+  if (options?.stopDescendants === false) return yield* run(scope, input, options);
   if (membership === null && input.clientRequestId === undefined) {
     return yield* run(scope, input, options);
   }
@@ -1233,6 +1236,7 @@ const OWNER_NAMESPACE = "umcode-orch-owner";
 export const cancelTaskAsThread = Effect.fn("OrchCancel.cancelAsThread")(function* (
   callerThreadId: string,
   input: OrchestratorMcpTaskCancelInput,
+  options?: { readonly stopDescendants?: boolean },
 ) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const shell = yield* threads
@@ -1256,5 +1260,8 @@ export const cancelTaskAsThread = Effect.fn("OrchCancel.cancelAsThread")(functio
     capabilities: new Set(["orchestration"]),
     issuedAt: at.epochMilliseconds,
   };
-  return yield* forkCancelTask(scope, input, run, { requireLive: true });
+  return yield* forkCancelTask(scope, input, run, {
+    requireLive: true,
+    ...(options?.stopDescendants === undefined ? {} : { stopDescendants: options.stopDescendants }),
+  });
 });

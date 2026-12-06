@@ -212,7 +212,7 @@ export interface OrchestratorMcpServiceShape {
   readonly cancelTask: (
     scope: McpInvocationScope,
     input: OrchestratorMcpTaskCancelInput,
-    options?: { readonly requireLive?: boolean },
+    options?: { readonly requireLive?: boolean; readonly stopDescendants?: boolean },
   ) => Effect.Effect<OrchestratorMcpTaskCancelResult, OrchestratorMcpFailure>;
   readonly createThreads: (
     scope: McpInvocationScope,
@@ -3288,6 +3288,7 @@ const make = Effect.gen(function* () {
           const childThreadIds = yield* threadManagement
             .listAppOwnedChildThreadIds(threadId)
             .pipe(Effect.mapError(threadManagementFailure));
+          if (options?.stopDescendants === false) return;
           for (const childThreadId of childThreadIds) {
             yield* assertStoppable(childThreadId);
           }
@@ -3336,12 +3337,14 @@ const make = Effect.gen(function* () {
               ...(options?.requireLive === true ? { requireLive: true } : {}),
               command,
               stopDescendants: (remoteDispatch) =>
-                threadManagement.stopDelegatedTasks({
-                  threadId: childThreadId,
-                  commandId,
-                  reason,
-                  remoteDispatch,
-                }),
+                options?.stopDescendants === false
+                  ? Effect.void
+                  : threadManagement.stopDelegatedTasks({
+                      threadId: childThreadId,
+                      commandId,
+                      reason,
+                      remoteDispatch,
+                    }),
             })
             .pipe(
               Effect.mapError((error) =>

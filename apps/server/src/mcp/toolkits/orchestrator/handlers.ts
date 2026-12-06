@@ -40,7 +40,7 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* forkCancelTask(scope, input, (s, i) => service.cancelTask(s, i));
+      return yield* forkCancelTask(scope, input, (s, i, o) => service.cancelTask(s, i, o));
     }),
   ),
   t3_workflow_stop: McpToolAccess.writesThreads(

@@ -994,6 +994,7 @@ describe("OrchestratorMcpService", () => {
         runtimeRequests: [],
       } as unknown as OrchestrationV2ThreadProjection;
       const requireLives: Array<boolean | undefined> = [];
+      let descendantStops = 0;
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         NodeCrypto.layer,
@@ -1006,7 +1007,7 @@ describe("OrchestratorMcpService", () => {
             Ref.update(dispatched, (commands) => [...commands, command]).pipe(
               Effect.andThen(Effect.fail(new Error("simulated stop failure") as never)),
             ),
-          stopDelegatedTasks: () => Effect.void,
+          stopDelegatedTasks: () => Effect.sync(() => void (descendantStops += 1)),
           cancelDelegatedTask: ({ command, stopDescendants, requireLive }) =>
             Effect.sync(() => void requireLives.push(requireLive)).pipe(
               Effect.andThen(
@@ -1069,6 +1070,16 @@ describe("OrchestratorMcpService", () => {
           )
           .pipe(Effect.flip);
         assert.deepEqual(requireLives, [undefined, true]);
+        assert.equal(descendantStops, 2);
+        yield* service
+          .cancelTask(
+            scope,
+            { taskId, clientRequestId: "cancel-failed-task-alone" },
+            { requireLive: true, stopDescendants: false },
+          )
+          .pipe(Effect.flip);
+        assert.deepEqual(requireLives, [undefined, true, true]);
+        assert.equal(descendantStops, 2);
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
     }),
   );

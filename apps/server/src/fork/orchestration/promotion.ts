@@ -46,6 +46,7 @@ const PromotionSnapshot = Schema.Struct({
       depth: Schema.Int,
       taskId: Schema.NullOr(Schema.String),
       ownerThreadId: Schema.String,
+      runId: Schema.NullOr(Schema.String),
       kind: Schema.String,
     }),
   ),
@@ -55,6 +56,7 @@ const PromotionSnapshot = Schema.Struct({
     Schema.Struct({
       ownerThreadId: Schema.String,
       subagentId: Schema.String,
+      runId: Schema.NullOr(Schema.String),
       title: Schema.String,
       driver: Schema.String,
       isWorkflow: Schema.Boolean,
@@ -129,6 +131,7 @@ const takeSnapshot = Effect.fn("OrchPromotion.snapshot")(function* (rootThreadId
       natives.push({
         ownerThreadId: threadId,
         subagentId: task.id,
+        runId: task.runId ?? null,
         title: task.title ?? task.id,
         driver: task.driver,
         isWorkflow: task.driver === "claudeAgent" && task.workflow !== undefined,
@@ -152,6 +155,7 @@ const takeSnapshot = Effect.fn("OrchPromotion.snapshot")(function* (rootThreadId
           (taskId === null ? undefined : collected.tasks.get(taskId)?.ownerThreadId) ??
           member?.parentThreadId ??
           rootThreadId,
+        runId: activeRun?.id ?? null,
         kind: member?.kind ?? "subagent",
       });
     } else if (member?.kind === "subagent") {
@@ -201,12 +205,6 @@ const taskActive = Effect.fn("OrchPromotion.taskActive")(function* (
   );
 });
 
-const activeRunIdOf = Effect.fn("OrchPromotion.activeRunId")(function* (threadId: string) {
-  const threads = yield* ThreadManagementService.ThreadManagementService;
-  const records = yield* threads.getThreadRecords(ThreadId.make(threadId), ["runs"]);
-  return records.runs.find(isActiveRun)?.id ?? null;
-});
-
 /** Stops that failed or have not settled, keyed by item so a retry or a later check never lists one twice. */
 type StillStopping = Map<string, string>;
 
@@ -239,10 +237,11 @@ const stopEverything = Effect.fn("OrchPromotion.stop")(function* (
     taskActive(ownerThreadId, taskId).pipe(
       Effect.flatMap((active) =>
         active
-          ? cancelTaskAsThread(ownerThreadId, {
-              taskId: NodeId.make(taskId),
-              reason: STOP_REASON,
-            }).pipe(
+          ? cancelTaskAsThread(
+              ownerThreadId,
+              { taskId: NodeId.make(taskId), reason: STOP_REASON },
+              { stopDescendants: false },
+            ).pipe(
               Effect.asVoid,
               Effect.catch((error) =>
                 taskActive(ownerThreadId, taskId).pipe(
@@ -261,21 +260,18 @@ const stopEverything = Effect.fn("OrchPromotion.stop")(function* (
     );
   let rootStopped = false;
   if (snapshot.rootRunId !== null) {
-    const expectedRunId = RunId.make(snapshot.rootRunId);
-    const stopCommandId = CommandId.make(row.stopCommandId);
-    const receipt = yield* threads.hasReceipt(stopCommandId);
-    const before = yield* activeRunIdOf(row.rootThreadId).pipe(Effect.orElseSucceed(() => null));
     yield* threads
       .dispatch({
         type: "thread.stop",
-        commandId: stopCommandId,
+        commandId: CommandId.make(row.stopCommandId),
         threadId: ThreadId.make(row.rootThreadId),
         reason: STOP_REASON,
-        expectedRunId,
+        expectedRunId: RunId.make(snapshot.rootRunId),
         stopDelegatedTasks: false,
       })
       .pipe(
-        Effect.map(() => void (rootStopped = receipt || before === snapshot.rootRunId)),
+        // A Stop that found another run on the thread commits nothing, so only events prove it.
+        Effect.map((result) => void (rootStopped = result.storedEvents.length > 0)),
         Effect.catch(
           failed(
             threadKey(row.rootThreadId),
@@ -284,15 +280,6 @@ const stopEverything = Effect.fn("OrchPromotion.stop")(function* (
           ),
         ),
       );
-  }
-  for (const agent of snapshot.agents) {
-    if (agent.taskId === null) continue;
-    yield* stopTask(
-      agent.taskId,
-      agent.ownerThreadId,
-      threadKey(agent.threadId),
-      linkOf(agent.threadId),
-    );
   }
   for (const linked of snapshot.linked) {
     yield* stopTask(
@@ -303,38 +290,66 @@ const stopEverything = Effect.fn("OrchPromotion.stop")(function* (
     );
   }
   for (const native of snapshot.natives) {
-    if (!native.isWorkflow) continue;
-    yield* threads
-      .stopWorkflow({
-        threadId: ThreadId.make(native.ownerThreadId),
-        subagentId: NodeId.make(native.subagentId),
-      })
-      .pipe(
-        Effect.catch(
-          failed(
-            workflowKey(native.subagentId),
-            `workflow "${oneLineTitle(native.title)}"`,
-            `could not stop workflow ${native.subagentId}`,
+    const key = native.isWorkflow ? workflowKey(native.subagentId) : nativeKey(native.subagentId);
+    const title = oneLineTitle(native.title);
+    const label = native.isWorkflow ? `workflow "${title}"` : `native ${native.driver} "${title}"`;
+    const what = `could not stop native agent ${native.subagentId}`;
+    yield* native.isWorkflow
+      ? threads
+          .stopWorkflow({
+            threadId: ThreadId.make(native.ownerThreadId),
+            subagentId: NodeId.make(native.subagentId),
+          })
+          .pipe(Effect.catch(failed(key, label, what)))
+      : taskActive(native.ownerThreadId, native.subagentId).pipe(
+          Effect.flatMap((active) =>
+            !active
+              ? Effect.void
+              : native.runId === null
+                ? Effect.sync(() => void still.set(key, label))
+                : threads.dispatch({
+                    type: "subagent.stop",
+                    commandId: CommandId.make(`${row.stopCommandId}:native:${native.subagentId}`),
+                    threadId: ThreadId.make(native.ownerThreadId),
+                    runId: RunId.make(native.runId),
+                    subagentId: NodeId.make(native.subagentId),
+                  }),
           ),
-        ),
-      );
+          Effect.asVoid,
+          Effect.catch(failed(key, label, what)),
+        );
+  }
+  for (const agent of snapshot.agents.toReversed()) {
+    if (agent.taskId === null) continue;
+    yield* stopTask(
+      agent.taskId,
+      agent.ownerThreadId,
+      threadKey(agent.threadId),
+      linkOf(agent.threadId),
+    );
   }
   return { rootStopped };
 });
 
+interface SettleTarget {
+  readonly threadId: string;
+  readonly runId: string | null;
+}
+
 /** Threads still running after the bound, or whose wait failed; each wait shares the deadline, so a stuck thread never holds the rest. */
-const settle = Effect.fn("OrchPromotion.settle")(function* (threadIds: ReadonlyArray<string>) {
+const settle = Effect.fn("OrchPromotion.settle")(function* (targets: ReadonlyArray<SettleTarget>) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const settled = new Set<string>();
   yield* Effect.forEach(
-    threadIds,
-    (threadId) =>
+    targets,
+    ({ threadId, runId }) =>
       Effect.gen(function* () {
         const shell = yield* threads.getThreadShell(ThreadId.make(threadId));
         if (shell === null || shell.deletedAt !== null) return true;
         const waited = yield* threads.waitForThread({
           projectId: shell.projectId,
           threadId: ThreadId.make(threadId),
+          ...(runId === null ? {} : { runId: RunId.make(runId) }),
           timeoutMs: SETTLE_SECONDS * 1000,
         });
         return !waited.timedOut;
@@ -344,7 +359,7 @@ const settle = Effect.fn("OrchPromotion.settle")(function* (threadIds: ReadonlyA
       ),
     { concurrency: "unbounded", discard: true },
   ).pipe(Effect.timeoutOption(Duration.seconds(SETTLE_SECONDS)));
-  return threadIds.filter((threadId) => !settled.has(threadId));
+  return targets.map((target) => target.threadId).filter((threadId) => !settled.has(threadId));
 });
 
 /** What is still running once the threads settled; a failed read counts as still running. */
@@ -430,8 +445,8 @@ const settleRoot = Effect.fn("OrchPromotion.settleRoot")(function* (row: Promoti
   const still: StillStopping = new Map();
   const { rootStopped } = yield* stopEverything(row, snapshot, still);
   const unsettled = yield* settle([
-    ...(rootStopped ? [row.rootThreadId] : []),
-    ...snapshot.agents.map((agent) => agent.threadId),
+    ...(rootStopped ? [{ threadId: row.rootThreadId, runId: snapshot.rootRunId }] : []),
+    ...snapshot.agents.map((agent) => ({ threadId: agent.threadId, runId: agent.runId })),
   ]);
   for (const threadId of unsettled) still.set(threadKey(threadId), linkOf(threadId));
   yield* verifyStopped(snapshot, still);
@@ -491,16 +506,12 @@ export const runPromotion = Effect.fn("OrchPromotion.run")(function* (rootThread
 });
 
 const runStarted = (
-  run: {
-    readonly status: string;
-    readonly requestedAt: DateTime.DateTime;
-    readonly startedAt: DateTime.DateTime | null;
-  },
+  run: { readonly status: string; readonly startedAt: DateTime.DateTime | null },
   since: string,
 ): boolean =>
   STARTED.has(run.status) &&
   run.startedAt !== null &&
-  DateTime.toEpochMillis(run.requestedAt) >= Date.parse(since);
+  DateTime.toEpochMillis(run.startedAt) >= Date.parse(since);
 
 const startedAfter = (event: OrchestrationV2DomainEvent): string | undefined => {
   if (event.type !== "run.updated" && event.type !== "run.created") return undefined;

@@ -49,6 +49,7 @@ interface Native {
   readonly title: string;
   readonly driver: string;
   readonly workflow: boolean;
+  readonly runId?: string;
 }
 
 /** A thread world with live runs, behind a mocked ThreadManagementService that records what the promotion does to it. */
@@ -88,6 +89,14 @@ class PromoWorld {
   events: Queue.Queue<unknown> | undefined;
   sendFailures = 0;
   scripts: ReadonlyArray<string> = [];
+  readonly scriptsOf = new Map<string, Array<string>>();
+  readonly nativeStops: Array<{
+    readonly threadId: string;
+    readonly runId: string;
+    readonly subagentId: string;
+  }> = [];
+  readonly nativeStuck = new Set<string>();
+  beforeStop: (() => void) | undefined;
 
   gate(id: string) {
     let gate = this.gates.get(id);
@@ -128,7 +137,7 @@ class PromoWorld {
   }
 
   /** What the owner-scoped `task_cancel` does: the task ends and so does the thread behind it. */
-  cancelTask(ownerThreadId: string, taskId: string) {
+  cancelTask(ownerThreadId: string, taskId: string, stopDescendants: boolean) {
     this.cancels.push({ ownerThreadId, taskId });
     if (this.stuckTasks.has(taskId)) return;
     for (const task of this.linked.get(ownerThreadId) ?? []) {
@@ -137,7 +146,7 @@ class PromoWorld {
     for (const task of this.fake.threads.get(ownerThreadId)?.tasks ?? []) {
       if (task.id !== taskId) continue;
       if (!this.stuck.has(task.childThreadId ?? "")) task.status = "cancelled";
-      if (task.childThreadId !== null) this.stopTree(task.childThreadId);
+      if (task.childThreadId !== null) this.stopTree(task.childThreadId, stopDescendants);
     }
   }
 
@@ -189,6 +198,7 @@ class PromoWorld {
                 id: native.id,
                 origin: "provider_native",
                 status: "running",
+                runId: native.runId ?? `run-${id}`,
                 title: native.title,
                 driver: native.driver,
                 ...(native.workflow ? { workflow: {} } : {}),
@@ -197,23 +207,39 @@ class PromoWorld {
           } as never);
         },
         dispatch: (command) =>
-          Effect.sync(() => {
-            if (command.type === "thread.stop") {
-              const expected = command.expectedRunId;
-              if (expected !== undefined && world.activeRunId(command.threadId) !== expected) {
-                return {} as never;
-              }
-              world.stops.push({
-                commandId: command.commandId,
+          Effect.suspend(() => {
+            const committed = { storedEvents: [{}] } as never;
+            if (command.type === "subagent.stop") {
+              world.nativeStops.push({
                 threadId: command.threadId,
-                reason: command.reason,
-                barrier: barrierOver(command.threadId),
-                expectedRunId: expected,
-                stopDelegatedTasks: command.stopDelegatedTasks,
+                runId: command.runId,
+                subagentId: command.subagentId,
               });
-              world.stopTree(command.threadId, command.stopDelegatedTasks !== false);
+              if (!world.nativeStuck.has(command.subagentId)) {
+                const left = (world.natives.get(command.threadId) ?? []).filter(
+                  (native) => native.id !== command.subagentId,
+                );
+                world.natives.set(command.threadId, left);
+              }
+              return Effect.succeed(committed);
             }
-            return {} as never;
+            if (command.type !== "thread.stop")
+              return Effect.succeed({ storedEvents: [] } as never);
+            world.beforeStop?.();
+            const expected = command.expectedRunId;
+            if (expected !== undefined && world.activeRunId(command.threadId) !== expected) {
+              return Effect.succeed({ storedEvents: [] } as never);
+            }
+            world.stops.push({
+              commandId: command.commandId,
+              threadId: command.threadId,
+              reason: command.reason,
+              barrier: barrierOver(command.threadId),
+              expectedRunId: expected,
+              stopDelegatedTasks: command.stopDelegatedTasks,
+            });
+            world.stopTree(command.threadId, command.stopDelegatedTasks !== false);
+            return Effect.succeed(committed);
           }),
         stopWorkflow: (input) =>
           Effect.suspend(() => {
@@ -261,16 +287,14 @@ class PromoWorld {
       Layer.mock(WorkflowsJobStore)({
         openJobsByCallerThread: (id) =>
           Effect.succeed(
-            id === ROOT
-              ? (world.scripts
-                  .filter((runId) => !world.scriptStops.includes(runId))
-                  .map((runId) => ({
-                    runId,
-                    state: "running",
-                    callerThreadId: ROOT,
-                    payloadJson: "{}",
-                  })) as never)
-              : [],
+            (id === ROOT ? world.scripts : (world.scriptsOf.get(id) ?? []))
+              .filter((runId) => !world.scriptStops.includes(runId))
+              .map((runId) => ({
+                runId,
+                state: "running",
+                callerThreadId: id,
+                payloadJson: "{}",
+              })) as never,
           ),
         jobByRun: (runId) =>
           Effect.succeed({
@@ -298,9 +322,9 @@ const env = (promo: PromoWorld) => Layer.mergeAll(layerWithRoots([]), promo.serv
 const promote = Effect.fn("promote")(function* (promo: PromoWorld) {
   resetPromotionForTests();
   setEnvironmentId("environment:local");
-  rememberCancelRunner((scope, input) =>
+  rememberCancelRunner((scope, input, options) =>
     Effect.sync(() => {
-      promo.cancelTask(scope.thread!.threadId, input.taskId);
+      promo.cancelTask(scope.thread!.threadId, input.taskId, options?.stopDescendants !== false);
       return { taskId: input.taskId, status: "cancel_requested" } as never;
     }),
   );
@@ -561,6 +585,7 @@ it.effect("resumes a stopping row at boot with its saved snapshot and sends one 
             depth: 1,
             taskId: null,
             ownerThreadId: ROOT,
+            runId: null,
             kind: "subagent",
           },
         ],
@@ -674,6 +699,7 @@ const kidAgent = {
   depth: 1,
   taskId: "task-kid",
   ownerThreadId: ROOT,
+  runId: null,
   kind: "subagent",
 };
 
@@ -768,19 +794,110 @@ it.effect("lists a linked task that is still running only under still stopping",
   }).pipe(Effect.provide(env(promo)));
 });
 
-it.effect("reports a background native agent that outlives an idle root", () => {
+const idleRootWithBackgroundNative = () => {
   const promo = world({ rootRunning: false, kidRunning: false });
   promo.fake.threads.get(ROOT)!.tasks[0]!.status = "completed";
   promo.natives.set(ROOT, [
-    { id: "bg-1", title: "Background build", driver: "claudeAgent", workflow: false },
+    {
+      id: "bg-1",
+      title: "Background build",
+      driver: "claudeAgent",
+      workflow: false,
+      runId: "run-bg",
+    },
   ]);
+  return promo;
+};
+
+it.effect("stops a background native agent of an idle root and verifies it ended", () => {
+  const promo = idleRootWithBackgroundNative();
   return Effect.gen(function* () {
     yield* promote(promo);
     yield* runPromotion(ROOT);
     expect(promo.stops).toEqual([]);
+    expect(promo.nativeStops).toEqual([{ threadId: ROOT, runId: "run-bg", subagentId: "bg-1" }]);
     const text = promo.sent[0]!.text;
-    expect(text).toContain('- still stopping after 120 s: native claudeAgent "Background build"');
-    expect(text).not.toContain("(native claudeAgent)");
+    expect(text).toContain("I stopped the 1 agents running under this thread:");
+    expect(text).toContain('- (native claudeAgent) "Background build": can\'t be resumed');
+    expect(text).not.toContain("still stopping");
+  }).pipe(Effect.provide(env(promo)));
+});
+
+it.effect(
+  "lists a background native agent that survives its stop only under still stopping",
+  () => {
+    const promo = idleRootWithBackgroundNative();
+    promo.nativeStuck.add("bg-1");
+    return Effect.gen(function* () {
+      yield* promote(promo);
+      yield* runPromotion(ROOT);
+      expect(promo.nativeStops).toHaveLength(1);
+      const text = promo.sent[0]!.text;
+      expect(text).toContain('- still stopping after 120 s: native claudeAgent "Background build"');
+      expect(text).not.toContain("(native claudeAgent)");
+    }).pipe(Effect.provide(env(promo)));
+  },
+);
+
+it.effect("claims no stopped thread when a replacement turn took the root before the stop", () => {
+  const promo = world();
+  promo.beforeStop = () => promo.runIds.set(ROOT, "run-replacement");
+  return Effect.gen(function* () {
+    yield* promote(promo);
+    yield* runPromotion(ROOT);
+    expect(promo.stops).toEqual([]);
+    expect(promo.running.has(ROOT)).toBe(true);
+    expect(promo.waiting.has(ROOT)).toBe(false);
+    const text = promo.sent[0]!.text;
+    expect(text).toContain("I stopped the 1 agents running under this thread:");
+    expect(text).not.toContain("this thread and");
+    expect(text).not.toContain("still stopping");
+  }).pipe(Effect.provide(env(promo)));
+});
+
+it.effect(
+  "stops a captured child's task alone and leaves work it started after the snapshot",
+  () => {
+    const promo = world({ rootRunning: false });
+    promo.fake.child(KID, "promo-late", "task-late");
+    promo.running.add("promo-late");
+    promo.scriptsOf.set(KID, ["run-late"]);
+    return Effect.gen(function* () {
+      yield* promote(promo);
+      yield* savedSnapshot({ agents: [{ ...kidAgent, runId: `run-${KID}` }] });
+      yield* runPromotion(ROOT);
+      expect(promo.cancels).toEqual([{ ownerThreadId: ROOT, taskId: "task-kid" }]);
+      expect(promo.running.has(KID)).toBe(false);
+      expect(promo.running.has("promo-late")).toBe(true);
+      expect(promo.scriptStops).toEqual([]);
+      expect(promo.fake.threads.get(KID)!.tasks[0]!.status).toBe("running");
+    }).pipe(Effect.provide(env(promo)));
+  },
+);
+
+it.effect("stops captured tasks deepest first", () => {
+  const promo = world({ rootRunning: false });
+  promo.fake.child(KID, "promo-deep", "task-deep");
+  promo.running.add("promo-deep");
+  return Effect.gen(function* () {
+    yield* promote(promo);
+    yield* savedSnapshot({
+      agents: [
+        kidAgent,
+        {
+          ...kidAgent,
+          threadId: "promo-deep",
+          depth: 2,
+          taskId: "task-deep",
+          ownerThreadId: KID,
+        },
+      ],
+    });
+    yield* runPromotion(ROOT);
+    expect(promo.cancels).toEqual([
+      { ownerThreadId: KID, taskId: "task-deep" },
+      { ownerThreadId: ROOT, taskId: "task-kid" },
+    ]);
   }).pipe(Effect.provide(env(promo)));
 });
 
@@ -843,7 +960,7 @@ it.effect("reports a thread whose stop was rejected and one whose wait failed", 
   }).pipe(Effect.provide(env(promo)));
 });
 
-const bootedPassive = (status: string, startedAt: boolean) => {
+const bootedPassive = (status: string, startedAt: boolean, requestedBefore = false) => {
   const promo = world({ rootRunning: false, kidRunning: false });
   promo.fake.threads.get(ROOT)!.tasks[0]!.status = "completed";
   return Effect.scoped(
@@ -856,7 +973,9 @@ const bootedPassive = (status: string, startedAt: boolean) => {
         {
           id: "run-later",
           status,
-          requestedAt: DateTime.makeUnsafe(Date.parse(row!.updatedAt) + 60_000),
+          requestedAt: DateTime.makeUnsafe(
+            Date.parse(row!.updatedAt) + (requestedBefore ? -60_000 : 60_000),
+          ),
           startedAt: startedAt ? DateTime.makeUnsafe(Date.parse(row!.updatedAt) + 61_000) : null,
         },
       ]);
@@ -883,6 +1002,12 @@ it.effect("keeps the passive note at boot when the root's only run was cancelled
 it.effect("hands over the passive note at boot when the root's run has started", () =>
   Effect.gen(function* () {
     expect(yield* bootedPassive("running", true)).toBe("delivered");
+  }),
+);
+
+it.effect("hands over the passive note when a run queued before it started after it", () =>
+  Effect.gen(function* () {
+    expect(yield* bootedPassive("running", true, true)).toBe("delivered");
   }),
 );
 
