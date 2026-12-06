@@ -1577,7 +1577,9 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
     status: finding.status,
   }));
 
-  const gateResult = validatePlanGate1(gateNodes, gateEdges, gateFindings);
+  const gateResult = validatePlanGate1(gateNodes, gateEdges, gateFindings, {
+    ambientFiles: plan.ambientFiles,
+  });
   const ready = readySet(gateNodes, gateEdges, gateResult);
 
   const stampMap = new Map<string, StampView>();

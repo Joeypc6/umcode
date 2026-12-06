@@ -1296,8 +1296,8 @@ describe("planVerify shared workspace", () => {
         const ambient = yield* verifySharedWorkspace(
           makeSharedInput(dir, base, { ambientFiles: ["mods/**"] }),
         );
-        expect(codes(ambient.result.policyErrors)).not.toContain("submodule_dirty");
-        expect(ambient.result.ambientCount).toBe(1);
+        expect(ambient.result.ok).toBe(false);
+        expect(codes(ambient.result.policyErrors)).toContain("submodule_dirty");
 
         const stray = yield* verifySharedWorkspace(makeSharedInput(dir, base));
         expect(codes(stray.result.policyErrors)).toContain("submodule_dirty");

@@ -1955,11 +1955,8 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
   }
   for (const submodule of snapshot.dirtySubmodules) {
     const kind = classify(submodule);
-    if (kind === "foreign" || kind === "ambient") {
-      if (!classOf.has(submodule)) {
-        if (kind === "foreign") foreign.push(submodule);
-        else ambientCount += 1;
-      }
+    if (kind === "foreign") {
+      if (!classOf.has(submodule)) foreign.push(submodule);
       continue;
     }
     state.policyErrors.push({

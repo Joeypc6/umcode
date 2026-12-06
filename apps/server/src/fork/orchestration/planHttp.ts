@@ -316,6 +316,7 @@ const ownerResolveDecision = Effect.fn("OrchPlan.ownerResolveDecision")(function
             toGateNodes(beforeSnap.nodes),
             toGateEdges(beforeSnap.edges),
             toGateFindings(beforeSnap.findings),
+            { ambientFiles: beforeSnap.plan.ambientFiles },
           );
           const beforeReady = new Set(
             readySet(toGateNodes(beforeSnap.nodes), toGateEdges(beforeSnap.edges), beforeGate)
@@ -341,6 +342,7 @@ const ownerResolveDecision = Effect.fn("OrchPlan.ownerResolveDecision")(function
             toGateNodes(afterSnap.nodes),
             toGateEdges(afterSnap.edges),
             toGateFindings(afterSnap.findings),
+            { ambientFiles: afterSnap.plan.ambientFiles },
           );
           const afterReady = readySet(
             toGateNodes(afterSnap.nodes),
