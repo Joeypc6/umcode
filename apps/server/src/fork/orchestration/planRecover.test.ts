@@ -1811,7 +1811,10 @@ describe("plan re-check claim recovery", () => {
 
 describe("plan review gate on launch", () => {
   const flipMessage = <A, R>(effect: Effect.Effect<A, { readonly message: string }, R>) =>
-    Effect.map(Effect.flip(effect), (error) => error.message);
+    Effect.matchEffect(effect, {
+      onFailure: (error) => Effect.succeed(error.message),
+      onSuccess: () => Effect.die("expected launchPlanNode to fail"),
+    });
 
   it.effect(
     "refuses a file-owning launch until the plan is approved but still runs review nodes",

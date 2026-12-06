@@ -432,7 +432,7 @@ it.effect("classifies writes: only structural ones drop an approval", () => {
         reviewGeneration: plan.reviewGeneration,
       });
     });
-    const stateAfter = (write: Effect.Effect<unknown, unknown, OrchStore | never>) =>
+    const stateAfter = <A, E, R>(write: Effect.Effect<A, E, R>) =>
       Effect.gen(function* () {
         yield* approve;
         const before = (yield* store.plans.get(planId))!;
