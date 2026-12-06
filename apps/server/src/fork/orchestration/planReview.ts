@@ -190,47 +190,50 @@ export const ownerSetPlanReview = Effect.fn("OrchPlanReview.ownerSet")(function*
   readonly reviewGeneration: number;
 }) {
   const store = yield* OrchStore;
-  const updated = yield* store.withPlanLock(
+  const updated = yield* store.withThreadLock(
     args.rootThreadId,
-    store.transaction(
-      Effect.gen(function* () {
-        const plan = yield* requireActivePlan(store, args.rootThreadId, args.planId);
-        const approvedNow =
-          plan.reviewState === "approved" || plan.reviewState === "owner_approved";
-        if (
-          plan.structuralRevision !== args.structuralRevision ||
-          plan.reviewGeneration !== args.reviewGeneration ||
-          (args.action === "revoke" && !approvedNow)
-        ) {
-          return yield* failStale(OWNER_STALE, { currentRevision: plan.structuralRevision });
-        }
-        const next = yield* store.plans.transitionReview(
-          plan.planId,
-          args.action === "approve"
-            ? {
-                from: ["unreviewed", "in_review", "approved", "owner_approved"],
-                generation: plan.reviewGeneration,
-                structuralRevision: plan.structuralRevision,
-                to: "owner_approved",
-                reason: null,
-                note: null,
-                reviewedAt: "now",
-              }
-            : {
-                from: ["approved", "owner_approved"],
-                generation: plan.reviewGeneration,
-                structuralRevision: plan.structuralRevision,
-                to: "unreviewed",
-                reason: "revoked",
-                note: null,
-                reviewedAt: null,
-              },
-        );
-        if (next === null) {
-          return yield* failStale(OWNER_STALE, { currentRevision: plan.structuralRevision });
-        }
-        return next;
-      }),
+    store.withPlanLock(
+      args.rootThreadId,
+      store.transaction(
+        Effect.gen(function* () {
+          const plan = yield* requireActivePlan(store, args.rootThreadId, args.planId);
+          const approvedNow =
+            plan.reviewState === "approved" || plan.reviewState === "owner_approved";
+          if (
+            plan.structuralRevision !== args.structuralRevision ||
+            plan.reviewGeneration !== args.reviewGeneration ||
+            (args.action === "revoke" && !approvedNow)
+          ) {
+            return yield* failStale(OWNER_STALE, { currentRevision: plan.structuralRevision });
+          }
+          const next = yield* store.plans.transitionReview(
+            plan.planId,
+            args.action === "approve"
+              ? {
+                  from: ["unreviewed", "in_review", "approved", "owner_approved"],
+                  generation: plan.reviewGeneration,
+                  structuralRevision: plan.structuralRevision,
+                  to: "owner_approved",
+                  reason: null,
+                  note: null,
+                  reviewedAt: "now",
+                }
+              : {
+                  from: ["approved", "owner_approved"],
+                  generation: plan.reviewGeneration,
+                  structuralRevision: plan.structuralRevision,
+                  to: "unreviewed",
+                  reason: "revoked",
+                  note: null,
+                  reviewedAt: null,
+                },
+          );
+          if (next === null) {
+            return yield* failStale(OWNER_STALE, { currentRevision: plan.structuralRevision });
+          }
+          return next;
+        }),
+      ),
     ),
   );
   publishPlanAndDecisions(args.rootThreadId);

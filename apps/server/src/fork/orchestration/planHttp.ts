@@ -35,12 +35,15 @@ import {
   PLAN_LIMITS,
   ReopenDecisionRequest,
   ResolveDecisionRequest,
+  SetPlanReviewRequest,
   type ArchivePlanResponse,
   type DecisionAnswerInput,
   type PlanNodeStatus,
   type ReopenDecisionResponse,
   type ResolveDecisionResponse,
+  type SetPlanReviewResponse,
 } from "./planWire.ts";
+import { ownerSetPlanReview } from "./planReview.ts";
 import { OrchStore, type OutboxRow } from "./store.ts";
 import { ORCH_ROUTE, type OrchErrorResponse } from "./wire.ts";
 
@@ -82,7 +85,11 @@ const fail = (
     { status, headers: NO_STORE },
   );
 
-type PlanOk = ResolveDecisionResponse | ReopenDecisionResponse | ArchivePlanResponse;
+type PlanOk =
+  | ResolveDecisionResponse
+  | ReopenDecisionResponse
+  | ArchivePlanResponse
+  | SetPlanReviewResponse;
 
 const ok = (body: PlanOk) => HttpServerResponse.jsonUnsafe(body, { headers: NO_STORE });
 
@@ -641,6 +648,29 @@ const archivePlanRoute = (services: PlanServices) =>
     ),
   );
 
+const setPlanReviewRoute = (services: PlanServices) =>
+  HttpRouter.add(
+    "POST",
+    `${ORCH_ROUTE}/threads/:threadId/plans/:planId/review`,
+    guarded(services)(
+      Effect.gen(function* () {
+        yield* authorizeOwner();
+        const threadId = yield* pathThreadId();
+        const planId = yield* pathParam("planId");
+        const body = yield* decodedBody(SetPlanReviewRequest);
+        const membership = yield* rootOf(threadId);
+        const result = yield* ownerSetPlanReview({
+          rootThreadId: membership.rootThreadId,
+          planId,
+          action: body.action,
+          structuralRevision: body.expectedStructuralRevision,
+          reviewGeneration: body.expectedReviewGeneration,
+        }).pipe(Effect.mapError(planFailure("update the plan review")));
+        return ok({ version: PLAN_API_VERSION, ...result });
+      }),
+    ),
+  );
+
 export const planRoutes = (options?: { readonly deliverMode?: "fork" | "skip" | undefined }) =>
   Layer.unwrap(
     Effect.map(Effect.context<PlanRouteServices>(), (services) =>
@@ -648,6 +678,7 @@ export const planRoutes = (options?: { readonly deliverMode?: "fork" | "skip" | 
         resolveDecisionRoute(services, options?.deliverMode),
         reopenDecisionRoute(services),
         archivePlanRoute(services),
+        setPlanReviewRoute(services),
       ),
     ),
   );

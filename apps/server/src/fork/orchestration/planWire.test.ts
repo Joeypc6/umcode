@@ -25,6 +25,8 @@ import {
   PlanViewId,
   ResolveDecisionRequest,
   ResolveDecisionResponse,
+  SetPlanReviewRequest,
+  SetPlanReviewResponse,
   computePlanViewMaxBytes,
   emptyPlanView,
   DecisionPrerequisite,
@@ -62,6 +64,10 @@ const decodePlanToolResult = Schema.decodeUnknownSync(PlanToolResult);
 const isPlanFullView = Schema.is(PlanFullView);
 const decodePlanReviewViewExit = Schema.decodeUnknownExit(PlanReviewView);
 const decodePlanToolInput = Schema.decodeUnknownExit(PlanToolInput);
+const decodePlanHeaderExit = Schema.decodeExit(PlanHeader);
+const decodeSetPlanReviewRequest = Schema.decodeUnknownSync(SetPlanReviewRequest);
+const decodeSetPlanReviewRequestExit = Schema.decodeUnknownExit(SetPlanReviewRequest);
+const decodeSetPlanReviewResponse = Schema.decodeUnknownSync(SetPlanReviewResponse);
 const decodeResolveDecisionRequest = Schema.decodeUnknownExit(ResolveDecisionRequest);
 const decodeResolveDecisionResponse = Schema.decodeUnknownExit(ResolveDecisionResponse);
 const decodeOpsSection = Schema.decodeUnknownSync(OpsSection);
@@ -486,6 +492,37 @@ describe("plan review wire bounds", () => {
         note: "x".repeat(PLAN_LIMITS.maxReviewNote + 1),
       })._tag,
     ).toBe("Failure");
+  });
+
+  it("decodes a plan header without review and round-trips the owner review request and response", () => {
+    const { review: _review, ...legacyHeader } = buildWorstCasePlanView("x", "spread").plan!;
+    expect("review" in legacyHeader).toBe(false);
+    expect(decodePlanHeaderExit(legacyHeader)._tag).toBe("Success");
+
+    const request = {
+      action: "revoke",
+      expectedStructuralRevision: 3,
+      expectedReviewGeneration: 2,
+    };
+    expect(decodeSetPlanReviewRequest(request)).toEqual(request);
+    expect(decodeSetPlanReviewRequestExit({ ...request, action: "reject" })._tag).toBe("Failure");
+
+    const response = {
+      version: 1,
+      planId: "plan_abc",
+      planRevision: 9,
+      review: {
+        state: "unreviewed",
+        structuralRevision: 3,
+        reviewRevision: null,
+        reviewGeneration: 3,
+        reviewerThreadId: null,
+        reason: "revoked",
+        note: null,
+        reviewedAt: null,
+      },
+    };
+    expect(decodeSetPlanReviewResponse(response)).toEqual(response);
   });
 
   it("bounds plan_full cursor and limit inputs", () => {

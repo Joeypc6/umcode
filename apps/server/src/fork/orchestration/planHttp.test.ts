@@ -22,6 +22,7 @@ import {
   updatePlanNode,
 } from "./plan.ts";
 import { planRoutesLayer } from "./planHttp.ts";
+import { decidePlanReview, requestPlanReview } from "./planReview.ts";
 import { OrchStore } from "./store.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
 
@@ -204,8 +205,11 @@ const reopenUrl = (threadId: string, planId: string, decisionId: string) =>
 const archiveUrl = (threadId: string, planId: string) =>
   `/api/fork/orchestration/threads/${threadId}/plans/${planId}/archive`;
 
+const reviewUrl = (threadId: string, planId: string) =>
+  `/api/fork/orchestration/threads/${threadId}/plans/${planId}/review`;
+
 describe("planHttp owner routes", () => {
-  it.live("enforces auth matrix (401 x4 credential kinds and 403 read-only) on all 3 routes", () =>
+  it.live("enforces auth matrix (401 x4 credential kinds and 403 read-only) on all 4 routes", () =>
     Effect.gen(function* () {
       const urls: ReadonlyArray<readonly [string, unknown]> = [
         [
@@ -218,6 +222,10 @@ describe("planHttp owner routes", () => {
         ],
         [reopenUrl(ROOT, "plan_1", "D1"), { expectedRevision: 1 }],
         [archiveUrl(ROOT, "plan_1"), { expectedRevision: 1 }],
+        [
+          reviewUrl(ROOT, "plan_1"),
+          { action: "approve", expectedStructuralRevision: 1, expectedReviewGeneration: 0 },
+        ],
       ];
       for (const kind of ["missing", "guest", "expired", "mcp"] as const) {
         yield* runWith({ auth: { kind } }, (client) =>
@@ -784,4 +792,160 @@ describe("planHttp owner routes", () => {
       );
     },
   );
+
+  describe("review route", () => {
+    const seedReviewPlan = Effect.gen(function* () {
+      const view = yield* initPlan({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        title: "Review HTTP Test",
+        nodes: [{ nodeId: "a", title: "A", kind: "build" }],
+      });
+      return view.plan!.planId;
+    });
+
+    const currentReview = Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const plan = (yield* store.plans.getActive(ROOT))!;
+      return {
+        structuralRevision: plan.structuralRevision,
+        reviewGeneration: plan.reviewGeneration,
+        reviewState: plan.reviewState,
+      };
+    });
+
+    const seedReviewer = Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: KID,
+        rootThreadId: ROOT,
+        parentThreadId: ROOT,
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-kid",
+        source: "follower",
+        roleSlug: "spec-reviewer",
+        roleSource: "orch_delegate",
+      });
+    });
+
+    it.live("owner approves and revokes, pinned to the structural revision and generation", () =>
+      runWith({}, (client) =>
+        Effect.gen(function* () {
+          const planId = yield* seedReviewPlan;
+          const before = yield* currentReview;
+          const approved = yield* postJson(client, reviewUrl(ROOT, planId), {
+            action: "approve",
+            expectedStructuralRevision: before.structuralRevision,
+            expectedReviewGeneration: before.reviewGeneration,
+          });
+          expect(approved.status).toBe(200);
+          expect(approved.body).toMatchObject({
+            version: 1,
+            planId,
+            review: { state: "owner_approved", reason: null },
+          });
+          const after = yield* currentReview;
+          const revoked = yield* postJson(client, reviewUrl(ROOT, planId), {
+            action: "revoke",
+            expectedStructuralRevision: after.structuralRevision,
+            expectedReviewGeneration: after.reviewGeneration,
+          });
+          expect(revoked.status).toBe(200);
+          expect(revoked.body.review).toMatchObject({ state: "unreviewed", reason: "revoked" });
+        }),
+      ),
+    );
+
+    it.live(
+      "answers 409 stale with the structural revision for a wrong pin or a revoke while unreviewed",
+      () =>
+        runWith({}, (client) =>
+          Effect.gen(function* () {
+            const planId = yield* seedReviewPlan;
+            const before = yield* currentReview;
+            const wrongRevision = yield* postJson(client, reviewUrl(ROOT, planId), {
+              action: "approve",
+              expectedStructuralRevision: before.structuralRevision + 1,
+              expectedReviewGeneration: before.reviewGeneration,
+            });
+            expect(wrongRevision.status).toBe(409);
+            expect(wrongRevision.body).toMatchObject({
+              error: "stale",
+              currentRevision: before.structuralRevision,
+            });
+            const wrongGeneration = yield* postJson(client, reviewUrl(ROOT, planId), {
+              action: "approve",
+              expectedStructuralRevision: before.structuralRevision,
+              expectedReviewGeneration: before.reviewGeneration + 1,
+            });
+            expect(wrongGeneration.status).toBe(409);
+            expect(wrongGeneration.body).toMatchObject({
+              error: "stale",
+              currentRevision: before.structuralRevision,
+            });
+            const revokeUnreviewed = yield* postJson(client, reviewUrl(ROOT, planId), {
+              action: "revoke",
+              expectedStructuralRevision: before.structuralRevision,
+              expectedReviewGeneration: before.reviewGeneration,
+            });
+            expect(revokeUnreviewed.status).toBe(409);
+            expect(revokeUnreviewed.body).toMatchObject({ error: "stale" });
+            expect((yield* currentReview).reviewState).toBe("unreviewed");
+          }),
+        ),
+    );
+
+    it.live("lets exactly one of two concurrent approves at the same generation win", () =>
+      runWith({}, (client) =>
+        Effect.gen(function* () {
+          const planId = yield* seedReviewPlan;
+          const before = yield* currentReview;
+          const body = {
+            action: "approve",
+            expectedStructuralRevision: before.structuralRevision,
+            expectedReviewGeneration: before.reviewGeneration,
+          };
+          const results = yield* Effect.all(
+            [
+              postJson(client, reviewUrl(ROOT, planId), body),
+              postJson(client, reviewUrl(ROOT, planId), body),
+            ],
+            { concurrency: 2 },
+          );
+          expect(results.map((res) => res.status).toSorted()).toEqual([200, 409]);
+          expect(results.find((res) => res.status === 409)!.body.error).toBe("stale");
+        }),
+      ),
+    );
+
+    it.live("owner approval during review leaves the reviewer unable to decide", () =>
+      runWith({}, (client) =>
+        Effect.gen(function* () {
+          const planId = yield* seedReviewPlan;
+          yield* seedReviewer;
+          yield* requestPlanReview({ rootThreadId: ROOT, planId, reviewerThreadId: KID });
+          const reviewing = yield* currentReview;
+          expect(reviewing.reviewState).toBe("in_review");
+          const approved = yield* postJson(client, reviewUrl(ROOT, planId), {
+            action: "approve",
+            expectedStructuralRevision: reviewing.structuralRevision,
+            expectedReviewGeneration: reviewing.reviewGeneration,
+          });
+          expect(approved.status).toBe(200);
+          const decided = yield* Effect.flip(
+            decidePlanReview({
+              rootThreadId: ROOT,
+              callerId: KID,
+              planId,
+              reviewRevision: reviewing.structuralRevision,
+              reviewGeneration: reviewing.reviewGeneration,
+              verdict: "approve",
+            }),
+          );
+          expect(decided.message).toContain("is not in review");
+        }),
+      ),
+    );
+  });
 });

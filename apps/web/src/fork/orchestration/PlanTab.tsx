@@ -1,6 +1,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
 import { useAtomRefresh, useAtomSet, useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import {
   AuthOrchestrationOperateScope,
@@ -32,6 +33,7 @@ import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import { getLocalStorageItem, setLocalStorageItem } from "~/hooks/useLocalStorage";
 import { useSideThreadTrigger } from "~/hooks/useSideThreadTrigger";
+import { readLocalApi } from "~/localApi";
 import { observeResize } from "~/lib/observeResize";
 import { openSideThread } from "~/lib/sideChatPane";
 import { cn } from "~/lib/utils";
@@ -43,6 +45,7 @@ import {
   planOpsAtomFamily,
   reopenPlanDecisionAtom,
   resolvePlanDecisionAtom,
+  setPlanReviewAtom,
 } from "./clientAtoms";
 import {
   buildPlanTree,
@@ -70,6 +73,7 @@ import type {
   PlanNodeKind,
   PlanNodeStatus,
   PlanNodeView,
+  PlanReviewView,
   PlanView,
   ValidationIssue,
 } from "./planWire";
@@ -1282,6 +1286,191 @@ function NodeDetailDrawer({
   );
 }
 
+const REVIEW_NOTE_PREFIX = {
+  rejected: "Spec-reviewer findings:",
+  changed: "Changed after review.",
+  revoked: "Approval revoked.",
+} as const;
+
+const REVIEW_NOTE_CLAMP_CHARS = 320;
+
+function reviewBadge(review: PlanReviewView): {
+  readonly label: string;
+  readonly variant: "error" | "warning" | "info" | "success" | "outline";
+} {
+  switch (review.state) {
+    case "unreviewed":
+      return review.reason === "rejected"
+        ? { label: "Changes requested", variant: "error" }
+        : { label: "Unreviewed", variant: "warning" };
+    case "in_review":
+      return { label: "In review", variant: "info" };
+    case "approved":
+      return { label: "Approved by spec-reviewer", variant: "success" };
+    case "owner_approved":
+      return { label: "Approved by owner", variant: "outline" };
+  }
+}
+
+function PlanReviewBar({
+  rootThreadId,
+  planId,
+  review,
+  canOperate,
+  openThread,
+  onMutated,
+}: {
+  readonly rootThreadId: string;
+  readonly planId: string;
+  readonly review: PlanReviewView;
+  readonly canOperate: boolean;
+  readonly openThread: OpenPlanThread;
+  readonly onMutated: () => void;
+}) {
+  const setPlanReview = useAtomSet(setPlanReviewAtom, { mode: "promiseExit" });
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [noteExpanded, setNoteExpanded] = useState(false);
+
+  const badge = reviewBadge(review);
+  const approved = review.state === "approved" || review.state === "owner_approved";
+  const notePrefix = review.reason === null ? null : REVIEW_NOTE_PREFIX[review.reason];
+  const longNote =
+    review.note !== null &&
+    (review.note.length > REVIEW_NOTE_CLAMP_CHARS || review.note.split("\n").length > 6);
+
+  const send = async (action: "approve" | "revoke") => {
+    if (!canOperate || reviewBusy) return;
+    if (action === "approve") {
+      const api = readLocalApi();
+      if (!api) return;
+      const confirmed = await settlePromise(() =>
+        api.dialogs.confirm(
+          `Launch work nodes without a spec-reviewer approval? This covers structural revision ${review.structuralRevision} only.`,
+        ),
+      );
+      if (confirmed._tag === "Failure" || !confirmed.value) return;
+    }
+    setReviewBusy(true);
+    setReviewError(null);
+    const exit = await setPlanReview({
+      threadId: rootThreadId,
+      planId,
+      request: {
+        action,
+        expectedStructuralRevision: review.structuralRevision,
+        expectedReviewGeneration: review.reviewGeneration,
+      },
+    });
+    setReviewBusy(false);
+    if (Exit.isFailure(exit)) {
+      setReviewError("Could not reach the server.");
+      return;
+    }
+    const result = exit.value;
+    switch (result._tag) {
+      case "Done":
+        onMutated();
+        return;
+      case "Stale":
+        setReviewError("Plan changed; showing the latest review state.");
+        onMutated();
+        return;
+      case "NotFound":
+        setReviewError("This plan no longer exists.");
+        onMutated();
+        return;
+      case "Conflict":
+        setReviewError(formatConflictMessage(result));
+        return;
+      case "Invalid":
+      case "Forbidden":
+      case "Failed":
+        setReviewError(result.message);
+        return;
+    }
+  };
+
+  return (
+    <section
+      aria-label="Plan review"
+      data-umcode-plan-review={review.state}
+      className="flex flex-col gap-1.5"
+    >
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Badge size="sm" variant={badge.variant}>
+          {badge.label}
+        </Badge>
+        <span className="text-xs text-muted-foreground">rev {review.structuralRevision}</span>
+        {review.reviewerThreadId === null ? null : (
+          <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+            <span>{review.state === "in_review" ? "Reviewer" : "Last reviewer"}</span>
+            <button
+              type="button"
+              aria-label={`Open reviewer thread ${review.reviewerThreadId}`}
+              className="inline-flex items-center gap-0.5 rounded-sm border px-1.5 py-0.5 text-2xs hover:bg-accent/50 hover:text-foreground"
+              {...openThread(review.reviewerThreadId)}
+            >
+              <ExternalLinkIcon aria-hidden className="size-3" />
+              <span>Thread</span>
+            </button>
+          </span>
+        )}
+        {canOperate && !approved ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={reviewBusy}
+            onClick={() => void send("approve")}
+          >
+            Approve / Skip review
+          </Button>
+        ) : null}
+        {canOperate && approved ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={reviewBusy}
+            onClick={() => void send("revoke")}
+          >
+            Revoke approval
+          </Button>
+        ) : null}
+      </div>
+      {notePrefix === null && review.note === null ? null : (
+        <div className="text-xs text-muted-foreground">
+          <p
+            className={cn(
+              "whitespace-pre-wrap break-words",
+              longNote && !noteExpanded && "line-clamp-6",
+            )}
+          >
+            {notePrefix === null ? null : <span className="font-medium">{notePrefix}</span>}
+            {notePrefix !== null && review.note !== null ? " " : null}
+            {review.note}
+          </p>
+          {longNote ? (
+            <button
+              type="button"
+              className="text-xs underline"
+              onClick={() => setNoteExpanded((current) => !current)}
+            >
+              {noteExpanded ? "Show less" : "Show more"}
+            </button>
+          ) : null}
+        </div>
+      )}
+      {reviewError === null ? null : (
+        <p role="status" className="text-xs text-destructive-foreground">
+          {reviewError}
+        </p>
+      )}
+    </section>
+  );
+}
+
 export function PlanTab({
   shown,
   panelRef,
@@ -1492,6 +1681,17 @@ export function PlanTab({
           </ul>
         </section>
       ) : null}
+
+      {plan.review === undefined ? null : (
+        <PlanReviewBar
+          rootThreadId={root.threadId}
+          planId={plan.planId}
+          review={plan.review}
+          canOperate={canOperate}
+          openThread={openThread}
+          onMutated={onMutated}
+        />
+      )}
 
       <GateAndFindingsBar
         gate={planView.gate}

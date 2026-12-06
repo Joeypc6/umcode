@@ -64,8 +64,30 @@ it("keeps the member note to dynamic state and the root note free of static rule
   expect(root).toContain("depth 3");
   expect(root).toContain("at most 24 agents");
   for (const rule of ["Review rounds", "t3_orch_question", "t3_orch_delegate", "t3_todos"]) {
-    expect(root).not.toContain(rule);
     expect(member).not.toContain(rule);
+  }
+  for (const rule of ["Review rounds", "t3_orch_question", "t3_todos"]) {
+    expect(root).not.toContain(rule);
+  }
+});
+
+it("adds the plan-review bullet to the root note and the reviewer bullet only to spec-reviewers", () => {
+  const root = rootNote({ maxDepth: 4, maxActive: 64 });
+  expect(root).toContain(
+    '- Plans: before launching work, get the plan approved: t3_orch_delegate a "spec-reviewer"',
+  );
+  expect(root).toContain("Structural edits need re-review.");
+  const base = { depth: 1, maxDepth: 3, rootLink: "[root](https://example.test/t/1)" };
+  const reviewer = memberNote({ ...base, roleSlug: "spec-reviewer" });
+  expect(reviewer).toContain("\n- Plan review: when the coordinator sends your assignment");
+  expect(reviewer).toContain("plan_approve or plan_reject");
+  for (const roleSlug of [undefined, null, "implementer", "review"]) {
+    expect(memberNote({ ...base, roleSlug })).toBe(memberNote(base));
+    expect(memberNote({ ...base, roleSlug })).not.toContain("Plan review");
+  }
+  for (const text of [root, reviewer]) {
+    for (const tool of toolsIn(text)) expect(PHASE_TOOLS).toContain(tool);
+    expect(new TextEncoder().encode(text).length).toBeLessThanOrEqual(NOTE_MAX_BYTES);
   }
 });
 
@@ -99,6 +121,29 @@ it.effect("adds one note for a root and a member, none for anyone else", () =>
     expect(kid).toHaveLength(1);
     expect(kid[0]!.text).toContain("You are depth 1 of 3");
     expect(yield* forkOrchestrationNotes("nobody")).toEqual([]);
+  }),
+);
+
+it.effect("passes the member's role slug so only a spec-reviewer gets the review bullet", () =>
+  Effect.gen(function* () {
+    resetForTests();
+    putRoot("root", mode);
+    for (const [threadId, roleSlug] of [
+      ["reviewer", "spec-reviewer"],
+      ["builder", "implementer"],
+    ] as const) {
+      putMember(threadId, {
+        rootThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        parentThreadId: "root",
+        roleSlug,
+      });
+    }
+    const reviewer = yield* forkOrchestrationNotes("reviewer");
+    const builder = yield* forkOrchestrationNotes("builder");
+    expect(reviewer[0]!.text).toContain("- Plan review:");
+    expect(builder[0]!.text).not.toContain("Plan review");
   }),
 );
 

@@ -294,6 +294,7 @@ export const ModeView = Schema.Struct({
   maxActive: Schema.Int,
   scriptsForLeads: Schema.Boolean,
   unassignedCanDelegate: Schema.Boolean,
+  requireReviewedPlan: Schema.Boolean,
   quietAfterMs: Schema.Int,
   source: Schema.Literals(["owner", "migration"]),
   revision: Schema.Int,
@@ -343,6 +344,7 @@ export const SetModeRequest = Schema.Struct({
   ),
   scriptsForLeads: Schema.optionalKey(Schema.Boolean),
   unassignedCanDelegate: Schema.optionalKey(Schema.Boolean),
+  requireReviewedPlan: Schema.optionalKey(Schema.Boolean),
 });
 export type SetModeRequest = typeof SetModeRequest.Type;
 

@@ -144,7 +144,13 @@ const modeFor = (threadId: string) => ({
   quietAfterMs: 540_000,
   scriptsForLeads: true,
   unassignedCanDelegate: false,
+  requireReviewedPlan: false,
 });
+
+const withoutReviewGate = ({
+  requireReviewedPlan: _requireReviewed,
+  ...rest
+}: ReturnType<typeof modeFor>) => rest;
 
 const withoutDelegation = ({
   unassignedCanDelegate: _unassigned,
@@ -180,6 +186,7 @@ interface Stub {
   summary: { active: number; activeScripts: number };
   opsHold: Promise<void> | undefined;
   legacyMode: boolean;
+  legacyReviewGate: boolean;
   promotion: { state: string; updatedAt: string } | undefined;
   plan: PlanView | undefined;
   pushModes: (event: object) => void;
@@ -278,6 +285,7 @@ function installStub(rootId: string): Stub & Disposable {
     summary: { active: 1, activeScripts: 0 },
     opsHold: undefined,
     legacyMode: false,
+    legacyReviewGate: false,
     promotion: undefined,
     plan: undefined,
     pushModes: (event) =>
@@ -327,7 +335,11 @@ function installStub(rootId: string): Stub & Disposable {
       const threadId = decodeURIComponent(opsMatch[1]!);
       return json(200, {
         version: 1,
-        mode: active.legacyMode ? withoutDelegation(modeFor(threadId)) : modeFor(threadId),
+        mode: active.legacyMode
+          ? withoutDelegation(modeFor(threadId))
+          : active.legacyReviewGate
+            ? withoutReviewGate(modeFor(threadId))
+            : modeFor(threadId),
         ...(active.promotion === undefined ? {} : { promotion: active.promotion }),
         summary: active.summary,
         tree: active.tree,
@@ -1619,6 +1631,58 @@ describe("OrchestratorWorkspace", () => {
 
     await userEvent.click(page.getByRole("button", { name: "Orchestrator settings" }));
     const toggle = page.getByRole("switch", { name: "Role-less children can delegate" });
+    await expect.element(toggle).toBeVisible();
+    await expect.element(toggle).toBeDisabled();
+    await expect.element(page.getByText(/This server is too old to set this/)).toBeVisible();
+    await userEvent.fill(page.getByLabelText(/^Max depth/), "2");
+    await userEvent.click(page.getByRole("button", { name: "Save settings" }));
+    await expect.element(page.getByText("Settings saved.")).toBeVisible();
+    expect(stub.puts).toEqual([{ enabled: true, expectedRevision: 3, maxDepth: 2 }]);
+  });
+
+  it("sends requireReviewedPlan only when its toggle changes", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    await userEvent.click(page.getByRole("button", { name: "Orchestrator settings" }));
+    const toggle = page.getByRole("switch", { name: "Require reviewed plan for implementers" });
+    await expect.element(toggle).toBeVisible();
+    await expect.element(toggle).not.toBeChecked();
+    await expect
+      .element(
+        page.getByText(
+          "Implementer, tester and role-less agents start only after a spec-reviewer or you approve the active plan.",
+        ),
+      )
+      .toBeVisible();
+    await userEvent.fill(page.getByLabelText(/^Max depth/), "2");
+    await userEvent.click(page.getByRole("button", { name: "Save settings" }));
+    await expect.element(page.getByText("Settings saved.")).toBeVisible();
+    expect(stub.puts).toEqual([{ enabled: true, expectedRevision: 3, maxDepth: 2 }]);
+
+    await userEvent.click(toggle);
+    await userEvent.click(page.getByRole("button", { name: "Save settings" }));
+    await expect.poll(() => stub.puts).toHaveLength(2);
+    expect(stub.puts[1]).toEqual({
+      enabled: true,
+      expectedRevision: 4,
+      requireReviewedPlan: true,
+    });
+  });
+
+  it("disables the review toggle and sends nothing for it when the server omits the setting", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    stub.legacyReviewGate = true;
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    await userEvent.click(page.getByRole("button", { name: "Orchestrator settings" }));
+    const toggle = page.getByRole("switch", { name: "Require reviewed plan for implementers" });
     await expect.element(toggle).toBeVisible();
     await expect.element(toggle).toBeDisabled();
     await expect.element(page.getByText(/This server is too old to set this/)).toBeVisible();

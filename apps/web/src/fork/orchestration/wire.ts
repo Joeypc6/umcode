@@ -59,6 +59,7 @@ export const ModeSettings = Schema.Struct({
   quietAfterMs: Schema.Int,
   scriptsForLeads: Schema.Boolean,
   unassignedCanDelegate: Schema.optionalKey(Schema.Boolean),
+  requireReviewedPlan: Schema.optionalKey(Schema.Boolean),
 });
 export type ModeSettings = typeof ModeSettings.Type;
 
@@ -709,6 +710,7 @@ export const ModeRequest = Schema.Struct({
   ),
   scriptsForLeads: Schema.optionalKey(Schema.Boolean),
   unassignedCanDelegate: Schema.optionalKey(Schema.Boolean),
+  requireReviewedPlan: Schema.optionalKey(Schema.Boolean),
 });
 export type ModeRequest = typeof ModeRequest.Type;
 

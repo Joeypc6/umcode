@@ -104,6 +104,7 @@ export const forkOrchestrationNotes = Effect.fn("OrchContext.notes")(function* (
             depth: membership.depth,
             maxDepth: mode.maxDepth,
             rootLink: linkOf(membership.rootThreadId),
+            roleSlug: membership.roleSlug,
           });
     const notes: Array<ContextNote> = [{ key: NOTE_KEY, text, updatedAt: mode.enabledAt }];
     const roles = cachedRootRoles(membership.rootThreadId);

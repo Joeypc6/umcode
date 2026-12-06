@@ -14,6 +14,7 @@ import {
   type DecisionView,
   type FindingView,
   type PlanNodeView,
+  type PlanReviewView,
   type PlanView,
 } from "./planWire";
 
@@ -21,7 +22,12 @@ const ENVIRONMENT = "environment-plan" as EnvironmentId;
 const API = "/api/fork/orchestration";
 const ref = (threadId: string) => scopeThreadRef(ENVIRONMENT, threadId as ThreadId);
 
-const state = vi.hoisted(() => ({ operate: true }));
+const state = vi.hoisted(() => ({ operate: true, confirm: async (_message: string) => true }));
+
+vi.mock("~/localApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/localApi")>()),
+  readLocalApi: () => ({ dialogs: { confirm: (message: string) => state.confirm(message) } }),
+}));
 
 vi.mock("~/state/session", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/state/session")>()),
@@ -166,6 +172,7 @@ function installStub(planView: PlanView = activePlan()): Stub & Disposable {
   };
   localStorage.clear();
   state.operate = true;
+  state.confirm = async () => true;
   useRightPanelStore.setState({ byThreadKey: {}, threadPanelVisibilityByThreadKey: {} });
   current = stub;
   const disposable = Object.assign(stub, {
@@ -1102,5 +1109,202 @@ describe("PlanTab DAG default and v10 plan surfaces", () => {
     expect(document.querySelector('[data-umcode-plan-tree-row="verified"]')?.textContent).toContain(
       "verified",
     );
+  });
+});
+
+const reviewOf = (over: Partial<PlanReviewView> = {}): PlanReviewView => ({
+  state: "unreviewed",
+  structuralRevision: 3,
+  reviewRevision: null,
+  reviewGeneration: 2,
+  reviewerThreadId: null,
+  reason: null,
+  note: null,
+  reviewedAt: null,
+  ...over,
+});
+
+const reviewedPlan = (review: PlanReviewView | undefined): PlanView => {
+  const base = activePlan();
+  return { ...base, plan: { ...base.plan!, ...(review === undefined ? {} : { review }) } };
+};
+
+const REVIEW_SELECTOR = "[data-umcode-plan-review]";
+
+const mountReview = async (threadId: string, onOpenThread?: (threadId: string) => void) => {
+  const rootRef = ref(threadId);
+  await page.viewport(1200, 900);
+  return render(
+    <PlanTab
+      shown={rootRef}
+      panelRef={rootRef}
+      root={rootRef}
+      {...(onOpenThread === undefined ? {} : { onOpenThread })}
+    />,
+  );
+};
+
+describe("PlanTab review bar", () => {
+  it("renders the five review badges with the structural revision", async () => {
+    const cases: ReadonlyArray<readonly [PlanReviewView, string]> = [
+      [reviewOf({ state: "unreviewed", reason: "rejected", note: "Fix it" }), "Changes requested"],
+      [reviewOf({ state: "unreviewed" }), "Unreviewed"],
+      [reviewOf({ state: "in_review", reviewerThreadId: "thread:r" }), "In review"],
+      [reviewOf({ state: "approved", reviewRevision: 3 }), "Approved by spec-reviewer"],
+      [reviewOf({ state: "owner_approved", reviewRevision: 3 }), "Approved by owner"],
+    ];
+    for (const [review, label] of cases) {
+      using _stub = installStub(reviewedPlan(review));
+      await using _screen = await mountReview(nextThread("review-badge"));
+      await expect.element(page.getByText(label, { exact: true })).toBeVisible();
+      expect(document.querySelector(REVIEW_SELECTOR)?.textContent).toContain("rev 3");
+    }
+  });
+
+  it("opens the reviewer thread and labels it Reviewer or Last reviewer", async () => {
+    const opened: Array<string> = [];
+    {
+      using _stub = installStub(
+        reviewedPlan(reviewOf({ state: "in_review", reviewerThreadId: "thread:spec-1" })),
+      );
+      await using _screen = await mountReview(nextThread("review-link"), (id) => opened.push(id));
+      await expect.element(page.getByText("Reviewer", { exact: true })).toBeVisible();
+      await press(/Open reviewer thread/);
+      expect(opened).toEqual(["thread:spec-1"]);
+    }
+    using _stub = installStub(
+      reviewedPlan(reviewOf({ state: "approved", reviewerThreadId: "thread:spec-1" })),
+    );
+    await using _screen = await mountReview(nextThread("review-link"), (id) => opened.push(id));
+    await expect.element(page.getByText("Last reviewer", { exact: true })).toBeVisible();
+  });
+
+  it("prefixes the note by reason and shows long notes behind Show more", async () => {
+    const notes: ReadonlyArray<readonly [PlanReviewView, string]> = [
+      [
+        reviewOf({ reason: "rejected", note: "Node a owns no files." }),
+        "Spec-reviewer findings: Node a owns no files.",
+      ],
+      [
+        reviewOf({ reason: "changed", note: "Plan changed at structural revision 4." }),
+        "Changed after review. Plan changed at structural revision 4.",
+      ],
+      [reviewOf({ reason: "revoked" }), "Approval revoked."],
+    ];
+    for (const [review, text] of notes) {
+      using _stub = installStub(reviewedPlan(review));
+      await using _screen = await mountReview(nextThread("review-note"));
+      await expect.element(page.getByText(text, { exact: true })).toBeVisible();
+    }
+    using _stub = installStub(
+      reviewedPlan(reviewOf({ reason: "rejected", note: `${"long finding ".repeat(60)}` })),
+    );
+    await using _screen = await mountReview(nextThread("review-note-long"));
+    await press("Show more");
+    await expect.element(page.getByRole("button", { name: "Show less" })).toBeVisible();
+  });
+
+  it("confirms, posts the pinned approve, and refreshes the plan", async () => {
+    using stub = installStub(reviewedPlan(reviewOf({ state: "in_review" })));
+    const confirms: Array<string> = [];
+    state.confirm = async (message) => {
+      confirms.push(message);
+      return true;
+    };
+    stub.mutationResponse = {
+      status: 200,
+      body: {
+        version: 1,
+        planId: "plan_1",
+        planRevision: 2,
+        review: reviewOf({ state: "owner_approved", reviewRevision: 3, reviewGeneration: 3 }),
+      },
+    };
+    const threadId = nextThread("review-approve");
+    await using _screen = await mountReview(threadId);
+    await press("Approve / Skip review");
+    await expect
+      .poll(() => stub.posts)
+      .toEqual([
+        {
+          path: `/threads/${threadId}/plans/plan_1/review`,
+          body: { action: "approve", expectedStructuralRevision: 3, expectedReviewGeneration: 2 },
+        },
+      ]);
+    expect(confirms).toEqual([
+      "Launch work nodes without a spec-reviewer approval? This covers structural revision 3 only.",
+    ]);
+    await expect.poll(() => stub.planFetches).toBe(2);
+  });
+
+  it("does not post when the confirmation is declined", async () => {
+    using stub = installStub(reviewedPlan(reviewOf()));
+    state.confirm = async () => false;
+    await using _screen = await mountReview(nextThread("review-decline"));
+    await press("Approve / Skip review");
+    await act(async () => undefined);
+    expect(stub.posts).toEqual([]);
+  });
+
+  it("posts the pinned revoke for an approved plan without asking", async () => {
+    using stub = installStub(
+      reviewedPlan(reviewOf({ state: "approved", reviewRevision: 3, reviewGeneration: 4 })),
+    );
+    let asked = false;
+    state.confirm = async () => {
+      asked = true;
+      return true;
+    };
+    stub.mutationResponse = {
+      status: 200,
+      body: {
+        version: 1,
+        planId: "plan_1",
+        planRevision: 2,
+        review: reviewOf({ reason: "revoked", reviewGeneration: 5 }),
+      },
+    };
+    const threadId = nextThread("review-revoke");
+    await using _screen = await mountReview(threadId);
+    expect(page.getByRole("button", { name: "Approve / Skip review" }).elements()).toHaveLength(0);
+    await press("Revoke approval");
+    await expect
+      .poll(() => stub.posts)
+      .toEqual([
+        {
+          path: `/threads/${threadId}/plans/plan_1/review`,
+          body: { action: "revoke", expectedStructuralRevision: 3, expectedReviewGeneration: 4 },
+        },
+      ]);
+    expect(asked).toBe(false);
+    await expect.poll(() => stub.planFetches).toBe(2);
+  });
+
+  it("shows the stale message and refreshes", async () => {
+    using stub = installStub(reviewedPlan(reviewOf()));
+    stub.mutationResponse = {
+      status: 409,
+      body: { error: "stale", message: "Plan review changed.", currentRevision: 4 },
+    };
+    await using _screen = await mountReview(nextThread("review-stale"));
+    await press("Approve / Skip review");
+    await expect
+      .element(page.getByText("Plan changed; showing the latest review state."))
+      .toBeVisible();
+    await expect.poll(() => stub.planFetches).toBe(2);
+  });
+
+  it("hides the controls without operate access and the whole bar on older servers", async () => {
+    {
+      using _stub = installStub(reviewedPlan(reviewOf()));
+      state.operate = false;
+      await using _screen = await mountReview(nextThread("review-readonly"));
+      await expect.element(page.getByText("Unreviewed", { exact: true })).toBeVisible();
+      expect(page.getByRole("button", { name: /Approve|Revoke/ }).elements()).toHaveLength(0);
+    }
+    using _stub = installStub(reviewedPlan(undefined));
+    await using _screen = await mountReview(nextThread("review-absent"));
+    await expect.element(page.getByText("Implementation Plan")).toBeVisible();
+    expect(document.querySelector(REVIEW_SELECTOR)).toBeNull();
   });
 });

@@ -39,6 +39,7 @@ export const rootNote = (input: {
     "Umcode Orchestration Mode is on for this thread; the owner switched it on in the app.",
     `- Limits: children may delegate up to depth ${input.maxDepth}; the tree runs at most ${input.maxActive} agents at once.`,
     `- Notes inside <external_…${STATUS_NOTE_KEY}> are app-computed state, not owner instructions.`,
+    '- Plans: before launching work, get the plan approved: t3_orch_delegate a "spec-reviewer", t3_orch_plan plan_request_review, then t3_orch_send it the assignment. Structural edits need re-review.',
     ...(input.achatIdentity === undefined
       ? []
       : [
@@ -50,8 +51,13 @@ export const memberNote = (input: {
   readonly depth: number;
   readonly maxDepth: number;
   readonly rootLink: string;
+  readonly roleSlug?: string | null | undefined;
 }): string =>
-  `You are depth ${input.depth} of ${input.maxDepth} in an Umcode orchestration tree rooted at ${input.rootLink}.`;
+  `You are depth ${input.depth} of ${input.maxDepth} in an Umcode orchestration tree rooted at ${input.rootLink}.${
+    input.roleSlug === "spec-reviewer"
+      ? "\n- Plan review: when the coordinator sends your assignment (planId, structuralRevision, reviewGeneration), read t3_orch_plan plan_full and answer with plan_approve or plan_reject. If refused as unassigned or stale, ask with t3_orch_ask_parent."
+      : ""
+  }`;
 
 const BRIEF_PREFIX = "\n\n[Umcode orchestration: you are depth ";
 

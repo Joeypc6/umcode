@@ -28,6 +28,7 @@ import * as Bus from "./bus.ts";
 import { rememberCancelRunner } from "./cancel.ts";
 import { putMember, setEnvironmentId } from "./membershipCache.ts";
 import { addPlanDecision, initPlan, resetPlanRuntimeForTests } from "./plan.ts";
+import { admitReviewedPlan } from "./planReview.ts";
 import { seedTodos } from "./phase3.testkit.ts";
 import { routesLayer } from "./http.ts";
 import { promotionBarrierToken, resetPromotionForTests } from "./promotion.ts";
@@ -213,6 +214,62 @@ it.live(
           maxDepth: 3,
           revision: 2,
         });
+      }),
+    );
+  },
+);
+
+it.live(
+  "round-trips requireReviewedPlan through the mode write, the ops snapshot and Gate #2",
+  () => {
+    const fake = world();
+    const receipts = Layer.mock(CommandReceiptStoreV2)({
+      getByCommandId: () => Effect.succeedNone,
+    });
+    return run(fake, (client) =>
+      Effect.gen(function* () {
+        resetPlanRuntimeForTests();
+        const store = yield* OrchStore;
+        const before = (yield* store.getMode(ROOT))!;
+        expect(before.requireReviewedPlan).toBe(false);
+        const put = (body: unknown) =>
+          client.put(`/api/fork/orchestration/threads/${ROOT}/mode`, { body: json(body) });
+        const admit = admitReviewedPlan({
+          root: ROOT,
+          slug: null,
+          upstream: "implementation",
+          commandId: "cmd-gate-two",
+        }).pipe(Effect.provide(receipts));
+
+        expect((yield* admit)._tag).toBe("Admitted");
+        const on = yield* put({
+          enabled: true,
+          expectedRevision: before.revision,
+          requireReviewedPlan: true,
+        });
+        expect(on.status).toBe(200);
+        expect(((yield* on.json) as any).mode).toMatchObject({
+          requireReviewedPlan: true,
+          revision: before.revision + 1,
+        });
+        const ops = yield* client.get(`/api/fork/orchestration/threads/${ROOT}/ops?sections=mode`);
+        expect(((yield* ops.json) as any).mode).toMatchObject({ requireReviewedPlan: true });
+        expect((yield* admit)._tag).toBe("Refused");
+
+        const unrelated = yield* put({
+          enabled: true,
+          expectedRevision: before.revision + 1,
+          maxDepth: 2,
+        });
+        expect(((yield* unrelated.json) as any).mode).toMatchObject({ requireReviewedPlan: true });
+
+        const off = yield* put({
+          enabled: true,
+          expectedRevision: before.revision + 2,
+          requireReviewedPlan: false,
+        });
+        expect(((yield* off.json) as any).mode).toMatchObject({ requireReviewedPlan: false });
+        expect((yield* admit)._tag).toBe("Admitted");
       }),
     );
   },

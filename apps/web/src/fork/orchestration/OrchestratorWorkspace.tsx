@@ -1082,9 +1082,11 @@ function RuntimeLimitsForm({
   const [quiet, setQuiet] = useState(String(minutesOf(loaded)));
   const [scripts, setScripts] = useState(loaded.scriptsForLeads);
   const [unassigned, setUnassigned] = useState(loaded.unassignedCanDelegate ?? false);
+  const [requireReviewed, setRequireReviewed] = useState(loaded.requireReviewedPlan ?? false);
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const unassignedSupported = baseline.unassignedCanDelegate !== undefined;
+  const requireReviewedSupported = baseline.requireReviewedPlan !== undefined;
 
   const submit = async () => {
     const nextDepth = Number(depth);
@@ -1116,6 +1118,9 @@ function RuntimeLimitsForm({
       ...(scripts === baseline.scriptsForLeads ? {} : { scriptsForLeads: scripts }),
       ...(unassignedSupported && unassigned !== baseline.unassignedCanDelegate
         ? { unassignedCanDelegate: unassigned }
+        : {}),
+      ...(requireReviewedSupported && requireReviewed !== baseline.requireReviewedPlan
+        ? { requireReviewedPlan: requireReviewed }
         : {}),
     };
     if (Object.keys(changes).length === 0) {
@@ -1210,6 +1215,19 @@ function RuntimeLimitsForm({
           This server is too old to set this. Update it to change who can delegate.
         </p>
       )}
+      <label className="flex items-center justify-between gap-2 text-xs">
+        <span>Require reviewed plan for implementers</span>
+        <Switch
+          checked={requireReviewed}
+          disabled={!canOperate || !requireReviewedSupported}
+          onCheckedChange={setRequireReviewed}
+        />
+      </label>
+      <p className="text-xs text-muted-foreground">
+        {requireReviewedSupported
+          ? "Implementer, tester and role-less agents start only after a spec-reviewer or you approve the active plan."
+          : "This server is too old to set this."}
+      </p>
       {message === null ? null : <p className="text-xs text-muted-foreground">{message}</p>}
       <Button size="sm" disabled={busy || !canOperate} onClick={() => void submit()}>
         {busy ? "Saving…" : "Save settings"}

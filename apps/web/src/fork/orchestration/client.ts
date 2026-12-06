@@ -19,6 +19,8 @@ import {
   ReopenDecisionResponse,
   type ResolveDecisionRequest,
   ResolveDecisionResponse,
+  type SetPlanReviewRequest,
+  SetPlanReviewResponse,
 } from "./planWire";
 import {
   type MemberEntry,
@@ -717,6 +719,9 @@ export const reopenPlanDecisionAt = (url: string, body: ReopenDecisionRequest) =
 
 export const archivePlanAt = (url: string, body: ArchivePlanRequest) =>
   mutatePlanAt(withBody(HttpClientRequest.post(url), body), ArchivePlanResponse);
+
+export const setPlanReviewAt = (url: string, body: SetPlanReviewRequest) =>
+  mutatePlanAt(withBody(HttpClientRequest.post(url), body), SetPlanReviewResponse);
 
 /** Fresh roles for rebasing; null when unreadable, so the edit is reported rather than guessed. */
 const fetchRolesAt = (opsUrl: string) =>

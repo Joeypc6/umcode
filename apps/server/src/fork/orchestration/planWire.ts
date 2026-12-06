@@ -896,6 +896,22 @@ export const ArchivePlanResponse = Schema.Struct({
 });
 export type ArchivePlanResponse = typeof ArchivePlanResponse.Type;
 
+/** For POST /plans/:planId/review, 409 stale `currentRevision` carries the plan's structural revision. */
+export const SetPlanReviewRequest = Schema.Struct({
+  action: Schema.Literals(["approve", "revoke"]),
+  expectedStructuralRevision: Schema.Int,
+  expectedReviewGeneration: Schema.Int,
+});
+export type SetPlanReviewRequest = typeof SetPlanReviewRequest.Type;
+
+export const SetPlanReviewResponse = Schema.Struct({
+  version: Schema.Literal(PLAN_API_VERSION),
+  planId: PlanId,
+  planRevision: Schema.Int,
+  review: PlanReviewView,
+});
+export type SetPlanReviewResponse = typeof SetPlanReviewResponse.Type;
+
 export const PlanConflict = Schema.Struct({
   reason: PlanConflictReason,
   affected: Schema.optionalKey(

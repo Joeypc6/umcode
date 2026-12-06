@@ -13,6 +13,7 @@ import { usePrimaryEnvironmentId } from "../../state/environments";
 import { resolvePrimaryEnvironmentHttpUrl } from "../../environments/primary/target";
 import {
   archivePlanAt,
+  setPlanReviewAt,
   BURN_SECTIONS,
   deleteCooldownAt,
   deleteRoleAt,
@@ -51,7 +52,12 @@ import {
 } from "./client";
 import { frontsAtomFamily } from "../fronts/clientAtoms";
 import type { FrontItem } from "../fronts/wire";
-import type { ArchivePlanRequest, ReopenDecisionRequest, ResolveDecisionRequest } from "./planWire";
+import type {
+  ArchivePlanRequest,
+  ReopenDecisionRequest,
+  ResolveDecisionRequest,
+  SetPlanReviewRequest,
+} from "./planWire";
 import type {
   CooldownRequest,
   FlagKind,
@@ -639,5 +645,19 @@ export const archivePlanAtom = orchestrationRuntime.fn<ArchivePlanInput>()(
     planUrlOrOff(
       () => threadUrl(threadId, `plans/${encodeURIComponent(planId)}/archive`),
       (url) => archivePlanAt(url, request),
+    ),
+);
+
+export interface SetPlanReviewInput {
+  readonly threadId: string;
+  readonly planId: string;
+  readonly request: SetPlanReviewRequest;
+}
+
+export const setPlanReviewAtom = orchestrationRuntime.fn<SetPlanReviewInput>()(
+  ({ threadId, planId, request }) =>
+    planUrlOrOff(
+      () => threadUrl(threadId, `plans/${encodeURIComponent(planId)}/review`),
+      (url) => setPlanReviewAt(url, request),
     ),
 );
