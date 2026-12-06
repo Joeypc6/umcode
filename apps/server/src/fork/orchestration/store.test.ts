@@ -1,3 +1,4 @@
+import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -8,6 +9,12 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { PLAN_MIGRATION } from "./planStore.ts";
+import {
+  V10_DROP_STATEMENTS,
+  V10_TO_V9_STATEMENTS,
+  V9_RESTORE_STATEMENTS,
+} from "./planV9.testkit.ts";
 import { QUESTION_MIGRATION } from "./questionStore.ts";
 import {
   KNOWN_VERSION,
@@ -45,7 +52,7 @@ const tempFile = Effect.gen(function* () {
   return path.join(directory, "orchestration.sqlite");
 });
 
-it.effect("migrates a fresh file to version 9 and reopens it", () =>
+it.effect("migrates a fresh file to version 10 and reopens it", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
@@ -61,7 +68,7 @@ it.effect("migrates a fresh file to version 9 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(9);
+    expect(KNOWN_VERSION).toBe(10);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -72,7 +79,7 @@ it.effect("refuses a file from a newer build", () =>
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* sql.unsafe("CREATE TABLE x (a)");
-      yield* sql.unsafe("PRAGMA user_version = 10");
+      yield* sql.unsafe("PRAGMA user_version = 11");
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
     const outcome = yield* Effect.asVoid(OrchStore).pipe(
       Effect.provide(layerFile(filename)),
@@ -425,13 +432,14 @@ const achatNote = (key: string, over: Partial<OutboxInput> = {}): OutboxInput =>
   ...over,
 });
 
-it.effect("migrates a version 3 file to version 9 and keeps its notes", () =>
+it.effect("migrates a version 3 file to version 10 and keeps its notes", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       for (const statement of [
+        ...V10_TO_V9_STATEMENTS,
         "ALTER TABLE fork_orch_members DROP COLUMN review_subject",
         "ALTER TABLE fork_orch_reservations DROP COLUMN review_subject",
         "DROP TABLE fork_orch_role_guidelines",
@@ -472,7 +480,7 @@ it.effect("migrates a version 3 file to version 9 and keeps its notes", () =>
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(9);
+    expect(seen.version).toBe(10);
     expect(seen.old).toMatchObject({ kind: "quiet", bindingRevision: null });
     expect(seen.bindings).toEqual([]);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
@@ -843,6 +851,7 @@ it.effect("adds the role guidelines table at migration 6 and keeps an older file
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       for (const statement of [
+        ...V10_TO_V9_STATEMENTS,
         "ALTER TABLE fork_orch_plan_nodes DROP COLUMN last_thread_id",
         "ALTER TABLE fork_orch_plan_nodes DROP COLUMN last_head",
         "ALTER TABLE fork_orch_members DROP COLUMN review_subject",
@@ -871,7 +880,7 @@ it.effect("adds the role guidelines table at migration 6 and keeps an older file
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(9);
+    expect(seen.version).toBe(10);
     expect(seen.mode).toMatchObject({ enabled: true });
     expect(seen.rows).toMatchObject([
       { layer: "global", slug: "*", text: "Be brief.", revision: 1 },
@@ -997,6 +1006,7 @@ it.effect("adds the review columns at migration 7 and keeps an older file's data
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       for (const statement of [
+        ...V10_TO_V9_STATEMENTS,
         "ALTER TABLE fork_orch_plan_nodes DROP COLUMN last_thread_id",
         "ALTER TABLE fork_orch_plan_nodes DROP COLUMN last_head",
         "ALTER TABLE fork_orch_members DROP COLUMN review_subject",
@@ -1152,7 +1162,7 @@ it.effect(
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
-it.effect("migrates a version 8 file to 9, keeping outbox rows and seeding who can delegate", () =>
+it.effect("migrates a version 8 file to 10, keeping outbox rows and seeding who can delegate", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
@@ -1168,6 +1178,7 @@ it.effect("migrates a version 8 file to 9, keeping outbox rows and seeding who c
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       for (const statement of [
+        ...V10_TO_V9_STATEMENTS,
         "ALTER TABLE fork_orch_roles DROP COLUMN can_delegate",
         "ALTER TABLE fork_orch_modes DROP COLUMN unassigned_can_delegate",
         "DROP TABLE fork_orch_promotions",
@@ -1210,7 +1221,7 @@ it.effect("migrates a version 8 file to 9, keeping outbox rows and seeding who c
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(9);
+    expect(seen.version).toBe(10);
     expect(seen.accepted).toBe("Success");
     expect(seen.promotions).toBe(0);
     expect(seen.indexes).toEqual([
@@ -1274,4 +1285,203 @@ it.effect("round-trips who can delegate through roles and modes", () =>
       expect((yield* store.getMode("root"))?.unassignedCanDelegate).toBe(true);
     }),
   ),
+);
+
+const V9_SHA_A = "1".repeat(40);
+const V9_SHA_B = "2".repeat(40);
+const V9_HASH = "3".repeat(64);
+
+const buildV9PlanFixture = (filename: string) => {
+  const db = new NodeSqlite.DatabaseSync(filename);
+  try {
+    db.exec("PRAGMA foreign_keys = ON");
+    for (const statement of V10_DROP_STATEMENTS) db.exec(statement);
+    let sort = 0;
+    const plan = (planId: string, root: string) =>
+      db.exec(
+        `INSERT INTO fork_orch_plans (plan_id, root_thread_id, title, state, revision, created_by, created_at, updated_at)
+        VALUES ('${planId}', '${root}', 'Plan', 'active', 1, 'root', 'x', 'x')`,
+      );
+    const node = (planId: string, nodeId: string, kind: string, owned = "[]") =>
+      db.exec(
+        `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, owned_json, sort_key, revision, created_at, updated_at)
+        VALUES ('${planId}', '${nodeId}', 'T', '${kind}', 'pending', '${owned}', ${sort++}, 1, 'x', 'x')`,
+      );
+    const update = (planId: string, nodeId: string, set: string) =>
+      db.exec(
+        `UPDATE fork_orch_plan_nodes SET ${set} WHERE plan_id = '${planId}' AND node_id = '${nodeId}'`,
+      );
+    const claimed = (attempt: string, at: string) =>
+      `status = 'running', launch_attempt_id = '${attempt}', launch_count = 1, claimed_at = '${at}', started_at = '${at}'`;
+    const doneNodes = (planId: string) => {
+      node(planId, "reported", "review");
+      update(planId, "reported", "status = 'done', finished_at = 'x'");
+      node(planId, "verified", "lane", '["src/v.ts"]');
+      db.exec(
+        `INSERT INTO fork_orch_plan_stamps (plan_id, node_id, stamp_id, launch_attempt_id, worktree_path, base_commit_sha, verified_head_sha, diff_hash, policy_revision, changed_count, stats_json, verified_by, verified_at)
+        VALUES ('${planId}', 'verified', 1, 'la_v', '/wt/v', '${V9_SHA_A}', '${V9_SHA_B}', '${V9_HASH}', 1, 1, '{}', 'root', 'x')`,
+      );
+      update(
+        planId,
+        "verified",
+        `status = 'done', launch_attempt_id = 'la_v', launch_count = 1, claimed_at = 'x', worktree_path = '/wt/v', base_commit_sha = '${V9_SHA_A}', base_source = 'manual', stamp_id = 1, verified_head_sha = '${V9_SHA_B}', finished_at = 'x'`,
+      );
+    };
+
+    plan("plan_old", "root-old");
+    doneNodes("plan_old");
+    db.exec(
+      `UPDATE fork_orch_plans SET state = 'archived', archive_reason = 'owner_archive', archived_at = 'x' WHERE plan_id = 'plan_old'`,
+    );
+
+    plan("plan_a", "root-a");
+    doneNodes("plan_a");
+    node("plan_a", "decided", "decision");
+    db.exec(
+      `INSERT INTO fork_orch_plan_decisions (plan_id, decision_id, node_id, question, status, created_by, revision, created_at, updated_at)
+      VALUES ('plan_a', 'D1', 'decided', 'Q?', 'pending', 'root', 1, 'x', 'x')`,
+    );
+    db.exec(
+      `UPDATE fork_orch_plan_decisions SET status = 'resolved', answer = 'yes', resolved_by = 'owner', resolved_at = 'x' WHERE plan_id = 'plan_a'`,
+    );
+    update("plan_a", "decided", "status = 'done', finished_at = 'x'");
+    node("plan_a", "reuse-unbound", "review");
+    update(
+      "plan_a",
+      "reuse-unbound",
+      `${claimed("la_ru", "2026-02-01T00:00:00.000Z")}, dispatch_command_id = 'plan-reuse:plan_a:reuse-unbound:la_ru', last_thread_id = 'thr-last'`,
+    );
+    node("plan_a", "reuse-bound", "review");
+    update(
+      "plan_a",
+      "reuse-bound",
+      `${claimed("la_rb", "2026-02-02T00:00:00.000Z")}, dispatch_command_id = 'plan-reuse:plan_a:reuse-bound:la_rb', thread_id = 'thr-bound', last_thread_id = 'thr-old'`,
+    );
+    node("plan_a", "plain", "lane", '["src/p.ts"]');
+    update(
+      "plan_a",
+      "plain",
+      `${claimed("la_pl", "2026-03-01T00:00:00.000Z")}, dispatch_command_id = 'cmd-plain', thread_id = 'thr-plain', last_thread_id = 'thr-prev', worktree_path = '/wt/p'`,
+    );
+    node("plan_a", "idle", "lane", '["src/i.ts"]');
+
+    for (const statement of V9_RESTORE_STATEMENTS) db.exec(statement);
+  } finally {
+    db.close();
+  }
+};
+
+const readRows = <A>(filename: string, statement: string): ReadonlyArray<A> => {
+  const db = new NodeSqlite.DatabaseSync(filename);
+  try {
+    return db.prepare(statement).all() as unknown as ReadonlyArray<A>;
+  } finally {
+    db.close();
+  }
+};
+
+const migrateV9Fixture = Effect.gen(function* () {
+  const filename = yield* tempFile;
+  yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+  buildV9PlanFixture(filename);
+  yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+  return filename;
+});
+
+it.effect("migrates a v9 file whose archived plan holds done nodes and keeps T-C1 intact", () =>
+  Effect.gen(function* () {
+    const filename = yield* migrateV9Fixture;
+    expect(
+      readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
+    ).toBe(KNOWN_VERSION);
+    expect(
+      readRows<{ node_id: string; status: string; done_via: string | null }>(
+        filename,
+        "SELECT node_id, status, done_via FROM fork_orch_plan_nodes WHERE plan_id = 'plan_old' ORDER BY node_id",
+      ),
+    ).toEqual([
+      { node_id: "reported", status: "done", done_via: "report" },
+      { node_id: "verified", status: "done", done_via: "verify" },
+    ]);
+    const original = PLAN_MIGRATION.find((statement) =>
+      statement.startsWith("CREATE TRIGGER fork_orch_plan_nodes_tc1_upd "),
+    );
+    expect(
+      readRows<{ sql: string }>(
+        filename,
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'fork_orch_plan_nodes_tc1_upd'",
+      ),
+    ).toEqual([{ sql: original }]);
+    const db = new NodeSqlite.DatabaseSync(filename);
+    try {
+      expect(() =>
+        db.exec("UPDATE fork_orch_plan_nodes SET notes = 'x' WHERE plan_id = 'plan_old'"),
+      ).toThrow("T-C1");
+    } finally {
+      db.close();
+    }
+    expect(
+      readRows(filename, "SELECT 1 FROM fork_orch_plan_attempts WHERE plan_id = 'plan_old'"),
+    ).toEqual([]);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("backfills done_via, in-flight reuse claims and running attempts from a v9 file", () =>
+  Effect.gen(function* () {
+    const filename = yield* migrateV9Fixture;
+    expect(
+      readRows<{ node_id: string; done_via: string | null; reuse_thread_id: string | null }>(
+        filename,
+        "SELECT node_id, done_via, reuse_thread_id FROM fork_orch_plan_nodes WHERE plan_id = 'plan_a' ORDER BY node_id",
+      ),
+    ).toEqual([
+      { node_id: "decided", done_via: "decision", reuse_thread_id: null },
+      { node_id: "idle", done_via: null, reuse_thread_id: null },
+      { node_id: "plain", done_via: null, reuse_thread_id: null },
+      { node_id: "reported", done_via: "report", reuse_thread_id: null },
+      { node_id: "reuse-bound", done_via: null, reuse_thread_id: "thr-bound" },
+      { node_id: "reuse-unbound", done_via: null, reuse_thread_id: "thr-last" },
+      { node_id: "verified", done_via: "verify", reuse_thread_id: null },
+    ]);
+    expect(
+      readRows(
+        filename,
+        "SELECT node_id, launch_attempt_id, owned_json, started_at, ended_at FROM fork_orch_plan_attempts ORDER BY node_id",
+      ),
+    ).toEqual([
+      {
+        node_id: "plain",
+        launch_attempt_id: "la_pl",
+        owned_json: '["src/p.ts"]',
+        started_at: "2026-03-01T00:00:00.000Z",
+        ended_at: null,
+      },
+      {
+        node_id: "reuse-bound",
+        launch_attempt_id: "la_rb",
+        owned_json: "[]",
+        started_at: "2026-02-02T00:00:00.000Z",
+        ended_at: null,
+      },
+      {
+        node_id: "reuse-unbound",
+        launch_attempt_id: "la_ru",
+        owned_json: "[]",
+        started_at: "2026-02-01T00:00:00.000Z",
+        ended_at: null,
+      },
+    ]);
+    expect(
+      readRows<{ workspace_path: string | null; ambient_json: string }>(
+        filename,
+        "SELECT workspace_path, ambient_json FROM fork_orch_plans WHERE plan_id = 'plan_a'",
+      ),
+    ).toEqual([{ workspace_path: null, ambient_json: "[]" }]);
+    expect(
+      readRows<{ evidence_kind: string; base_tree: string | null }>(
+        filename,
+        "SELECT evidence_kind, base_tree FROM fork_orch_plan_stamps WHERE plan_id = 'plan_a'",
+      ),
+    ).toEqual([{ evidence_kind: "commit", base_tree: null }]);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

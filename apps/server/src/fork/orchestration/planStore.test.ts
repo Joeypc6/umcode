@@ -83,6 +83,7 @@ const downgradeFileToV4 = (filename: string) => {
       "ALTER TABLE fork_orch_reservations DROP COLUMN review_subject",
       "DROP TABLE fork_orch_role_guidelines",
       "DROP TABLE fork_orch_questions",
+      "DROP TABLE fork_orch_plan_attempts",
       "DROP TABLE fork_orch_plan_findings",
       "DROP TABLE fork_orch_plan_decisions",
       "DROP TABLE fork_orch_plan_edges",
@@ -729,7 +730,7 @@ it.effect("enforces node triggers T-N1 through T-N11 including all 5 T-N7 bindin
       });
       expectSqlFailure(
         db,
-        `UPDATE fork_orch_plan_nodes SET status = 'done' WHERE plan_id = 'plan_n' AND node_id = 'rev-node'`,
+        `UPDATE fork_orch_plan_nodes SET status = 'done', done_via = 'direct' WHERE plan_id = 'plan_n' AND node_id = 'rev-node'`,
         "T-N3",
       );
 
@@ -750,10 +751,16 @@ it.effect("enforces node triggers T-N1 through T-N11 including all 5 T-N7 bindin
         note: "fixed",
         closedBy: "root",
       });
-      yield* store.plans.transitionNodeStatus("plan_n", "rev-node", { status: "done" });
+      yield* store.plans.transitionNodeStatus("plan_n", "rev-node", {
+        status: "done",
+        doneVia: "direct",
+      });
       expect((yield* store.plans.getNode("plan_n", "rev-node"))?.status).toBe("done");
 
-      yield* store.plans.transitionNodeStatus("plan_n", "done-node", { status: "done" });
+      yield* store.plans.transitionNodeStatus("plan_n", "done-node", {
+        status: "done",
+        doneVia: "direct",
+      });
       expectSqlFailure(
         db,
         `DELETE FROM fork_orch_plan_nodes WHERE plan_id = 'plan_n' AND node_id = 'done-node'`,
@@ -768,7 +775,7 @@ it.effect("enforces node triggers T-N1 through T-N11 including all 5 T-N7 bindin
       });
       expectSqlFailure(
         db,
-        `UPDATE fork_orch_plan_nodes SET status = 'done' WHERE plan_id = 'plan_n' AND node_id = 'dec-1'`,
+        `UPDATE fork_orch_plan_nodes SET status = 'done', done_via = 'decision' WHERE plan_id = 'plan_n' AND node_id = 'dec-1'`,
         "T-N4",
       );
       expectSqlFailure(
@@ -917,6 +924,7 @@ it.effect(
           nodes: [
             { nodeId: "pre", title: "Prereq", kind: "review" },
             { nodeId: "extra", title: "Extra", kind: "review" },
+            { nodeId: "pre2", title: "Prereq Two", kind: "review" },
             { nodeId: "work", title: "Work", kind: "lane", ownedFiles: ["src/w.ts"] },
             { nodeId: "gated", title: "Gated", kind: "lane", ownedFiles: ["src/g.ts"] },
           ],
@@ -971,11 +979,18 @@ it.effect(
           `INSERT INTO fork_orch_plan_edges (plan_id, node_id, depends_on) VALUES ('plan_e', 'work', 'pre')`,
           "T-E3",
         );
-        yield* store.plans.addEdge("plan_e", "extra", "pre");
-        yield* store.plans.transitionNodeStatus("plan_e", "extra", { status: "done" });
+        yield* store.plans.transitionNodeStatus("plan_e", "pre2", {
+          status: "done",
+          doneVia: "direct",
+        });
+        yield* store.plans.addEdge("plan_e", "extra", "pre2");
+        yield* store.plans.transitionNodeStatus("plan_e", "extra", {
+          status: "done",
+          doneVia: "direct",
+        });
         expectSqlFailure(
           db,
-          `DELETE FROM fork_orch_plan_edges WHERE plan_id = 'plan_e' AND node_id = 'extra' AND depends_on = 'pre'`,
+          `DELETE FROM fork_orch_plan_edges WHERE plan_id = 'plan_e' AND node_id = 'extra' AND depends_on = 'pre2'`,
           "T-E3",
         );
 
@@ -1059,7 +1074,10 @@ it.effect(
           "T-D6",
         );
 
-        yield* store.plans.transitionNodeStatus("plan_e", "pre", { status: "done" });
+        yield* store.plans.transitionNodeStatus("plan_e", "pre", {
+          status: "done",
+          doneVia: "direct",
+        });
         yield* store.plans.resolveDecision("plan_e", decision.decisionId, {
           answer: "Defer F1",
           optionId: null,
@@ -1966,6 +1984,797 @@ it.effect("remembers the thread and head a review node last ran on across resets
         lastHead: SHA_A,
         launchCount: 2,
       });
+    }),
+  ),
+);
+
+const TREE_A = "d".repeat(40);
+const TREE_B = "e".repeat(40);
+const TREE_S = "f".repeat(40);
+
+const claimInput = (attempt: string, extra: Record<string, unknown> = {}) => ({
+  launchAttemptId: attempt,
+  dispatchCommandId: `cmd-${attempt}`,
+  clientRequestAlias: null,
+  claimRootHead: null,
+  ...extra,
+});
+
+const doneSql = (planId: string, nodeId: string, via: string | null, extra = "") =>
+  `UPDATE fork_orch_plan_nodes SET status = 'done', done_via = ${via === null ? "NULL" : `'${via}'`}${extra} WHERE plan_id = '${planId}' AND node_id = '${nodeId}'`;
+
+const nodeSql = (planId: string, nodeId: string, set: string) =>
+  `UPDATE fork_orch_plan_nodes SET ${set} WHERE plan_id = '${planId}' AND node_id = '${nodeId}'`;
+
+const rawRunning = (planId: string, nodeId: string, attempt: string, extra = "") =>
+  nodeSql(
+    planId,
+    nodeId,
+    `status = 'running', launch_attempt_id = '${attempt}', launch_count = launch_count + 1, claimed_at = '2026-01-01T00:00:00.000Z', started_at = '2026-01-01T00:00:00.000Z'${extra}`,
+  );
+
+const completeVerified = (
+  store: OrchStore["Service"],
+  planId: string,
+  nodeId: string,
+  attempt: string,
+) =>
+  Effect.gen(function* () {
+    yield* store.plans.claimNode(planId, nodeId, claimInput(attempt));
+    yield* store.plans.bindNodeExecution(planId, nodeId, {
+      launchAttemptId: attempt,
+      threadId: `t-${nodeId}`,
+      taskId: `task-${nodeId}`,
+      worktreePath: `/wt/${nodeId}`,
+      baseCommitSha: SHA_A,
+      baseSource: "manual",
+    });
+    const plan = (yield* store.plans.get(planId))!;
+    const { stamp } = yield* store.plans.appendStamp(planId, nodeId, {
+      launchAttemptId: attempt,
+      worktreePath: `/wt/${nodeId}`,
+      baseCommitSha: SHA_A,
+      verifiedHeadSha: SHA_B,
+      diffHash: HASH_A,
+      policyRevision: plan.policyRevision,
+      changedCount: 1,
+      statsJson: "{}",
+      verifiedBy: "root",
+    });
+    return yield* store.plans.attachStampToNode(planId, nodeId, stamp.stampId, SHA_B, true);
+  });
+
+it.effect("enforces the T-N7 completion matrix for every kind, prior status and done_via", () =>
+  withRawFile((_filename, store, db) =>
+    Effect.gen(function* () {
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      const fileless = [
+        "report-ok",
+        "report-pending",
+        "direct-ok",
+        "direct-running",
+        "verify-fileless",
+        "null-via",
+        "failed-report",
+        "decision-via",
+      ];
+      const fileOwning = [
+        "fo-direct-ok",
+        "fo-direct-launched",
+        "fo-direct-attempt",
+        "fo-report",
+        "fo-direct-running",
+        "fo-no-stamp",
+        "fo-verified",
+      ];
+      yield* store.plans.init({
+        planId: "plan_m",
+        rootThreadId: "root",
+        title: "Matrix",
+        createdBy: "root",
+        nodes: [
+          ...fileless.map((nodeId) => ({ nodeId, title: nodeId, kind: "review" as const })),
+          ...fileOwning.map((nodeId) => ({
+            nodeId,
+            title: nodeId,
+            kind: "lane" as const,
+            ownedFiles: [`src/${nodeId}.ts`],
+          })),
+        ],
+      });
+      const claim = (nodeId: string) =>
+        store.plans.claimNode("plan_m", nodeId, claimInput(`la_${nodeId}`));
+
+      yield* claim("report-ok");
+      db.exec(doneSql("plan_m", "report-ok", "report"));
+      expectSqlFailure(db, doneSql("plan_m", "report-pending", "report"), "T-N7");
+      db.exec(doneSql("plan_m", "direct-ok", "direct"));
+      yield* claim("direct-running");
+      expectSqlFailure(db, doneSql("plan_m", "direct-running", "direct"), "T-N7");
+      yield* claim("verify-fileless");
+      expectSqlFailure(db, doneSql("plan_m", "verify-fileless", "verify"), "T-N7");
+      yield* claim("null-via");
+      expectSqlFailure(db, doneSql("plan_m", "null-via", null), "T-N7");
+      yield* claim("failed-report");
+      yield* store.plans.transitionNodeStatus("plan_m", "failed-report", {
+        status: "failed",
+        notes: "boom",
+      });
+      expectSqlFailure(db, doneSql("plan_m", "failed-report", "report"), "T-N7");
+      expectSqlFailure(db, doneSql("plan_m", "decision-via", "decision"), "T-N7");
+
+      db.exec(doneSql("plan_m", "fo-direct-ok", "direct"));
+      yield* claim("fo-direct-launched");
+      yield* store.plans.transitionNodeToPending("plan_m", "fo-direct-launched");
+      expectSqlFailure(db, doneSql("plan_m", "fo-direct-launched", "direct"), "T-N7");
+      db.exec(
+        `INSERT INTO fork_orch_plan_attempts (plan_id, node_id, launch_attempt_id, owned_json, started_at, ended_at)
+        VALUES ('plan_m', 'fo-direct-attempt', 'la_raw', '[]', 'x', 'x')`,
+      );
+      expectSqlFailure(db, doneSql("plan_m", "fo-direct-attempt", "direct"), "T-N7");
+      yield* claim("fo-report");
+      expectSqlFailure(db, doneSql("plan_m", "fo-report", "report"), "T-N7");
+      yield* claim("fo-direct-running");
+      expectSqlFailure(db, doneSql("plan_m", "fo-direct-running", "direct"), "T-N7");
+      yield* claim("fo-no-stamp");
+      expectSqlFailure(db, doneSql("plan_m", "fo-no-stamp", "verify"), "T-N7");
+      const verified = yield* completeVerified(store, "plan_m", "fo-verified", "la_fo-verified");
+      expect(verified?.doneVia).toBe("verify");
+
+      const { decision } = yield* store.plans.addDecision("plan_m", {
+        nodeId: "dec",
+        title: "Decision",
+        question: "Go?",
+        createdBy: "root",
+      });
+      db.exec(
+        `UPDATE fork_orch_plan_decisions SET status = 'resolved', answer = 'y', resolved_by = 'o', resolved_at = 'x'
+        WHERE plan_id = 'plan_m' AND decision_id = '${decision.decisionId}'`,
+      );
+      for (const via of ["direct", "report", "verify"]) {
+        expectSqlFailure(db, doneSql("plan_m", "dec", via), "T-N7");
+      }
+      db.exec(doneSql("plan_m", "dec", "decision"));
+      const { decision: second } = yield* store.plans.addDecision("plan_m", {
+        nodeId: "dec2",
+        title: "Decision 2",
+        question: "Again?",
+        createdBy: "root",
+      });
+      const resolved = yield* store.plans.resolveDecision("plan_m", second.decisionId, {
+        answer: "yes",
+        optionId: null,
+        deferredFindingIds: [],
+        resolvedBy: "owner",
+      });
+      expect(resolved?.node.doneVia).toBe("decision");
+
+      const via = new Map(
+        (yield* store.plans.listNodes("plan_m")).map((node) => [node.nodeId, node.doneVia]),
+      );
+      expect(via.get("report-ok")).toBe("report");
+      expect(via.get("direct-ok")).toBe("direct");
+      expect(via.get("fo-direct-ok")).toBe("direct");
+      expect(via.get("fo-verified")).toBe("verify");
+      expect(via.get("dec")).toBe("decision");
+      expect(via.get("report-pending")).toBeNull();
+    }),
+  ),
+);
+
+it.effect("keeps notes editable on a verified done node after a policy bump (T-N8, not T-N7)", () =>
+  withRawFile((_filename, store, db) =>
+    Effect.gen(function* () {
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_p",
+        rootThreadId: "root",
+        title: "Policy bump",
+        createdBy: "root",
+        nodes: [
+          { nodeId: "fo", title: "File", kind: "lane", ownedFiles: ["src/fo.ts"] },
+          { nodeId: "rv", title: "Review", kind: "review" },
+        ],
+      });
+      yield* completeVerified(store, "plan_p", "fo", "la_fo");
+      yield* store.plans.claimNode("plan_p", "rv", claimInput("la_rv"));
+      db.exec(doneSql("plan_p", "rv", "report"));
+      yield* store.plans.updatePolicy("plan_p", { rules: [], builtins: ["no_multiline_comments"] });
+
+      db.exec(nodeSql("plan_p", "fo", "notes = 'raw note after bump'"));
+      const edited = yield* store.plans.updateNode("plan_p", "fo", { notes: "store note" });
+      expect(edited).toMatchObject({ status: "done", doneVia: "verify", notes: "store note" });
+
+      for (const set of [
+        "done_via = 'direct'",
+        "review_slot = 'rev-a'",
+        `base_tree = '${TREE_A}'`,
+        "reuse_thread_id = 'thr-x'",
+        `attested_sha = '${SHA_A}'`,
+      ]) {
+        expectSqlFailure(db, nodeSql("plan_p", "rv", set), "T-N8");
+      }
+      expectSqlFailure(db, nodeSql("plan_p", "fo", "done_via = 'report'"), "T-N8");
+    }),
+  ),
+);
+
+it.effect(
+  "requires tree evidence in shared plans and forbids it in worktree plans (T-S2, T-N7)",
+  () =>
+    withRawFile((_filename, store, db) =>
+      Effect.gen(function* () {
+        yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+        yield* store.putMode("root-s", { enabled: true, source: "owner" }, null);
+        yield* store.plans.init({
+          planId: "plan_w",
+          rootThreadId: "root",
+          title: "Worktree",
+          createdBy: "root",
+          nodes: [{ nodeId: "lane", title: "Lane", kind: "lane", ownedFiles: ["src/w.ts"] }],
+        });
+        const shared = yield* store.plans.init({
+          planId: "plan_s",
+          rootThreadId: "root-s",
+          title: "Shared",
+          createdBy: "root",
+          workspacePath: "/ws/shared",
+          workspaceCommonDir: "/ws/shared/.git",
+          ambientFiles: ["Cargo.lock"],
+          nodes: [{ nodeId: "lane", title: "Lane", kind: "lane", ownedFiles: ["src/s.ts"] }],
+        });
+        expect(shared).toMatchObject({
+          workspacePath: "/ws/shared",
+          workspaceCommonDir: "/ws/shared/.git",
+          ambientFiles: ["Cargo.lock"],
+        });
+        expect(yield* store.plans.get("plan_w")).toMatchObject({
+          workspacePath: null,
+          workspaceCommonDir: null,
+          ambientFiles: [],
+        });
+
+        const stamp = (extra: Record<string, unknown>) => ({
+          launchAttemptId: "la_1",
+          worktreePath: "/ws/shared",
+          baseCommitSha: SHA_A,
+          verifiedHeadSha: TREE_S,
+          diffHash: HASH_A,
+          policyRevision: 1,
+          changedCount: 1,
+          statsJson: "{}",
+          verifiedBy: "root",
+          ...extra,
+        });
+        yield* store.plans.claimNode("plan_s", "lane", claimInput("la_1", { baseTree: TREE_A }));
+        yield* store.plans.bindNodeExecution("plan_s", "lane", {
+          launchAttemptId: "la_1",
+          threadId: "t-s",
+          taskId: "task-s",
+          worktreePath: "/ws/shared",
+          baseCommitSha: SHA_A,
+          baseSource: "prepared",
+        });
+        const rejected = (extra: Record<string, unknown>) =>
+          Effect.flip(store.plans.appendStamp("plan_s", "lane", stamp(extra)));
+        expect((yield* rejected({}))._tag).toBe("OrchStoreError");
+        expect((yield* rejected({ evidenceKind: "tree", verifiedCommitSha: SHA_C }))._tag).toBe(
+          "OrchStoreError",
+        );
+        expect(
+          (yield* rejected({ evidenceKind: "tree", baseTree: TREE_B, verifiedCommitSha: SHA_C }))
+            ._tag,
+        ).toBe("OrchStoreError");
+        expect((yield* rejected({ evidenceKind: "tree", baseTree: TREE_A }))._tag).toBe(
+          "OrchStoreError",
+        );
+        expectSqlFailure(
+          db,
+          `INSERT INTO fork_orch_plan_stamps (plan_id, node_id, stamp_id, launch_attempt_id, worktree_path, base_commit_sha, verified_head_sha, diff_hash, policy_revision, changed_count, stats_json, verified_by, verified_at)
+        VALUES ('plan_s', 'lane', 9, 'la_1', '/ws/shared', '${SHA_A}', '${TREE_S}', '${HASH_A}', 1, 1, '{}', 'root', 'x')`,
+          "T-S2",
+        );
+
+        const { stamp: tree, inserted } = yield* store.plans.appendStamp(
+          "plan_s",
+          "lane",
+          stamp({ evidenceKind: "tree", baseTree: TREE_A, verifiedCommitSha: SHA_C }),
+        );
+        expect(inserted).toBe(true);
+        expect(tree).toMatchObject({
+          evidenceKind: "tree",
+          baseTree: TREE_A,
+          verifiedCommitSha: SHA_C,
+          verifiedHeadSha: TREE_S,
+        });
+        const again = yield* store.plans.appendStamp(
+          "plan_s",
+          "lane",
+          stamp({ evidenceKind: "tree", baseTree: TREE_A, verifiedCommitSha: SHA_C }),
+        );
+        expect(again.inserted).toBe(false);
+
+        db.exec(nodeSql("plan_s", "lane", `base_tree = '${TREE_B}'`));
+        expectSqlFailure(
+          db,
+          nodeSql(
+            "plan_s",
+            "lane",
+            `stamp_id = ${tree.stampId}, verified_head_sha = '${TREE_S}', done_via = 'verify', status = 'done'`,
+          ),
+          "T-N7",
+        );
+        db.exec(nodeSql("plan_s", "lane", `base_tree = '${TREE_A}'`));
+        const done = yield* store.plans.attachStampToNode(
+          "plan_s",
+          "lane",
+          tree.stampId,
+          TREE_S,
+          true,
+        );
+        expect(done).toMatchObject({ status: "done", doneVia: "verify", baseTree: TREE_A });
+
+        yield* store.plans.claimNode("plan_w", "lane", claimInput("la_w"));
+        yield* store.plans.bindNodeExecution("plan_w", "lane", {
+          launchAttemptId: "la_w",
+          threadId: "t-w",
+          taskId: "task-w",
+          worktreePath: "/wt/w",
+          baseCommitSha: SHA_A,
+          baseSource: "manual",
+        });
+        const wtStamp = (extra: Record<string, unknown>) =>
+          Effect.flip(
+            store.plans.appendStamp("plan_w", "lane", {
+              launchAttemptId: "la_w",
+              worktreePath: "/wt/w",
+              baseCommitSha: SHA_A,
+              verifiedHeadSha: SHA_B,
+              diffHash: HASH_A,
+              policyRevision: 1,
+              changedCount: 1,
+              statsJson: "{}",
+              verifiedBy: "root",
+              ...extra,
+            }),
+          );
+        expect((yield* wtStamp({ evidenceKind: "tree", verifiedCommitSha: SHA_C }))._tag).toBe(
+          "OrchStoreError",
+        );
+        expect((yield* wtStamp({ baseTree: TREE_A }))._tag).toBe("OrchStoreError");
+        expect((yield* wtStamp({ verifiedCommitSha: SHA_C }))._tag).toBe("OrchStoreError");
+      }),
+    ),
+);
+
+it.effect("enforces running-thread exclusivity and reuse binding (T-N12, T-N13)", () =>
+  withRawFile((_filename, store, db) =>
+    Effect.gen(function* () {
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.putMode("root-2", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_t",
+        rootThreadId: "root",
+        title: "Threads",
+        createdBy: "root",
+        nodes: ["a", "b", "c", "d"].map((nodeId) => ({
+          nodeId,
+          title: nodeId,
+          kind: "review" as const,
+        })),
+      });
+      yield* store.plans.init({
+        planId: "plan_t2",
+        rootThreadId: "root-2",
+        title: "Other root",
+        createdBy: "root",
+        nodes: [{ nodeId: "x", title: "x", kind: "review" }],
+      });
+
+      yield* store.plans.claimNode("plan_t", "a", claimInput("la_a", { threadId: "thr-1" }));
+      expectSqlFailure(db, rawRunning("plan_t", "b", "la_b", ", thread_id = 'thr-1'"), "T-N12");
+      expectSqlFailure(
+        db,
+        rawRunning("plan_t", "b", "la_b", ", reuse_thread_id = 'thr-1'"),
+        "T-N12",
+      );
+      expectSqlFailure(db, rawRunning("plan_t2", "x", "la_x", ", thread_id = 'thr-1'"), "T-N12");
+      yield* store.plans.claimNode("plan_t", "b", claimInput("la_b", { threadId: "thr-2" }));
+      expectSqlFailure(
+        db,
+        rawRunning("plan_t", "c", "la_c", ", reuse_thread_id = 'thr-2'"),
+        "T-N12",
+      );
+
+      yield* store.plans.claimNode("plan_t", "c", claimInput("la_c", { reuseThreadId: "thr-r" }));
+      expect((yield* store.plans.getNode("plan_t", "c"))?.reuseThreadId).toBe("thr-r");
+      expectSqlFailure(db, rawRunning("plan_t", "d", "la_d", ", thread_id = 'thr-r'"), "T-N12");
+      expectSqlFailure(
+        db,
+        rawRunning("plan_t", "d", "la_d", ", reuse_thread_id = 'thr-r'"),
+        "T-N12",
+      );
+
+      expectSqlFailure(db, nodeSql("plan_t", "c", "thread_id = 'thr-other'"), "T-N13");
+      const mismatched = yield* Effect.flip(
+        store.plans.bindNodeExecution("plan_t", "c", {
+          launchAttemptId: "la_c",
+          threadId: "thr-other",
+          taskId: null,
+        }),
+      );
+      expect(mismatched._tag).toBe("OrchStoreError");
+      const bound = yield* store.plans.bindNodeExecution("plan_t", "c", {
+        launchAttemptId: "la_c",
+        threadId: "thr-r",
+        taskId: null,
+      });
+      expect(bound).toMatchObject({ threadId: "thr-r", reuseThreadId: "thr-r" });
+      expectSqlFailure(db, rawRunning("plan_t", "d", "la_d", ", thread_id = 'thr-r'"), "T-N12");
+
+      yield* store.plans.transitionNodeStatus("plan_t", "c", {
+        status: "failed",
+        notes: "done with it",
+      });
+      yield* store.plans.claimNode("plan_t", "d", claimInput("la_d", { threadId: "thr-r" }));
+      expect((yield* store.plans.getNode("plan_t", "d"))?.threadId).toBe("thr-r");
+    }),
+  ),
+);
+
+it.effect("limits review_slot to review nodes and one running node per slot (T-N14, IX-slot)", () =>
+  withRawFile((_filename, store, db) =>
+    Effect.gen(function* () {
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_slot",
+        rootThreadId: "root",
+        title: "Slots",
+        createdBy: "root",
+        nodes: [
+          { nodeId: "rv-a", title: "A", kind: "review", reviewSlot: "rev-a" },
+          { nodeId: "rv-b", title: "B", kind: "review", reviewSlot: "rev-a" },
+          { nodeId: "rv-c", title: "C", kind: "review" },
+          { nodeId: "lane", title: "Lane", kind: "lane", ownedFiles: ["src/l.ts"] },
+        ],
+      });
+      expectSqlFailure(db, nodeSql("plan_slot", "lane", "review_slot = 'rev-a'"), "T-N14");
+      expectSqlFailure(
+        db,
+        `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, review_slot, sort_key, revision, created_at, updated_at)
+        VALUES ('plan_slot', 'lane2', 'L', 'lane', 'pending', 'rev-a', 9, 1, 'x', 'x')`,
+        "T-N14",
+      );
+      expectSqlFailure(
+        db,
+        nodeSql("plan_slot", "rv-c", "review_slot = 'Rev A'"),
+        "CHECK constraint",
+      );
+      const moved = yield* store.plans.updateNode("plan_slot", "rv-c", { reviewSlot: "rev-b" });
+      expect(moved?.reviewSlot).toBe("rev-b");
+      const cleared = yield* store.plans.updateNode("plan_slot", "rv-c", { reviewSlot: null });
+      expect(cleared?.reviewSlot).toBeNull();
+
+      yield* store.plans.claimNode("plan_slot", "rv-a", claimInput("la_a"));
+      expectSqlFailure(db, rawRunning("plan_slot", "rv-b", "la_b"), "UNIQUE constraint failed");
+      const raced = yield* Effect.flip(
+        store.plans.claimNode("plan_slot", "rv-b", claimInput("la_b")),
+      );
+      expect(raced._tag).toBe("OrchStoreError");
+      db.exec(doneSql("plan_slot", "rv-a", "report"));
+      const claimed = yield* store.plans.claimNode("plan_slot", "rv-b", claimInput("la_b"));
+      expect(claimed?.status).toBe("running");
+    }),
+  ),
+);
+
+it.effect("keeps the done set down-closed on entry and exit (T-N15, T-N16)", () =>
+  withRawFile((_filename, store, db) =>
+    Effect.gen(function* () {
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_g",
+        rootThreadId: "root",
+        title: "Graph",
+        createdBy: "root",
+        nodes: ["a", "b", "c"].map((nodeId) => ({
+          nodeId,
+          title: nodeId,
+          kind: "review" as const,
+        })),
+        edges: [
+          { nodeId: "b", dependsOn: "a" },
+          { nodeId: "c", dependsOn: "a" },
+        ],
+      });
+      expectSqlFailure(db, doneSql("plan_g", "b", "direct"), "T-N15");
+      const doneA = yield* store.plans.transitionNodeStatus("plan_g", "a", {
+        status: "done",
+        doneVia: "direct",
+      });
+      expect(doneA?.doneVia).toBe("direct");
+      yield* store.plans.transitionNodeStatus("plan_g", "b", { status: "done", doneVia: "direct" });
+      yield* store.plans.claimNode("plan_g", "c", claimInput("la_c"));
+
+      const blocked = yield* Effect.flip(store.plans.transitionNodeToPending("plan_g", "a"));
+      expect(blocked._tag).toBe("OrchStoreError");
+      expectSqlFailure(db, nodeSql("plan_g", "a", "status = 'pending'"), "T-N16");
+      const reopenedB = yield* store.plans.transitionNodeToPending("plan_g", "b");
+      expect(reopenedB?.status).toBe("pending");
+      expectSqlFailure(db, nodeSql("plan_g", "a", "status = 'pending'"), "T-N16");
+      yield* store.plans.transitionNodeStatus("plan_g", "c", { status: "failed", notes: "n" });
+      const reopenedA = yield* store.plans.transitionNodeToPending("plan_g", "a");
+      expect(reopenedA).toMatchObject({ status: "pending", doneVia: null, attestedSha: null });
+    }),
+  ),
+);
+
+it.effect("allows attested_sha only on direct or report completion (T-N17)", () =>
+  withRawFile((_filename, store, db) =>
+    Effect.gen(function* () {
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_att",
+        rootThreadId: "root",
+        title: "Attested",
+        createdBy: "root",
+        nodes: ["direct", "report", "pending", "failed"].map((nodeId) => ({
+          nodeId,
+          title: nodeId,
+          kind: "review" as const,
+        })),
+      });
+      expectSqlFailure(
+        db,
+        `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, attested_sha, sort_key, revision, created_at, updated_at)
+        VALUES ('plan_att', 'ins', 'I', 'review', 'pending', '${SHA_A}', 9, 1, 'x', 'x')`,
+        "T-N17",
+      );
+      expectSqlFailure(db, nodeSql("plan_att", "pending", `attested_sha = '${SHA_A}'`), "T-N17");
+      expectSqlFailure(
+        db,
+        doneSql("plan_att", "pending", "direct", ", attested_sha = 'abc'"),
+        "CHECK constraint",
+      );
+      const direct = yield* store.plans.transitionNodeStatus("plan_att", "direct", {
+        status: "done",
+        doneVia: "direct",
+        attestedSha: SHA_A,
+      });
+      expect(direct).toMatchObject({ doneVia: "direct", attestedSha: SHA_A });
+      yield* store.plans.claimNode("plan_att", "report", claimInput("la_r"));
+      const report = yield* store.plans.transitionNodeStatus("plan_att", "report", {
+        status: "done",
+        doneVia: "report",
+        attestedSha: SHA_B,
+      });
+      expect(report).toMatchObject({ doneVia: "report", attestedSha: SHA_B });
+      yield* store.plans.claimNode("plan_att", "failed", claimInput("la_f"));
+      expectSqlFailure(
+        db,
+        nodeSql("plan_att", "failed", `status = 'failed', attested_sha = '${SHA_A}'`),
+        "T-N17",
+      );
+    }),
+  ),
+);
+
+it.effect("records immutable attempt windows and closes them on every exit from running", () =>
+  withRawFile((_filename, store, db) =>
+    Effect.gen(function* () {
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_att",
+        rootThreadId: "root",
+        title: "Attempts",
+        createdBy: "root",
+        nodes: [
+          { nodeId: "lane", title: "Lane", kind: "lane", ownedFiles: ["src/a.ts"] },
+          { nodeId: "other", title: "Other", kind: "lane", ownedFiles: ["src/o.ts"] },
+          { nodeId: "fo", title: "Verified", kind: "lane", ownedFiles: ["src/f.ts"] },
+          { nodeId: "rv", title: "Review", kind: "review" },
+        ],
+      });
+      const first = yield* store.plans.claimNode(
+        "plan_att",
+        "lane",
+        claimInput("la_1", { reuseThreadId: "thr-r", baseTree: TREE_A }),
+      );
+      expect(first).toMatchObject({ reuseThreadId: "thr-r", baseTree: TREE_A });
+      const [open] = yield* store.plans.listAttempts("plan_att", "lane");
+      expect(open).toEqual({
+        planId: "plan_att",
+        nodeId: "lane",
+        launchAttemptId: "la_1",
+        ownedFiles: ["src/a.ts"],
+        startedAt: first!.claimedAt,
+        endedAt: null,
+      });
+      yield* store.plans.updateNode("plan_att", "lane", { ownedFiles: ["src/changed.ts"] });
+      expect((yield* store.plans.listAttempts("plan_att", "lane"))[0]?.ownedFiles).toEqual([
+        "src/a.ts",
+      ]);
+
+      const reset = yield* store.plans.transitionNodeToPending("plan_att", "lane");
+      expect(reset).toMatchObject({
+        reuseThreadId: null,
+        baseTree: null,
+        doneVia: null,
+        attestedSha: null,
+      });
+      yield* store.plans.claimNode("plan_att", "lane", claimInput("la_2"));
+      const attempts = yield* store.plans.listAttempts("plan_att", "lane");
+      expect(attempts.map((a) => [a.launchAttemptId, a.endedAt === null])).toEqual([
+        ["la_1", false],
+        ["la_2", true],
+      ]);
+      expect(attempts[1]?.ownedFiles).toEqual(["src/changed.ts"]);
+
+      yield* store.plans.claimNode("plan_att", "other", claimInput("la_o"));
+      yield* store.plans.transitionNodeStatus("plan_att", "other", {
+        status: "failed",
+        notes: "boom",
+      });
+      yield* completeVerified(store, "plan_att", "fo", "la_fo");
+      yield* store.plans.claimNode("plan_att", "rv", claimInput("la_rv"));
+      yield* store.plans.transitionNodeStatus("plan_att", "rv", {
+        status: "done",
+        doneVia: "report",
+      });
+      const byNode = new Map<string, boolean>();
+      for (const attempt of yield* store.plans.listAttempts("plan_att")) {
+        byNode.set(`${attempt.nodeId}/${attempt.launchAttemptId}`, attempt.endedAt !== null);
+      }
+      expect([...byNode]).toEqual(
+        expect.arrayContaining([
+          ["lane/la_1", true],
+          ["lane/la_2", false],
+          ["other/la_o", true],
+          ["fo/la_fo", true],
+          ["rv/la_rv", true],
+        ]),
+      );
+
+      const everything = { excludeNodeId: "none", claimedAt: "0000", verifyTime: "9999" };
+      const ids = (rows: ReadonlyArray<{ readonly launchAttemptId: string }>) =>
+        rows.map((row) => row.launchAttemptId).toSorted();
+      expect(ids(yield* store.plans.listOverlappingAttempts("plan_att", everything))).toEqual([
+        "la_1",
+        "la_2",
+        "la_fo",
+        "la_o",
+        "la_rv",
+      ]);
+      expect(
+        ids(
+          yield* store.plans.listOverlappingAttempts("plan_att", {
+            ...everything,
+            excludeNodeId: "lane",
+          }),
+        ),
+      ).toEqual(["la_fo", "la_o", "la_rv"]);
+      expect(
+        ids(
+          yield* store.plans.listOverlappingAttempts("plan_att", {
+            ...everything,
+            verifyTime: "0000",
+          }),
+        ),
+      ).toEqual([]);
+      expect(
+        ids(
+          yield* store.plans.listOverlappingAttempts("plan_att", {
+            ...everything,
+            claimedAt: "9999",
+          }),
+        ),
+      ).toEqual(["la_2"]);
+      expect(yield* store.plans.closeAttempts("plan_att", "lane")).toBe(1);
+      expect(yield* store.plans.closeAttempts("plan_att", "lane")).toBe(0);
+
+      expectSqlFailure(
+        db,
+        `UPDATE fork_orch_plan_attempts SET owned_json = '[]' WHERE plan_id = 'plan_att' AND launch_attempt_id = 'la_1'`,
+        "T-A1",
+      );
+      expectSqlFailure(
+        db,
+        `UPDATE fork_orch_plan_attempts SET ended_at = NULL WHERE plan_id = 'plan_att' AND launch_attempt_id = 'la_1'`,
+        "T-A1",
+      );
+      expectSqlFailure(
+        db,
+        `UPDATE fork_orch_plan_attempts SET ended_at = 'later' WHERE plan_id = 'plan_att' AND launch_attempt_id = 'la_1'`,
+        "T-A1",
+      );
+      expectSqlFailure(
+        db,
+        `DELETE FROM fork_orch_plan_attempts WHERE plan_id = 'plan_att' AND launch_attempt_id = 'la_1'`,
+        "T-A1",
+      );
+    }),
+  ),
+);
+
+it.effect("freezes attempts of an archived plan (T-C5)", () =>
+  withRawFile((_filename, store, db) =>
+    Effect.gen(function* () {
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_arch",
+        rootThreadId: "root",
+        title: "Archive",
+        createdBy: "root",
+        nodes: [{ nodeId: "lane", title: "Lane", kind: "lane", ownedFiles: ["src/a.ts"] }],
+      });
+      db.exec(
+        `INSERT INTO fork_orch_plan_attempts (plan_id, node_id, launch_attempt_id, owned_json, started_at, ended_at)
+        VALUES ('plan_arch', 'lane', 'la_open', '[]', 'x', NULL)`,
+      );
+      yield* store.plans.archive("plan_arch", "owner_archive");
+      expectSqlFailure(
+        db,
+        `INSERT INTO fork_orch_plan_attempts (plan_id, node_id, launch_attempt_id, owned_json, started_at, ended_at)
+        VALUES ('plan_arch', 'lane', 'la_new', '[]', 'x', NULL)`,
+        "T-C5",
+      );
+      expectSqlFailure(
+        db,
+        `UPDATE fork_orch_plan_attempts SET ended_at = 'y' WHERE plan_id = 'plan_arch' AND launch_attempt_id = 'la_open'`,
+        "T-C5",
+      );
+      expectSqlFailure(
+        db,
+        `DELETE FROM fork_orch_plan_attempts WHERE plan_id = 'plan_arch' AND launch_attempt_id = 'la_open'`,
+        "plan invariant",
+      );
+    }),
+  ),
+);
+
+it.effect("reports threadEnded per attempt when a reviewer thread is reused across nodes", () =>
+  withRawFile((_filename, store, db) =>
+    Effect.gen(function* () {
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      yield* store.upsertMember({
+        threadId: "thr-rev",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        source: "delegate",
+      });
+      yield* store.plans.init({
+        planId: "plan_end",
+        rootThreadId: "root",
+        title: "Ended",
+        createdBy: "root",
+        nodes: [
+          { nodeId: "rv-a", title: "A", kind: "review" },
+          { nodeId: "rv-b", title: "B", kind: "review" },
+        ],
+      });
+      yield* store.plans.claimNode("plan_end", "rv-a", claimInput("la_a", { threadId: "thr-rev" }));
+      db.exec(nodeSql("plan_end", "rv-a", "claimed_at = '2026-01-01T00:00:00.000Z'"));
+      yield* store.plans.transitionNodeStatus("plan_end", "rv-a", {
+        status: "done",
+        doneVia: "report",
+      });
+      yield* store.plans.claimNode("plan_end", "rv-b", claimInput("la_b", { threadId: "thr-rev" }));
+      db.exec(nodeSql("plan_end", "rv-b", "claimed_at = '2026-01-03T00:00:00.000Z'"));
+      yield* store.markEnded("thr-rev", "2026-01-02T00:00:00.000Z");
+
+      const ended = (planView: {
+        readonly nodes: ReadonlyArray<{ nodeId: string; threadEnded: boolean }>;
+      }) => Object.fromEntries(planView.nodes.map((node) => [node.nodeId, node.threadEnded]));
+      expect(ended(yield* store.plans.getPlanView("root"))).toEqual({
+        "rv-a": true,
+        "rv-b": false,
+      });
+      db.exec(
+        "UPDATE fork_orch_members SET ended_at = '2026-01-04T00:00:00.000Z' WHERE thread_id = 'thr-rev'",
+      );
+      expect(ended(yield* store.plans.getPlanView("root"))).toEqual({ "rv-a": true, "rv-b": true });
     }),
   ),
 );

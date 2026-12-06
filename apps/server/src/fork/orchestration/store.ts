@@ -18,6 +18,7 @@ import { publishRevision } from "./revisionFeed.ts";
 import {
   makePlanQueries,
   PLAN_MIGRATION,
+  PLAN_V2_MIGRATION,
   planOutboxPrefixRange,
   type PlanQueries,
 } from "./planStore.ts";
@@ -853,6 +854,7 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   ],
   [8, QUESTION_MIGRATION],
   [9, DELEGATION_MIGRATION],
+  [10, PLAN_V2_MIGRATION],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];

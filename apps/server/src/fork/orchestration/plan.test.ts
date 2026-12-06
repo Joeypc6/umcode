@@ -890,7 +890,9 @@ describe("plan engine", () => {
     "fails closed when getThreadShell errors and rejects updatePlanNode races against concurrent claims/epochs",
     () => {
       resetPlanRuntimeForTests();
-      const world = new Phase3World().idle(ROOT).idle(CHILD);
+      const childB = `${CHILD}-b`;
+      const childC = `${CHILD}-c`;
+      const world = new Phase3World().idle(ROOT).idle(CHILD).idle(childB).idle(childC);
       let failShellRead = false;
       const flakeyThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
         getThreadShell: (id) =>
@@ -951,7 +953,7 @@ describe("plan engine", () => {
                       dispatchCommandId: "cmd-concurrent-1",
                       clientRequestAlias: null,
                       claimRootHead: null,
-                      threadId: CHILD,
+                      threadId: childB,
                       taskId: "task-child",
                     })
                     .pipe(Effect.orDie);
@@ -1014,7 +1016,7 @@ describe("plan engine", () => {
           dispatchCommandId: "cmd-old-c",
           clientRequestAlias: null,
           claimRootHead: null,
-          threadId: CHILD,
+          threadId: childC,
           taskId: "task-child",
         });
         let attemptLockCount = 0;
@@ -1033,7 +1035,7 @@ describe("plan engine", () => {
                       dispatchCommandId: "cmd-new-c",
                       clientRequestAlias: null,
                       claimRootHead: null,
-                      threadId: CHILD,
+                      threadId: childC,
                       taskId: "task-child",
                     })
                     .pipe(Effect.orDie);

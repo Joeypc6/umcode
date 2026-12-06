@@ -1945,6 +1945,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
             }
             const transitioned = yield* store.plans.transitionNodeStatus(plan.planId, node.nodeId, {
               status: "done",
+              doneVia: "report",
               ...(args.notes === undefined ? {} : { notes: args.notes }),
               ...guard,
             });

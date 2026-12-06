@@ -50,6 +50,7 @@ import { layerWithRoots } from "./testkit.ts";
 const ROOT = "thread:rec-root";
 const CHILD1 = "thread:rec-child-1";
 const CHILD2 = "thread:rec-child-2";
+const CHILD3 = "thread:rec-child-3";
 const decodePlanView = Schema.decodeEffect(PlanView);
 
 class FakeReceiptStore {
@@ -790,7 +791,7 @@ describe("plan claim recovery and server-owned dispatch", () => {
     () => {
       resetPlanRuntimeForTests();
       const PROJECT_ID = ProjectId.make("project:iso-check");
-      const world = new Phase3World().idle(ROOT).idle(CHILD1).idle(CHILD2);
+      const world = new Phase3World().idle(ROOT).idle(CHILD1).idle(CHILD2).idle(CHILD3);
       const receipts = new FakeReceiptStore();
       return Effect.gen(function* () {
         const { repoDir, wt1Dir } = yield* makeTempGitWorktree;
@@ -829,6 +830,7 @@ describe("plan claim recovery and server-owned dispatch", () => {
 
           // 1. Settlement bind with child on root/project checkout -> thread bound, worktreePath stays null.
           world.idle(CHILD1, { projectId: PROJECT_ID, worktreePath: repoDir } as never);
+          world.idle(CHILD3, { projectId: PROJECT_ID, worktreePath: repoDir } as never);
           yield* launchPlanNode({
             scope: makeScope("session-iso"),
             rootThreadId: ROOT,
@@ -870,14 +872,14 @@ describe("plan claim recovery and server-owned dispatch", () => {
             dispatchCommandId: "cmd-meta-iso",
             clientRequestAlias: null,
             claimRootHead: null,
-            threadId: CHILD1,
+            threadId: CHILD3,
             taskId: "task-meta",
           });
           yield* handlePlanMetadataUpdate({
             rootThreadId: ROOT,
             planId,
             nodeId: "lane-meta",
-            threadId: CHILD1,
+            threadId: CHILD3,
             worktreePath: repoDir,
           });
           expect((yield* store.plans.getNode(planId, "lane-meta"))?.worktreePath).toBeNull();
@@ -885,7 +887,7 @@ describe("plan claim recovery and server-owned dispatch", () => {
             rootThreadId: ROOT,
             planId,
             nodeId: "lane-meta",
-            threadId: CHILD1,
+            threadId: CHILD3,
             worktreePath: wt1Dir,
           });
           expect((yield* store.plans.getNode(planId, "lane-meta"))?.worktreePath).toBeNull();
@@ -1186,13 +1188,14 @@ describe("plan claim recovery and server-owned dispatch", () => {
     () => {
       resetPlanRuntimeForTests();
       const PROJECT_ID = ProjectId.make("project:fail-root-rec");
-      const world = new Phase3World().idle(ROOT).idle(CHILD1).idle(CHILD2);
+      const world = new Phase3World().idle(ROOT).idle(CHILD1).idle(CHILD2).idle(CHILD3);
       const receipts = new FakeReceiptStore();
       return Effect.gen(function* () {
         const { repoDir, wt1Dir } = yield* makeTempGitWorktree;
         world.idle(ROOT, { projectId: PROJECT_ID, worktreePath: repoDir } as never);
         world.idle(CHILD1, { projectId: PROJECT_ID, worktreePath: wt1Dir } as never);
         world.idle(CHILD2, { projectId: PROJECT_ID, worktreePath: wt1Dir } as never);
+        world.idle(CHILD3, { projectId: PROJECT_ID, worktreePath: wt1Dir } as never);
 
         let failRootShell = false;
         const flakeyThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
@@ -1266,14 +1269,14 @@ describe("plan claim recovery and server-owned dispatch", () => {
             dispatchCommandId: "cmd-rf-meta",
             clientRequestAlias: null,
             claimRootHead: null,
-            threadId: CHILD1,
+            threadId: CHILD3,
             taskId: "task-meta",
           });
           yield* handlePlanMetadataUpdate({
             rootThreadId: ROOT,
             planId,
             nodeId: "lane-meta",
-            threadId: CHILD1,
+            threadId: CHILD3,
             worktreePath: wt1Dir,
           });
           expect((yield* store.plans.getNode(planId, "lane-meta"))?.worktreePath).toBeNull();

@@ -653,6 +653,249 @@ export const PLAN_MIGRATION: ReadonlyArray<string> = [
   END`,
 ];
 
+const shaColumnCheck = (column: string) =>
+  `CHECK (${column} IS NULL OR (length(${column}) IN (40,64) AND ${column} NOT GLOB '*[^0-9a-f]*'))`;
+
+const stampExistsForVerify = `NEW.stamp_id IS NOT NULL AND EXISTS (
+  SELECT 1
+  FROM fork_orch_plan_stamps s
+  JOIN fork_orch_plans p ON p.plan_id = s.plan_id
+  WHERE s.plan_id = NEW.plan_id
+    AND s.node_id = NEW.node_id
+    AND s.stamp_id = NEW.stamp_id
+    AND s.launch_attempt_id = NEW.launch_attempt_id
+    AND s.worktree_path = NEW.worktree_path
+    AND s.base_commit_sha = NEW.base_commit_sha
+    AND s.verified_head_sha = NEW.verified_head_sha
+    AND s.policy_revision = p.policy_revision
+    AND s.base_tree IS NEW.base_tree
+    AND (
+      (p.workspace_path IS NULL AND s.evidence_kind = 'commit')
+      OR (p.workspace_path IS NOT NULL AND s.evidence_kind = 'tree' AND NEW.base_tree IS NOT NULL)
+    )
+)`;
+
+export const PLAN_V2_MIGRATION: ReadonlyArray<string> = [
+  `DROP TRIGGER fork_orch_plan_nodes_tc1_upd`,
+  `ALTER TABLE fork_orch_plans ADD COLUMN workspace_path TEXT
+    CHECK (workspace_path IS NULL OR length(workspace_path) BETWEEN 1 AND 1024)`,
+  `ALTER TABLE fork_orch_plans ADD COLUMN workspace_common_dir TEXT
+    CHECK (workspace_common_dir IS NULL OR length(workspace_common_dir) BETWEEN 1 AND 1024)`,
+  `ALTER TABLE fork_orch_plans ADD COLUMN ambient_json TEXT NOT NULL DEFAULT '[]'
+    CHECK (length(ambient_json) <= 4000)`,
+  `ALTER TABLE fork_orch_plan_nodes ADD COLUMN done_via TEXT
+    CHECK (done_via IS NULL OR done_via IN ('verify','report','direct','decision'))`,
+  `ALTER TABLE fork_orch_plan_nodes ADD COLUMN attested_sha TEXT ${shaColumnCheck("attested_sha")}`,
+  `ALTER TABLE fork_orch_plan_nodes ADD COLUMN review_slot TEXT
+    CHECK (review_slot IS NULL OR (length(review_slot) BETWEEN 1 AND 48 AND review_slot NOT GLOB '*[^a-z0-9._:-]*'))`,
+  `ALTER TABLE fork_orch_plan_nodes ADD COLUMN reuse_thread_id TEXT`,
+  `ALTER TABLE fork_orch_plan_nodes ADD COLUMN base_tree TEXT ${shaColumnCheck("base_tree")}`,
+  `ALTER TABLE fork_orch_plan_stamps ADD COLUMN evidence_kind TEXT NOT NULL DEFAULT 'commit'
+    CHECK (evidence_kind IN ('commit','tree'))`,
+  `ALTER TABLE fork_orch_plan_stamps ADD COLUMN base_tree TEXT`,
+  `ALTER TABLE fork_orch_plan_stamps ADD COLUMN verified_commit_sha TEXT`,
+  `CREATE TABLE fork_orch_plan_attempts (
+    plan_id           TEXT NOT NULL REFERENCES fork_orch_plans (plan_id),
+    node_id           TEXT NOT NULL,
+    launch_attempt_id TEXT NOT NULL,
+    owned_json        TEXT NOT NULL CHECK (length(owned_json) <= 24000),
+    started_at        TEXT NOT NULL,
+    ended_at          TEXT,
+    PRIMARY KEY (plan_id, launch_attempt_id)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX fork_orch_plan_attempts_node ON fork_orch_plan_attempts (plan_id, node_id)`,
+  `UPDATE fork_orch_plan_nodes SET done_via = CASE
+      WHEN kind = 'decision' THEN 'decision'
+      WHEN stamp_id IS NOT NULL THEN 'verify'
+      ELSE 'report' END
+    WHERE status = 'done'`,
+  `UPDATE fork_orch_plan_nodes SET reuse_thread_id = COALESCE(thread_id, last_thread_id)
+    WHERE status = 'running' AND dispatch_command_id LIKE 'plan-reuse:%'`,
+  `INSERT INTO fork_orch_plan_attempts (plan_id, node_id, launch_attempt_id, owned_json, started_at, ended_at)
+    SELECT plan_id, node_id, launch_attempt_id, owned_json, claimed_at, NULL
+    FROM fork_orch_plan_nodes WHERE status = 'running' AND launch_attempt_id IS NOT NULL`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tc1_upd BEFORE UPDATE ON fork_orch_plan_nodes
+  WHEN EXISTS (SELECT 1 FROM fork_orch_plans WHERE plan_id = OLD.plan_id AND state = 'archived')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-C1 cannot modify nodes of an archived plan');
+  END`,
+  `DROP TRIGGER fork_orch_plan_nodes_tn7`,
+  `DROP TRIGGER fork_orch_plan_nodes_tn8`,
+  `DROP TRIGGER fork_orch_plan_stamps_ts2`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn7 BEFORE UPDATE OF status ON fork_orch_plan_nodes
+  WHEN OLD.status <> 'done' AND NEW.status = 'done'
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N7 completion requires a legal done_via, prior status and evidence')
+    WHERE NOT COALESCE((
+      (NEW.kind = 'decision' AND NEW.done_via IS 'decision' AND OLD.status = 'pending')
+      OR (NEW.kind <> 'decision' AND NEW.owned_json = '[]' AND (
+        (NEW.done_via IS 'report' AND OLD.status = 'running')
+        OR (NEW.done_via IS 'direct' AND OLD.status = 'pending')
+      ))
+      OR (NEW.kind <> 'decision' AND NEW.owned_json <> '[]' AND (
+        (NEW.done_via IS 'verify' AND OLD.status = 'running' AND (${stampExistsForVerify}))
+        OR (
+          NEW.done_via IS 'direct' AND OLD.status = 'pending' AND OLD.launch_count = 0
+          AND NOT EXISTS (
+            SELECT 1 FROM fork_orch_plan_attempts a
+            WHERE a.plan_id = NEW.plan_id AND a.node_id = NEW.node_id
+          )
+        )
+      ))
+    ), 0);
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn8 BEFORE UPDATE ON fork_orch_plan_nodes
+  WHEN OLD.status = 'done' AND NEW.status = 'done' AND (
+    NEW.stamp_id IS NOT OLD.stamp_id
+    OR NEW.verified_head_sha IS NOT OLD.verified_head_sha
+    OR NEW.base_commit_sha IS NOT OLD.base_commit_sha
+    OR NEW.base_source IS NOT OLD.base_source
+    OR NEW.launch_attempt_id IS NOT OLD.launch_attempt_id
+    OR NEW.thread_id IS NOT OLD.thread_id
+    OR NEW.worktree_path IS NOT OLD.worktree_path
+    OR NEW.owned_json IS NOT OLD.owned_json
+    OR NEW.produces_json IS NOT OLD.produces_json
+    OR NEW.consumes_json IS NOT OLD.consumes_json
+    OR NEW.done_via IS NOT OLD.done_via
+    OR NEW.attested_sha IS NOT OLD.attested_sha
+    OR NEW.review_slot IS NOT OLD.review_slot
+    OR NEW.base_tree IS NOT OLD.base_tree
+    OR NEW.reuse_thread_id IS NOT OLD.reuse_thread_id
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N8 done node evidence and contract fields are immutable');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn12 BEFORE UPDATE OF status, thread_id, reuse_thread_id ON fork_orch_plan_nodes
+  WHEN NEW.status = 'running' AND (NEW.thread_id IS NOT NULL OR NEW.reuse_thread_id IS NOT NULL)
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N12 thread is already held or reserved by another running node')
+    WHERE EXISTS (
+      SELECT 1
+      FROM fork_orch_plan_nodes o
+      JOIN fork_orch_plans p ON p.plan_id = o.plan_id
+      WHERE p.state = 'active'
+        AND o.status = 'running'
+        AND NOT (o.plan_id = NEW.plan_id AND o.node_id = NEW.node_id)
+        AND (
+          (NEW.thread_id IS NOT NULL AND (o.thread_id = NEW.thread_id OR o.reuse_thread_id = NEW.thread_id))
+          OR (NEW.reuse_thread_id IS NOT NULL AND (o.thread_id = NEW.reuse_thread_id OR o.reuse_thread_id = NEW.reuse_thread_id))
+        )
+    );
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn13 BEFORE UPDATE OF thread_id, reuse_thread_id ON fork_orch_plan_nodes
+  WHEN NEW.reuse_thread_id IS NOT NULL AND NEW.thread_id IS NOT NULL AND NEW.thread_id <> NEW.reuse_thread_id
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N13 a reuse claim can only bind the thread it reserved');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn14_ins BEFORE INSERT ON fork_orch_plan_nodes
+  WHEN NEW.review_slot IS NOT NULL AND NEW.kind <> 'review'
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N14 review_slot is only valid on review nodes');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn14_upd BEFORE UPDATE OF review_slot ON fork_orch_plan_nodes
+  WHEN NEW.review_slot IS NOT NULL AND NEW.kind <> 'review'
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N14 review_slot is only valid on review nodes');
+  END`,
+  `CREATE UNIQUE INDEX fork_orch_plan_nodes_running_slot ON fork_orch_plan_nodes (plan_id, review_slot)
+    WHERE review_slot IS NOT NULL AND status = 'running'`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn15 BEFORE UPDATE OF status ON fork_orch_plan_nodes
+  WHEN NEW.status = 'done' AND OLD.status <> 'done' AND EXISTS (
+    SELECT 1
+    FROM fork_orch_plan_edges e
+    JOIN fork_orch_plan_nodes d ON d.plan_id = e.plan_id AND d.node_id = e.depends_on
+    WHERE e.plan_id = NEW.plan_id AND e.node_id = NEW.node_id AND d.status <> 'done'
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N15 cannot complete a node while a prerequisite is not done');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn16 BEFORE UPDATE OF status ON fork_orch_plan_nodes
+  WHEN OLD.status = 'done' AND NEW.status <> 'done' AND EXISTS (
+    SELECT 1
+    FROM fork_orch_plan_edges e
+    JOIN fork_orch_plan_nodes d ON d.plan_id = e.plan_id AND d.node_id = e.node_id
+    WHERE e.plan_id = OLD.plan_id AND e.depends_on = OLD.node_id AND d.status IN ('running', 'done')
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N16 cannot reopen a node while a dependent is running or done');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn17_ins BEFORE INSERT ON fork_orch_plan_nodes
+  WHEN NEW.attested_sha IS NOT NULL AND NOT (NEW.status = 'done' AND COALESCE(NEW.done_via, '') IN ('direct', 'report'))
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N17 attested_sha only on direct or report completion');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn17_upd BEFORE UPDATE OF status, done_via, attested_sha ON fork_orch_plan_nodes
+  WHEN NEW.attested_sha IS NOT NULL AND NOT (NEW.status = 'done' AND COALESCE(NEW.done_via, '') IN ('direct', 'report'))
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N17 attested_sha only on direct or report completion');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_stamps_ts2 BEFORE INSERT ON fork_orch_plan_stamps
+  WHEN NOT EXISTS (
+    SELECT 1
+    FROM fork_orch_plans p
+    JOIN fork_orch_plan_nodes n ON n.plan_id = p.plan_id
+    WHERE p.plan_id = NEW.plan_id
+      AND p.state = 'active'
+      AND n.node_id = NEW.node_id
+      AND n.status = 'running'
+      AND n.launch_attempt_id IS NOT NULL
+      AND n.worktree_path IS NOT NULL
+      AND n.base_commit_sha IS NOT NULL
+      AND n.launch_attempt_id = NEW.launch_attempt_id
+      AND n.worktree_path = NEW.worktree_path
+      AND n.base_commit_sha = NEW.base_commit_sha
+      AND (
+        (p.workspace_path IS NULL
+          AND NEW.evidence_kind = 'commit'
+          AND NEW.base_tree IS NULL
+          AND NEW.verified_commit_sha IS NULL)
+        OR (p.workspace_path IS NOT NULL
+          AND NEW.evidence_kind = 'tree'
+          AND NEW.base_tree IS NOT NULL
+          AND NEW.base_tree = n.base_tree
+          AND NEW.verified_commit_sha IS NOT NULL)
+      )
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-S2 stamp requires active plan, matching running node and workspace-mode evidence');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_attempts_ta1_upd BEFORE UPDATE ON fork_orch_plan_attempts
+  WHEN NOT (
+    OLD.ended_at IS NULL AND NEW.ended_at IS NOT NULL
+    AND NEW.plan_id = OLD.plan_id
+    AND NEW.node_id = OLD.node_id
+    AND NEW.launch_attempt_id = OLD.launch_attempt_id
+    AND NEW.owned_json = OLD.owned_json
+    AND NEW.started_at = OLD.started_at
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-A1 attempts are append-only except closing an open window');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_attempts_ta1_del BEFORE DELETE ON fork_orch_plan_attempts
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-A1 attempts cannot be deleted');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_attempts_tc5_ins BEFORE INSERT ON fork_orch_plan_attempts
+  WHEN EXISTS (SELECT 1 FROM fork_orch_plans WHERE plan_id = NEW.plan_id AND state = 'archived')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-C5 cannot modify attempts of an archived plan');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_attempts_tc5_upd BEFORE UPDATE ON fork_orch_plan_attempts
+  WHEN EXISTS (SELECT 1 FROM fork_orch_plans WHERE plan_id = OLD.plan_id AND state = 'archived')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-C5 cannot modify attempts of an archived plan');
+  END`,
+  `CREATE TRIGGER fork_orch_plan_attempts_tc5_del BEFORE DELETE ON fork_orch_plan_attempts
+  WHEN EXISTS (SELECT 1 FROM fork_orch_plans WHERE plan_id = OLD.plan_id AND state = 'archived')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-C5 cannot modify attempts of an archived plan');
+  END`,
+];
+
+export type PlanDoneVia = "verify" | "report" | "direct" | "decision";
+
+export type PlanEvidenceKind = "commit" | "tree";
+
 export interface PlanRow {
   readonly planId: string;
   readonly rootThreadId: string;
@@ -668,6 +911,9 @@ export interface PlanRow {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly archivedAt: string | null;
+  readonly workspacePath: string | null;
+  readonly workspaceCommonDir: string | null;
+  readonly ambientFiles: ReadonlyArray<string>;
 }
 
 export interface PlanNodeRow {
@@ -696,6 +942,11 @@ export interface PlanNodeRow {
   readonly baseSource: PlanBaseSource | null;
   readonly stampId: number | null;
   readonly verifiedHeadSha: string | null;
+  readonly doneVia: PlanDoneVia | null;
+  readonly attestedSha: string | null;
+  readonly reviewSlot: string | null;
+  readonly reuseThreadId: string | null;
+  readonly baseTree: string | null;
   readonly artifactPath: string | null;
   readonly notes: string | null;
   readonly sortKey: number;
@@ -762,6 +1013,18 @@ export interface PlanStampRow {
   readonly statsJson: string;
   readonly verifiedBy: string;
   readonly verifiedAt: string;
+  readonly evidenceKind: PlanEvidenceKind;
+  readonly baseTree: string | null;
+  readonly verifiedCommitSha: string | null;
+}
+
+export interface PlanAttemptRow {
+  readonly planId: string;
+  readonly nodeId: string;
+  readonly launchAttemptId: string;
+  readonly ownedFiles: ReadonlyArray<string>;
+  readonly startedAt: string;
+  readonly endedAt: string | null;
 }
 
 export interface PendingDecisionHold {
@@ -788,7 +1051,7 @@ export interface PlanSnapshot {
   readonly findings: ReadonlyArray<PlanFindingRow>;
   readonly decisions: ReadonlyArray<PlanDecisionRow>;
   readonly stamps: ReadonlyArray<PlanStampRow>;
-  readonly endedThreadIds: ReadonlySet<string>;
+  readonly endedNodeIds: ReadonlySet<string>;
 }
 
 export interface PlanNodeCreateInput {
@@ -802,6 +1065,7 @@ export interface PlanNodeCreateInput {
   readonly artifactPath?: string | null | undefined;
   readonly notes?: string | null | undefined;
   readonly sortKey?: number | undefined;
+  readonly reviewSlot?: string | null | undefined;
 }
 
 export interface PlanInitInput {
@@ -810,6 +1074,9 @@ export interface PlanInitInput {
   readonly title: string;
   readonly createdBy: string;
   readonly policy?: Policy | undefined;
+  readonly workspacePath?: string | null | undefined;
+  readonly workspaceCommonDir?: string | null | undefined;
+  readonly ambientFiles?: ReadonlyArray<string> | undefined;
   readonly nodes?: ReadonlyArray<PlanNodeCreateInput> | undefined;
   readonly edges?:
     | ReadonlyArray<{ readonly nodeId: string; readonly dependsOn: string }>
@@ -829,6 +1096,7 @@ export interface PlanNodePatchInput {
   readonly artifactPath?: string | null | undefined;
   readonly notes?: string | null | undefined;
   readonly sortKey?: number | undefined;
+  readonly reviewSlot?: string | null | undefined;
   readonly expectedStatus?: PlanNodeStatus | undefined;
   readonly expectedAttemptId?: string | null | undefined;
   readonly expectedEpoch?: number | undefined;
@@ -844,6 +1112,8 @@ export interface PlanNodeClaimInput {
   readonly worktreePath?: string | null | undefined;
   readonly baseCommitSha?: string | null | undefined;
   readonly baseSource?: PlanBaseSource | null | undefined;
+  readonly reuseThreadId?: string | null | undefined;
+  readonly baseTree?: string | null | undefined;
 }
 
 export interface PlanNodeBindInput {
@@ -864,8 +1134,7 @@ export interface PlanNodePinBaseInput {
   readonly allowOverwriteUnknown?: boolean | undefined;
 }
 
-export interface PlanNodeTransitionInput {
-  readonly status: Exclude<PlanNodeStatus, "running">;
+interface PlanNodeTransitionBase {
   readonly notes?: string | null | undefined;
   readonly stampId?: number | null | undefined;
   readonly verifiedHeadSha?: string | null | undefined;
@@ -873,6 +1142,16 @@ export interface PlanNodeTransitionInput {
   readonly expectedAttemptId?: string | null | undefined;
   readonly expectedEpoch?: number | undefined;
 }
+
+export type PlanNodeTransitionInput = PlanNodeTransitionBase &
+  (
+    | {
+        readonly status: "done";
+        readonly doneVia: PlanDoneVia;
+        readonly attestedSha?: string | null | undefined;
+      }
+    | { readonly status: Exclude<PlanNodeStatus, "running" | "done"> }
+  );
 
 export interface PlanFindingCreateInput {
   readonly source: string;
@@ -921,6 +1200,9 @@ export interface PlanStampAppendInput {
   readonly changedCount: number;
   readonly statsJson: string;
   readonly verifiedBy: string;
+  readonly evidenceKind?: PlanEvidenceKind | undefined;
+  readonly baseTree?: string | null | undefined;
+  readonly verifiedCommitSha?: string | null | undefined;
 }
 
 interface PlanDb {
@@ -938,6 +1220,9 @@ interface PlanDb {
   readonly created_at: string;
   readonly updated_at: string;
   readonly archived_at: string | null;
+  readonly workspace_path: string | null;
+  readonly workspace_common_dir: string | null;
+  readonly ambient_json: string;
 }
 
 interface PlanNodeDb {
@@ -966,6 +1251,11 @@ interface PlanNodeDb {
   readonly base_source: PlanBaseSource | null;
   readonly stamp_id: number | null;
   readonly verified_head_sha: string | null;
+  readonly done_via: PlanDoneVia | null;
+  readonly attested_sha: string | null;
+  readonly review_slot: string | null;
+  readonly reuse_thread_id: string | null;
+  readonly base_tree: string | null;
   readonly artifact_path: string | null;
   readonly notes: string | null;
   readonly sort_key: number;
@@ -1032,6 +1322,18 @@ interface PlanStampDb {
   readonly stats_json: string;
   readonly verified_by: string;
   readonly verified_at: string;
+  readonly evidence_kind: PlanEvidenceKind;
+  readonly base_tree: string | null;
+  readonly verified_commit_sha: string | null;
+}
+
+interface PlanAttemptDb {
+  readonly plan_id: string;
+  readonly node_id: string;
+  readonly launch_attempt_id: string;
+  readonly owned_json: string;
+  readonly started_at: string;
+  readonly ended_at: string | null;
 }
 
 interface PendingDecisionHoldDb {
@@ -1093,6 +1395,9 @@ const toPlan = (row: PlanDb): PlanRow => ({
   createdAt: row.created_at,
   updatedAt: row.updated_at,
   archivedAt: row.archived_at,
+  workspacePath: row.workspace_path,
+  workspaceCommonDir: row.workspace_common_dir,
+  ambientFiles: parseStringArray(row.ambient_json),
 });
 
 const toNode = (row: PlanNodeDb): PlanNodeRow => ({
@@ -1121,6 +1426,11 @@ const toNode = (row: PlanNodeDb): PlanNodeRow => ({
   baseSource: row.base_source,
   stampId: row.stamp_id,
   verifiedHeadSha: row.verified_head_sha,
+  doneVia: row.done_via,
+  attestedSha: row.attested_sha,
+  reviewSlot: row.review_slot,
+  reuseThreadId: row.reuse_thread_id,
+  baseTree: row.base_tree,
   artifactPath: row.artifact_path,
   notes: row.notes,
   sortKey: row.sort_key,
@@ -1187,6 +1497,18 @@ const toStamp = (row: PlanStampDb): PlanStampRow => ({
   statsJson: row.stats_json,
   verifiedBy: row.verified_by,
   verifiedAt: row.verified_at,
+  evidenceKind: row.evidence_kind,
+  baseTree: row.base_tree,
+  verifiedCommitSha: row.verified_commit_sha,
+});
+
+const toAttempt = (row: PlanAttemptDb): PlanAttemptRow => ({
+  planId: row.plan_id,
+  nodeId: row.node_id,
+  launchAttemptId: row.launch_attempt_id,
+  ownedFiles: parseStringArray(row.owned_json),
+  startedAt: row.started_at,
+  endedAt: row.ended_at,
 });
 
 const truncateCodeUnits = (
@@ -1219,7 +1541,7 @@ const numericSuffix = (id: string): number => Number(id.slice(1));
 
 export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
   if (snapshot === null) return emptyPlanView();
-  const { plan, nodes, edges, findings, decisions, stamps, endedThreadIds } = snapshot;
+  const { plan, nodes, edges, findings, decisions, stamps, endedNodeIds } = snapshot;
 
   const sortedNodes = [...nodes].toSorted((a, b) =>
     a.sortKey !== b.sortKey ? a.sortKey - b.sortKey : compareUtf8(a.nodeId, b.nodeId),
@@ -1300,7 +1622,7 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
       launchCount: node.launchCount,
       threadId: node.threadId,
       taskId: node.taskId === null ? null : formatPlanViewTaskId(node.taskId),
-      threadEnded: node.threadId !== null && endedThreadIds.has(node.threadId),
+      threadEnded: node.threadId !== null && endedNodeIds.has(node.nodeId),
       worktreeBound: node.worktreePath !== null,
       baseCommitSha: node.baseCommitSha,
       baseSource: node.baseSource,
@@ -1518,14 +1840,14 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
   const insertNodeSql = (planId: string, input: PlanNodeCreateInput, sortKey: number, at: string) =>
     sql`INSERT INTO fork_orch_plan_nodes (
       plan_id, node_id, title, kind, status, allow_empty, owned_json, produces_json, consumes_json,
-      artifact_path, notes, sort_key, revision, created_at, updated_at
+      artifact_path, notes, review_slot, sort_key, revision, created_at, updated_at
     ) VALUES (
       ${planId}, ${input.nodeId}, ${input.title}, ${input.kind}, 'pending',
       ${input.allowEmpty === true ? 1 : 0},
       ${encodeJson(input.ownedFiles ?? [])},
       ${encodeJson(input.produces ?? [])},
       ${encodeJson(input.consumes ?? [])},
-      ${input.artifactPath ?? null}, ${input.notes ?? null},
+      ${input.artifactPath ?? null}, ${input.notes ?? null}, ${input.reviewSlot ?? null},
       ${sortKey}, 1, ${at}, ${at}
     )`;
 
@@ -1542,10 +1864,13 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     const policy = input.policy ?? DEFAULT_POLICY;
     yield* sql`INSERT INTO fork_orch_plans (
       plan_id, root_thread_id, title, state, archive_reason, policy_json, policy_revision,
-      next_finding, next_decision, revision, created_by, created_at, updated_at, archived_at
+      next_finding, next_decision, revision, created_by, created_at, updated_at, archived_at,
+      workspace_path, workspace_common_dir, ambient_json
     ) VALUES (
       ${input.planId}, ${input.rootThreadId}, ${input.title}, 'active', NULL,
-      ${encodeJson(policy)}, 1, 1, 1, 1, ${input.createdBy}, ${at}, ${at}, NULL
+      ${encodeJson(policy)}, 1, 1, 1, 1, ${input.createdBy}, ${at}, ${at}, NULL,
+      ${input.workspacePath ?? null}, ${input.workspaceCommonDir ?? null},
+      ${encodeJson(input.ambientFiles ?? [])}
     )`;
     const nodes = input.nodes ?? [];
     for (let i = 0; i < nodes.length; i++) {
@@ -1558,6 +1883,12 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     }
     return (yield* readPlan(input.planId))!;
   });
+
+  const closeAttemptsSql = (planId: string, nodeId: string, at: string) =>
+    sql<{ readonly launch_attempt_id: string }>`UPDATE fork_orch_plan_attempts
+      SET ended_at = ${at}
+      WHERE plan_id = ${planId} AND node_id = ${nodeId} AND ended_at IS NULL
+      RETURNING launch_attempt_id`.pipe(Effect.map((rows) => rows.length));
 
   const resetNodeToPendingSql = Effect.fn("PlanStore.resetNodeToPendingSql")(function* (
     planId: string,
@@ -1591,6 +1922,10 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         base_source = NULL,
         stamp_id = NULL,
         verified_head_sha = NULL,
+        done_via = NULL,
+        attested_sha = NULL,
+        reuse_thread_id = NULL,
+        base_tree = NULL,
         started_at = NULL,
         finished_at = NULL,
         notes = CASE WHEN ${setNotes ? 1 : 0} = 1 THEN ${options?.notes ?? null} ELSE notes END,
@@ -1602,7 +1937,9 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         AND (${hasExpectedAttempt ? 1 : 0} = 0 OR launch_attempt_id IS ${expectedAttempt})
         AND (${expectedEpoch} IS NULL OR dispatch_epoch = ${expectedEpoch})
       RETURNING *`;
-    return rows[0] === undefined ? null : toNode(rows[0]);
+    if (rows[0] === undefined) return null;
+    yield* closeAttemptsSql(planId, nodeId, at);
+    return toNode(rows[0]);
   });
 
   const get = (planId: string): StoreResult<PlanRow | null> =>
@@ -1814,6 +2151,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             artifact_path = ${patch.artifactPath !== undefined ? patch.artifactPath : current.artifactPath},
             notes = ${patch.notes !== undefined ? patch.notes : current.notes},
             sort_key = ${patch.sortKey ?? current.sortKey},
+            review_slot = ${patch.reviewSlot !== undefined ? patch.reviewSlot : current.reviewSlot},
             revision = revision + 1,
             updated_at = ${at}
           WHERE plan_id = ${planId}
@@ -1882,6 +2220,9 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             const setNotes = input.notes !== undefined;
             const setStamp = input.stampId !== undefined;
             const setHead = input.verifiedHeadSha !== undefined;
+            const isDone = input.status === "done";
+            const doneVia = input.status === "done" ? input.doneVia : null;
+            const attestedSha = input.status === "done" ? (input.attestedSha ?? null) : null;
             const setFinished = input.status === "done" || input.status === "failed";
             const expectedStatus = input.expectedStatus ?? null;
             const hasExpectedAttempt = input.expectedAttemptId !== undefined;
@@ -1892,6 +2233,8 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
                 notes = CASE WHEN ${setNotes ? 1 : 0} = 1 THEN ${input.notes ?? null} ELSE notes END,
                 stamp_id = CASE WHEN ${setStamp ? 1 : 0} = 1 THEN ${input.stampId ?? null} ELSE stamp_id END,
                 verified_head_sha = CASE WHEN ${setHead ? 1 : 0} = 1 THEN ${input.verifiedHeadSha ?? null} ELSE verified_head_sha END,
+                done_via = CASE WHEN ${isDone ? 1 : 0} = 1 THEN ${doneVia} ELSE NULL END,
+                attested_sha = CASE WHEN ${isDone ? 1 : 0} = 1 THEN ${attestedSha} ELSE NULL END,
                 finished_at = CASE WHEN ${setFinished ? 1 : 0} = 1 THEN ${at} ELSE finished_at END,
                 revision = revision + 1,
                 updated_at = ${at}
@@ -1902,6 +2245,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
                 AND (${expectedEpoch} IS NULL OR dispatch_epoch = ${expectedEpoch})
               RETURNING *`;
             if (rows[0] === undefined) return null;
+            yield* closeAttemptsSql(planId, nodeId, at);
             yield* bumpPlanSql(planId, at);
             return toNode(rows[0]);
           }),
@@ -1930,6 +2274,8 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             worktree_path = ${input.worktreePath ?? null},
             base_commit_sha = ${input.baseCommitSha ?? null},
             base_source = ${input.baseSource ?? null},
+            reuse_thread_id = ${input.reuseThreadId ?? null},
+            base_tree = ${input.baseTree ?? null},
             stamp_id = NULL,
             verified_head_sha = NULL,
             started_at = ${at},
@@ -1939,6 +2285,11 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
           WHERE plan_id = ${planId} AND node_id = ${nodeId} AND status = 'pending'
           RETURNING *`;
         if (rows[0] === undefined) return null;
+        yield* sql`INSERT INTO fork_orch_plan_attempts (
+            plan_id, node_id, launch_attempt_id, owned_json, started_at, ended_at
+          ) VALUES (
+            ${planId}, ${nodeId}, ${input.launchAttemptId}, ${rows[0].owned_json}, ${at}, NULL
+          )`;
         yield* bumpPlanSql(planId, at);
         return toNode(rows[0]);
       }),
@@ -2275,7 +2626,8 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
           if (rows.length > 0) deferredActual.push(findingId);
         }
         yield* sql`UPDATE fork_orch_plan_nodes SET
-            status = 'done', finished_at = ${at}, revision = revision + 1, updated_at = ${at}
+            status = 'done', done_via = 'decision', finished_at = ${at},
+            revision = revision + 1, updated_at = ${at}
           WHERE plan_id = ${planId} AND node_id = ${current.nodeId}`;
         yield* bumpPlanSql(planId, at);
         return {
@@ -2402,12 +2754,13 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         }>`INSERT OR IGNORE INTO fork_orch_plan_stamps (
           plan_id, node_id, stamp_id, launch_attempt_id, worktree_path, base_commit_sha,
           verified_head_sha, diff_hash, policy_revision, changed_count, stats_json,
-          verified_by, verified_at
+          verified_by, verified_at, evidence_kind, base_tree, verified_commit_sha
         ) VALUES (
           ${planId}, ${nodeId}, ${stampId}, ${input.launchAttemptId}, ${input.worktreePath},
           ${input.baseCommitSha}, ${input.verifiedHeadSha}, ${input.diffHash},
           ${input.policyRevision}, ${input.changedCount}, ${input.statsJson},
-          ${input.verifiedBy}, ${at}
+          ${input.verifiedBy}, ${at}, ${input.evidenceKind ?? "commit"}, ${input.baseTree ?? null},
+          ${input.verifiedCommitSha ?? null}
         ) RETURNING stamp_id`;
         const [resolved] = yield* sql<PlanStampDb>`SELECT * FROM fork_orch_plan_stamps
           WHERE plan_id = ${planId}
@@ -2462,6 +2815,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
               stamp_id = ${stampId},
               verified_head_sha = ${verifiedHeadSha},
               status = 'done',
+              done_via = 'verify',
               finished_at = ${at},
               revision = revision + 1,
               updated_at = ${at}
@@ -2475,9 +2829,48 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             WHERE plan_id = ${planId} AND node_id = ${nodeId}
             RETURNING *`;
         if (rows[0] === undefined) return null;
+        if (markDone) yield* closeAttemptsSql(planId, nodeId, at);
         yield* bumpPlanSql(planId, at);
         return toNode(rows[0]);
       }),
+    );
+
+  const listAttempts = (
+    planId: string,
+    nodeId?: string,
+  ): StoreResult<ReadonlyArray<PlanAttemptRow>> =>
+    query(
+      "Could not list plan attempts.",
+      nodeId === undefined
+        ? sql<PlanAttemptDb>`SELECT * FROM fork_orch_plan_attempts WHERE plan_id = ${planId}
+            ORDER BY started_at, launch_attempt_id`.pipe(Effect.map((rows) => rows.map(toAttempt)))
+        : sql<PlanAttemptDb>`SELECT * FROM fork_orch_plan_attempts
+            WHERE plan_id = ${planId} AND node_id = ${nodeId}
+            ORDER BY started_at, launch_attempt_id`.pipe(Effect.map((rows) => rows.map(toAttempt))),
+    );
+
+  const listOverlappingAttempts = (
+    planId: string,
+    window: {
+      readonly excludeNodeId: string;
+      readonly claimedAt: string;
+      readonly verifyTime: string;
+    },
+  ): StoreResult<ReadonlyArray<PlanAttemptRow>> =>
+    query(
+      "Could not list overlapping plan attempts.",
+      sql<PlanAttemptDb>`SELECT * FROM fork_orch_plan_attempts
+        WHERE plan_id = ${planId}
+          AND node_id <> ${window.excludeNodeId}
+          AND started_at <= ${window.verifyTime}
+          AND (ended_at IS NULL OR ended_at >= ${window.claimedAt})
+        ORDER BY started_at, launch_attempt_id`.pipe(Effect.map((rows) => rows.map(toAttempt))),
+    );
+
+  const closeAttempts = (planId: string, nodeId: string): StoreResult<number> =>
+    query(
+      "Could not close plan attempts.",
+      Effect.flatMap(now, (at) => closeAttemptsSql(planId, nodeId, at)),
     );
 
   const abandonDecisionOutbox = (
@@ -2503,9 +2896,9 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         JOIN fork_orch_plan_nodes n
           ON n.plan_id = s.plan_id AND n.node_id = s.node_id AND n.stamp_id = s.stamp_id
         WHERE s.plan_id = ${plan.planId}`,
-        sql<{ readonly thread_id: string }>`SELECT m.thread_id FROM fork_orch_members m
+        sql<{ readonly node_id: string }>`SELECT n.node_id FROM fork_orch_members m
         JOIN fork_orch_plan_nodes n ON n.thread_id = m.thread_id
-        WHERE n.plan_id = ${plan.planId} AND m.ended_at IS NOT NULL`,
+        WHERE n.plan_id = ${plan.planId} AND m.ended_at IS NOT NULL AND m.ended_at >= n.claimed_at`,
       ],
     );
     return {
@@ -2515,7 +2908,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       findings: findingRows.map(toFinding),
       decisions: decisionRows.map(toDecision),
       stamps: stampRows.map(toStamp),
-      endedThreadIds: new Set(endedRows.map((row) => row.thread_id)),
+      endedNodeIds: new Set(endedRows.map((row) => row.node_id)),
     } satisfies PlanSnapshot;
   });
 
@@ -2584,6 +2977,9 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     listStamps,
     countStamps,
     attachStampToNode,
+    listAttempts,
+    listOverlappingAttempts,
+    closeAttempts,
     abandonDecisionOutbox,
     getSnapshot,
     getActiveSnapshot,

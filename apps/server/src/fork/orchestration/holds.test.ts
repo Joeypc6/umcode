@@ -357,7 +357,10 @@ it.effect(
       expect(note!.updatedAt >= latestPlan.updatedAt).toBe(true);
 
       // Resolving removes the plan_decision hold, yet quiet tree STILL emits status note because plan is active.
-      yield* store.plans.transitionNodeStatus(plan.planId, "n1", { status: "done" });
+      yield* store.plans.transitionNodeStatus(plan.planId, "n1", {
+        status: "done",
+        doneVia: "direct",
+      });
       yield* store.plans.resolveDecision(plan.planId, created.decision.decisionId, {
         answer: "yes",
         optionId: null,
