@@ -159,6 +159,85 @@ it.effect("keeps a completed member with an open flag or question when history i
   }).pipe(Effect.provide(env(fake)));
 });
 
+it.effect("keeps an older live agent when more than the read limit of history is newer", () => {
+  const fake = new FakeWorld();
+  fake.add("root");
+  fake.child("root", "zold", "task-zold");
+  fake.threads.get("root")!.tasks[0]!.status = "completed";
+  fake.child("zold", "zlive", "task-zlive");
+  const count = 1_005;
+  for (let index = 0; index < count; index++) fake.add(`m${index}`, { parent: "root" });
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const seed = (threadId: string, parentThreadId: string, depth: number, taskId?: string) =>
+      store.upsertMember({
+        threadId,
+        rootThreadId: "root",
+        parentThreadId,
+        depth,
+        kind: "subagent",
+        ...(taskId === undefined ? {} : { taskId }),
+        source: "delegate",
+      });
+    yield* seed("zold", "root", 1, "task-zold");
+    yield* store.markEnded("zold", "2026-01-01T00:00:00.000Z");
+    yield* seed("zlive", "zold", 2, "task-zlive");
+    for (let index = 0; index < count; index++) {
+      yield* seed(`m${index}`, "root", 1);
+      yield* store.markEnded(`m${index}`, "2026-01-01T00:00:00.000Z");
+    }
+    const tree = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
+    const ids = tree.nodes.map((node) => node.threadId as string);
+    expect(ids).toHaveLength(TREE_NODE_LIMIT);
+    expect(tree.truncated).toBe(true);
+    expect(ids).toEqual(expect.arrayContaining(["root", "zold", "zlive"]));
+    expect(tree.nodes.find((node) => node.threadId === "zlive")?.status).toBe("working");
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("keeps a live grandchild when flagged completed children could fill the cap", () => {
+  const fake = new FakeWorld();
+  fake.add("root");
+  const flagged = TREE_NODE_LIMIT - 1;
+  for (let index = 0; index < flagged; index++) fake.add(`m${index}`, { parent: "root" });
+  fake.child("m0", "live", "task-live");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    for (let index = 0; index < flagged; index++) {
+      yield* store.upsertMember({
+        threadId: `m${index}`,
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        source: "delegate",
+      });
+      yield* store.markEnded(`m${index}`, "2026-01-01T00:00:00.000Z");
+      yield* store.todos.raiseFlag({
+        threadId: `m${index}`,
+        kind: "silent_exit",
+        episode: "e1",
+        detail: {},
+        raisedAt: "2026-01-01T00:00:00.000Z",
+      } as never);
+    }
+    yield* store.upsertMember({
+      threadId: "live",
+      rootThreadId: "root",
+      parentThreadId: "m0",
+      depth: 2,
+      kind: "subagent",
+      taskId: "task-live",
+      source: "delegate",
+    });
+    const tree = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
+    const ids = tree.nodes.map((node) => node.threadId as string);
+    expect(ids).toHaveLength(TREE_NODE_LIMIT);
+    expect(ids).toEqual(expect.arrayContaining(["root", "m0", "live"]));
+    expect(tree.nodes.find((node) => node.threadId === "live")?.status).toBe("working");
+  }).pipe(Effect.provide(env(fake)));
+});
+
 it.effect("keeps a finished member in the tree from its stored row", () => {
   const fake = new FakeWorld();
   fake.add("root");

@@ -212,6 +212,7 @@ export interface OrchestratorMcpServiceShape {
   readonly cancelTask: (
     scope: McpInvocationScope,
     input: OrchestratorMcpTaskCancelInput,
+    options?: { readonly requireLive?: boolean },
   ) => Effect.Effect<OrchestratorMcpTaskCancelResult, OrchestratorMcpFailure>;
   readonly createThreads: (
     scope: McpInvocationScope,
@@ -3247,226 +3248,229 @@ const make = Effect.gen(function* () {
       const scope = yield* requireThreadScope(callerScope, "task_status");
       return yield* readTask(scope, taskId, false, true);
     }),
-    cancelTask: Effect.fn("OrchestratorMcpService.cancelTask")(function* (callerScope, input) {
-      const scope = yield* requireThreadScope(callerScope, "task_cancel");
-      const current = yield* readTask(scope, input.taskId);
-      const childThreadId = current.childThreadId;
-      if (childThreadId === null) {
-        // The task runs in a linked environment: its thread there is stopped through the link.
-        const subagents = yield* loadTasks(scope.thread.threadId, [input.taskId]);
-        const remoteTask = subagents.find(
-          (task) =>
-            task.id === input.taskId &&
-            task.origin === "app_owned" &&
-            task.remoteChild !== undefined,
-        );
-        if (remoteTask === undefined) {
-          return yield* taskNotFound(scope, input.taskId);
-        }
-        return yield* remoteDelegation.cancel(scope, remoteTask, input);
-      }
-      const key = yield* requestKey(input.clientRequestId);
-      const parentProjection = yield* loadThreadRecords(scope.thread.threadId, []);
-      // Cancelling stops the child and every task under it, each a write to a
-      // thread its user may have raised above the parent's modes since it was
-      // delegated. All of them are checked before anything is stopped.
-      const assertStoppable = Effect.fn("OrchestratorMcpService.assertStoppable")(function* (
-        threadId: ThreadId,
-      ): Effect.fn.Return<void, OrchestratorMcpFailure> {
-        const shell = yield* threadManagement
-          .getThreadShell(threadId)
-          .pipe(Effect.mapError(threadManagementFailure));
-        if (shell !== null && shell.deletedAt === null) {
-          yield* resolveRuntimeMode(parentProjection.thread.runtimeMode, shell.runtimeMode);
-          yield* resolveInteractionMode(
-            parentProjection.thread.interactionMode,
-            shell.interactionMode,
+    cancelTask: Effect.fn("OrchestratorMcpService.cancelTask")(
+      function* (callerScope, input, options) {
+        const scope = yield* requireThreadScope(callerScope, "task_cancel");
+        const current = yield* readTask(scope, input.taskId);
+        const childThreadId = current.childThreadId;
+        if (childThreadId === null) {
+          // The task runs in a linked environment: its thread there is stopped through the link.
+          const subagents = yield* loadTasks(scope.thread.threadId, [input.taskId]);
+          const remoteTask = subagents.find(
+            (task) =>
+              task.id === input.taskId &&
+              task.origin === "app_owned" &&
+              task.remoteChild !== undefined,
           );
+          if (remoteTask === undefined) {
+            return yield* taskNotFound(scope, input.taskId);
+          }
+          return yield* remoteDelegation.cancel(scope, remoteTask, input);
         }
-        const childThreadIds = yield* threadManagement
-          .listAppOwnedChildThreadIds(threadId)
-          .pipe(Effect.mapError(threadManagementFailure));
-        for (const childThreadId of childThreadIds) {
-          yield* assertStoppable(childThreadId);
-        }
-      });
-      yield* assertStoppable(childThreadId);
-      const parentTask = (yield* loadTasks(scope.thread.threadId, [input.taskId])).find(
-        (task) => task.id === input.taskId && task.origin === "app_owned",
-      );
-      const disposeCompletionDelivery =
-        parentTask?.completionDelivery?.state === "disposed"
-          ? Effect.void
-          : threadManagement
+        const key = yield* requestKey(input.clientRequestId);
+        const parentProjection = yield* loadThreadRecords(scope.thread.threadId, []);
+        // Cancelling stops the child and every task under it, each a write to a
+        // thread its user may have raised above the parent's modes since it was
+        // delegated. All of them are checked before anything is stopped.
+        const assertStoppable = Effect.fn("OrchestratorMcpService.assertStoppable")(function* (
+          threadId: ThreadId,
+        ): Effect.fn.Return<void, OrchestratorMcpFailure> {
+          const shell = yield* threadManagement
+            .getThreadShell(threadId)
+            .pipe(Effect.mapError(threadManagementFailure));
+          if (shell !== null && shell.deletedAt === null) {
+            yield* resolveRuntimeMode(parentProjection.thread.runtimeMode, shell.runtimeMode);
+            yield* resolveInteractionMode(
+              parentProjection.thread.interactionMode,
+              shell.interactionMode,
+            );
+          }
+          const childThreadIds = yield* threadManagement
+            .listAppOwnedChildThreadIds(threadId)
+            .pipe(Effect.mapError(threadManagementFailure));
+          for (const childThreadId of childThreadIds) {
+            yield* assertStoppable(childThreadId);
+          }
+        });
+        yield* assertStoppable(childThreadId);
+        const parentTask = (yield* loadTasks(scope.thread.threadId, [input.taskId])).find(
+          (task) => task.id === input.taskId && task.origin === "app_owned",
+        );
+        const disposeCompletionDelivery =
+          parentTask?.completionDelivery?.state === "disposed"
+            ? Effect.void
+            : threadManagement
+                .dispatch({
+                  type: "delegated_task.completion-delivery.dispose",
+                  commandId: stableCommandId({
+                    scope,
+                    requestKey: key,
+                    operation: "cancel-task-completion-delivery",
+                  }),
+                  parentThreadId: scope.thread.threadId,
+                  taskId: input.taskId,
+                })
+                .pipe(
+                  Effect.asVoid,
+                  Effect.mapError((error) =>
+                    failure(
+                      "orchestration_error",
+                      `Unable to dispose delegated task ${input.taskId} completion delivery: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                    ),
+                  ),
+                );
+        const stopChild = Effect.gen(function* () {
+          const commandId = stableCommandId({ scope, requestKey: key, operation: "cancel-task" });
+          const reason = agentStopReason(input.reason);
+          const command = {
+            type: "thread.stop" as const,
+            commandId,
+            threadId: childThreadId,
+            stopDelegatedTasks: false,
+            reason,
+          };
+          yield* threadManagement
+            .cancelDelegatedTask({
+              parentThreadId: scope.thread.threadId,
+              taskId: input.taskId,
+              ...(options?.requireLive === true ? { requireLive: true } : {}),
+              command,
+              stopDescendants: (remoteDispatch) =>
+                threadManagement.stopDelegatedTasks({
+                  threadId: childThreadId,
+                  commandId,
+                  reason,
+                  remoteDispatch,
+                }),
+            })
+            .pipe(
+              Effect.mapError((error) =>
+                failure(
+                  "task_not_cancellable",
+                  `Unable to stop delegated task ${input.taskId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                ),
+              ),
+            );
+          const stopped = yield* threadManagement
+            .getThreadRecords(childThreadId, ["runs", "messages"], { messageRoles: ["user"] })
+            .pipe(Effect.mapError(threadManagementFailure));
+          const parentMessageIds = new Set(
+            stopped.messages
+              .filter((message) => message.senderThreadId === scope.thread.threadId)
+              .map((message) => message.id),
+          );
+          for (const run of stopped.runs) {
+            if (
+              run.status !== "queued" ||
+              (run.delegatedTaskId !== input.taskId &&
+                run.id !== current.childRunId &&
+                !parentMessageIds.has(run.userMessageId))
+            )
+              continue;
+            // Stop preserves the queue for Resume. Cancelling a task must also
+            // remove its queued turns, including the parent's follow-ups and held ones.
+            yield* threadManagement
               .dispatch({
-                type: "delegated_task.completion-delivery.dispose",
+                type: "queued-run.cancel",
                 commandId: stableCommandId({
                   scope,
                   requestKey: key,
-                  operation: "cancel-task-completion-delivery",
+                  operation: `cancel-task-queued-run:${run.id}`,
                 }),
-                parentThreadId: scope.thread.threadId,
-                taskId: input.taskId,
-              })
-              .pipe(
-                Effect.asVoid,
-                Effect.mapError((error) =>
-                  failure(
-                    "orchestration_error",
-                    `Unable to dispose delegated task ${input.taskId} completion delivery: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                  ),
-                ),
-              );
-      const stopChild = Effect.gen(function* () {
-        const commandId = stableCommandId({ scope, requestKey: key, operation: "cancel-task" });
-        const reason = agentStopReason(input.reason);
-        const command = {
-          type: "thread.stop" as const,
-          commandId,
-          threadId: childThreadId,
-          stopDelegatedTasks: false,
-          reason,
-        };
-        yield* threadManagement
-          .cancelDelegatedTask({
-            parentThreadId: scope.thread.threadId,
-            taskId: input.taskId,
-            command,
-            stopDescendants: (remoteDispatch) =>
-              threadManagement.stopDelegatedTasks({
                 threadId: childThreadId,
-                commandId,
-                reason,
-                remoteDispatch,
-              }),
-          })
-          .pipe(
-            Effect.mapError((error) =>
-              failure(
-                "task_not_cancellable",
-                `Unable to stop delegated task ${input.taskId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                runId: run.id,
+              })
+              .pipe(Effect.mapError(threadManagementFailure));
+          }
+        });
+        // Checked above; a user raising one of these threads meanwhile is
+        // caught again under that thread's lock, which leaves it running.
+        const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
+        const stopWithinLimit = stopChild.pipe(
+          Effect.provideService(DispatchModeLimit, {
+            runtimeMode: parentProjection.thread.runtimeMode,
+            interactionMode: parentProjection.thread.interactionMode,
+            refused,
+          }),
+          Effect.catch((error) =>
+            Effect.flatMap(Ref.get(refused), (refusal) =>
+              Effect.fail(
+                refusal === undefined
+                  ? error
+                  : failure(
+                      refusal.mode === "runtime"
+                        ? "runtime_mode_escalation_denied"
+                        : "interaction_mode_escalation_denied",
+                      `Thread ${refusal.threadId} now runs in ${refusal.runtimeMode}/${refusal.interactionMode} mode, above this thread's; its user changed it while the task was being cancelled.`,
+                    ),
               ),
             ),
-          );
-        const stopped = yield* threadManagement
-          .getThreadRecords(childThreadId, ["runs", "messages"], { messageRoles: ["user"] })
-          .pipe(Effect.mapError(threadManagementFailure));
-        const parentMessageIds = new Set(
-          stopped.messages
-            .filter((message) => message.senderThreadId === scope.thread.threadId)
-            .map((message) => message.id),
-        );
-        for (const run of stopped.runs) {
-          if (
-            run.status !== "queued" ||
-            (run.delegatedTaskId !== input.taskId &&
-              run.id !== current.childRunId &&
-              !parentMessageIds.has(run.userMessageId))
-          )
-            continue;
-          // Stop preserves the queue for Resume. Cancelling a task must also
-          // remove its queued turns, including the parent's follow-ups and held ones.
-          yield* threadManagement
-            .dispatch({
-              type: "queued-run.cancel",
-              commandId: stableCommandId({
-                scope,
-                requestKey: key,
-                operation: `cancel-task-queued-run:${run.id}`,
-              }),
-              threadId: childThreadId,
-              runId: run.id,
-            })
-            .pipe(Effect.mapError(threadManagementFailure));
-        }
-      });
-      // Checked above; a user raising one of these threads meanwhile is
-      // caught again under that thread's lock, which leaves it running.
-      const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
-      const stopWithinLimit = stopChild.pipe(
-        Effect.provideService(DispatchModeLimit, {
-          runtimeMode: parentProjection.thread.runtimeMode,
-          interactionMode: parentProjection.thread.interactionMode,
-          refused,
-        }),
-        Effect.catch((error) =>
-          Effect.flatMap(Ref.get(refused), (refusal) =>
-            Effect.fail(
-              refusal === undefined
-                ? error
-                : failure(
-                    refusal.mode === "runtime"
-                      ? "runtime_mode_escalation_denied"
-                      : "interaction_mode_escalation_denied",
-                    `Thread ${refusal.threadId} now runs in ${refusal.runtimeMode}/${refusal.interactionMode} mode, above this thread's; its user changed it while the task was being cancelled.`,
-                  ),
-            ),
           ),
-        ),
-      );
-      // A follow-up that lost its child run stays running on the parent, while its
-      // status here comes from the child's last run. Stop on the parent cancels that task.
-      const cancelOrphan = Effect.gen(function* () {
-        if (parentTask?.runId == null || !isOrchestrationV2WorkActive(parentTask.status))
-          return false;
-        yield* threadManagement.dispatch({
-          type: "subagent.stop",
-          commandId: stableCommandId({
-            scope,
-            requestKey: key,
-            operation: "cancel-task-orphan",
-          }),
-          threadId: scope.thread.threadId,
-          runId: parentTask.runId,
-          subagentId: parentTask.id,
-        });
-        const { subagents } = yield* threadManagement.getThreadRecords(
-          scope.thread.threadId,
-          ["subagents"],
-          { subagentIds: [input.taskId] },
         );
-        return subagents.some((task) => task.id === input.taskId && task.status === "cancelled");
-      }).pipe(Effect.mapError(threadManagementFailure));
-      if (isTerminalTaskStatus(current.status)) {
-        // The child can still run work for another turn, so it is stopped either way.
+        // A follow-up that lost its child run stays running on the parent, while its
+        // status here comes from the child's last run. Stop on the parent cancels that task.
+        const cancelOrphan = Effect.gen(function* () {
+          if (parentTask?.runId == null || !isOrchestrationV2WorkActive(parentTask.status))
+            return false;
+          yield* threadManagement.dispatch({
+            type: "subagent.stop",
+            commandId: stableCommandId({
+              scope,
+              requestKey: key,
+              operation: "cancel-task-orphan",
+            }),
+            threadId: scope.thread.threadId,
+            runId: parentTask.runId,
+            subagentId: parentTask.id,
+          });
+          const { subagents } = yield* threadManagement.getThreadRecords(
+            scope.thread.threadId,
+            ["subagents"],
+            { subagentIds: [input.taskId] },
+          );
+          return subagents.some((task) => task.id === input.taskId && task.status === "cancelled");
+        }).pipe(Effect.mapError(threadManagementFailure));
+        if (isTerminalTaskStatus(current.status)) {
+          // The child can still run work for another turn, so it is stopped either way.
+          yield* stopWithinLimit;
+          const cancelled = yield* cancelOrphan;
+          yield* disposeCompletionDelivery;
+          return {
+            taskId: input.taskId,
+            status: cancelled ? "cancelled" : current.status,
+          } satisfies OrchestratorMcpTaskCancelResult;
+        }
+        const child = yield* loadThreadRecords(childThreadId, ["runs"]);
+        if (
+          current.workState !== "waiting_for_children" &&
+          ThreadManagementService.latestActiveRun(child) === undefined &&
+          !child.runs.some(
+            (run) =>
+              run.status === "queued" &&
+              (run.delegatedTaskId === input.taskId || run.id === current.childRunId),
+          )
+        ) {
+          if (yield* cancelOrphan) return { taskId: input.taskId, status: "cancelled" };
+          return yield* failure(
+            "task_not_cancellable",
+            `Delegated task ${input.taskId} has no interruptible child run.`,
+          );
+        }
         yield* stopWithinLimit;
-        const cancelled = yield* cancelOrphan;
-        yield* disposeCompletionDelivery;
+        yield* disposeCompletionDelivery.pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("orchestrator-mcp.cancel-task.delivery-dispose-failed", {
+              taskId: input.taskId,
+              cause,
+            }),
+          ),
+        );
         return {
           taskId: input.taskId,
-          status: cancelled ? "cancelled" : current.status,
-        } satisfies OrchestratorMcpTaskCancelResult;
-      }
-      const child = yield* loadThreadRecords(childThreadId, ["runs"]);
-      if (
-        current.workState !== "waiting_for_children" &&
-        ThreadManagementService.latestActiveRun(child) === undefined &&
-        !child.runs.some(
-          (run) =>
-            run.status === "queued" &&
-            (run.delegatedTaskId === input.taskId || run.id === current.childRunId),
-        )
-      ) {
-        if (yield* cancelOrphan) return { taskId: input.taskId, status: "cancelled" };
-        return yield* failure(
-          "task_not_cancellable",
-          `Delegated task ${input.taskId} has no interruptible child run.`,
-        );
-      }
-      yield* stopWithinLimit;
-      yield* disposeCompletionDelivery.pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("orchestrator-mcp.cancel-task.delivery-dispose-failed", {
-            taskId: input.taskId,
-            cause,
-          }),
-        ),
-      );
-      return {
-        taskId: input.taskId,
-        status: "cancel_requested",
-      };
-    }),
+          status: "cancel_requested",
+        };
+      },
+    ),
     createThreads: Effect.fn("OrchestratorMcpService.createThreads")(
       function* (callerScope, input) {
         const { scope, parent } = yield* loadThreadCaller(callerScope, "create_threads");

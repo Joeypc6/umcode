@@ -993,6 +993,7 @@ describe("OrchestratorMcpService", () => {
         providerTurns: [],
         runtimeRequests: [],
       } as unknown as OrchestrationV2ThreadProjection;
+      const requireLives: Array<boolean | undefined> = [];
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         NodeCrypto.layer,
@@ -1006,8 +1007,11 @@ describe("OrchestratorMcpService", () => {
               Effect.andThen(Effect.fail(new Error("simulated stop failure") as never)),
             ),
           stopDelegatedTasks: () => Effect.void,
-          cancelDelegatedTask: ({ command, stopDescendants }) =>
-            stopDescendants(() => Effect.die("No remote descendants in this test")).pipe(
+          cancelDelegatedTask: ({ command, stopDescendants, requireLive }) =>
+            Effect.sync(() => void requireLives.push(requireLive)).pipe(
+              Effect.andThen(
+                stopDescendants(() => Effect.die("No remote descendants in this test")),
+              ),
               Effect.andThen(Ref.update(dispatched, (commands) => [...commands, command])),
               Effect.andThen(
                 Effect.fail(
@@ -1057,6 +1061,14 @@ describe("OrchestratorMcpService", () => {
           (yield* Ref.get(dispatched)).map((command) => (command as { type: string }).type),
           ["thread.stop"],
         );
+        yield* service
+          .cancelTask(
+            scope,
+            { taskId, clientRequestId: "cancel-failed-task-live" },
+            { requireLive: true },
+          )
+          .pipe(Effect.flip);
+        assert.deepEqual(requireLives, [undefined, true]);
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
     }),
   );

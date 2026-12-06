@@ -66,7 +66,10 @@ const memberDepth = (row: MemberRow | null) => (row === null ? 0 : row.depth);
 export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeRequest) {
   const store = yield* OrchStore;
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  const members = yield* store.membersOfRoot(request.rootThreadId, { limit: MEMBER_READ_LIMIT });
+  const members = yield* store.membersOfRoot(request.rootThreadId, {
+    limit: MEMBER_READ_LIMIT,
+    liveFirst: true,
+  });
   const byThread = new Map(members.map((row) => [row.threadId, row] as const));
   const children = new Map<string, Array<string>>();
   for (const row of members) {
@@ -162,7 +165,7 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
   return { nodes: nodes.filter((node): node is TreeNode => node !== null), truncated, active };
 });
 
-/** Live members, members with open questions or flags and their ancestors go first; history fills what is left, shallow and newest first. */
+/** Tier 1: the scope and live members; tier 2: members with open questions or flags; tier 3: history, shallow and newest first. Each tier brings its ancestors, and one that does not fit whole is skipped. */
 const pickWithinLimit = Effect.fn("OrchTree.pick")(function* (input: {
   readonly store: OrchStore["Service"];
   readonly wanted: ReadonlyArray<string>;
@@ -173,25 +176,23 @@ const pickWithinLimit = Effect.fn("OrchTree.pick")(function* (input: {
   const { store, wanted, scopeThreadId, byThread, questioned } = input;
   const inScope = new Set(wanted);
   const flagged = new Set((yield* store.todos.openFlags(wanted)).map((flag) => flag.threadId));
-  const keep = new Set<string>([scopeThreadId]);
-  for (const id of wanted) {
-    const row = byThread.get(id);
-    if (row?.endedAt !== null && !questioned.has(id) && !flagged.has(id)) continue;
-    let cursor: string | undefined = id;
-    while (cursor !== undefined && inScope.has(cursor) && !keep.has(cursor)) {
-      keep.add(cursor);
-      cursor = byThread.get(cursor)?.parentThreadId;
-    }
-  }
   const chosen = new Set<string>();
-  for (const id of wanted) {
-    if (chosen.size >= TREE_NODE_LIMIT) break;
-    if (keep.has(id)) chosen.add(id);
-  }
-  for (const id of wanted) {
-    if (chosen.size >= TREE_NODE_LIMIT) break;
-    chosen.add(id);
-  }
+  const take = (id: string) => {
+    const chain: Array<string> = [];
+    for (
+      let cursor: string | undefined = id;
+      cursor !== undefined && inScope.has(cursor) && !chosen.has(cursor);
+      cursor = byThread.get(cursor)?.parentThreadId
+    ) {
+      chain.push(cursor);
+    }
+    if (chosen.size + chain.length > TREE_NODE_LIMIT) return;
+    for (const link of chain) chosen.add(link);
+  };
+  take(scopeThreadId);
+  for (const id of wanted) if (byThread.get(id)?.endedAt === null) take(id);
+  for (const id of wanted) if (questioned.has(id) || flagged.has(id)) take(id);
+  for (const id of wanted) take(id);
   return wanted.filter((id) => chosen.has(id));
 });
 

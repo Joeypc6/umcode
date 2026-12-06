@@ -1650,3 +1650,90 @@ it.effect("refuses to stop a direct child whose live record already finished", (
     expect(barrierOver("lead")).toBeUndefined();
   }).pipe(Effect.provide(env(fake)));
 });
+
+const startScript = (callerThreadId: string, key: string) =>
+  Effect.gen(function* () {
+    const jobs = yield* WorkflowsJobStore;
+    yield* jobs.admit({
+      startKey: key,
+      hostVersion: 1,
+      callerThreadId,
+      projectId: "project",
+      payloadJson: JSON.stringify({ runtimeMode: "full-access", interactionMode: "default" }),
+    });
+    yield* jobs.started(key, `run-${key}`);
+  });
+
+it.effect(
+  "retires the cascade journal after a direct Stop and spares a script started later",
+  () => {
+    const fake = tree();
+    const stopped: Array<string> = [];
+    const { run } = recorder();
+    return Effect.gen(function* () {
+      const store = yield* seed;
+      yield* withScript("lead", { runtimeMode: "full-access", interactionMode: "default" });
+      yield* forkCancelTask(scopeOf("root"), cancelInput("task-lead"), run);
+      expect(stopped).toEqual(["run-lead"]);
+      expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+      yield* startScript("lead", "later");
+      expect(yield* drainPendingCascades()).toBe(0);
+      expect(stopped).toEqual(["run-lead"]);
+    }).pipe(Effect.provide(Layer.mergeAll(env(fake, true), workflowsSpy(stopped))));
+  },
+);
+
+it.effect("retries a failed direct-Stop cascade against its snapshot only", () => {
+  const fake = tree();
+  const stopped: Array<string> = [];
+  let failing = true;
+  const flaky = Layer.mock(Workflows)({
+    cancel: (runId: string) =>
+      failing ? Effect.die("workflow engine down") : Effect.sync(() => void stopped.push(runId)),
+  });
+  const { run } = recorder();
+  return Effect.gen(function* () {
+    const store = yield* seed;
+    yield* withScript("lead", { runtimeMode: "full-access", interactionMode: "default" });
+    yield* forkCancelTask(scopeOf("root"), cancelInput("task-lead"), run);
+    expect(stopped).toEqual([]);
+    expect((yield* store.metaWithPrefix("cascade:")).length).toBe(1);
+    yield* startScript("lead", "later");
+    failing = false;
+    expect(yield* drainPendingCascades()).toBe(0);
+    expect(stopped).toEqual(["run-lead"]);
+    expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+  }).pipe(Effect.provide(Layer.mergeAll(env(fake, true), flaky)));
+});
+
+it.effect("hands requireLive to upstream and leaves nothing behind when upstream refuses", () => {
+  const fake = tree();
+  const options: Array<unknown> = [];
+  const refuse = (
+    _scope: McpInvocationContext.McpInvocationScope,
+    _input: OrchestratorMcpTaskCancelInput,
+    option?: { readonly requireLive?: boolean },
+  ) => {
+    options.push(option);
+    return Effect.fail(
+      new OrchestratorMcpFailure({
+        code: "task_not_cancellable",
+        message: "no longer active",
+      }) as never,
+    );
+  };
+  return Effect.gen(function* () {
+    const store = yield* seed;
+    for (const taskId of ["task-lead", "task-worker"]) {
+      const refused = yield* forkCancelTask(scopeOf("root"), cancelInput(taskId), refuse, {
+        requireLive: true,
+      }).pipe(Effect.flip);
+      expect(refused.code).toBe("task_not_cancellable");
+    }
+    expect(options).toEqual([{ requireLive: true }, { requireLive: true }]);
+    expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+    expect(fake.sent).toHaveLength(0);
+    expect(barrierOver("lead")).toBeUndefined();
+    expect(barrierOver("worker")).toBeUndefined();
+  }).pipe(Effect.provide(env(fake)));
+});

@@ -195,9 +195,14 @@ const ownerScopeOf = (
   },
 });
 
+export interface CancelOptions {
+  readonly requireLive?: boolean;
+}
+
 export type RunCancel = (
   scope: McpInvocationContext.McpInvocationScope,
   input: OrchestratorMcpTaskCancelInput,
+  options?: CancelOptions,
 ) => Effect.Effect<OrchestratorMcpTaskCancelResult, OrchestratorMcpFailure>;
 
 let cancelRunner: RunCancel | undefined;
@@ -634,6 +639,7 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
   readonly prepared?: boolean | undefined;
   readonly persisted?: PersistedCascadePlan | undefined;
   readonly sweepPending?: boolean | undefined;
+  readonly bound?: boolean | undefined;
   readonly activate?: (() => Effect.Effect<boolean, OrchStoreError>) | undefined;
   readonly discard?: (() => Effect.Effect<boolean, OrchStoreError>) | undefined;
   readonly recordPlan?:
@@ -670,22 +676,26 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
     }
     if (input.activate !== undefined && !(yield* input.activate())) return true;
   }
-  yield* closeSubtree(input.childThreadId, [], QUESTIONS_CANCELLED).pipe(
-    Effect.provideService(OrchStore, store),
-    Effect.catch(warnQuestions),
-  );
+  if (input.bound !== true) {
+    yield* closeSubtree(input.childThreadId, [], QUESTIONS_CANCELLED).pipe(
+      Effect.provideService(OrchStore, store),
+      Effect.catch(warnQuestions),
+    );
+  }
   const owner = yield* threads.getThreadShell(ThreadId.make(input.ownerThreadId));
   const child = yield* threads.getThreadShell(ThreadId.make(input.childThreadId));
   let freshActions: ReadonlyArray<PlanAction> = [];
   let freshCeiling: Modes | undefined;
   if (owner !== null && child !== null) {
     freshCeiling = ceilingOf([owner, child]);
-    const collected = yield* collect(services, input.childThreadId);
-    if (collected.overflow) {
+    // A bound plan was snapshotted under the cancel's barrier; work started since is not part of it.
+    const collected =
+      input.bound === true ? undefined : yield* collect(services, input.childThreadId);
+    if (collected?.overflow === true) {
       yield* Effect.logWarning("A cancelled task's subtree is too large to cascade into.", {
         childThreadId: input.childThreadId,
       });
-    } else {
+    } else if (collected !== undefined) {
       freshActions = planCancellation(
         collected,
         input.persisted?.effectiveCeiling ?? freshCeiling,
@@ -746,10 +756,41 @@ export const cascadeCancelledChild = Effect.fn("OrchCancel.cascade")(function* (
   return unresolved.length === 0;
 });
 
+/** Records what the stopped child's subtree runs right now, while the cancel's barrier keeps anything newer out. */
+const snapshotCascade = Effect.fn("OrchCancel.snapshotCascade")(function* (
+  services: Services,
+  ownerThreadId: string,
+  childThreadId: string,
+  taskId: string,
+) {
+  const plain = { ownerThreadId, childThreadId, taskId };
+  const bound = yield* Effect.gen(function* () {
+    const owner = yield* services.threads.getThreadShell(ThreadId.make(ownerThreadId));
+    const child = yield* services.threads.getThreadShell(ThreadId.make(childThreadId));
+    if (owner === null || child === null) return undefined;
+    const collected = yield* collect(services, childThreadId);
+    if (collected.overflow) return undefined;
+    const effectiveCeiling = ceilingOf([owner, child]);
+    return { effectiveCeiling, actions: planCancellation(collected, effectiveCeiling).actions };
+  }).pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("Could not snapshot a cancelled task's subtree; its cascade rescans.", {
+        taskId,
+        message: String(error),
+      }).pipe(Effect.as(undefined)),
+    ),
+  );
+  return yield* recordCascadeIntent(
+    services.store,
+    bound === undefined ? plain : { ...plain, plan: bound, bound: true },
+  ).pipe(Effect.mapError(unexpected));
+});
+
 export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
   scope: McpInvocationContext.McpInvocationScope,
   input: OrchestratorMcpTaskCancelInput,
   run: RunCancel,
+  options?: CancelOptions,
 ) {
   rememberCancelRunner(run);
   const store = yield* Effect.serviceOption(OrchStore);
@@ -793,7 +834,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
     const directIds = yield* provided(subtreeThreadIds(ownChild, [])).pipe(
       Effect.orElseSucceed(() => [ownChild]),
     );
-    return yield* Effect.acquireUseRelease(
+    const stopped = yield* Effect.acquireUseRelease(
       Effect.sync(() => raiseBarrier(directIds, directToken)),
       () =>
         Effect.gen(function* () {
@@ -809,7 +850,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
               ? undefined
               : cancelCommandId(caller.requestNamespace, input.clientRequestId),
           );
-          const stopped =
+          const result =
             input.clientRequestId !== undefined
               ? yield* withCommandLock(
                   cancelCommandId(caller.requestNamespace, input.clientRequestId),
@@ -818,24 +859,22 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
                     cancelCommandId(caller.requestNamespace, input.clientRequestId),
                     ownChild,
                     input.clientRequestId,
-                  ).pipe(Effect.andThen(() => run(scope, input))),
+                  ).pipe(Effect.andThen(() => run(scope, input, options))),
                 )
-              : yield* run(scope, input);
+              : yield* run(scope, input, options);
           yield* provided(closeSubtree(ownChild, directIds, QUESTIONS_CANCELLED)).pipe(
             Effect.catch(warnQuestions),
           );
-          const cascade = yield* provided(
-            recordCascadeIntent(services.store, {
-              ownerThreadId: callerId,
-              childThreadId: ownChild,
-              taskId: input.taskId,
-            }),
-          ).pipe(Effect.mapError(unexpected));
-          yield* provided(runCascade(cascade.key, cascade.intent));
-          return stopped;
+          return {
+            result,
+            cascade: yield* provided(snapshotCascade(services, callerId, ownChild, input.taskId)),
+          };
         }),
       () => Effect.sync(() => lowerBarrier(directIds, directToken)),
     );
+    // Run once the barrier is down, so the journal retires as soon as the snapshot is settled.
+    yield* provided(runCascade(stopped.cascade.key, stopped.cascade.intent));
+    return stopped.result;
   }
   if (membership === null) return yield* run(scope, input);
   const target = yield* services.store.memberByTask(input.taskId).pipe(Effect.mapError(unexpected));
@@ -979,7 +1018,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
             stopCommandId,
           }).pipe(Effect.mapError(unexpected));
           journalKey = recorded.key;
-          const outcome = yield* run(ownerScope, cancelRequest).pipe(
+          const outcome = yield* run(ownerScope, cancelRequest, options).pipe(
             Effect.onExit((exit) => {
               if (Exit.isSuccess(exit)) return Effect.void;
               return exitUnlessInterrupted(
@@ -1129,5 +1168,5 @@ export const cancelTaskAsRoot = Effect.fn("OrchCancel.cancelAsRoot")(function* (
     capabilities: new Set(["orchestration"]),
     issuedAt: at.epochMilliseconds,
   };
-  return yield* forkCancelTask(scope, input, run);
+  return yield* forkCancelTask(scope, input, run, { requireLive: true });
 });

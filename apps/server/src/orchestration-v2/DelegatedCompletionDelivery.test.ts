@@ -5984,6 +5984,71 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
     }),
   );
 
+  it.effect(
+    "requireLive refuses a Stop for a task that already settled, before any Stop commits",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:require-live-parent");
+        const projectId = ProjectId.make("project:require-live-parent");
+        const runId = RunId.make("run:require-live-parent");
+        const rootNodeId = NodeId.make("node:require-live-parent-root");
+        yield* seedParentWithTerminalTask({
+          threadId,
+          projectId,
+          runId,
+          rootNodeId,
+          taskId: NodeId.make("node:require-live-parent-settled"),
+          deliveryState: "delivered",
+          now,
+        });
+        const child = yield* seedRestartCancelledChild({
+          parentThreadId: threadId,
+          projectId,
+          parentRunId: runId,
+          rootNodeId,
+          name: "require-live-child",
+          completionWake: "always",
+          continuationPending: false,
+          runStatus: "completed",
+          now,
+        });
+        const stop = (id: string) => ({
+          type: "thread.stop" as const,
+          commandId: CommandId.make(id),
+          threadId: child.childThreadId,
+          stopDelegatedTasks: false as const,
+        });
+        yield* orchestrator.cancelDelegatedTask({
+          parentThreadId: threadId,
+          taskId: child.taskId,
+          command: stop("command:require-live-first"),
+          stopDescendants: () => Effect.void,
+        });
+        const settled = (yield* orchestrator.getThreadProjection(threadId)).subagents.find(
+          (row) => row.id === child.taskId,
+        );
+        assert.equal(settled?.status, "completed");
+
+        const refused = yield* orchestrator
+          .cancelDelegatedTask({
+            parentThreadId: threadId,
+            taskId: child.taskId,
+            requireLive: true,
+            command: stop("command:require-live-stale"),
+            stopDescendants: () => Effect.die("descendants must not be stopped"),
+          })
+          .pipe(Effect.flip);
+        assert.equal(refused._tag, "OrchestratorDispatchError");
+        // The refused Stop left no receipt: dispatching its id now is a first run, then a replay.
+        const first = yield* orchestrator.dispatch(stop("command:require-live-stale"));
+        assert.isUndefined(first.replayed);
+        const again = yield* orchestrator.dispatch(stop("command:require-live-stale"));
+        assert.isTrue(again.replayed === true);
+      }),
+  );
+
   it.effect("delivers the child's report when a run queued behind it ends without text", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

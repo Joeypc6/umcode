@@ -448,6 +448,8 @@ export interface OrchestratorV2Shape {
   readonly cancelDelegatedTask: <E, R>(input: {
     readonly parentThreadId: ThreadId;
     readonly taskId: NodeId;
+    /** Refuses, before anything is stopped, when the task is no longer active on this child, so a stale Stop cannot hit a newer turn. */
+    readonly requireLive?: boolean;
     readonly command: Extract<OrchestrationV2ServerCommand, { readonly type: "thread.stop" }>;
     readonly stopDescendants: (
       dispatch: OrchestratorV2Shape["dispatch"],
@@ -18302,6 +18304,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             candidate.childThreadId === command.threadId &&
             isOrchestrationV2WorkActive(candidate.status),
         );
+        if (input.requireLive === true && task === undefined) {
+          const replay = yield* commandReceipts
+            .getByCommandId(command.commandId)
+            .pipe(mapDispatchError(command));
+          if (Option.isNone(replay)) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: `Task ${input.taskId} is no longer active on this thread; nothing was stopped.`,
+            });
+          }
+        }
         const child = yield* projectionStore
           .getThreadRecords(
             command.threadId,

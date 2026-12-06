@@ -1551,19 +1551,22 @@ const agentCancel = (threadId: string, taskId: string) =>
 const withCancelRunner = <A, E, R>(
   body: (
     seen: Array<{ readonly threadId: string; readonly taskId: string }>,
+    options: Array<{ readonly requireLive?: boolean } | undefined>,
   ) => Effect.Effect<A, E, R>,
 ) =>
   Effect.acquireUseRelease(
     Effect.sync(() => {
       const seen: Array<{ readonly threadId: string; readonly taskId: string }> = [];
-      rememberCancelRunner((scope, input) => {
+      const options: Array<{ readonly requireLive?: boolean } | undefined> = [];
+      rememberCancelRunner((scope, input, option) => {
         seen.push({ threadId: scope.thread!.threadId, taskId: input.taskId });
+        options.push(option);
         return Effect.succeed({ taskId: input.taskId, status: "cancel_requested" } as never);
       });
       setEnvironmentId("environment:local");
-      return seen;
+      return { seen, options };
     }),
-    body,
+    ({ seen, options }) => body(seen, options),
     () =>
       Effect.sync(() => {
         rememberCancelRunner(undefined);
@@ -1574,7 +1577,7 @@ const withCancelRunner = <A, E, R>(
 it.live("cancels an agent for its root through the cascade and publishes an ops change", () => {
   const fake = world();
   fake.child("thread-kid", "thread-grand", "task-grand");
-  return withCancelRunner((seen) =>
+  return withCancelRunner((seen, options) =>
     run(fake, (client) =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -1590,9 +1593,11 @@ it.live("cancels an agent for its root through the cascade and publishes an ops 
           const direct = yield* post(client, agentCancel(ROOT, "task-kid"), {});
           expect(direct).toMatchObject({ status: 200, body: { ok: true } });
           expect(seen).toEqual([{ threadId: ROOT, taskId: "task-kid" }]);
+          expect(options).toEqual([{ requireLive: true }]);
           const nested = yield* post(client, agentCancel(ROOT, "task-grand"), {});
           expect(nested.status).toBe(200);
           expect(seen[1]).toEqual({ threadId: "thread-kid", taskId: "task-grand" });
+          expect(options[1]).toEqual({ requireLive: true });
           expect(Option.getOrUndefined(yield* Fiber.join(changed))).toMatchObject({
             type: "ops",
             rootThreadId: ROOT,

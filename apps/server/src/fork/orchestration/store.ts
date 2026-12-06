@@ -404,7 +404,12 @@ export class OrchStore extends Context.Service<
     readonly getMember: (threadId: string) => StoreResult<MemberRow | null>;
     readonly membersOfRoot: (
       rootThreadId: string,
-      options?: { readonly includeDeleted?: boolean; readonly limit?: number },
+      options?: {
+        readonly includeDeleted?: boolean;
+        readonly limit?: number;
+        /** With a limit: live members and their ancestors are read before any history. */
+        readonly liveFirst?: boolean;
+      },
     ) => StoreResult<ReadonlyArray<MemberRow>>;
     readonly liveMembersOfEnabledRoots: () => StoreResult<ReadonlyArray<MemberRow>>;
     readonly membersByParent: (parentThreadId: string) => StoreResult<ReadonlyArray<MemberRow>>;
@@ -1514,11 +1519,26 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
   const membersOfRoot: OrchStore["Service"]["membersOfRoot"] = (rootThreadId, options) =>
     query(
       "Could not list members.",
-      sql<MemberDb>`SELECT * FROM fork_orch_members
-        WHERE root_thread_id = ${rootThreadId}
-          AND (${options?.includeDeleted === true ? 1 : 0} = 1 OR deleted_at IS NULL)
-        ORDER BY created_at DESC, thread_id
-        LIMIT ${options?.limit ?? 10_000}`.pipe(Effect.map((rows) => rows.map(toMember))),
+      (options?.liveFirst === true
+        ? sql<MemberDb>`WITH RECURSIVE keep(thread_id, parent_thread_id) AS (
+            SELECT thread_id, parent_thread_id FROM fork_orch_members
+              WHERE root_thread_id = ${rootThreadId} AND ended_at IS NULL AND deleted_at IS NULL
+            UNION
+            SELECT p.thread_id, p.parent_thread_id FROM fork_orch_members p
+              JOIN keep k ON p.thread_id = k.parent_thread_id
+              WHERE p.root_thread_id = ${rootThreadId}
+          )
+          SELECT * FROM fork_orch_members
+          WHERE root_thread_id = ${rootThreadId}
+            AND (${options.includeDeleted === true ? 1 : 0} = 1 OR deleted_at IS NULL)
+          ORDER BY thread_id IN (SELECT thread_id FROM keep) DESC, created_at DESC, thread_id
+          LIMIT ${options.limit ?? 10_000}`
+        : sql<MemberDb>`SELECT * FROM fork_orch_members
+          WHERE root_thread_id = ${rootThreadId}
+            AND (${options?.includeDeleted === true ? 1 : 0} = 1 OR deleted_at IS NULL)
+          ORDER BY created_at DESC, thread_id
+          LIMIT ${options?.limit ?? 10_000}`
+      ).pipe(Effect.map((rows) => rows.map(toMember))),
     );
 
   const liveMembersOfEnabledRoots: OrchStore["Service"]["liveMembersOfEnabledRoots"] = () =>

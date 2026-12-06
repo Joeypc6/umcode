@@ -117,7 +117,9 @@ const cancelRunnerLayer = Layer.effectDiscard(
     const orchestrator = yield* OrchestratorMcpService.OrchestratorMcpService;
     yield* Effect.acquireRelease(
       Effect.sync(() =>
-        rememberCancelRunner((scope, input) => orchestrator.cancelTask(scope, input)),
+        rememberCancelRunner((scope, input, options) =>
+          orchestrator.cancelTask(scope, input, options),
+        ),
       ),
       () => Effect.sync(() => rememberCancelRunner(undefined)),
     );
