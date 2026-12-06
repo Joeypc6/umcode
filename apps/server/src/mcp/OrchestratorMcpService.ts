@@ -3170,8 +3170,7 @@ const make = Effect.gen(function* () {
                 ),
               ),
             );
-          // A plain project folder has no commit of its own: each repository starts from the
-          // parent's branch where it has it, and `HEAD` leaves it on its default branch.
+          // A plain project folder has no commit: each repo starts from the parent's branch if it has one.
           workspaceStrategy = {
             type: "worktree",
             baseRef: parent.thread.branch ?? "HEAD",
@@ -3189,9 +3188,7 @@ const make = Effect.gen(function* () {
                 failure("invalid_request", "Unable to resolve the parent checkout commit."),
               ),
             );
-          // Launch preparation creates the worktree from the project root, so a
-          // parent checkout in another repository (such as a Git folder inside
-          // Scratch) would hand it a commit it cannot find.
+          // The worktree is created from the project root, so a parent checkout in another repo hands it an unfindable commit.
           if (parent.thread.worktreePath !== null) {
             yield* gitDriver
               .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
@@ -3204,8 +3201,7 @@ const make = Effect.gen(function* () {
                 ),
               );
           }
-          // Other repositories in the project can only match a branch name, so name the
-          // parent's branch when it still points at the parent's commit.
+          // Other repos can only match a branch name, so name the parent's branch while it points at the parent's commit.
           const branch = parent.thread.branch;
           const branchAtBase =
             branch !== null &&
@@ -3222,13 +3218,10 @@ const make = Effect.gen(function* () {
           };
         }
         const parentNodeId = parentRun.rootNodeId;
-        // The command commits the child's preparing run, which only this call
-        // prepares, so a caller that goes away must not stop it in between.
+        // Only this call prepares the child's run, so a caller that goes away must not stop the commit.
         return yield* Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
-            // ThreadManagementService.dispatch is the chokepoint for this command
-            // type's own enablement check, using the same command id and its
-            // receipt-replay exemption, so no separate assert runs here.
+            // ThreadManagementService.dispatch already runs this command's enablement check, so no separate assert here.
             const result = yield* threadManagement
               .dispatch({
                 type: "delegated_task.request",
@@ -3244,9 +3237,7 @@ const make = Effect.gen(function* () {
                 runtimeMode,
                 interactionMode,
                 ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
-                // Async delegations wake the parent on every child terminal; wait
-                // delegations deliver through the blocking tool call until `awaitTask`
-                // gives up the wait (timeout, cancelled call) and upgrades the wake.
+                // Async delegations wake the parent per child terminal; wait ones use the blocking call until awaitTask upgrades the wake.
                 completionWake: input.mode === "wait" ? "settled_only" : "always",
               })
               .pipe(

@@ -536,6 +536,22 @@ describe("readyPlanNodeIds", () => {
     expect([...readyPlanNodeIds(plan)].toSorted()).toEqual(["c", "e"]);
   });
 
+  it("excludes review nodes whose slot is occupied and nodes out of launches", () => {
+    const review = (id: PlanNodeId, over: Partial<PlanNodeView> = {}): PlanNodeView => ({
+      ...makeNode(id, 0, "review"),
+      reviewSlot: "main",
+      ...over,
+    });
+    const plan = makePlan([
+      review("busy", { status: "running" }),
+      review("blocked"),
+      review("other-slot", { reviewSlot: "alt" }),
+      makeNode("spent", 1),
+      { ...makeNode("exhausted", 2), launchCount: 20 },
+    ]);
+    expect([...readyPlanNodeIds(plan)].toSorted()).toEqual(["other-slot", "spent"]);
+  });
+
   it("ignores edges that reference missing nodes", () => {
     const plan = makePlan([makeNode("a", 0)], [makeEdge("ghost", "a")]);
     expect([...readyPlanNodeIds(plan)]).toEqual(["a"]);

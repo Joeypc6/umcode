@@ -40,6 +40,7 @@ import { NonNegativeInt } from "@t3tools/contracts";
 
 const ROOT = "thread:shared-root";
 const CHILD = "thread:shared-child";
+const CHILD2 = "thread:shared-child-2";
 const PROJECT_ID = ProjectId.make("project:shared");
 
 const git = (cwd: string, args: ReadonlyArray<string>) =>
@@ -704,4 +705,153 @@ describe("shared workspace plans", () => {
       );
     },
   );
+
+  it.effect(
+    "lets independent lanes share an ambient path through init and concurrent launch",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT);
+      return Effect.gen(function* () {
+        const { repo, lane } = yield* makeRepo;
+        world.idle(ROOT, { projectId: PROJECT_ID, worktreePath: repo } as never);
+        world.idle(CHILD, { projectId: PROJECT_ID, worktreePath: lane } as never);
+        world.idle(CHILD2, { projectId: PROJECT_ID, worktreePath: lane } as never);
+        yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+          yield* member(CHILD2, ROOT, ROOT, { taskId: "task-child-2" });
+          const nodes = [
+            {
+              nodeId: "a",
+              title: "A",
+              kind: "lane" as const,
+              ownedFiles: ["src/a/**", "Cargo.lock"],
+            },
+            {
+              nodeId: "b",
+              title: "B",
+              kind: "lane" as const,
+              ownedFiles: ["src/b/**", "Cargo.lock"],
+            },
+          ];
+          const rejected = yield* Effect.exit(
+            initPlan({
+              rootThreadId: ROOT,
+              callerId: ROOT,
+              title: "Shared",
+              nodes,
+              workspace: { mode: "shared", path: lane },
+            }),
+          );
+          expect(failureText(rejected)).toContain("Gate-1");
+
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Shared",
+            nodes,
+            workspace: { mode: "shared", path: lane },
+            ambientFiles: ["Cargo.lock"],
+          });
+          const planId = view.plan!.planId;
+          for (const [nodeId, childThreadId] of [
+            ["a", CHILD],
+            ["b", CHILD2],
+          ] as const) {
+            yield* launchPlanNode({
+              scope: makeScope("session-1"),
+              rootThreadId: ROOT,
+              callerKind: "root",
+              planNodeId: nodeId,
+              task: `Do ${nodeId}`,
+              clientRequestId: `req-${nodeId}`,
+              dispatch: () =>
+                Effect.succeed({ childThreadId, taskId: `task-${nodeId}`, raw: "ok" }),
+            });
+            expect((yield* store.plans.getNode(planId, nodeId))?.status).toBe("running");
+          }
+        }).pipe(Effect.provide(layerFor(world, repo)));
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+          ),
+        ),
+      );
+    },
+  );
+
+  it.effect("replays a claimed launch without re-snapshotting an oversized untracked file", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT);
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { repo, lane } = yield* makeRepo;
+      world.idle(ROOT, { projectId: PROJECT_ID, worktreePath: repo } as never);
+      world.idle(CHILD, { projectId: PROJECT_ID, worktreePath: lane } as never);
+      yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+        const view = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Shared",
+          nodes: [
+            { nodeId: "a", title: "A", kind: "lane", ownedFiles: ["src/a/**"] },
+            { nodeId: "b", title: "B", kind: "lane", ownedFiles: ["src/b/**"] },
+          ],
+          workspace: { mode: "shared", path: lane },
+        });
+        const planId = view.plan!.planId;
+        const entered = yield* Deferred.make<void>();
+        const hold = yield* Deferred.make<void>();
+        const launch = (nodeId: string, gated = false) =>
+          launchPlanNode({
+            scope: makeScope("session-1"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: nodeId,
+            task: `Do ${nodeId}`,
+            clientRequestId: `req-${nodeId}`,
+            ...(gated
+              ? {
+                  hooks: {
+                    beforeDispatch: () =>
+                      Deferred.succeed(entered, undefined).pipe(
+                        Effect.andThen(Deferred.await(hold)),
+                      ),
+                  },
+                }
+              : {}),
+            dispatch: () =>
+              Effect.succeed({ childThreadId: CHILD, taskId: "task-child", raw: "ok" }),
+          });
+
+        const fiber = yield* launch("a", true).pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(entered);
+        const claimed = (yield* store.plans.getNode(planId, "a"))!;
+        expect(claimed.status).toBe("running");
+        yield* Fiber.interrupt(fiber);
+
+        yield* fs.writeFile(`${lane}/big.bin`, new Uint8Array(10 * 1024 * 1024 + 1));
+        const fresh = yield* Effect.exit(launch("b"));
+        expect(failureText(fresh)).toContain("scan_incomplete");
+
+        yield* launch("a");
+        const replayed = (yield* store.plans.getNode(planId, "a"))!;
+        expect(replayed.launchAttemptId).toBe(claimed.launchAttemptId);
+        expect(replayed.baseTree).toBe(claimed.baseTree);
+      }).pipe(Effect.provide(layerFor(world, repo)));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+        ),
+      ),
+    );
+  });
 });

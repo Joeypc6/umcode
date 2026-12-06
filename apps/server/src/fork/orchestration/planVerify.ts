@@ -1944,7 +1944,6 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
       symlinkRecords.push({ path: valid.path, newOid: record.newOid });
     }
   }
-  foreign.sort(compareUtf8);
   state.strays.sort(compareUtf8);
   if (idle.length > 0) {
     state.policyErrors.push({
@@ -1955,7 +1954,14 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
     });
   }
   for (const submodule of snapshot.dirtySubmodules) {
-    if (classOf.get(submodule) === "foreign") continue;
+    const kind = classify(submodule);
+    if (kind === "foreign" || kind === "ambient") {
+      if (!classOf.has(submodule)) {
+        if (kind === "foreign") foreign.push(submodule);
+        else ambientCount += 1;
+      }
+      continue;
+    }
     state.policyErrors.push({
       code: "submodule_dirty",
       path: submodule,
@@ -1963,6 +1969,7 @@ export const verifySharedWorkspace = Effect.fn("PlanVerify.verifySharedWorkspace
     });
   }
 
+  foreign.sort(compareUtf8);
   ownRecords.sort((a, b) => compareUtf8(a.path, b.path));
   state.changed = ownRecords.map((item) => item.path);
   state.changedCount = ownRecords.length;
@@ -2070,6 +2077,17 @@ export const verifySharedFreshness = Effect.fn("PlanVerify.verifySharedFreshness
   }
   const again = yield* snapshotTree(workspace);
   if (!again.ok) return { ok: false, detail: again.detail };
+  const own = parseAllPatterns(ownedFiles);
+  const dirtyOwnSubmodules = again.dirtySubmodules.filter((path) =>
+    own.some((pattern) => matchesOwnedPattern(pattern, path)),
+  );
+  if (dirtyOwnSubmodules.length > 0) {
+    return {
+      ok: false,
+      detail: `Owned submodule content changed during verification (${dirtyOwnSubmodules.length} path(s)).`,
+      dirty: dirtyOwnSubmodules.toSorted(compareUtf8),
+    };
+  }
   if (again.tree === verifiedTree) return { ok: true };
   const diff = yield* runRawGit({
     operation: "PlanVerify.shared.freshness",
@@ -2091,7 +2109,6 @@ export const verifySharedFreshness = Effect.fn("PlanVerify.verifySharedFreshness
   if (diff === null || diff.exitCode !== 0) {
     return { ok: false, detail: "Failed to re-verify the shared workspace after verification." };
   }
-  const own = parseAllPatterns(ownedFiles);
   const touched = diff.stdout
     .toString("utf8")
     .split("\0")

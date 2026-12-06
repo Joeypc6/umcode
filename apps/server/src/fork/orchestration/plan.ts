@@ -1560,7 +1560,7 @@ export const initPlan = Effect.fn("OrchPlan.initPlan")(function* (args: PlanInit
     dependsOn: n.dependsOn,
     sortKey: n.sortKey,
   }));
-  const afterGate = validatePlanGate1(gateNodes, [], []);
+  const afterGate = validatePlanGate1(gateNodes, [], [], { ambientFiles });
   yield* enforceGateWrite(emptyGateResult, afterGate);
 
   const doneOrder = yield* topoOrderDoneNodes(normalizedNodes);
@@ -1736,6 +1736,7 @@ export const addPlanNode = Effect.fn("OrchPlan.addPlanNode")(function* (args: Pl
           toGateNodes(snap.nodes),
           toGateEdges(snap.edges),
           toGateFindings(snap.findings),
+          { ambientFiles: snap.plan.ambientFiles },
         );
         const addedGateNode: GateNodeInput = {
           nodeId: args.node.nodeId,
@@ -1754,6 +1755,7 @@ export const addPlanNode = Effect.fn("OrchPlan.addPlanNode")(function* (args: Pl
           [...toGateNodes(snap.nodes), addedGateNode],
           afterEdges,
           toGateFindings(snap.findings),
+          { ambientFiles: snap.plan.ambientFiles },
         );
         yield* enforceGateWrite(beforeGate, afterGate);
 
@@ -2246,11 +2248,13 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
             toGateNodes(snap.nodes),
             toGateEdges(snap.edges),
             toGateFindings(snap.findings),
+            { ambientFiles: snap.plan.ambientFiles },
           );
           const afterGate = validatePlanGate1(
             toGateNodes(nextNodes),
             toGateEdges(nextEdges),
             toGateFindings(snap.findings),
+            { ambientFiles: snap.plan.ambientFiles },
           );
           yield* enforceGateWrite(beforeGate, afterGate);
         }
@@ -2331,7 +2335,9 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
             const currentSnap = (yield* store.plans.getSnapshot(plan.planId))!;
             const gNodes = toGateNodes(currentSnap.nodes);
             const gEdges = toGateEdges(currentSnap.edges);
-            const gate = validatePlanGate1(gNodes, gEdges, toGateFindings(currentSnap.findings));
+            const gate = validatePlanGate1(gNodes, gEdges, toGateFindings(currentSnap.findings), {
+              ambientFiles: currentSnap.plan.ambientFiles,
+            });
             if (!gate.valid) {
               return yield* failInvalid(
                 "Plan failed Gate-1 validation; fix errors before starting.",
@@ -2674,11 +2680,13 @@ export const removePlanNode = Effect.fn("OrchPlan.removePlanNode")(function* (ar
           toGateNodes(snap.nodes),
           toGateEdges(snap.edges),
           toGateFindings(snap.findings),
+          { ambientFiles: snap.plan.ambientFiles },
         );
         const afterGate = validatePlanGate1(
           toGateNodes(remainingNodes),
           toGateEdges(remainingEdges),
           toGateFindings(snap.findings),
+          { ambientFiles: snap.plan.ambientFiles },
         );
         yield* enforceGateWrite(beforeGate, afterGate);
 
@@ -3018,6 +3026,7 @@ export const addPlanDecision = Effect.fn("OrchPlan.addPlanDecision")(function* (
           toGateNodes(snap.nodes),
           toGateEdges(snap.edges),
           toGateFindings(snap.findings),
+          { ambientFiles: snap.plan.ambientFiles },
         );
         const afterGate = validatePlanGate1(
           [
@@ -3038,6 +3047,7 @@ export const addPlanDecision = Effect.fn("OrchPlan.addPlanDecision")(function* (
             ...gates.map((gated) => ({ nodeId: gated, dependsOn: nodeId })),
           ],
           toGateFindings(snap.findings),
+          { ambientFiles: snap.plan.ambientFiles },
         );
         yield* enforceGateWrite(beforeGate, afterGate);
 
@@ -3106,6 +3116,7 @@ export const getPlanTree = Effect.fn("OrchPlan.getPlanTree")(function* (
     toGateNodes(snap.nodes),
     toGateEdges(snap.edges),
     toGateFindings(snap.findings),
+    { ambientFiles: snap.plan.ambientFiles },
   );
   const ready = readySet(toGateNodes(snap.nodes), toGateEdges(snap.edges), gate);
   const tree = renderPlanTree({
@@ -3162,6 +3173,7 @@ export const getPlanReady = Effect.fn("OrchPlan.getPlanReady")(function* (
     toGateNodes(snap.nodes),
     toGateEdges(snap.edges),
     toGateFindings(snap.findings),
+    { ambientFiles: snap.plan.ambientFiles },
   );
   const readyRes = readySet(toGateNodes(snap.nodes), toGateEdges(snap.edges), gate);
   if (readyRes.withheld.length > 0) {
@@ -4369,8 +4381,15 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
     : reviewing
       ? yield* headOf.pipe(Effect.orElseSucceed(() => null))
       : null;
+  const replayingClaim =
+    prelim.node.status === "running" &&
+    args.clientRequestId !== undefined &&
+    prelim.node.clientRequestAlias === args.clientRequestId &&
+    prelim.node.launchAttemptId !== null &&
+    prelim.node.dispatchCommandId !== null;
+  const needsBaseTree = workspace !== null && isFileOwning;
   const claimBaseTree =
-    workspace !== null && isFileOwning ? yield* takeBaseTree(workspace.path) : null;
+    needsBaseTree && !replayingClaim ? yield* takeBaseTree(workspace.path) : null;
   const workspaceBranch = yield* readWorkspaceBranch(prelim.plan);
   const freshAttemptId = yield* newAttemptId;
 
@@ -4491,7 +4510,9 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
               }
               const gNodes = toGateNodes(snap.nodes);
               const gEdges = toGateEdges(snap.edges);
-              const gate = validatePlanGate1(gNodes, gEdges, toGateFindings(snap.findings));
+              const gate = validatePlanGate1(gNodes, gEdges, toGateFindings(snap.findings), {
+                ambientFiles: snap.plan.ambientFiles,
+              });
               if (!gate.valid) {
                 return yield* failInvalid(
                   "Plan failed Gate-1 validation; fix errors before launching.",
@@ -4567,6 +4588,9 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
                 return yield* failInvalid(
                   `Plan node threadId budget exceeded (${totalThreadIdBytes} > ${PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal} bytes).`,
                 );
+              }
+              if (needsBaseTree && claimBaseTree === null) {
+                return yield* failStale("Node changed during replay; retry the launch.");
               }
               const claimed = yield* store.plans.claimNode(plan.planId, node.nodeId, {
                 launchAttemptId: freshAttemptId,

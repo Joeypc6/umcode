@@ -1265,4 +1265,76 @@ describe("planVerify shared workspace", () => {
       }),
     ).pipe(Effect.provide(testLayer)),
   );
+
+  it.live("ignores a sibling's dirty submodule whose gitlink did not move", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const sub = (yield* makeTempRepo).dir;
+        const { dir } = yield* makeTempRepo;
+        yield* gitExec(dir, [
+          "-c",
+          "protocol.file.allow=always",
+          "submodule",
+          "add",
+          sub,
+          "mods/sub",
+        ]);
+        yield* gitExec(dir, ["commit", "-m", "add submodule"]);
+        const base = yield* takeBase(dir);
+
+        yield* fs.writeFileString(`${dir}/mods/sub/README.md`, "# sibling dirt\n");
+        yield* writeAt(dir, "src/a/one.ts", "export const one = 1;\n");
+
+        const sibling = yield* verifySharedWorkspace(
+          makeSharedInput(dir, base, { foreignOwned: [["mods/**"]] }),
+        );
+        expect(sibling.result.ok).toBe(true);
+        expect(codes(sibling.result.policyErrors)).not.toContain("submodule_dirty");
+        expect(sibling.result.foreign).toEqual(["mods/sub"]);
+
+        const ambient = yield* verifySharedWorkspace(
+          makeSharedInput(dir, base, { ambientFiles: ["mods/**"] }),
+        );
+        expect(codes(ambient.result.policyErrors)).not.toContain("submodule_dirty");
+        expect(ambient.result.ambientCount).toBe(1);
+
+        const stray = yield* verifySharedWorkspace(makeSharedInput(dir, base));
+        expect(codes(stray.result.policyErrors)).toContain("submodule_dirty");
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("rejects own submodule dirt that appears between the snapshot and freshness", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const sub = (yield* makeTempRepo).dir;
+        const { dir } = yield* makeTempRepo;
+        yield* gitExec(dir, [
+          "-c",
+          "protocol.file.allow=always",
+          "submodule",
+          "add",
+          sub,
+          "mods/sub",
+        ]);
+        yield* gitExec(dir, ["commit", "-m", "add submodule"]);
+        const base = yield* takeBase(dir);
+        yield* writeAt(dir, "src/a/one.ts", "export const one = 1;\n");
+        const verified = yield* verifySharedWorkspace(makeSharedInput(dir, base));
+        const tree = verified.tree!;
+        const owned = ["src/a/**", "mods/**"];
+
+        expect(yield* verifySharedFreshness(dir, tree, owned)).toEqual({ ok: true });
+
+        yield* fs.writeFileString(`${dir}/mods/sub/README.md`, "# late dirt\n");
+        expect(yield* verifySharedFreshness(dir, tree, owned)).toMatchObject({
+          ok: false,
+          dirty: ["mods/sub"],
+        });
+        expect(yield* verifySharedFreshness(dir, tree, ["src/a/**"])).toEqual({ ok: true });
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
 });

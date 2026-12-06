@@ -654,3 +654,42 @@ describe("planGate overlap property", () => {
     expect(overlapping).toBeGreaterThan(1000);
   });
 });
+
+describe("planGate ambient overlaps", () => {
+  const lanes = (a: ReadonlyArray<string>, b: ReadonlyArray<string>) => [
+    makeNode("a", { ownedFiles: a }),
+    makeNode("b", { ownedFiles: b }),
+  ];
+  const collisions = (res: ReturnType<typeof validatePlanGate1>) =>
+    res.errors.filter((e) => e.code === "file_collision");
+
+  it("allows independent lanes that share a path covered by ambientFiles", () => {
+    const nodes = lanes(["src/a/**", "Cargo.lock"], ["src/b/**", "Cargo.lock"]);
+    expect(collisions(validatePlanGate1(nodes))).toHaveLength(1);
+    const res = validatePlanGate1(nodes, [], [], { ambientFiles: ["Cargo.lock"] });
+    expect(collisions(res)).toHaveLength(0);
+    expect(res.valid).toBe(true);
+    expect(res.pairOverlaps.get("a\0b")).toBe(false);
+  });
+
+  it("allows overlaps under an ambient directory but still flags uncovered overlaps", () => {
+    const covered = lanes(["docs/a/*.md"], ["docs/**"]);
+    expect(
+      collisions(validatePlanGate1(covered, [], [], { ambientFiles: ["docs/**"] })),
+    ).toHaveLength(0);
+
+    const uncovered = lanes(["src/**"], ["src/x.ts"]);
+    expect(
+      collisions(validatePlanGate1(uncovered, [], [], { ambientFiles: ["docs/**", "Cargo.lock"] })),
+    ).toHaveLength(1);
+
+    const broader = lanes(["**"], ["src/x.ts"]);
+    expect(
+      collisions(validatePlanGate1(broader, [], [], { ambientFiles: ["src/x.ts"] })),
+    ).toHaveLength(0);
+    const wider = lanes(["src/**"], ["src/**"]);
+    expect(
+      collisions(validatePlanGate1(wider, [], [], { ambientFiles: ["src/x.ts"] })),
+    ).toHaveLength(1);
+  });
+});

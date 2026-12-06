@@ -1,5 +1,12 @@
 import { NODE_HEIGHT, NODE_WIDTH } from "../workflows/flow";
-import type { PlanNodeId, PlanNodeKind, PlanNodeStatus, PlanNodeView, PlanView } from "./planWire";
+import {
+  PLAN_LIMITS,
+  type PlanNodeId,
+  type PlanNodeKind,
+  type PlanNodeStatus,
+  type PlanNodeView,
+  type PlanView,
+} from "./planWire";
 
 export const PLAN_NODE_WIDTH = NODE_WIDTH;
 export const PLAN_NODE_HEIGHT = NODE_HEIGHT;
@@ -70,10 +77,14 @@ export function planNodeTone(
   }
 }
 
-/** Pending, non-decision nodes whose prerequisites are all done. */
+/** Pending, non-decision nodes whose prerequisites are done, whose review slot is free and that have launches left. */
 export function readyPlanNodeIds(plan: PlanView): ReadonlySet<PlanNodeId> {
   const statusById = new Map<PlanNodeId, PlanNodeStatus>();
-  for (const node of plan.nodes) statusById.set(node.nodeId, node.status);
+  const busySlots = new Set<string>();
+  for (const node of plan.nodes) {
+    statusById.set(node.nodeId, node.status);
+    if (node.status === "running" && node.reviewSlot != null) busySlots.add(node.reviewSlot);
+  }
   const waiting = new Set<PlanNodeId>();
   for (const edge of plan.edges) {
     if (statusById.has(edge.dependsOn) && statusById.get(edge.dependsOn) !== "done") {
@@ -82,9 +93,12 @@ export function readyPlanNodeIds(plan: PlanView): ReadonlySet<PlanNodeId> {
   }
   const ready = new Set<PlanNodeId>();
   for (const node of plan.nodes) {
-    if (node.status === "pending" && node.kind !== "decision" && !waiting.has(node.nodeId)) {
-      ready.add(node.nodeId);
+    if (node.status !== "pending" || node.kind === "decision" || waiting.has(node.nodeId)) continue;
+    if (node.launchCount >= PLAN_LIMITS.maxLaunchesPerNode) continue;
+    if (node.kind === "review" && node.reviewSlot != null && busySlots.has(node.reviewSlot)) {
+      continue;
     }
+    ready.add(node.nodeId);
   }
   return ready;
 }

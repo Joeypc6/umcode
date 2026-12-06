@@ -98,6 +98,7 @@ export interface GateFindingInput {
 }
 
 export interface GateValidateOptions {
+  readonly ambientFiles?: ReadonlyArray<string>;
   readonly budget?: number;
   readonly maxErrors?: number;
   readonly maxWarnings?: number;
@@ -754,6 +755,23 @@ export const toGateView = (result: GateValidationResult): GateView => ({
   truncated: result.truncated,
 });
 
+/** Conservative: true only when every path the pattern can match is inside an ambient pattern. */
+const coveredByAmbient = (
+  pattern: ParsedOwnedPattern,
+  ambient: ReadonlyArray<ParsedOwnedPattern>,
+): boolean =>
+  ambient.some((amb) => {
+    const a = amb.segments;
+    const p = pattern.segments;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] === "**") return i === a.length - 1 && i <= p.length;
+      const seg = p[i];
+      if (seg === undefined || seg === "**") return false;
+      if (a[i] !== "*" && a[i] !== seg) return false;
+    }
+    return a.length === p.length;
+  });
+
 export const validatePlanGate1 = (
   nodes: readonly GateNodeInput[],
   edges: readonly GateEdgeInput[] = [],
@@ -940,6 +958,10 @@ export const validatePlanGate1 = (
     }),
   );
 
+  const ambientPatterns = (options.ambientFiles ?? []).flatMap((raw) => {
+    const parsed = parseOwnedPattern(raw);
+    return parsed.ok ? [parsed.pattern] : [];
+  });
   const pairOverlaps = new Map<string, boolean>();
   const segMemo = new Map<string, number>();
 
@@ -959,6 +981,9 @@ export const validatePlanGate1 = (
           const patB = patsB[pj];
           if (!patB) continue;
           if (!literalPrefixesCompatible(patA, patB)) continue;
+          if (coveredByAmbient(patA, ambientPatterns) || coveredByAmbient(patB, ambientPatterns)) {
+            continue;
+          }
           if (pathMinLen(patA.segments, patB.segments, budget, segMemo) <= PATH_MAX_LENGTH) {
             collisions.push([pi, pj]);
             if (collisions.length >= GATE_COLLISION_PATTERNS_LIMIT) break;
