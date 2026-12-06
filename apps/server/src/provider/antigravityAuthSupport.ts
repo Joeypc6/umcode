@@ -19,6 +19,7 @@ import * as AcpErrors from "effect-acp/errors";
 
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import { installAntigravityNoSubagentsHook } from "./antigravityHooks.ts";
 import {
   antigravityUserSkillDirectories,
   resolveAntigravityUserHome,
@@ -566,6 +567,14 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
       ),
     );
   yield* linkAntigravityUserConfig({ profileDirectory: geminiHome, userHome, platform });
+  // agy runs hook commands through cmd on Windows, where the sh script cannot run.
+  if (platform !== "win32") {
+    yield* installAntigravityNoSubagentsHook(geminiHome).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Antigravity subagent block could not be installed.", { error }),
+      ),
+    );
+  }
   if (platform === "win32") {
     yield* copyAntigravityUserConfigFiles({ profileDirectory: geminiHome, userHome });
   }

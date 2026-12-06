@@ -85,6 +85,11 @@ function permissionRequest(
 }
 
 describe("AntigravityAdapterV2 flavor", () => {
+  it("detects silent auto-compaction from per-prompt usage drops", () => {
+    assert.isTrue(flavor.reportsPerTurnPromptUsage);
+    assert.isTrue(flavor.detectsCompactionFromPromptUsage);
+  });
+
   it("keeps a successful subagent launch running until the parent turn becomes idle", () => {
     const batch = flavor.extractSubagentUpdate?.({
       toolCallId: "trajectory:4",

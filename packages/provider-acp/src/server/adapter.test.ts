@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { acpUnnamedTextEndsInsideCode } from "./adapter.ts";
+import {
+  ACP_COMPACTION_DROP_FLOOR_TOKENS,
+  acpPromptUsageDroppedByCompaction,
+  acpUnnamedTextEndsInsideCode,
+} from "./adapter.ts";
 
 describe("acpUnnamedTextEndsInsideCode", () => {
   it("detects text ending inside an unclosed inline code span or code fence", () => {
@@ -22,5 +26,21 @@ describe("acpUnnamedTextEndsInsideCode", () => {
     expect(acpUnnamedTextEndsInsideCode("I'll search **/*.ts for usages.")).toBe(false);
     expect(acpUnnamedTextEndsInsideCode("Checking")).toBe(false);
     expect(acpUnnamedTextEndsInsideCode("")).toBe(false);
+  });
+});
+
+describe("acpPromptUsageDroppedByCompaction", () => {
+  it("flags a drop below half of a large previous prompt", () => {
+    expect(acpPromptUsageDroppedByCompaction(80_000, 15_000)).toBe(true);
+    expect(acpPromptUsageDroppedByCompaction(ACP_COMPACTION_DROP_FLOOR_TOKENS, 9_999)).toBe(true);
+  });
+
+  it("ignores growth, an exact half, small turns and a missing baseline", () => {
+    expect(acpPromptUsageDroppedByCompaction(80_000, 90_000)).toBe(false);
+    expect(acpPromptUsageDroppedByCompaction(90_000, 45_000)).toBe(false);
+    expect(acpPromptUsageDroppedByCompaction(ACP_COMPACTION_DROP_FLOOR_TOKENS - 1, 100)).toBe(
+      false,
+    );
+    expect(acpPromptUsageDroppedByCompaction(undefined, 100)).toBe(false);
   });
 });

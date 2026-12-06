@@ -368,6 +368,7 @@ export function makeAntigravityAcpAdapterFlavor(
     promptFailure: antigravityPromptFailure,
     reportsPerTurnPromptUsage: true,
     geminiPromptUsage: true,
+    detectsCompactionFromPromptUsage: true,
     ...(profileDirectory === undefined
       ? {}
       : {

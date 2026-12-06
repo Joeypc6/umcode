@@ -789,6 +789,7 @@ const pollProtocolMethods = (events: Queue.Queue<EffectAcpProtocol.AcpProtocolLo
 const makeInstructionCompactionHarness = Effect.fnUntraced(function* (
   environment: Readonly<Record<string, string>>,
   prepareAttachments = false,
+  flavorExtras: Partial<AcpAdapterV2Flavor> = {},
 ) {
   const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const selfInvocation = yield* resolveSelfInvocation();
@@ -812,6 +813,7 @@ const makeInstructionCompactionHarness = Effect.fnUntraced(function* (
     | undefined;
   let duringNextPreparation: Effect.Effect<void, EffectAcpErrors.AcpError> = Effect.void;
   let nextPromptStopReason: "cancelled" | "refusal" | "error" | undefined;
+  let nextPromptUsage: EffectAcpSchema.Usage | undefined;
   const prepare = Effect.suspend(() => {
     const during = duringNextPreparation;
     duringNextPreparation = Effect.void;
@@ -823,6 +825,7 @@ const makeInstructionCompactionHarness = Effect.fnUntraced(function* (
       driver: ACP_TEST_DRIVER,
       capabilities: AcpProviderCapabilitiesV2,
       supportsCompaction: true,
+      ...flavorExtras,
       rewriteUserText: (text) =>
         prepareAttachments ? Effect.succeed(text) : prepare.pipe(Effect.as(text)),
       ...(prepareAttachments
@@ -857,10 +860,13 @@ const makeInstructionCompactionHarness = Effect.fnUntraced(function* (
               Effect.tap(() => runtime.drainEvents),
               // Grok's local cancel reports `cancelled` even when the agent never saw the prompt.
               Effect.map((result) => {
-                if (nextPromptStopReason === undefined) return result;
+                const usage = nextPromptUsage;
+                nextPromptUsage = undefined;
+                const withUsage = usage === undefined ? result : { ...result, usage };
+                if (nextPromptStopReason === undefined) return withUsage;
                 const stopReason = nextPromptStopReason;
                 nextPromptStopReason = undefined;
-                return { ...result, stopReason };
+                return { ...withUsage, stopReason };
               }),
             ),
         }),
@@ -916,6 +922,10 @@ const makeInstructionCompactionHarness = Effect.fnUntraced(function* (
     reportNextPromptStopped: (stopReason: "cancelled" | "refusal" | "error") =>
       Effect.sync(() => {
         nextPromptStopReason = stopReason;
+      }),
+    reportNextPromptPromptTokens: (inputTokens: number) =>
+      Effect.sync(() => {
+        nextPromptUsage = { inputTokens, outputTokens: 10, totalTokens: inputTokens + 10 };
       }),
     sessionUpdateDuringNextPreparation: (update: EffectAcpSchema.SessionUpdate) =>
       Effect.sync(() => {
@@ -2946,6 +2956,48 @@ describe("AcpAdapterV2", () => {
         assert.equal(switchedModel.textBlockCount, 2);
         assert.include(switchedModel.prompt, "as composer-2");
       }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("reinjects ACP instructions when prompt tokens fall by more than half", () =>
+    Effect.gen(function* () {
+      const { runTurn, reportNextPromptPromptTokens } = yield* makeInstructionCompactionHarness(
+        {},
+        false,
+        { reportsPerTurnPromptUsage: true, detectsCompactionFromPromptUsage: true },
+      );
+      const plain = (request: string) => [{ type: "text", text: request }];
+      yield* reportNextPromptPromptTokens(80_000);
+      assertReinjectedInstructions(yield* runTurn("Start."), "Start.");
+      yield* reportNextPromptPromptTokens(15_000);
+      assert.deepEqual(
+        yield* runTurn("Drops by more than half."),
+        plain("Drops by more than half."),
+      );
+      yield* reportNextPromptPromptTokens(18_000);
+      assertReinjectedInstructions(yield* runTurn("After the drop."), "After the drop.");
+      yield* reportNextPromptPromptTokens(5_000);
+      assert.deepEqual(yield* runTurn("Small turn."), plain("Small turn."));
+      yield* reportNextPromptPromptTokens(90_000);
+      assert.deepEqual(yield* runTurn("Growth."), plain("Growth."));
+      yield* reportNextPromptPromptTokens(45_000);
+      assert.deepEqual(yield* runTurn("Exactly half."), plain("Exactly half."));
+      assert.deepEqual(yield* runTurn("No usage reported."), plain("No usage reported."));
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("leaves prompt-usage drops alone for flavors without the detector", () =>
+    Effect.gen(function* () {
+      const { runTurn, reportNextPromptPromptTokens } = yield* makeInstructionCompactionHarness(
+        {},
+        false,
+        { reportsPerTurnPromptUsage: true },
+      );
+      yield* reportNextPromptPromptTokens(80_000);
+      assertReinjectedInstructions(yield* runTurn("Start."), "Start.");
+      yield* reportNextPromptPromptTokens(15_000);
+      yield* runTurn("Drops.");
+      assert.deepEqual(yield* runTurn("Still plain."), [{ type: "text", text: "Still plain." }]);
+    }).pipe(Effect.provide(layerTest)),
   );
 
   it.live.each(["cancelled", "refusal", "error"] as const)(

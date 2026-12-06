@@ -2614,6 +2614,23 @@ const subagentDeviceInstructions: HookCallback = () =>
     },
   });
 
+const CLAUDE_NATIVE_SUBAGENT_TOOLS = ["Agent", "Workflow"] as const;
+const CLAUDE_NATIVE_TODO_TOOLS = ["TodoWrite", "TaskCreate", "TaskUpdate", "TaskList"] as const;
+
+export function claudeDisallowedTools(
+  agentPolicy: AgentPolicy | null | undefined,
+  extra: ReadonlyArray<string> = [],
+): Array<string> {
+  return [
+    ...new Set([
+      ...CLAUDE_NATIVE_SUBAGENT_TOOLS,
+      ...(agentPolicy && !agentPolicy.nativeTodos ? CLAUDE_NATIVE_TODO_TOOLS : []),
+      ...(agentPolicy?.deepMember ? ["AskUserQuestion"] : []),
+      ...extra,
+    ]),
+  ].toSorted();
+}
+
 export function makeClaudeQueryOptions(input: {
   readonly modelSelection: ModelSelection;
   readonly modelCatalog?: ClaudeModelCatalog;
@@ -2758,7 +2775,7 @@ export function makeClaudeQueryOptions(input: {
     ...threadIdentity,
     ...(input.resumeSessionAt === undefined ? {} : { resumeSessionAt: input.resumeSessionAt }),
     ...(input.allowedTools === undefined ? {} : { allowedTools: [...input.allowedTools] }),
-    ...(input.disallowedTools === undefined ? {} : { disallowedTools: [...input.disallowedTools] }),
+    disallowedTools: claudeDisallowedTools(input.agentPolicy, input.disallowedTools),
     ...(input.canUseTool === undefined ? {} : { canUseTool: input.canUseTool }),
     ...(input.allowDangerouslySkipPermissions === true
       ? { allowDangerouslySkipPermissions: true }
@@ -5856,6 +5873,8 @@ interface ActiveClaudeTurnContext {
   promptEcho: "pending" | "confirmed";
   // MCP app notes this turn's prompt carries, recorded as delivered only if the turn completes.
   appContextOffered?: ReadonlyMap<string, string> | undefined;
+  // The MCP app notes current for this turn; compaction mid-turn attaches them again.
+  currentAppContext: ClaudeAppContext;
   promptStarted: boolean;
   nativeWakeStarted: boolean;
   gatedFramesBeforeEcho: number;
@@ -10435,6 +10454,54 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
         });
 
+        const reattachAppContextAfterCompaction = Effect.fnUntraced(
+          function* (context: ActiveClaudeTurnContext, liveQuery: ClaudeLiveQueryContext) {
+            const appContext = context.currentAppContext;
+            if (
+              appContext.length === 0 ||
+              context.steersClosed ||
+              (yield* Ref.get(activeTurn)) !== context
+            ) {
+              return;
+            }
+            const uuid = yield* random.uuidV4().pipe(Effect.filterOrFail(isClaudePromptUuid));
+            const pdfReservation = yield* reserveClaudePdfBudget(
+              pdfBudgets.get(context.nativeThreadId) ??
+                makeClaudeAttachmentBudget({
+                  pagesUsed: CLAUDE_ATTACHMENT_MAX_PAGES,
+                  bytesUsed: CLAUDE_ATTACHMENT_MAX_BYTES,
+                }),
+              persistAttachmentBudget(context.nativeThreadId),
+            );
+            const message = withClaudeAppContext(
+              makeClaudeUserMessage({
+                text: "[Umcode] Context was compacted; your current context notes are attached again.",
+                priority: "next",
+                uuid,
+              }),
+              appContext,
+              pdfReservation,
+            );
+            let offerCommitted = false;
+            const commitOffer = () => {
+              if (offerCommitted) return;
+              offerCommitted = true;
+              pdfReservation.commit();
+              context.appContextOffered = claudeAppContextDigests(appContext);
+            };
+            context.steerUuids.add(uuid);
+            yield* Effect.uninterruptibleMask((restore) =>
+              restore(liveQuery.query.offer(message, commitOffer)).pipe(
+                Effect.tap(() => Effect.sync(commitOffer)),
+              ),
+            );
+          },
+          Effect.scoped,
+          Effect.catch((cause) =>
+            Effect.logWarning("orchestration-v2.claude-compaction-reattach-failed", { cause }),
+          ),
+        );
+
         const finalizeActiveTurn = Effect.fnUntraced(function* (requested: {
           readonly context: ActiveClaudeTurnContext;
           readonly status: Extract<
@@ -12434,6 +12501,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               },
             });
             context.compaction = null;
+            yield* reattachAppContextAfterCompaction(context, liveQuery);
             return;
           }
 
@@ -15070,6 +15138,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               heldRootFrames: [],
               pendingSteers: new Map(),
               steerUuids: new Set(),
+              currentAppContext: appContext,
               heldResult: undefined,
               executedModel: undefined,
             };
@@ -15583,6 +15652,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               pdfReservation.commit();
               if (appContextOffered !== undefined) {
                 currentTurn.appContextOffered = appContextOffered;
+                currentTurn.currentAppContext = appContext;
               }
             };
             yield* backgroundForegroundSubagents(existing, backgroundDeadline);

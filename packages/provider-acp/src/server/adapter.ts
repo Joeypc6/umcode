@@ -399,6 +399,20 @@ function addAcpUsage(
   };
 }
 
+/** Prompts below this size are too small for a drop to mean compaction. */
+export const ACP_COMPACTION_DROP_FLOOR_TOKENS = 20_000;
+
+export function acpPromptUsageDroppedByCompaction(
+  previousTokens: number | undefined,
+  tokens: number,
+): boolean {
+  return (
+    previousTokens !== undefined &&
+    previousTokens >= ACP_COMPACTION_DROP_FLOOR_TOKENS &&
+    tokens < previousTokens / 2
+  );
+}
+
 /**
  * Maps one per-turn usage sample (flavors with reportsPerTurnPromptUsage)
  * directly onto TurnTokenUsage: the response's counters already cover exactly
@@ -801,6 +815,8 @@ export interface AcpAdapterV2Flavor {
   readonly reportsPerTurnPromptUsage?: boolean;
   /** Antigravity 1.5+ usage: inputTokens leaves out cachedReadTokens, while outputTokens already includes thoughtTokens. */
   readonly geminiPromptUsage?: boolean;
+  /** The agent compacts silently; a large drop in prompt tokens between prompts marks the session compacted. */
+  readonly detectsCompactionFromPromptUsage?: boolean;
   /**
    * Fails a dispatched prompt after this long with no update for its session while no
    * agent request, tool or subagent is open, and replaces the agent before the next turn.
@@ -3000,6 +3016,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             currentTurn.appContextOffered = undefined;
             currentTurn.appContextCommittedSequence.clear();
           }
+        });
+        // Prompt tokens of each session's last settled prompt, the baseline for silent compaction.
+        const promptTokenBaselines = yield* Ref.make(new Map<string, number>());
+        const detectCompactionFromPromptUsage = Effect.fn(
+          "AcpAdapterV2.detectCompactionFromPromptUsage",
+        )(function* (sessionId: string, usage: EffectAcpSchema.Usage | null | undefined) {
+          if (usage == null) return;
+          const tokens =
+            usage.inputTokens +
+            (flavor.geminiPromptUsage === true ? (usage.cachedReadTokens ?? 0) : 0);
+          const previous = (yield* Ref.get(promptTokenBaselines)).get(sessionId);
+          if (acpPromptUsageDroppedByCompaction(previous, tokens)) {
+            yield* markSessionCompacted(sessionId);
+          }
+          yield* Ref.update(promptTokenBaselines, (current) =>
+            new Map(current).set(sessionId, tokens),
+          );
         });
         const advertisedCommandNames = yield* SubscriptionRef.make(
           new Map<string, ReadonlySet<string>>(),
@@ -9504,6 +9537,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* Ref.set(promptRuntimeInstructions, new Map());
             yield* Ref.set(deliveredAppContext, new Map());
             yield* Ref.set(compactionMarkers, new Map());
+            yield* Ref.set(promptTokenBaselines, new Map());
             yield* Ref.set(completedCompactionIds, new Set());
             yield* Ref.set(snapshot, emptySnapshotState());
             yield* failReleasedTools();
@@ -10830,6 +10864,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Ref.set(promptRuntimeInstructions, new Map());
           yield* Ref.set(deliveredAppContext, new Map());
           yield* Ref.set(compactionMarkers, new Map());
+          yield* Ref.set(promptTokenBaselines, new Map());
           yield* Ref.set(completedCompactionIds, new Set());
           yield* Ref.set(snapshot, emptySnapshotState());
           return true;
@@ -10922,11 +10957,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   // Native compaction sends no prompt, and the compacted session needs the notes.
                   if (settle.compactSession !== undefined) {
                     yield* markSessionCompacted(context.nativeThreadId);
+                    yield* Ref.update(promptTokenBaselines, (current) => {
+                      const updated = new Map(current);
+                      updated.delete(context.nativeThreadId);
+                      return updated;
+                    });
                   } else if (
                     result.stopReason !== "cancelled" &&
                     result.stopReason !== "refusal" &&
                     result.stopReason !== "error"
                   ) {
+                    if (flavor.detectsCompactionFromPromptUsage === true) {
+                      yield* detectCompactionFromPromptUsage(context.nativeThreadId, result.usage);
+                    }
                     const promptParts = settle.promptParts;
                     yield* Ref.update(promptInstructionStates, (current) => {
                       if (promptParts?.instructionState === undefined) return current;

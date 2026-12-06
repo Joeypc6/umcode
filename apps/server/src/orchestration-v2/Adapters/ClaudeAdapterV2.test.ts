@@ -26,6 +26,7 @@ import type {
   TaskUpdateOutput,
 } from "@anthropic-ai/claude-agent-sdk/sdk-tools";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { makeAgentPolicy, type AgentPolicy } from "@t3tools/provider-core/server/agentPolicy";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
 import {
@@ -836,6 +837,52 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
     assert.notEqual(keyFor("/repos/api"), initialKey);
     assert.notEqual(keyFor("/repos/api"), keyFor("/repos/api-moved"));
     assert.equal(keyFor("/repos/api"), keyFor("/repos/api"));
+  });
+
+  it("always disallows native subagent tools and scopes todo and question tools by policy", () => {
+    const policy = (kind: AgentPolicy["kind"], depth: number, nativeTodos: boolean) =>
+      makeAgentPolicy({ kind, depth, maxDepth: 3, scriptsForLeads: false, nativeTodos });
+    const subagents = ["Agent", "Workflow"];
+    const todos = ["TaskCreate", "TaskList", "TaskUpdate", "TodoWrite"];
+    assert.deepEqual(ClaudeAdapterV2.claudeDisallowedTools(null), subagents);
+    assert.deepEqual(ClaudeAdapterV2.claudeDisallowedTools(undefined), subagents);
+    assert.deepEqual(
+      ClaudeAdapterV2.claudeDisallowedTools(policy("root", 0, false)),
+      [...subagents, ...todos].toSorted(),
+    );
+    assert.deepEqual(
+      ClaudeAdapterV2.claudeDisallowedTools(policy("lead", 1, false)),
+      [...subagents, ...todos].toSorted(),
+    );
+    assert.deepEqual(ClaudeAdapterV2.claudeDisallowedTools(policy("worker", 1, true)), subagents);
+    assert.deepEqual(
+      ClaudeAdapterV2.claudeDisallowedTools(policy("worker", 2, true)),
+      ["AskUserQuestion", ...subagents].toSorted(),
+    );
+    assert.deepEqual(
+      ClaudeAdapterV2.claudeDisallowedTools(policy("worker", 1, true), ["Agent", "Bash"]),
+      ["Agent", "Bash", "Workflow"],
+    );
+  });
+
+  it("passes the policy's disallowed tools into the query options", () => {
+    const options = (agentPolicy?: AgentPolicy) =>
+      ClaudeAdapterV2.makeClaudeQueryOptions({
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        nativeThreadId: "policy-thread",
+        resume: false,
+        cwd: "/workspace",
+        agentPolicy,
+      });
+    assert.deepEqual(options().disallowedTools, ["Agent", "Workflow"]);
+    const rootPolicy = makeAgentPolicy({
+      kind: "root",
+      depth: 0,
+      maxDepth: 3,
+      scriptsForLeads: false,
+      nativeTodos: false,
+    });
+    assert.include(options(rootPolicy).disallowedTools ?? [], "TodoWrite");
   });
 
   it("reopens the live query when the thread's agent policy changes", () => {
@@ -8269,13 +8316,70 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           session_id: WAKE_NATIVE_SESSION,
         }),
       );
-      yield* finishTurn(4);
-      // Compaction summarizes the note away, so the next turn carries it again.
+      // Compaction summarizes the note away, so the live turn gets it again at once.
       // The resent note says when it was set, so it does not read as news.
       assert.include(
-        yield* runTurn(5, "Created Jira issue PROJ-43"),
+        lastOffered(),
         `<external_mcp_app_item-1 updated_at="${noteSetAt}">Created Jira issue PROJ-43`,
       );
+      assert.include(lastOffered(), "[Umcode] Context was compacted");
+      const offeredAfterCompaction = harness.offeredMessages.length;
+      yield* finishTurn(4);
+      // The mid-turn re-attach already put it back in history, so the next turn does not resend it.
+      assert.notInclude(yield* runTurn(5, "Created Jira issue PROJ-43"), "PROJ-43");
+      assert.equal(harness.offeredMessages.length, offeredAfterCompaction + 1);
+      yield* finishTurn(5);
+      // A second compaction with no turn running sends nothing.
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "system",
+          subtype: "compact_boundary",
+          compact_metadata: { trigger: "auto", pre_tokens: 1500, post_tokens: 400 },
+          uuid: "00000000-0000-4000-8000-000000038285",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+      );
+      assert.equal(harness.offeredMessages.length, offeredAfterCompaction + 1);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("sends nothing at a mid-turn compaction when the turn has no MCP app notes", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarnessWithOptions({
+        close: (sdkMessages) => Queue.shutdown(sdkMessages),
+        freshQueueOnReopen: true,
+      });
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("mcp-app-context-none"),
+          providerTurnOrdinal: 0,
+          text: "No notes here.",
+          attachments: [],
+        }),
+      );
+      const offered = harness.offeredMessages.length;
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "system",
+          subtype: "compact_boundary",
+          compact_metadata: { trigger: "auto", pre_tokens: 1500, post_tokens: 400 },
+          uuid: "00000000-0000-4000-8000-000000038286",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+      );
+      assert.equal(harness.offeredMessages.length, offered);
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
@@ -14189,6 +14293,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 model: "claude-sonnet-4-6",
                 tools: { type: "preset", preset: "claude_code" },
                 permissionMode: "bypassPermissions",
+                disallowedTools: ["Agent", "Workflow"],
                 allowDangerouslySkipPermissions: true,
                 settings: { showThinkingSummaries: true },
                 sessionId: WAKE_NATIVE_SESSION,

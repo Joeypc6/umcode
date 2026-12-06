@@ -158,6 +158,13 @@ describe("CodexAdapterV2 assistant message streaming", () => {
 });
 
 describe("CodexAdapterV2 runtime policy", () => {
+  it("turns native subagents off for every thread and keeps update_plan on", () => {
+    const config: Readonly<Record<string, unknown>> = CodexAdapterV2.CODEX_THREAD_CONFIG;
+    assert.equal(config["agents.enabled"], false);
+    assert.equal(config["features.multi_agent_v2"], false);
+    assert.equal(config["tools.update_plan.enabled"], true);
+  });
+
   it.effect("routes subagents through T3 delegation with or without subscription sharing", () =>
     Effect.gen(function* () {
       const build = (subscriptionSharing: boolean) =>
@@ -3213,6 +3220,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             "tools.update_plan.enabled": true,
             mcp_optional_startup_grace_ms: 10_000,
             "features.concurrent_reasoning_summaries": true,
+            "agents.enabled": false,
+            "features.multi_agent_v2": false,
             "shell_environment_policy.set.T3CODE_THREAD_ID": `thread-${scenario}`,
             "mcp_servers.envprobe.env.T3CODE_THREAD_ID": `thread-${scenario}`,
             "mcp_servers.t3-code": {

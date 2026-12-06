@@ -1727,6 +1727,9 @@ export const CODEX_THREAD_CONFIG = {
   // Tool calls stop waiting on the detailed reasoning summary. Codex applies it only to its
   // built-in OpenAI provider and sends each summary section whole, not as token deltas.
   "features.concurrent_reasoning_summaries": true,
+  // Umcode routes delegation through T3 tools; v2 is the documented exception to agents.enabled.
+  "agents.enabled": false,
+  "features.multi_agent_v2": false,
 } as const;
 
 // request_secret can wait an hour; keep Codex's MCP timeout above that.
