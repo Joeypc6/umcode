@@ -64,7 +64,7 @@ const ask = (
   threadId: string,
   question: string,
   extra: { blocking?: boolean; clientRequestId?: string } = {},
-) => askParent(caller(threadId), { action: "ask_parent", question, ...extra } as never);
+) => askParent(caller(threadId), { question, ...extra } as never);
 
 it.effect("refuses the root and a thread that is not in the tree", () => {
   const world = worldOf();
@@ -116,7 +116,6 @@ it.effect("returns pending after the inline wait with the right next step per ki
     const quiet = yield* Effect.forkChild(ask(L2, "Quiet one", { blocking: false }));
     const worker = yield* Effect.forkChild(
       askParent(caller(L3, "script_worker"), {
-        action: "ask_parent",
         question: "Worker?",
       } as never),
     );
@@ -139,7 +138,6 @@ it.effect("replays a clientRequestId and dedupes the same open text", () => {
   return Effect.gen(function* () {
     yield* chain;
     const input = {
-      action: "ask_parent",
       question: "Same thing?",
       clientRequestId: "req-1",
     } as never;
@@ -428,7 +426,7 @@ it.effect("serves concurrent replays of one question without clobbering each oth
   const world = worldOf();
   return Effect.gen(function* () {
     yield* chain;
-    const input = { action: "ask_parent", question: "Replay?", clientRequestId: "req-9" } as never;
+    const input = { question: "Replay?", clientRequestId: "req-9" } as never;
     const first = yield* Effect.forkChild(askParent(caller(L1), input));
     yield* settle;
     const second = yield* Effect.forkChild(askParent(caller(L1), input));

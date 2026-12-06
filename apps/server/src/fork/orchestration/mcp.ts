@@ -23,9 +23,10 @@ import { promotionLayer } from "./promotion.ts";
 import { QuestionToolkit, questionHandlersLayer } from "./questionTool.ts";
 import { OrchRolesToolkit, rolesHandlersLayer } from "./roles/mcp.ts";
 import { sendGuardLayer } from "./sendGuard.ts";
+import { SendToolkit, sendHandlersLayer } from "./sendTool.ts";
 import { OrchStore, storeLayer } from "./store.ts";
 import { TodosToolkit, todosHandlersLayer } from "./todosTool.ts";
-import { buildTree } from "./tree.ts";
+import { buildTree, isDescendantOf } from "./tree.ts";
 import { statusLayer } from "./status.ts";
 import { orchestrationMembersOnly } from "./visibility.ts";
 import { watchdogLayer } from "./watchdog.ts";
@@ -64,19 +65,8 @@ const handle = Effect.fn("orchestration.tree")(
     const store = yield* OrchStore;
     const callerId = caller.thread.threadId;
     const scopeThreadId = input.threadId ?? callerId;
-    if (scopeThreadId !== callerId) {
-      const row = yield* store.getMember(scopeThreadId);
-      let cursor = row?.parentThreadId ?? null;
-      let descends = false;
-      for (let hops = 0; cursor !== null && hops < 64; hops++) {
-        if (cursor === callerId) {
-          descends = true;
-          break;
-        }
-        cursor = (yield* store.getMember(cursor))?.parentThreadId ?? null;
-      }
-      if (!descends)
-        return yield* invalid("threadId must be this thread or one of its descendants.");
+    if (scopeThreadId !== callerId && !(yield* isDescendantOf(store, callerId, scopeThreadId))) {
+      return yield* invalid("threadId must be this thread or one of its descendants.");
     }
     const mode = yield* store.getMode(caller.membership.rootThreadId);
     const tree = yield* buildTree({
@@ -137,6 +127,7 @@ export const withForkTools =
       register(OrchToolkit, handlersLayer),
       register(TodosToolkit, todosHandlersLayer),
       register(QuestionToolkit, questionHandlersLayer),
+      register(SendToolkit, sendHandlersLayer).pipe(Layer.provide(OrchestratorMcpService.layer)),
       register(PlanToolkit, planHandlersLayer).pipe(
         Layer.provide(CommandReceiptStore.layerFromApplicationReceipts),
         Layer.provide(ThreadCommandExecutor.layer),

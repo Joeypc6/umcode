@@ -8,6 +8,7 @@ import { OrchToolkit } from "../fork/orchestration/mcp.ts";
 import { PlanToolkit } from "../fork/orchestration/planTool.ts";
 import { QuestionToolkit } from "../fork/orchestration/questionTool.ts";
 import { OrchRolesToolkit } from "../fork/orchestration/roles/mcp.ts";
+import { SendToolkit } from "../fork/orchestration/sendTool.ts";
 import { TodosToolkit } from "../fork/orchestration/todosTool.ts";
 import { WorkflowScriptToolkit } from "../fork/workflows/mcp.ts";
 import { WORKFLOW_SCRIPT_TOOL } from "../fork/workflows/wire.ts";
@@ -61,7 +62,9 @@ const EXPECTED: Readonly<Record<string, readonly [boolean, boolean, boolean, boo
   t3_workflow_stop: [true, true, true, false],
   t3_orch_tree: [true, true, true, false],
   t3_pending_request: [true, true, true, false],
-  t3_orch_question: [true, true, true, true],
+  t3_orch_question: [true, true, true, false],
+  t3_orch_send: [true, true, true, false],
+  t3_orch_ask_parent: [false, true, true, true],
   t3_todos: [true, true, true, true],
   t3_thread_read: [true, true, true, true],
   t3_submit_output: [true, true, true, true],
@@ -165,6 +168,7 @@ const registeredToolNames = () => {
     OrchToolkit,
     TodosToolkit,
     QuestionToolkit,
+    SendToolkit,
     PlanToolkit,
     OrchRolesToolkit,
     FrontsToolkit,
@@ -181,6 +185,12 @@ it("gives every registered T3 tool a tier row", () => {
     (name) => name !== WORKFLOW_SCRIPT_TOOL && !Object.hasOwn(TOOL_TIERS, name),
   );
   expect(missing).toEqual([]);
+});
+
+it("has no tier row for a tool that is not registered", () => {
+  const names = registeredToolNames();
+  const stale = Object.keys(TOOL_TIERS).filter((name) => !names.has(name));
+  expect(stale).toEqual([]);
 });
 
 it.effect("resolves to null without a service and to the service's policy with one", () =>

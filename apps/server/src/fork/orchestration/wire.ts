@@ -1,10 +1,12 @@
 import {
   NodeId,
   OrchestratorMcpClientRequestId,
+  OrchestratorMcpThreadSendInput,
   ThreadId,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 
 import { DecisionPrerequisite, PlanConflictReason, PlanNodeId, PlanView } from "./planWire.ts";
 import { ROLE_GLYPH_KEYS, ROLE_TINT_KEYS } from "./roles/catalog.ts";
@@ -672,17 +674,30 @@ export type QuestionOption = typeof QuestionOption.Type;
 export const QuestionStatus = Schema.Literals(["open", "answered", "cancelled", "unanswerable"]);
 export type QuestionStatus = typeof QuestionStatus.Type;
 
-export const QuestionToolInput = Schema.Struct({
-  action: Schema.Literals(["ask_parent", "answer", "escalate", "list"]),
+export const OrchSendInput = OrchestratorMcpThreadSendInput.mapFields(
+  Struct.omit(["environmentId", "outputSchema"]),
+);
+export type OrchSendInput = typeof OrchSendInput.Type;
+
+export const AskParentInput = Schema.Struct({
   question: Schema.optionalKey(
     Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2000)),
   ),
   context: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(4000))),
   options: Schema.optionalKey(Schema.Array(QuestionOption).check(Schema.isMaxLength(5))),
   blocking: Schema.optionalKey(Schema.Boolean),
+  clientRequestId: Schema.optionalKey(OrchestratorMcpClientRequestId),
+});
+export type AskParentInput = typeof AskParentInput.Type;
+
+export const QuestionToolInput = Schema.Struct({
+  action: Schema.Literals(["answer", "escalate", "list"]),
   questionId: Schema.optionalKey(Schema.String),
   answer: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4000))),
-  clientRequestId: Schema.optionalKey(OrchestratorMcpClientRequestId),
+  context: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(4000))),
+  clientRequestId: Schema.optionalKey(
+    OrchestratorMcpClientRequestId.annotate({ description: "Unused; kept for compatibility." }),
+  ),
 });
 export type QuestionToolInput = typeof QuestionToolInput.Type;
 

@@ -31,6 +31,7 @@ import {
   QUESTION_OPEN_PER_ASKER,
   QUESTION_OPEN_PER_ROOT,
   QUESTION_PREVIEW_CHARS,
+  type AskParentInput,
   type QuestionDetail,
   type QuestionToolInput,
   type QuestionToolResult,
@@ -193,7 +194,7 @@ const consumeInline = Effect.fn("OrchQuestions.consumeInline")(function* (row: Q
 
 export const askParent = Effect.fn("OrchQuestions.askParent")(function* (
   caller: QuestionCaller,
-  input: QuestionToolInput,
+  input: AskParentInput,
 ) {
   const store = yield* OrchStore;
   if (caller.kind === "root") {
@@ -202,7 +203,7 @@ export const askParent = Effect.fn("OrchQuestions.askParent")(function* (
     );
   }
   const text = input.question;
-  if (text === undefined) return yield* refuse("ask_parent needs question.");
+  if (text === undefined) return yield* refuse("t3_orch_ask_parent needs question.");
   const member = yield* memberOf(caller);
   const target = yield* targetOf(member);
   if (target === null) {

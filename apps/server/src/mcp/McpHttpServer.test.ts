@@ -2825,6 +2825,9 @@ it.effect("hides tier-restricted tools on list, call, tool_call and tool_search"
         "request_secret",
         "t3_todos",
         "preview_open",
+        "t3_orch_send",
+        "t3_orch_ask_parent",
+        "t3_orch_question",
       ] as const;
       const tierTool = (name: string) =>
         Tool.make(name, {
@@ -2845,6 +2848,9 @@ it.effect("hides tier-restricted tools on list, call, tool_call and tool_search"
               request_secret: reads,
               t3_todos: reads,
               preview_open: reads,
+              t3_orch_send: reads,
+              t3_orch_ask_parent: reads,
+              t3_orch_question: reads,
             }),
           ),
           McpHttpServer.layerToolSearch,
@@ -2931,10 +2937,30 @@ it.effect("hides tier-restricted tools on list, call, tool_call and tool_search"
           };
         });
       const expected = {
-        root: ["preview_open", "request_secret", "t3_thread_send", "t3_todos"],
-        lead1: ["preview_open", "request_secret", "t3_todos"],
-        leadn: ["preview_open", "t3_todos"],
-        worker: ["preview_open", "t3_todos"],
+        root: [
+          "preview_open",
+          "request_secret",
+          "t3_orch_question",
+          "t3_orch_send",
+          "t3_thread_send",
+          "t3_todos",
+        ],
+        lead1: [
+          "preview_open",
+          "request_secret",
+          "t3_orch_ask_parent",
+          "t3_orch_question",
+          "t3_orch_send",
+          "t3_todos",
+        ],
+        leadn: [
+          "preview_open",
+          "t3_orch_ask_parent",
+          "t3_orch_question",
+          "t3_orch_send",
+          "t3_todos",
+        ],
+        worker: ["preview_open", "t3_orch_ask_parent", "t3_todos"],
         outsider: [...names].sort(),
       } as const;
       for (const token of tokens) {

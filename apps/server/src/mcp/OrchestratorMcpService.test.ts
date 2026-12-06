@@ -6173,6 +6173,42 @@ describe("OrchestratorMcpService thread lookup", () => {
     }),
   );
 
+  it.effect("keys a send's receipt by provider session and clientRequestId", () =>
+    Effect.gen(function* () {
+      const inputs: Array<ThreadManagementService.ThreadManagementSendInput> = [];
+      const sent = yield* Ref.make(0);
+      yield* Effect.gen(function* () {
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const otherSession: McpInvocationScope = { ...client, requestNamespace: "client:other" };
+        const send = (scope: McpInvocationScope, clientRequestId: string) =>
+          mcp.sendToThread(scope, { threadId: launched.id, message: "hello", clientRequestId });
+        yield* send(client, "same-key");
+        yield* send(client, "same-key");
+        yield* send(otherSession, "same-key");
+        yield* send(client, "other-key");
+      }).pipe(
+        Effect.provide(
+          service([launched], sent, {
+            getProjectThreadRecords: () => Effect.succeed(idleThreadProjection(launched)),
+            sendToThread: (input) => {
+              inputs.push(input);
+              return Effect.succeed({
+                run: { id: RunId.make(`run:${input.commandId}`), status: "running" },
+                delivery: "started",
+              } as never);
+            },
+          }),
+        ),
+      );
+      assert.equal(inputs.length, 4);
+      assert.equal(inputs[0]?.commandId, inputs[1]?.commandId);
+      assert.equal(inputs[0]?.messageId, inputs[1]?.messageId);
+      assert.notEqual(inputs[0]?.commandId, inputs[2]?.commandId);
+      assert.notEqual(inputs[0]?.commandId, inputs[3]?.commandId);
+      assert.include(String(inputs[0]?.commandId), ":thread-send:");
+    }),
+  );
+
   it.effect("refuses waiting without orchestration capability before reading the target", () =>
     Effect.gen(function* () {
       const sent = yield* Ref.make(0);

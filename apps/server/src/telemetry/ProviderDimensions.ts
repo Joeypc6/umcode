@@ -182,6 +182,7 @@ export function handoffSettings(tool: string, args: unknown, result: unknown): F
               ]) ?? "root"),
       });
     case "t3_thread_send":
+    case "t3_orch_send":
       return defined({
         delivery: oneOf(stringField(output, "delivery"), [
           "started",

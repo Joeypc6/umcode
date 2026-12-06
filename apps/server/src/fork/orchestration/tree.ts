@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { num } from "./bloat.ts";
 import { linkOf } from "./context.ts";
+import { MAX_WALK_HOPS } from "./membershipCache.ts";
 import { routeOf } from "./roles/intake.ts";
 import { liveRoleView } from "./roles/store.ts";
 import type { QuestionRow } from "./questionStore.ts";
@@ -62,6 +63,19 @@ export interface TreeRequest {
 type Threads = ThreadManagementService.ThreadManagementService["Service"];
 
 const memberDepth = (row: MemberRow | null) => (row === null ? 0 : row.depth);
+
+export const isDescendantOf = Effect.fn("OrchTree.isDescendantOf")(function* (
+  store: OrchStore["Service"],
+  ancestorId: string,
+  threadId: string,
+) {
+  let cursor = (yield* store.getMember(threadId))?.parentThreadId ?? null;
+  for (let hops = 0; cursor !== null && hops < MAX_WALK_HOPS; hops++) {
+    if (cursor === ancestorId) return true;
+    cursor = (yield* store.getMember(cursor))?.parentThreadId ?? null;
+  }
+  return false;
+});
 
 /** Structure and counters only: no transcript text reaches the wire. */
 export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeRequest) {

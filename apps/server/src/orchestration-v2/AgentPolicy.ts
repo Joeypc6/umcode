@@ -34,7 +34,7 @@ const tiers = (tier: Tier, names: string): ReadonlyArray<readonly [string, Tier]
 export const TOOL_TIERS: Readonly<Record<string, Tier>> = Object.fromEntries([
   ...tiers(
     "all",
-    `t3_orch_question t3_todos t3_thread_read t3_submit_output t3_background_wait send_to_user t3_feedback
+    `t3_todos t3_thread_read t3_submit_output t3_background_wait send_to_user t3_feedback
     tool_search tool_call
     preview_open preview_snapshot preview_navigate preview_act preview_dialog preview_evaluate
     preview_recording_start preview_recording_stop preview_resize preview_set_appearance
@@ -50,8 +50,9 @@ export const TOOL_TIERS: Readonly<Record<string, Tier>> = Object.fromEntries([
   ...tiers(
     "delegators",
     `t3_orch_delegate t3_orch_roles delegate_task orchestrator_capabilities t3_orch_plan task_cancel
-    task_status t3_workflow_stop t3_orch_tree t3_pending_request`,
+    task_status t3_workflow_stop t3_orch_tree t3_pending_request t3_orch_send t3_orch_question`,
   ),
+  ...tiers("belowRoot", "t3_orch_ask_parent"),
   ...tiers("askUser", "request_secret"),
   ...tiers(
     "root",

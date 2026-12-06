@@ -7,6 +7,7 @@ import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
+import { applyMode } from "./membership.ts";
 import { putMember } from "./membershipCache.ts";
 import { member, Phase3World, scopeFor } from "./phase3.testkit.ts";
 import { QuestionToolkit, questionHandlersLayer } from "./questionTool.ts";
@@ -18,6 +19,7 @@ import { QUESTION_INLINE_WAIT_MS } from "./wire.ts";
 const ROOT = "thread:qt-root";
 const LEAD = "thread:qt-lead";
 const WORKER = "thread:qt-worker";
+const LEAF = "thread:qt-leaf";
 const STRANGER = "thread:qt-stranger";
 
 type Params = Record<string, unknown>;
@@ -31,11 +33,15 @@ const lineage = (parent: string) =>
     },
   }) as never;
 
-const invoke = (threadId: string, params: Params) =>
+const invoke = (
+  threadId: string,
+  params: Params,
+  tool: "t3_orch_question" | "t3_orch_ask_parent" = "t3_orch_question",
+) =>
   Effect.gen(function* () {
     const toolkit = yield* QuestionToolkit;
     const parts = yield* toolkit
-      .handle("t3_orch_question", params as never)
+      .handle(tool, params as never)
       .pipe(Stream.unwrap, Stream.runCollect);
     const last = parts.at(-1)!;
     return { isFailure: last.isFailure, result: last.result as Record<string, any> };
@@ -43,6 +49,15 @@ const invoke = (threadId: string, params: Params) =>
 
 const setup = Effect.gen(function* () {
   resetWaitersForTests();
+  const store = yield* OrchStore;
+  const current = (yield* store.getMode(ROOT))!;
+  applyMode(
+    yield* store.putMode(
+      ROOT,
+      { enabled: true, unassignedCanDelegate: true, source: "owner" },
+      current.revision,
+    ),
+  );
   yield* member(LEAD, ROOT, ROOT, { depth: 1, taskId: "task-lead" });
   yield* member(WORKER, LEAD, ROOT, { depth: 2, taskId: "task-worker" });
   putMember(LEAD, {
@@ -84,7 +99,7 @@ it.effect("a depth-2 worker asks its lead, the lead answers, and the worker gets
   return Effect.gen(function* () {
     yield* setup;
     const asking = yield* Effect.forkChild(
-      invoke(WORKER, { action: "ask_parent", question: "Use the old API?" }),
+      invoke(WORKER, { question: "Use the old API?" }, "t3_orch_ask_parent"),
     );
     yield* settle;
     const listed = yield* invoke(LEAD, { action: "list" });
@@ -108,12 +123,12 @@ it.effect(
     const fake = world();
     return Effect.gen(function* () {
       yield* setup;
-      expect((yield* invoke(ROOT, { action: "ask_parent", question: "Me?" })).isFailure).toBe(true);
-      expect((yield* invoke(STRANGER, { action: "ask_parent", question: "Who?" })).isFailure).toBe(
+      expect((yield* invoke(ROOT, { question: "Me?" }, "t3_orch_ask_parent")).isFailure).toBe(true);
+      expect((yield* invoke(STRANGER, { question: "Who?" }, "t3_orch_ask_parent")).isFailure).toBe(
         true,
       );
       const asking = yield* Effect.forkChild(
-        invoke(WORKER, { action: "ask_parent", question: "Slow?", blocking: false }),
+        invoke(WORKER, { question: "Slow?", blocking: false }, "t3_orch_ask_parent"),
       );
       yield* settle;
       yield* TestClock.adjust(QUESTION_INLINE_WAIT_MS + 1_000);
@@ -140,7 +155,7 @@ it.effect("escalates a worker's question from the lead to the root", () => {
   return Effect.gen(function* () {
     yield* setup;
     const asking = yield* Effect.forkChild(
-      invoke(WORKER, { action: "ask_parent", question: "Needs the owner?" }),
+      invoke(WORKER, { question: "Needs the owner?" }, "t3_orch_ask_parent"),
     );
     yield* settle;
     const store = yield* OrchStore;
@@ -162,3 +177,94 @@ it.effect("escalates a worker's question from the lead to the root", () => {
     expect((yield* Fiber.join(asking)).result).toMatchObject({ answer: "Approved." });
   }).pipe(provide(fake));
 });
+
+it.effect(
+  "a depth-1 member reaches the root, and a retry with the same key is one row and one note",
+  () => {
+    const fake = world();
+    return Effect.gen(function* () {
+      yield* setup;
+      const ask = { question: "Which branch?", clientRequestId: "ask-1" };
+      const first = yield* Effect.forkChild(invoke(LEAD, ask, "t3_orch_ask_parent"));
+      yield* settle;
+      const retry = yield* Effect.forkChild(invoke(LEAD, ask, "t3_orch_ask_parent"));
+      yield* settle;
+      const store = yield* OrchStore;
+      const open = yield* store.questions.openFor(ROOT);
+      expect(open).toHaveLength(1);
+      expect(fake.sent.filter((note) => note.threadId === ROOT)).toHaveLength(1);
+      const answered = yield* invoke(ROOT, {
+        action: "answer",
+        questionId: open[0]!.questionId,
+        answer: "main",
+      });
+      expect(answered.result).toMatchObject({ status: "answered" });
+      for (const fiber of [first, retry]) {
+        expect((yield* Fiber.join(fiber)).result).toMatchObject({
+          status: "answered",
+          answer: "main",
+        });
+      }
+    }).pipe(provide(fake));
+  },
+);
+
+it.effect("t3_orch_question no longer accepts ask_parent", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    yield* setup;
+    const rejected = yield* invoke(WORKER, { action: "ask_parent", question: "Still there?" }).pipe(
+      Effect.exit,
+    );
+    const store = yield* OrchStore;
+    expect(rejected._tag === "Failure" || rejected.value.isFailure).toBe(true);
+    expect(yield* store.questions.openFor(LEAD)).toEqual([]);
+  }).pipe(provide(fake));
+});
+
+it.effect("escalating the same question twice says it already went up", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    yield* setup;
+    const asking = yield* Effect.forkChild(
+      invoke(WORKER, { question: "Needs the owner?" }, "t3_orch_ask_parent"),
+    );
+    yield* settle;
+    const store = yield* OrchStore;
+    const [atLead] = yield* store.questions.openFor(LEAD);
+    const first = yield* invoke(LEAD, { action: "escalate", questionId: atLead!.questionId });
+    expect(first.isFailure).toBe(false);
+    const again = yield* invoke(LEAD, { action: "escalate", questionId: atLead!.questionId });
+    expect(again.isFailure).toBe(true);
+    expect(JSON.stringify(again.result)).toContain("already went up");
+    yield* Fiber.interrupt(asking);
+  }).pipe(provide(fake));
+});
+
+it.effect(
+  "t3_orch_question refuses a caller that cannot delegate, while ask_parent stays open to it",
+  () => {
+    const fake = world().working(LEAF, lineage(WORKER));
+    return Effect.gen(function* () {
+      yield* setup;
+      yield* member(LEAF, WORKER, ROOT, { depth: 3, taskId: "task-leaf" });
+      putMember(LEAF, {
+        rootThreadId: ROOT,
+        depth: 3,
+        kind: "subagent",
+        parentThreadId: WORKER,
+        roleSlug: null,
+      });
+      const listed = yield* invoke(LEAF, { action: "list" });
+      expect(listed.isFailure).toBe(true);
+      expect(JSON.stringify(listed.result)).toContain("do this work yourself");
+      const asking = yield* Effect.forkChild(
+        invoke(LEAF, { question: "Which one?" }, "t3_orch_ask_parent"),
+      );
+      yield* settle;
+      const store = yield* OrchStore;
+      expect(yield* store.questions.openFor(WORKER)).toHaveLength(1);
+      yield* Fiber.interrupt(asking);
+    }).pipe(provide(fake));
+  },
+);
