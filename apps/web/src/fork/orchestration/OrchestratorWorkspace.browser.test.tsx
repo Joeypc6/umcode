@@ -836,11 +836,18 @@ describe("OrchestratorWorkspace", () => {
     expect(page.getByRole("button", { name: "Stop Lead One" }).elements()).toHaveLength(0);
 
     await userEvent.click(page.getByRole("button", { name: "Lead One", exact: true }));
-    await expect
-      .poll(() =>
-        document.querySelector(`[data-umcode-agent-pane="${lead}"] [data-umcode-pane-background]`),
-      )
-      .not.toBeNull();
+    const pane = () => document.querySelector<HTMLElement>(`[data-umcode-agent-pane="${lead}"]`);
+    const paneBadge = () =>
+      pane()?.querySelector<HTMLElement>("[data-umcode-pane-background]") ?? null;
+    const paneBadgeShown = () => (paneBadge()?.getBoundingClientRect().width ?? 0) > 0;
+    await expect.poll(paneBadge).not.toBeNull();
+    expect(pane()!.getBoundingClientRect().width).toBeGreaterThanOrEqual(260);
+    expect(paneBadge()?.textContent).toBe("2 bg");
+    await expect.poll(paneBadgeShown).toBe(true);
+    pane()!.style.width = "240px";
+    await expect.poll(paneBadgeShown).toBe(false);
+    pane()!.style.width = "";
+    await expect.poll(paneBadgeShown).toBe(true);
     await userEvent.click(page.getByRole("button", { name: "Back to Tree" }));
     await expect.poll(() => badge(lead)).not.toBeNull();
 

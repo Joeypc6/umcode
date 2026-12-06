@@ -73,9 +73,7 @@ type DefaultStoredLayout = Readonly<Record<SidebarRowLine, ReadonlyArray<string>
   readonly keep?: ReadonlyArray<SidebarRowCollapsibleLine>;
 };
 
-// Stored as "id" or "id:form". Spacers may repeat; every other item appears once.
-// The card as it looked before rows could be arranged, so nobody's sidebar changes until they edit
-// it. Running background work is new; it only shows while a thread runs some.
+// Stored as "id" or "id:form"; spacers may repeat. Background work shows only while a thread runs some.
 const DEFAULT_STORED_LAYOUT: DefaultStoredLayout = {
   top: ["projectIcon", "projectName", "spacer", "time"],
   middle: ["title"],

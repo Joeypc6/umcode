@@ -7598,9 +7598,49 @@ it.layer(layerTest)("held outliving tools on a delegated child", (it) => {
         },
       ];
       const write = (step: string, events: Parameters<typeof eventSink.write>[0]["events"]) =>
+        eventSink.write({ commandId: reconcileCommandId(`${name}-${step}`), events });
+      const followupUpdates = (afterSequence: number) =>
         eventSink
-          .write({ commandId: reconcileCommandId(`${name}-${step}`), events })
-          .pipe(Effect.andThen(orchestrator.recoverDelegatedTasks));
+          .stream({ afterSequence, eventType: "subagent.updated" })
+          .pipe(
+            Stream.filter(
+              (stored) =>
+                stored.event.type === "subagent.updated" &&
+                stored.event.payload.id === followupTaskId,
+            ),
+          );
+      const writeUntilTask = (
+        step: string,
+        events: Parameters<typeof eventSink.write>[0]["events"],
+        status: "completed" | "interrupted",
+      ) =>
+        Effect.gen(function* () {
+          const afterSequence = yield* eventSink.latestSequence();
+          yield* write(step, events);
+          yield* followupUpdates(afterSequence).pipe(
+            Stream.filter(
+              (stored) =>
+                stored.event.type === "subagent.updated" && stored.event.payload.status === status,
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+          );
+        });
+      const terminalUpdatesSince = (afterSequence: number) =>
+        Effect.gen(function* () {
+          const latest = yield* eventSink.latestSequence();
+          const stored = yield* eventSink.stream({ afterSequence }).pipe(
+            Stream.takeUntil((event) => event.sequence >= latest),
+            Stream.runCollect,
+          );
+          return stored.filter(
+            (event) =>
+              event.event.type === "subagent.updated" &&
+              event.event.payload.id === followupTaskId &&
+              (event.event.payload.status === "completed" ||
+                event.event.payload.status === "interrupted"),
+          ).length;
+        });
       const readFollowup = Effect.gen(function* () {
         return (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
           (task) => task.id === followupTaskId,
@@ -7616,6 +7656,8 @@ it.layer(layerTest)("held outliving tools on a delegated child", (it) => {
       const running = { ...followupRun, status: "running" as const, startedAt: now };
       return {
         orchestrator,
+        eventSink,
+        send,
         now,
         parentThreadId,
         child,
@@ -7624,6 +7666,8 @@ it.layer(layerTest)("held outliving tools on a delegated child", (it) => {
         roster,
         answerAndEnd,
         write,
+        writeUntilTask,
+        terminalUpdatesSince,
         readFollowup,
         deliveredResults,
         startRunning: write("running", [
@@ -7645,30 +7689,44 @@ it.layer(layerTest)("held outliving tools on a delegated child", (it) => {
       yield* held.startRunning;
       yield* held.write("both", [held.roster("both", held.followupRun.id, ["A", "B"])]);
       yield* held.write("one", [held.roster("one", held.followupRun.id, ["B"])]);
-      const task = yield* held.readFollowup;
-      assert.equal(task.status, "running");
-      assert.isNull(task.result);
+      yield* settleAsyncWork;
+      const live = yield* held.readFollowup;
+      assert.equal(live.status, "running");
+      assert.isNull(live.result);
+      assert.equal(yield* held.deliveredResults, 0);
+
+      yield* held.orchestrator.recoverDelegatedTasks;
+      assert.equal((yield* held.readFollowup).status, "running");
       assert.equal(yield* held.deliveredResults, 0);
     }),
   );
 
-  it.effect("delivers once when the last held tool ends and the turn finalizes", () =>
+  it.effect("delivers once when the last held tool ends after the run's own end", () =>
     Effect.gen(function* () {
       const held = yield* startHeldFollowup("held-full");
       yield* held.startRunning;
       yield* held.write("both", [held.roster("both", held.followupRun.id, ["A", "B"])]);
+      yield* held.write("end", held.answerAndEnd("final", held.followupRun, "FINAL HELD-OK"));
       yield* held.write("one", [held.roster("one", held.followupRun.id, ["B"])]);
-      yield* held.write("final", [
-        held.roster("none", held.followupRun.id, []),
-        ...held.answerAndEnd("final", held.followupRun, "FINAL HELD-OK"),
-      ]);
+      yield* settleAsyncWork;
+      assert.equal((yield* held.readFollowup).status, "running");
+      assert.equal(yield* held.deliveredResults, 0);
+
+      const beforeLast = yield* held.eventSink.latestSequence();
+      yield* held.writeUntilTask(
+        "none",
+        [held.roster("none", held.followupRun.id, [])],
+        "completed",
+      );
       const task = yield* held.readFollowup;
       assert.equal(task.status, "completed");
       assert.equal(task.result, "FINAL HELD-OK");
       assert.equal(task.completionDelivery?.state, "claimed");
       assert.equal(yield* held.deliveredResults, 1);
+      assert.equal(yield* held.terminalUpdatesSince(beforeLast), 1);
 
       yield* held.write("again", [held.roster("none-again", held.followupRun.id, [])]);
+      yield* settleAsyncWork;
       yield* held.orchestrator.recoverDelegatedTasks;
       assert.equal(yield* held.deliveredResults, 1);
       assert.equal((yield* held.readFollowup).completionDelivery?.state, "claimed");
@@ -7682,7 +7740,11 @@ it.layer(layerTest)("held outliving tools on a delegated child", (it) => {
         held.roster("both", held.followupRun.id, ["A", "B"]),
         ...held.answerAndEnd("interim", held.followupRun, "INTERIM"),
       ]);
+      yield* settleAsyncWork;
       assert.equal((yield* held.readFollowup).status, "running");
+
+      const newerRun = yield* held.send("newer", "Another request while the checks run.");
+      assert.notEqual(newerRun.delegatedTaskId, held.followupTaskId);
 
       const wakeMessageId = MessageId.make("message:held-wake-wake");
       yield* held.orchestrator.dispatch({
@@ -7713,16 +7775,33 @@ it.layer(layerTest)("held outliving tools on a delegated child", (it) => {
       const held = yield* startHeldFollowup("held-interrupt");
       yield* held.startRunning;
       yield* held.write("both", [held.roster("both", held.followupRun.id, ["A", "B"])]);
-      yield* held.write("stop", [
-        held.roster("none", held.followupRun.id, []),
-        ...held.answerAndEnd("stop", held.followupRun, "Stopped.", "interrupted"),
-      ]);
-      const task = yield* held.readFollowup;
-      assert.equal(task.status, "interrupted");
+      yield* settleAsyncWork;
+      assert.equal((yield* held.readFollowup).status, "running");
+
+      const beforeStop = yield* held.eventSink.latestSequence();
+      yield* held.orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make("command:held-interrupt-stop"),
+        threadId: held.child.childThreadId,
+        runId: held.followupRun.id,
+      });
+      yield* held.writeUntilTask(
+        "stop",
+        [
+          held.roster("none", held.followupRun.id, []),
+          ...held.answerAndEnd("stop", held.followupRun, "Stopped.", "interrupted"),
+        ],
+        "interrupted",
+      );
+      assert.equal((yield* held.readFollowup).status, "interrupted");
       assert.equal(yield* held.deliveredResults, 1);
+      assert.equal(yield* held.terminalUpdatesSince(beforeStop), 1);
 
       yield* held.write("again", [held.roster("none-again", held.followupRun.id, [])]);
+      yield* settleAsyncWork;
+      yield* held.orchestrator.recoverDelegatedTasks;
       assert.equal(yield* held.deliveredResults, 1);
+      assert.equal(yield* held.terminalUpdatesSince(beforeStop), 1);
     }),
   );
 });

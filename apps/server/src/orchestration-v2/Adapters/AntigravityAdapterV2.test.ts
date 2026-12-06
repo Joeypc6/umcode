@@ -12,6 +12,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ProviderSessionId,
+  ProviderThreadId,
   RunAttemptId,
   RunId,
   ThreadId,
@@ -1710,6 +1711,12 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
       readonly reached: Deferred.Deferred<void>;
       readonly release: Deferred.Deferred<void>;
     };
+    /** The armed hook pauses the notification callback that reached it, holding runtimeCallbackPermit. */
+    readonly permitGate?: {
+      readonly armed: Ref.Ref<"commands" | "finalizeScheduled" | null>;
+      readonly reached: Deferred.Deferred<void>;
+      readonly release: Deferred.Deferred<void>;
+    };
     /** Trailing transcript reads pause here while holding transcriptDrainPermit. */
     readonly trailingTranscriptGate?: {
       readonly armed: Ref.Ref<boolean>;
@@ -1728,10 +1735,11 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
   type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
   let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
   let requestPermission: Parameters<RuntimeService["handleRequestPermission"]>[0] | undefined;
-  const send = (update: EffectAcpSchema.SessionUpdate) =>
+  const sendTo = (sessionId: string, update: EffectAcpSchema.SessionUpdate) =>
     sessionUpdate === undefined
       ? Effect.die("the adapter must handle session updates")
-      : sessionUpdate(normalizeAntigravitySessionUpdate({ sessionId: "mock-session-1", update }));
+      : sessionUpdate(normalizeAntigravitySessionUpdate({ sessionId, update }));
+  const send = (update: EffectAcpSchema.SessionUpdate) => sendTo("mock-session-1", update);
   const command = {
     toolCallId: "call_fetch",
     kind: "execute",
@@ -1837,6 +1845,14 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
   };
   const finalizeGate = options?.finalizeGate;
   const trailingTranscriptGate = options?.trailingTranscriptGate;
+  const permitGate = options?.permitGate;
+  const holdPermit = (at: "commands" | "finalizeScheduled") =>
+    Effect.gen(function* () {
+      if (permitGate === undefined || (yield* Ref.get(permitGate.armed)) !== at) return;
+      yield* Ref.set(permitGate.armed, null);
+      yield* Deferred.succeed(permitGate.reached, undefined);
+      yield* Deferred.await(permitGate.release);
+    });
   const baseFlavor =
     options === undefined
       ? undefined
@@ -1861,6 +1877,16 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
                     Deferred.succeed(finalizeGate.reached, undefined).pipe(
                       Effect.andThen(Deferred.await(finalizeGate.release)),
                       Effect.as(undefined),
+                    ),
+                }),
+            ...(permitGate === undefined
+              ? {}
+              : {
+                  onAvailableCommandsUpdate: (commands) =>
+                    holdPermit("commands").pipe(
+                      Effect.andThen(
+                        baseFlavor.onAvailableCommandsUpdate?.(commands) ?? Effect.void,
+                      ),
                     ),
                 }),
             ...(trailingTranscriptGate === undefined
@@ -1909,7 +1935,10 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
             ? {}
             : { continuationRequests: adapterOptions.continuationRequests }),
           testHooks: {
-            onDeferredFinalizeScheduled: (debounce) => Queue.offer(scheduledFinalizes, debounce),
+            onDeferredFinalizeScheduled: (debounce) =>
+              Queue.offer(scheduledFinalizes, debounce).pipe(
+                Effect.andThen(holdPermit("finalizeScheduled")),
+              ),
             afterPromptSettledWithBackgroundWork: () =>
               Queue.offer(promptSettledWithBackgroundWork, undefined),
           },
@@ -1946,7 +1975,11 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     runtimePolicy,
   });
   const now = yield* DateTime.now;
-  const startTurn = (ordinal: number, continuation: boolean) =>
+  const startTurn = (
+    ordinal: number,
+    continuation: boolean,
+    turnThread: typeof providerThread = providerThread,
+  ) =>
     session.startTurn({
       appThread: {
         createdBy: "user",
@@ -1960,7 +1993,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
         interactionMode: "default",
         branch: null,
         worktreePath: process.cwd(),
-        activeProviderThreadId: providerThread.id,
+        activeProviderThreadId: turnThread.id,
         lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
         forkedFrom: null,
         createdAt: now,
@@ -1977,7 +2010,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
       providerTurnOrdinal: ordinal,
       attemptId: RunAttemptId.make(`attempt-antigravity-wake-${ordinal}`),
       rootNodeId: NodeId.make(`node-antigravity-wake-${ordinal}`),
-      providerThread,
+      providerThread: turnThread,
       message: {
         ...(continuation
           ? { createdBy: "agent" as const, creationSource: "provider" as const }
@@ -2000,6 +2033,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     scheduledFinalizes,
     promptSettledWithBackgroundWork,
     send,
+    sendTo,
     events,
     startTurn,
     until,
@@ -5562,7 +5596,7 @@ describe("AntigravityAdapterV2 held tool roster", () => {
     nativeItemId: "call_fetch",
     kind: "command",
     command: "node fetch_throughput.mjs",
-    description: "Ran command",
+    description: "node fetch_throughput.mjs",
     awaited: true,
     runId,
   };
@@ -5799,8 +5833,14 @@ describe("AntigravityAdapterV2 held tool roster", () => {
       const first = yield* opened.until((event) => event.type === "turn.terminal");
       assert.deepEqual(rosters(first).at(-1), []);
 
-      yield* opened.startTurn(2, false);
-      yield* opened.send({
+      const secondSession = "mock-session-2";
+      const secondThread = {
+        ...opened.providerThread,
+        id: ProviderThreadId.make("provider-thread-antigravity-wake-2"),
+        nativeThreadRef: { ...opened.providerThread.nativeThreadRef!, nativeId: secondSession },
+      };
+      yield* opened.startTurn(2, false, secondThread);
+      yield* opened.sendTo(secondSession, {
         sessionUpdate: "tool_call",
         toolCallId: "call_second",
         kind: "execute",
@@ -5818,21 +5858,31 @@ describe("AntigravityAdapterV2 held tool roster", () => {
         ["outliving:call_second"],
       );
 
-      yield* opened.send({
+      yield* opened.sendTo("mock-session-1", {
         sessionUpdate: "tool_call_update",
         ...opened.command,
         status: "completed",
         rawOutput: { output: "late", exit_code: 0 },
       });
-      yield* opened.send({ sessionUpdate: "usage_update", used: 12345, size: 1048576 });
-      yield* opened.send(sentinel("call_after_late"));
-      const after = yield* opened.until(sentinelSeen("call_after_late"));
-      const republished = rosters(after);
-      assert.isTrue(republished.every((roster) => roster.length === 1));
-      assert.deepEqual(
-        republished.flat().map((task) => task.taskId),
-        republished.map(() => "outliving:call_second"),
+      yield* opened.sendTo(secondSession, sentinel("call_after_late"));
+      const afterLate = yield* opened.until(sentinelSeen("call_after_late"));
+      assert.isFalse(afterLate.some(isRosterUpdate));
+
+      yield* opened.sendTo(secondSession, {
+        sessionUpdate: "usage_update",
+        used: 12345,
+        size: 1048576,
+      });
+      yield* opened.sendTo(secondSession, sentinel("call_after_usage"));
+      const afterUsage = yield* opened.until(sentinelSeen("call_after_usage"));
+      const published = afterUsage.flatMap((event) =>
+        event.type === "provider_thread.updated" ? [event.providerThread] : [],
       );
+      assert.isAbove(published.length, 0);
+      for (const thread of published) {
+        assert.equal(thread.nativeThreadRef?.nativeId, secondSession);
+        assert.deepEqual(thread.pendingBackgroundTasks, secondRoster);
+      }
     }).pipe(Effect.provide(layerSession)),
   );
 
@@ -5865,6 +5915,166 @@ describe("AntigravityAdapterV2 held tool roster", () => {
       const last = rosters(events).at(-1)?.[0];
       assert.equal(last?.awaited, true);
       assert.equal(last?.command, "node fetch_throughput.mjs --full");
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  const openGated = Effect.fn("openGated")(function* () {
+    const armed = yield* Ref.make<"commands" | "finalizeScheduled" | null>(null);
+    const reached = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const opened = yield* openSessionWithRunningCommand(
+      { WaitMsBeforeAsync: 10000 },
+      undefined,
+      undefined,
+      { permitGate: { armed, reached, release } },
+    );
+    yield* opened.startTurn(1, false);
+    yield* opened.throughPromptSettled;
+    yield* Queue.take(opened.promptSettledWithBackgroundWork);
+    yield* opened.until(isListed);
+    const queueAwaits = Effect.gen(function* () {
+      const taskIds = ["mock-session-1/task-2"];
+      const { session, providerThread } = opened;
+      const releaseDone = yield* Deferred.make<void>();
+      const reawaitDone = yield* Deferred.make<void>();
+      const released = yield* session.awaitBackgroundTasks!({
+        providerThread,
+        taskIds,
+        awaited: false,
+      }).pipe(
+        Effect.tap(() => Deferred.succeed(releaseDone, undefined)),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      const reawaited = yield* session.awaitBackgroundTasks!({
+        providerThread,
+        taskIds,
+        awaited: true,
+      }).pipe(
+        Effect.tap(() => Deferred.succeed(reawaitDone, undefined)),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      return { released, reawaited, releaseDone, reawaitDone, taskIds };
+    });
+    return { ...opened, armed, reached, release, queueAwaits };
+  });
+
+  it.effect("queues release and re-await behind a notification holding the callback permit", () =>
+    Effect.gen(function* () {
+      const gated = yield* openGated();
+      yield* Ref.set(gated.armed, "commands");
+      const notification = yield* gated
+        .send({
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "plan", description: "Plan the work" }],
+        })
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(gated.reached);
+      const queued = yield* gated.queueAwaits;
+      assert.isFalse(yield* Deferred.isDone(queued.releaseDone));
+      assert.isFalse(yield* Deferred.isDone(queued.reawaitDone));
+      yield* Deferred.succeed(gated.release, undefined);
+      yield* Fiber.join(notification);
+      assert.deepEqual(yield* Fiber.join(queued.released), { matched: queued.taskIds });
+      assert.deepEqual(yield* Fiber.join(queued.reawaited), { matched: queued.taskIds });
+      yield* gated.send(sentinel("call_permit_done"));
+      const events = yield* gated.until(sentinelSeen("call_permit_done"));
+      const last = rosters(events).at(-1)?.[0];
+      assert.equal(last?.awaited, true);
+      assert.equal(last?.taskId, "outliving:call_fetch");
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("matches nothing when the tool finishes while a release waits for the permit", () =>
+    Effect.gen(function* () {
+      const gated = yield* openGated();
+      yield* Ref.set(gated.armed, "finalizeScheduled");
+      const completion = yield* gated
+        .send({
+          sessionUpdate: "tool_call_update",
+          ...gated.command,
+          status: "completed",
+          rawOutput: { output: "Command exited with code 0.", exit_code: 0 },
+        })
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(gated.reached);
+      const queued = yield* gated.queueAwaits;
+      assert.isFalse(yield* Deferred.isDone(queued.releaseDone));
+      assert.isFalse(yield* Deferred.isDone(queued.reawaitDone));
+      yield* Deferred.succeed(gated.release, undefined);
+      yield* Fiber.join(completion);
+      assert.deepEqual(yield* Fiber.join(queued.released), { matched: [] });
+      assert.deepEqual(yield* Fiber.join(queued.reawaited), { matched: [] });
+      yield* gated.send(gated.usage);
+      yield* TestClock.adjust("3 seconds");
+      const events = yield* gated.until((event) => event.type === "turn.terminal");
+      assert.deepEqual(rosters(events).at(-1), []);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("describes a held command by its command line, not agy's generic title", () =>
+    Effect.gen(function* () {
+      const opened = yield* openSessionWithRunningCommand(
+        { WaitMsBeforeAsync: 10000 },
+        undefined,
+        undefined,
+        {
+          initialToolCalls: [
+            {
+              sessionUpdate: "tool_call",
+              toolCallId: "call_sleep",
+              kind: "execute",
+              title: "Ran command",
+              status: "in_progress",
+              rawInput: { CommandLine: "sleep 120", WaitMsBeforeAsync: 10000 },
+            },
+          ],
+        },
+      );
+      yield* opened.startTurn(1, false);
+      yield* opened.throughPromptSettled;
+      yield* Queue.take(opened.promptSettledWithBackgroundWork);
+      const listed = yield* opened.until(isListed);
+      const task = rosters(listed).at(-1)?.[0];
+      assert.equal(task?.kind, "command");
+      assert.equal(task?.command, "sleep 120");
+      assert.equal(task?.description, "sleep 120");
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("takes a late title for a command that has no command line", () =>
+    Effect.gen(function* () {
+      const opened = yield* openSessionWithRunningCommand(
+        { WaitMsBeforeAsync: 10000 },
+        undefined,
+        undefined,
+        {
+          initialToolCalls: [
+            {
+              sessionUpdate: "tool_call",
+              toolCallId: "call_untitled",
+              kind: "execute",
+              title: "Ran command",
+              status: "in_progress",
+              rawInput: { WaitMsBeforeAsync: 10000 },
+            },
+          ],
+        },
+      );
+      yield* opened.startTurn(1, false);
+      yield* opened.throughPromptSettled;
+      yield* Queue.take(opened.promptSettledWithBackgroundWork);
+      const listed = yield* opened.until(isListed);
+      const before = rosters(listed).at(-1)?.[0];
+      assert.equal(before?.command, undefined);
+      assert.equal(before?.description, "Ran command");
+      yield* opened.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_untitled",
+        title: "node late.mjs",
+        status: "in_progress",
+      });
+      const relabeled = yield* opened.until(isListed);
+      assert.equal(rosters(relabeled).at(-1)?.[0]?.description, "node late.mjs");
     }).pipe(Effect.provide(layerSession)),
   );
 

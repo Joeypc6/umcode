@@ -1342,6 +1342,9 @@ function acpMcpActivation(context: AcpMcpContext) {
   };
 }
 
+const heldRosterKeyOf = (roster: ReadonlyArray<OrchestrationV2PendingBackgroundTask>) =>
+  JSON.stringify(roster);
+
 function nativeThreadId(
   driver: ProviderDriverKind,
   thread: OrchestrationV2ProviderThread,
@@ -2050,7 +2053,7 @@ interface ActiveAcpTurn {
   finalizedStatus: "completed" | "interrupted" | "failed" | "cancelled" | null;
   promptSettled: boolean;
   promptSettledStatus: "completed" | "interrupted" | "failed" | "cancelled" | null;
-  /** Key of the held-tool roster last published for this turn; "" when none. */
+  /** Key of the held-tool roster last published for this turn; "[]" when none. */
   heldRosterKey: string;
   workAccepted: boolean;
   /** Settles with the turn's latest prompt; a prompt-steer replaces a settled one. */
@@ -5760,7 +5763,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             for (const tool of context.tools.values()) {
               if (toolStatus(tool.status) !== "running" || !outlives(tool)) continue;
               const command = tool.kind === "execute" ? tool.command?.trim() : undefined;
-              const description = (tool.title ?? tool.command)?.trim();
+              const title = tool.title?.trim();
+              const description =
+                tool.kind === "execute"
+                  ? command !== undefined && command.length > 0
+                    ? command
+                    : title
+                  : title !== undefined && title.length > 0
+                    ? title
+                    : tool.command?.trim();
               desired.push({
                 taskId: outlivingToolTaskId(tool.toolCallId),
                 nativeItemId: tool.toolCallId,
@@ -5774,19 +5785,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               });
             }
           }
-          const key = desired
-            .map((task) =>
-              [
-                task.taskId,
-                task.nativeItemId,
-                task.kind,
-                task.command ?? "",
-                task.description ?? "",
-                task.awaited === true ? "1" : "0",
-                task.runId,
-              ].join("\u0000"),
-            )
-            .join("\u0001");
+          const key = heldRosterKeyOf(desired);
           if (key === context.heldRosterKey) return;
           context.heldRosterKey = key;
           const now = yield* DateTime.now;
@@ -10432,7 +10431,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ...(flavor.toolOutlivesPrompt === undefined ? {} : { pendingBackgroundTasks: [] }),
             updatedAt: now,
           };
-          context.heldRosterKey = "";
+          context.heldRosterKey = "[]";
           yield* Ref.update(providerThreadByNativeSessionId, (current) =>
             new Map(current).set(context.nativeThreadId, updatedProviderThread),
           );
@@ -11456,7 +11455,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               finalizedStatus: null,
               promptSettled: false,
               promptSettledStatus: null,
-              heldRosterKey: "",
+              heldRosterKey: "[]",
               workAccepted: false,
               promptWireSettled,
               promptDispatched,
@@ -12324,45 +12323,45 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   awaited,
                 }) {
                   const outlives = flavor.toolOutlivesPrompt;
-                  const context = yield* Ref.get(activeTurn);
-                  if (
-                    outlives === undefined ||
-                    !defersFinalizeForBackgroundWork ||
-                    context === null ||
-                    context.finalized ||
-                    context.nativeThreadId !== providerThread.nativeThreadRef?.nativeId
-                  ) {
-                    return { matched: [] };
-                  }
-                  const runningOutliving = [...context.tools.values()].filter(
-                    (tool) => toolStatus(tool.status) === "running" && outlives(tool),
-                  );
-                  if (awaited) {
-                    if (runningOutliving.length === 0) return { matched: [] };
-                    yield* runtimeCallbackPermit.withPermit(
-                      Effect.gen(function* () {
-                        for (const tool of runningOutliving) {
-                          context.unawaitedToolCallIds.delete(tool.toolCallId);
-                        }
-                        yield* syncHeldToolRosterLocked(context);
-                      }),
-                    );
-                    return { matched: [...new Set(taskIds)] };
-                  }
-                  const held = runningOutliving.filter(
-                    (tool) => !context.unawaitedToolCallIds.has(tool.toolCallId),
-                  );
-                  if (held.length === 0) return { matched: [] };
-                  yield* runtimeCallbackPermit.withPermit(
+                  const settled = yield* runtimeCallbackPermit.withPermit(
                     Effect.gen(function* () {
-                      for (const tool of held) {
-                        context.unawaitedToolCallIds.add(tool.toolCallId);
+                      const context = yield* Ref.get(activeTurn);
+                      if (
+                        outlives === undefined ||
+                        !defersFinalizeForBackgroundWork ||
+                        context === null ||
+                        context.finalized ||
+                        context.interrupted ||
+                        context.nativeThreadId !== providerThread.nativeThreadRef?.nativeId
+                      ) {
+                        return { matched: [] as Array<string>, rearmContext: null };
+                      }
+                      const runningOutliving = [...context.tools.values()].filter(
+                        (tool) => toolStatus(tool.status) === "running" && outlives(tool),
+                      );
+                      const targets = awaited
+                        ? runningOutliving
+                        : runningOutliving.filter(
+                            (tool) => !context.unawaitedToolCallIds.has(tool.toolCallId),
+                          );
+                      if (targets.length === 0) {
+                        return { matched: [] as Array<string>, rearmContext: null };
+                      }
+                      for (const tool of targets) {
+                        if (awaited) context.unawaitedToolCallIds.delete(tool.toolCallId);
+                        else context.unawaitedToolCallIds.add(tool.toolCallId);
                       }
                       yield* syncHeldToolRosterLocked(context);
+                      return {
+                        matched: [...new Set(taskIds)],
+                        rearmContext: awaited ? null : context,
+                      };
                     }),
                   );
-                  yield* rearmDeferredFinalize(context);
-                  return { matched: [...new Set(taskIds)] };
+                  if (settled.rearmContext !== null) {
+                    yield* rearmDeferredFinalize(settled.rearmContext);
+                  }
+                  return { matched: settled.matched };
                 }),
               }),
           interruptTurn: Effect.fn("AcpAdapterV2.interruptTurn")(
