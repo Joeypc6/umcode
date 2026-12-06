@@ -6,6 +6,7 @@ import { openBeneath, OpenBeneathError, type OpenBeneathOptions } from "../../ac
 import { sha256 } from "../../workflows/names.ts";
 import { ROLE_GUIDELINES_BUDGET } from "../instructions.ts";
 import { OrchStore, type RoleGuidelineRow } from "../store.ts";
+import { defaultRoleGuideline } from "./catalog.ts";
 import type {
   GuidelineLayer,
   GuidelineSection,
@@ -429,6 +430,7 @@ export const roleGuidelinesPreview = Effect.fn("OrchGuidelines.preview")(functio
     bytes: rendered.bytes,
     approxTokens: Math.ceil(rendered.bytes / 4),
     budget: GUIDELINES_MAX_BYTES,
+    defaultText: defaultRoleGuideline(input.role.slug),
   } satisfies RoleGuidelinesPreview;
 });
 

@@ -23,6 +23,7 @@ import {
   hasNothingToShow,
   sectionStatus,
   sectionTarget,
+  showUseDefault,
 } from "./rolesLogic";
 
 export type GuidelinesSaveOutcome = "done" | "stale" | "failed";
@@ -242,6 +243,21 @@ export function GuidelinesPanel({
         </span>
         {check.ok ? null : <span className="text-destructive-foreground">{check.reason}</span>}
         <span className="flex-1" />
+        {preview.defaultText != null && showUseDefault(scope, preview.defaultText, value) ? (
+          <Button
+            size="compact"
+            variant="ghost-muted"
+            disabled={!canEdit || saving}
+            onClick={() =>
+              setDraft({
+                text: preview.defaultText ?? "",
+                baseRevision: draft?.baseRevision ?? own?.revision ?? 0,
+              })
+            }
+          >
+            Use default
+          </Button>
+        ) : null}
         <Button
           size="compact"
           variant="ghost-muted"

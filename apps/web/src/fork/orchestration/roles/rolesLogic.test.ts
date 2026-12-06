@@ -20,6 +20,7 @@ import {
   sectionStatus,
   sectionTarget,
   sharedBadge,
+  showUseDefault,
   toggleDisabled,
   validateSlug,
 } from "./rolesLogic";
@@ -426,5 +427,17 @@ describe("guideline helpers", () => {
     expect(sectionTarget(section({ applies: "ghost" }), roles)).toBe("ghost");
     expect(hasNothingToShow([section({}), section({ layer: "root" })])).toBe(true);
     expect(hasNothingToShow([section({}), section({ status: "ok" })])).toBe(false);
+  });
+});
+
+describe("showUseDefault", () => {
+  it("offers the default only at global scope when it exists and differs from the value", () => {
+    expect(showUseDefault("global", "Default.", "")).toBe(true);
+    expect(showUseDefault("global", "Default.", "Edited.")).toBe(true);
+    expect(showUseDefault("global", "Default.", "Default.")).toBe(false);
+    expect(showUseDefault("root", "Default.", "Edited.")).toBe(false);
+    expect(showUseDefault("global", null, "Edited.")).toBe(false);
+    expect(showUseDefault("global", undefined, "Edited.")).toBe(false);
+    expect(showUseDefault("root", null, "")).toBe(false);
   });
 });

@@ -69,6 +69,12 @@ export const rowLabel = (index: number) => (index === 0 ? "Primary" : `Fallback 
 
 export type ChainScope = "global" | "root";
 
+export const showUseDefault = (
+  scope: ChainScope,
+  defaultText: string | null | undefined,
+  value: string,
+): boolean => scope === "global" && defaultText != null && value !== defaultText;
+
 export interface ChainView {
   /** The chain the user can edit in this scope, or null when the scope shows it read-only. */
   readonly editable: ReadonlyArray<RoleChainEntry> | null;

@@ -511,6 +511,7 @@ export const RoleGuidelinesPreview = Schema.Struct({
   bytes: Schema.Int,
   approxTokens: Schema.Int,
   budget: Schema.Int,
+  defaultText: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 export type RoleGuidelinesPreview = typeof RoleGuidelinesPreview.Type;
 

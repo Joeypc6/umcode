@@ -1568,6 +1568,98 @@ describe("role guidelines", () => {
     expect(puts(stub)).toHaveLength(0);
   });
 
+  describe("use default", () => {
+    const DEFAULT = "- Cite file:line.\n- Report findings.";
+    const useDefault = () => page.getByRole("button", { name: "Use default", exact: true });
+    const openWithDefault = async (defaultText?: string) => {
+      const opened = await openGuided();
+      if (defaultText !== undefined) {
+        opened.stub.previews["spec-reviewer"] = { ...GUIDED_PREVIEW, defaultText };
+      }
+      await clickButton("Guidelines for Spec Reviewer");
+      const text = field("Spec Reviewer guidelines, global defaults");
+      await expect.element(text).toHaveValue("Cite file:line.");
+      return { ...opened, text };
+    };
+
+    it("fills the draft without saving, then Save sends the captured revision", async () => {
+      const { stub, screen, text } = await openWithDefault(DEFAULT);
+      using _s = stub;
+      await using _m = screen;
+      await userEvent.click(useDefault());
+      await expect.element(text).toHaveValue(DEFAULT);
+      expect(puts(stub)).toHaveLength(0);
+      await expect.element(useDefault()).not.toBeInTheDocument();
+      await expect.element(save()).toBeEnabled();
+      await userEvent.click(save());
+      await expect.poll(() => puts(stub)).toHaveLength(1);
+      expect(puts(stub)[0]).toEqual({
+        method: "PUT",
+        path: "/roles/spec-reviewer/guidelines",
+        body: { text: DEFAULT, expectedRevision: 5 },
+      });
+    });
+
+    it("does not rebase a dirty default draft when the preview refreshes", async () => {
+      const { stub, screen, text } = await openWithDefault(DEFAULT);
+      using _s = stub;
+      await using _m = screen;
+      await userEvent.click(useDefault());
+      await expect.element(text).toHaveValue(DEFAULT);
+      const reads = stub.reads.length;
+      stub.previews["spec-reviewer"] = previewOf(
+        "spec-reviewer",
+        [slot("global", "spec-reviewer", { status: "ok", bytes: 7, text: "Theirs.", revision: 6 })],
+        { defaultText: DEFAULT },
+      );
+      stub.roles = [IMPLEMENTER, SPECCER, REVIEWER, edited(6, "Theirs."), TESTER];
+      emitRolesChanged(stub);
+      await expect.poll(() => stub.reads.length).toBeGreaterThan(reads);
+      await expect.element(text).toHaveValue(DEFAULT);
+      expect(puts(stub)).toHaveLength(0);
+      stub.responses.push({
+        status: 409,
+        body: { error: "stale", message: "Stale.", currentRevision: 6 },
+      });
+      await userEvent.click(save());
+      await expect.poll(() => puts(stub)).toHaveLength(1);
+      expect(puts(stub)[0]?.body).toEqual({ text: DEFAULT, expectedRevision: 5 });
+      await expect.element(page.getByText(CHANGED)).toBeVisible();
+      await expect.element(text).toHaveValue("Theirs.");
+    });
+
+    it("hides the button for a server that sends no defaultText", async () => {
+      const { stub, screen } = await openWithDefault();
+      using _s = stub;
+      await using _m = screen;
+      expect(useDefault().elements()).toHaveLength(0);
+    });
+
+    it("hides the button at root scope", async () => {
+      const { stub, screen } = await openWithDefault(DEFAULT);
+      using _s = stub;
+      await using _m = screen;
+      await expect.element(useDefault()).toBeVisible();
+      await clickButton("This root");
+      await expect.element(field("Spec Reviewer guidelines, this root")).toBeEnabled();
+      expect(useDefault().elements()).toHaveLength(0);
+    });
+
+    it("disables the button without write scope", async () => {
+      const stub = install({
+        roles: [IMPLEMENTER, SPECCER, REVIEWER, GUIDED, TESTER],
+        previews: { "spec-reviewer": { ...GUIDED_PREVIEW, defaultText: DEFAULT } },
+      });
+      state.scopes = new Set(["orchestration:operate"]);
+      using _s = stub;
+      await using _m = await mount();
+      await clickButton("Roles");
+      await clickButton(/^Specialized & custom roles/);
+      await clickButton("Guidelines for Spec Reviewer");
+      await expect.element(useDefault()).toBeDisabled();
+    });
+  });
+
   it("is read-only without the scope of the selected layer", async () => {
     const stub = install({
       previews: {
