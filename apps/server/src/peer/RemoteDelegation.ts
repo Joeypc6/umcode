@@ -123,6 +123,7 @@ export class RemoteDelegation extends Context.Service<
         readonly reason?: string | undefined;
         readonly clientRequestId?: string | undefined;
       },
+      options?: { readonly requireLive?: boolean; readonly stopDescendants?: boolean },
     ) => Effect.Effect<OrchestratorMcpTaskCancelResult, OrchestratorMcpFailure>;
     /**
      * The status of the task's run there, or null when it cannot be read: an
@@ -1017,7 +1018,7 @@ const make = Effect.gen(function* () {
     });
 
   const cancel: RemoteDelegation["Service"]["cancel"] = Effect.fn("RemoteDelegation.cancel")(
-    function* (scope, task, input) {
+    function* (scope, task, input, options) {
       const remote = task.remoteChild;
       if (remote === undefined) {
         return yield* new OrchestratorMcpFailure({
@@ -1025,15 +1026,31 @@ const make = Effect.gen(function* () {
           message: `Delegated task ${task.id} is not remote.`,
         });
       }
+      if (options?.requireLive === true && task.result !== null) {
+        return yield* new OrchestratorMcpFailure({
+          code: "task_not_cancellable",
+          message: `Task ${task.id} is no longer active on this thread; nothing was stopped.`,
+        });
+      }
+      const bounded = options?.stopDescendants === false;
       const { reason } = input;
       const there = followScope(scope.thread, remote);
       // A later cancel stops what started there since; a retry of this one, nothing new.
       const key = `cancel:${encodeURIComponent(scope.requestNamespace)}:${
         input.clientRequestId ?? (yield* random.uuidV4())
       }`;
+      // Interrupts only the task's own run there, never the tasks under it, and runs on older peers too.
+      const interruptOnly = forwarding
+        .interruptThread(there, remote.environmentId, {
+          threadId: remote.threadId,
+          ...(remote.runId === undefined ? {} : { runId: remote.runId }),
+          ...(reason === undefined ? {} : { reason }),
+          clientRequestId: `${key}:${remote.threadId}`,
+        })
+        .pipe(Effect.asVoid);
       if (task.result !== null) {
         // Best effort: the result stands whether or not the stop gets there.
-        yield* stopThere(there, remote, key, reason).pipe(
+        yield* (bounded ? interruptOnly : stopThere(there, remote, key, reason)).pipe(
           Effect.andThen(
             complete(
               task.threadId,
@@ -1056,10 +1073,19 @@ const make = Effect.gen(function* () {
       }
       // A link that is gone or a machine that is down still cancels the task
       // here; its follower keeps trying to stop it there, across restarts.
-      const unstopped = yield* stopTaskThere(there, remote, key, reason).pipe(
+      const unstopped = yield* (
+        bounded ? interruptOnly : stopTaskThere(there, remote, key, reason)
+      ).pipe(
         Effect.as(undefined),
         Effect.catch((error) => Effect.succeed(error.message)),
       );
+      // Recording it unstopped would let the follower send an unbounded Stop there later.
+      if (bounded && unstopped !== undefined) {
+        return yield* new OrchestratorMcpFailure({
+          code: "task_not_cancellable",
+          message: `Unable to stop task ${task.id} in ${remote.label}: ${unstopped}`,
+        });
+      }
       const cancelled = reason === undefined ? "Cancelled." : `Cancelled: ${reason}`;
       yield* complete(
         task.threadId,

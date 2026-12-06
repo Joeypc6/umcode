@@ -43,6 +43,7 @@ import { McpSchema, McpServer } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
@@ -138,6 +139,8 @@ interface BoxThread {
   /** Waiting there fails with this, as a thread deleted there does. */
   readonly gone: Ref.Ref<boolean>;
   readonly interrupted: Ref.Ref<number>;
+  /** The run each interrupt there named, in order. */
+  readonly interruptedRuns: Ref.Ref<ReadonlyArray<RunId | undefined>>;
   /** What each interrupt or stop there did, once per command id. */
   readonly stops: Ref.Ref<ReadonlyArray<"interrupt" | "thread.stop" | "delegated-tasks">>;
   /** The launch starts no run, as one recorded before its run was kept. */
@@ -189,6 +192,7 @@ const makeBoxThread = Effect.gen(function* () {
     nestedSettled: yield* Deferred.make<void>(),
     gone: yield* Ref.make(false),
     interrupted: yield* Ref.make(0),
+    interruptedRuns: yield* Ref.make<ReadonlyArray<RunId | undefined>>([]),
     stops: yield* Ref.make<ReadonlyArray<"interrupt" | "thread.stop" | "delegated-tasks">>([]),
     runless: yield* Ref.make(false),
     interruptedOnce: yield* Deferred.make<void>(),
@@ -536,7 +540,8 @@ const boxToolkitLayer = (thread: BoxThread) => {
         };
       }),
     interruptThread: (input) =>
-      recordStop(input.commandId, "interrupt").pipe(
+      Ref.update(thread.interruptedRuns, (seen) => [...seen, input.runId]).pipe(
+        Effect.andThen(recordStop(input.commandId, "interrupt")),
         Effect.as({ type: "interrupt_requested", run: runOf("running") } as never),
       ),
     dispatch: (command) =>
@@ -847,11 +852,30 @@ const makeLaptop = (
     );
     const here = yield* Layer.build(layerHere);
     const server = Context.get(here, McpServer.McpServer);
+    const mcp = yield* Layer.build(
+      OrchestratorMcpService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeedContext(here),
+            NodeCrypto.layer,
+            Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+            Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+            Layer.mock(ProjectService.ProjectService)({}),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            ServerSettings.layerTest(),
+          ),
+        ),
+      ),
+    );
     return {
       links: Context.get(linking, PeerLinks.PeerLinks),
       settings: Context.get(linking, ServerSettings.ServerSettingsService),
       orchestrator: Context.get(here, Orchestrator.OrchestratorV2),
       remote: Context.get(here, RemoteDelegation.RemoteDelegation),
+      mcp: Context.get(mcp, OrchestratorMcpService.OrchestratorMcpService),
       threads: Context.get(here, ThreadManagement.ThreadManagementService),
       projections: Context.get(here, ProjectionStore.ProjectionStoreV2),
       sink: Context.get(here, EventSink.EventSinkV2),
@@ -2153,6 +2177,89 @@ it.effect("cancel ends the task here even when the link is gone", () =>
       expect(task?.status).toBe("cancelled");
       expect(task?.result).toContain("could not be stopped in Box");
       expect(yield* Ref.get(thread.interrupted)).toBe(0);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+const cancelOptionsEnv = Effect.gen(function* () {
+  const thread = yield* makeBoxThread;
+  const b = yield* serveBox(thread);
+  const offers = yield* SubscriptionRef.make<
+    ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+  >([]);
+  const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+  const a = yield* makeLaptop(database, offers);
+  yield* linkTo(a.links, b, "full-access");
+  yield* seedParent(a);
+  const delegated = yield* delegateToBox(a);
+  const taskOf = a.threads
+    .getThreadRecords(parentThreadId, ["subagents"])
+    .pipe(Effect.map(({ subagents }) => subagents.find((task) => task.id === delegated.taskId)!));
+  return { thread, a, delegated, taskOf };
+});
+
+it.effect("a cancel that keeps descendants interrupts only the task's run there", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { thread, a, delegated, taskOf } = yield* cancelOptionsEnv;
+      const runId = (yield* taskOf).remoteChild?.runId;
+      const cancel = yield* a.mcp.cancelTask(
+        parentScope,
+        { taskId: delegated.taskId, reason: "Promoted" },
+        { requireLive: true, stopDescendants: false },
+      );
+      expect(cancel).toEqual({ taskId: delegated.taskId, status: "cancel_requested" });
+      expect(yield* Ref.get(thread.stops)).toEqual(["interrupt"]);
+      expect(yield* Ref.get(thread.interruptedRuns)).toEqual([runId]);
+      const task = yield* taskResult(a, delegated.taskId);
+      expect(task?.status).toBe("cancelled");
+      expect(task?.result).not.toContain("could not be stopped");
+      expect((yield* taskOf).remoteChild?.stoppedThere).toBe(true);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a bounded cancel of a task with its result still interrupts only its run", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { thread, a, delegated } = yield* cancelOptionsEnv;
+      yield* Ref.set(thread.reply, "Done there.");
+      yield* Ref.set(thread.status, "completed");
+      yield* Deferred.succeed(thread.finished, undefined);
+      yield* taskResult(a, delegated.taskId);
+      const refused = yield* a.mcp
+        .cancelTask(
+          parentScope,
+          { taskId: delegated.taskId },
+          { requireLive: true, stopDescendants: false },
+        )
+        .pipe(Effect.flip);
+      expect(refused.code).toBe("task_not_cancellable");
+      expect(yield* Ref.get(thread.stops)).toEqual([]);
+      const cancel = yield* a.mcp.cancelTask(
+        parentScope,
+        { taskId: delegated.taskId },
+        { stopDescendants: false },
+      );
+      expect(cancel.status).toBe("completed");
+      expect(yield* Ref.get(thread.stops)).toEqual(["interrupt"]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a bounded cancel that cannot reach the peer fails and queues no unbounded stop", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { thread, a, delegated, taskOf } = yield* cancelOptionsEnv;
+      yield* a.links.unlink(box.environmentId);
+      const failed = yield* a.mcp
+        .cancelTask(parentScope, { taskId: delegated.taskId }, { stopDescendants: false })
+        .pipe(Effect.flip);
+      expect(failed.code).toBe("task_not_cancellable");
+      const task = yield* taskOf;
+      expect(task.result).toBeNull();
+      expect(task.remoteChild?.stoppedThere).toBeUndefined();
+      expect(yield* Ref.get(thread.stops)).toEqual([]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

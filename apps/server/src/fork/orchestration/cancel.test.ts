@@ -1884,6 +1884,54 @@ it.effect(
   },
 );
 
+it.effect.each(["during", "after"] as const)(
+  "a Stop that keeps descendants leaves later work alone when the follower runs %s it",
+  (landing) => {
+    const fake = tree();
+    fake.threads.get("lead")!.tasks.push({
+      id: "task-peer",
+      childThreadId: null,
+      status: "running",
+      remote: true,
+    });
+    const stopped: Array<string> = [];
+    const calls: Array<string> = [];
+    return Effect.gen(function* () {
+      const store = yield* seed;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const follow = handleStoredEvent(interruptedEvent).pipe(
+        Effect.provideService(OrchStore, store),
+        Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+        Effect.orDie,
+      );
+      const run = (
+        _scope: McpInvocationContext.McpInvocationScope,
+        input: OrchestratorMcpTaskCancelInput,
+        options?: { readonly stopDescendants?: boolean },
+      ) =>
+        Effect.gen(function* () {
+          calls.push(`${input.taskId}:${options?.stopDescendants}`);
+          if (input.taskId !== "task-lead") return cancelled;
+          const task = fake.threads.get("root")!.tasks.find((entry) => entry.id === "task-lead")!;
+          task.status = "interrupted";
+          task.cancelledRunId = "run-1";
+          if (landing === "during") yield* follow;
+          return cancelled;
+        });
+      yield* withScript("lead", { runtimeMode: "full-access", interactionMode: "default" });
+      yield* forkCancelTask(scopeOf("root"), cancelInput("task-lead"), run, {
+        requireLive: true,
+        stopDescendants: false,
+      });
+      if (landing === "after") yield* follow;
+      expect(yield* drainPendingCascades()).toBe(0);
+      expect(calls).toEqual(["task-lead:false"]);
+      expect(stopped).toEqual([]);
+      expect(yield* journalStates(store)).toEqual(["settled"]);
+    }).pipe(Effect.provide(Layer.mergeAll(env(fake, true), workflowsSpy(stopped))));
+  },
+);
+
 const preparedPlan = {
   ownerThreadId: "root",
   childThreadId: "lead",

@@ -3265,7 +3265,7 @@ const make = Effect.gen(function* () {
           if (remoteTask === undefined) {
             return yield* taskNotFound(scope, input.taskId);
           }
-          return yield* remoteDelegation.cancel(scope, remoteTask, input);
+          return yield* remoteDelegation.cancel(scope, remoteTask, input, options);
         }
         const key = yield* requestKey(input.clientRequestId);
         const parentProjection = yield* loadThreadRecords(scope.thread.threadId, []);

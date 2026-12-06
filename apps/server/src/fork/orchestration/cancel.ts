@@ -779,6 +779,7 @@ const prepareCascade = Effect.fn("OrchCancel.prepareCascade")(function* (
   childThreadId: string,
   taskId: string,
   stopCommandId: string | undefined,
+  bounded = false,
 ) {
   const plan = yield* Effect.gen(function* () {
     const owner = yield* services.threads.getThreadShell(ThreadId.make(ownerThreadId));
@@ -789,6 +790,8 @@ const prepareCascade = Effect.fn("OrchCancel.prepareCascade")(function* (
         "This task's thread is gone, so its Stop cannot be journaled. Nothing was stopped.",
       );
     }
+    const effectiveCeiling = ceilingOf([owner, child]);
+    if (bounded) return { effectiveCeiling, actions: [], questionIds: [] };
     const collected = yield* collect(services, childThreadId);
     if (collected.overflow) {
       return yield* failure(
@@ -796,7 +799,6 @@ const prepareCascade = Effect.fn("OrchCancel.prepareCascade")(function* (
         `This subtree has more than ${cancelLimits.maxCollected} threads, too many to journal before stopping. Nothing was stopped.`,
       );
     }
-    const effectiveCeiling = ceilingOf([owner, child]);
     const questionIds = yield* snapshotQuestionIds(childThreadId, []).pipe(
       Effect.provideService(OrchStore, services.store),
     );
@@ -866,7 +868,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
       "Orchestration is no longer on for this thread. Nothing was stopped.",
     );
   }
-  if (options?.stopDescendants === false) return yield* run(scope, input, options);
+  const bounded = options?.stopDescendants === false;
   if (membership === null && input.clientRequestId === undefined) {
     return yield* run(scope, input, options);
   }
@@ -880,9 +882,11 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
     const ownChild = ownTask.childThreadId;
     if (ownChild === null) return yield* run(scope, input, options);
     const directToken = yield* newId;
-    const directIds = yield* provided(subtreeThreadIds(ownChild, [])).pipe(
-      Effect.orElseSucceed(() => [ownChild]),
-    );
+    const directIds = bounded
+      ? [ownChild]
+      : yield* provided(subtreeThreadIds(ownChild, [])).pipe(
+          Effect.orElseSucceed(() => [ownChild]),
+        );
     const stopped = yield* Effect.acquireUseRelease(
       Effect.sync(() => raiseBarrier(directIds, directToken)),
       () =>
@@ -910,6 +914,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
               ownChild,
               input.taskId,
               stopCommandId,
+              bounded,
             );
             const result = yield* run(scope, input, options).pipe(
               Effect.onExit((exit) => {
@@ -956,9 +961,11 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
               }),
             ),
           );
-          yield* provided(closeSubtree(ownChild, directIds, QUESTIONS_CANCELLED)).pipe(
-            Effect.catch(warnQuestions),
-          );
+          if (!bounded) {
+            yield* provided(closeSubtree(ownChild, directIds, QUESTIONS_CANCELLED)).pipe(
+              Effect.catch(warnQuestions),
+            );
+          }
           return { result, journal };
         }),
       () => Effect.sync(() => lowerBarrier(directIds, directToken)),
@@ -967,7 +974,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
     yield* provided(runCascade(stopped.journal.key, stopped.journal.intent));
     return stopped.result;
   }
-  if (membership === null) return yield* run(scope, input, options);
+  if (membership === null || bounded) return yield* run(scope, input, options);
   const target = yield* services.store.memberByTask(input.taskId).pipe(Effect.mapError(unexpected));
   if (target === null || target.deletedAt !== null || target.kind !== "subagent") {
     return yield* run(scope, input, options);
