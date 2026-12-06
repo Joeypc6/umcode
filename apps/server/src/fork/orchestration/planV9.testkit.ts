@@ -1,4 +1,8 @@
+import * as Effect from "effect/Effect";
+
+import { ownerSetPlanReview } from "./planReview.ts";
 import { PLAN_MIGRATION } from "./planStore.ts";
+import { OrchStore } from "./store.ts";
 
 const V9_TRIGGERS = [
   "fork_orch_plan_nodes_tn7",
@@ -24,7 +28,24 @@ const V10_TRIGGERS = [
   "fork_orch_plan_stamps_ts2",
 ];
 
+export const V12_DROP_STATEMENTS: ReadonlyArray<string> = [
+  "DROP TRIGGER fork_orch_plans_review_ins",
+  "DROP TRIGGER fork_orch_plans_review_upd",
+  ...[
+    "structural_revision",
+    "review_state",
+    "review_revision",
+    "review_generation",
+    "reviewer_thread_id",
+    "review_reason",
+    "review_note",
+    "reviewed_at",
+  ].map((column) => `ALTER TABLE fork_orch_plans DROP COLUMN ${column}`),
+  "ALTER TABLE fork_orch_modes DROP COLUMN require_reviewed_plan",
+];
+
 export const V10_DROP_STATEMENTS: ReadonlyArray<string> = [
+  ...V12_DROP_STATEMENTS,
   ...V10_TRIGGERS.map((name) => `DROP TRIGGER ${name}`),
   "DROP INDEX fork_orch_plan_nodes_running_slot",
   "DROP TABLE fork_orch_plan_attempts",
@@ -48,3 +69,17 @@ export const V10_TO_V9_STATEMENTS: ReadonlyArray<string> = [
   ...V10_DROP_STATEMENTS,
   ...V9_RESTORE_STATEMENTS,
 ];
+
+/** Owner-approves the plan at its current structural revision so launches pass the review gate. */
+export const approvePlanForTest = (rootThreadId: string, planId: string) =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const plan = (yield* store.plans.get(planId))!;
+    return yield* ownerSetPlanReview({
+      rootThreadId,
+      planId,
+      action: "approve",
+      structuralRevision: plan.structuralRevision,
+      reviewGeneration: plan.reviewGeneration,
+    });
+  });

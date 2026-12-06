@@ -41,6 +41,7 @@ import { Phase3World, member } from "./phase3.testkit.ts";
 import { OrchRolesToolkit, rolesHandlersLayer } from "./roles/mcp.ts";
 import { resetLiveRolesForTests } from "./roles/cache.ts";
 import { resetRolesSnapshotForTests, saveRole } from "./roles/store.ts";
+import { approvePlanForTest } from "./planV9.testkit.ts";
 import { OrchStore } from "./store.ts";
 import { layerWithRoots } from "./testkit.ts";
 
@@ -188,8 +189,15 @@ describe("t3_orch_plan MCP tool", () => {
         expect(init.isFailure).toBe(false);
         const planId = (init.result as PlanToolResult).planId!;
 
-        // All members can read every read action.
-        for (const actor of [ROOT, LEAD, WORKER, SCRIPT_WORKER]) {
+        // Delegating members can read every read action; non-delegating workers are refused outright.
+        for (const actor of [WORKER, SCRIPT_WORKER]) {
+          for (const action of ["plan_tree", "plan_full"] as const) {
+            const res = yield* invokePlan(actor, { action, planId });
+            expect(res.isFailure).toBe(true);
+            expect(JSON.stringify(res.result)).toContain("t3_orch_plan is for the coordinator");
+          }
+        }
+        for (const actor of [ROOT, LEAD]) {
           for (const action of [
             "plan_tree",
             "plan_ready",
@@ -204,8 +212,19 @@ describe("t3_orch_plan MCP tool", () => {
           expect(brief.isFailure).toBe(false);
         }
 
-        // All members can add findings on work nodes.
-        for (const actor of [ROOT, LEAD, WORKER, SCRIPT_WORKER]) {
+        for (const actor of [WORKER, SCRIPT_WORKER]) {
+          const res = yield* invokePlan(actor, {
+            action: "finding_add",
+            planId,
+            source: "review",
+            severity: "P2",
+            summary: `from ${actor}`,
+            nodeId: "a",
+          });
+          expect(res.isFailure).toBe(true);
+        }
+        // Delegating members can add findings on work nodes.
+        for (const actor of [ROOT, LEAD]) {
           const res = yield* invokePlan(actor, {
             action: "finding_add",
             planId,
@@ -631,6 +650,17 @@ describe("t3_orch_plan MCP tool", () => {
               return parts.at(-1)!;
             }).pipe(Effect.provide(scopeFor(threadId, ns)));
 
+          const unapproved = yield* callDelegate(ROOT, {
+            role: "reviewer",
+            planNodeId: "lane-a",
+            task: "Implement A",
+          });
+          expect(unapproved.isFailure).toBe(true);
+          expect(String((unapproved.result as OrchestratorMcpFailure).message)).toContain(
+            `Plan ${planId} is not approved.`,
+          );
+          yield* approvePlanForTest(ROOT, planId);
+
           // Ready fileless seam, lane, and build nodes are refused via t3_orch_delegate.
           for (const emptyId of ["seam-empty", "lane-empty", "build-empty"] as const) {
             const refused = yield* callDelegate(ROOT, {
@@ -926,7 +956,7 @@ describe("t3_orch_plan decision_add depth gate", () => {
         });
         expect(refused.isFailure).toBe(true);
         expect(JSON.stringify(refused.result)).toContain(
-          "Only the orchestration root and depth-1 leads add owner decisions. Ask your parent with t3_orch_ask_parent; it escalates if the owner must decide.",
+          "t3_orch_plan is for the coordinator, leads and assigned spec-reviewers.",
         );
         expect(
           (yield* invokePlan(LEAD, { action: "decision_add", planId, question: "Lead asks?" }))
@@ -1015,7 +1045,11 @@ describe("t3_orch_plan decision_add live gate", () => {
         for (const refused of [D1_WORKER, LEAD_N, WORKER]) {
           const result = yield* ask(refused, planId);
           expect(result.isFailure, refused).toBe(true);
-          expect(JSON.stringify(result.result)).toContain("Only the orchestration root");
+          expect(JSON.stringify(result.result)).toContain(
+            refused === LEAD_N
+              ? "Only the orchestration root"
+              : "t3_orch_plan is for the coordinator",
+          );
         }
         expect((yield* ask(LEAD, planId)).isFailure).toBe(false);
         expect((yield* ask(ROOT, planId)).isFailure).toBe(false);
@@ -1040,7 +1074,7 @@ describe("t3_orch_plan decision_add live gate", () => {
       const planId = yield* initPlan;
       const result = yield* ask(PLAIN, planId);
       expect(result.isFailure).toBe(true);
-      expect(JSON.stringify(result.result)).toContain("Only the orchestration root");
+      expect(JSON.stringify(result.result)).toContain("t3_orch_plan is for the coordinator");
     }).pipe(Effect.provide(baseLayer(world)));
   });
 
@@ -1061,7 +1095,7 @@ describe("t3_orch_plan decision_add live gate", () => {
           Effect.provideService(OrchStore, withoutRoles),
         );
         expect(result.isFailure).toBe(true);
-        expect(JSON.stringify(result.result)).toContain("Only the orchestration root");
+        expect(JSON.stringify(result.result)).toContain("t3_orch_plan is for the coordinator");
       }).pipe(Effect.provide(baseLayer(world)));
     },
   );

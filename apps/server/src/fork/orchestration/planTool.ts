@@ -33,11 +33,13 @@ import {
   PlanToolResult,
   type PlanToolAction,
 } from "./planWire.ts";
+import { decidePlanReview, getPlanFull, requestPlanReview } from "./planReview.ts";
 import { OrchStore } from "./store.ts";
 import { orchestrationMembersOnly, refusalText } from "./visibility.ts";
 
 const READ_ACTIONS: ReadonlySet<PlanToolAction> = new Set([
   "plan_tree",
+  "plan_full",
   "plan_ready",
   "plan_validate",
   "plan_brief",
@@ -45,11 +47,26 @@ const READ_ACTIONS: ReadonlySet<PlanToolAction> = new Set([
   "plan_decisions",
 ]);
 
+const REVIEWER_ACTIONS: ReadonlySet<PlanToolAction> = new Set([
+  "plan_tree",
+  "plan_full",
+  "plan_brief",
+  "plan_validate",
+  "plan_ready",
+  "plan_coverage",
+  "plan_decisions",
+  "plan_approve",
+  "plan_reject",
+]);
+
+const REVIEWER_ONLY_TEXT =
+  "As a spec-reviewer you can read the plan (plan_tree, plan_full, plan_brief, …) and record a verdict with plan_approve or plan_reject; put problems in the plan_reject note.";
+
 const isReadAction = (input: PlanToolInput): boolean => READ_ACTIONS.has(input.action);
 
 const PlanTool = Tool.make("t3_orch_plan", {
   description:
-    'The orchestration plan for this tree: a DAG of nodes (seam, lane, build, review, decision) with owned files, interfaces, findings and owner decisions. Read: plan_tree (live tree and open-front counts), plan_ready, plan_validate (Gate-1), plan_brief, plan_coverage, plan_decisions. Coordinator only: plan_init, plan_add_node, plan_update_node, plan_remove_node, plan_policy, plan_verify_lane (marks file-owning nodes done), finding_update. Anyone: finding_add (on work nodes). Root and depth-1 leads: decision_add. Only the owner resolves decisions or defers findings, in the Ops dock. Launch a ready node with t3_orch_delegate planNodeId. Workspace: plan_init `workspace:{mode:"shared",path}` runs every lane in one existing checkout instead of a worktree each; verify then diffs content snapshots, ignores gitignored files, and reports siblings\' concurrent edits as foreign. `ambientFiles` (shared only) are globs such as lockfiles that any lane may touch. Direct completion: plan_init nodes may start `status:"done"`, and plan_update_node moves pending to done once prerequisites are done and no findings are open; file-owning nodes need notes and no launch history (adopted work), `attestedSha` names a commit that exists in the workspace. `reviewSlot` on a review node names one persistent reviewer that later review nodes of the slot reuse; one running node per slot.',
+    'The orchestration plan for this tree: a DAG of nodes (seam, lane, build, review, decision) with owned files, interfaces, findings and owner decisions. Read: plan_tree (live tree, open-front counts and review state), plan_full (every node with its stored fields, paged by cursor), plan_ready, plan_validate (Gate-1), plan_brief, plan_coverage, plan_decisions. Coordinator only: plan_init, plan_add_node, plan_update_node, plan_remove_node, plan_policy, plan_verify_lane (marks file-owning nodes done), finding_update. Coordinator: plan_request_review {threadId} assigns a delegated spec-reviewer; implementation launches need an approved plan, and a structural edit makes it unreviewed again. The assigned spec-reviewer reads with plan_full and records plan_approve or plan_reject {planId, reviewRevision, reviewGeneration, note} using the values from its plan_full result. Anyone: finding_add (on work nodes). Root and depth-1 leads: decision_add. Only the owner resolves decisions or defers findings, in the Ops dock. Launch a ready node with t3_orch_delegate planNodeId. Workspace: plan_init `workspace:{mode:"shared",path}` runs every lane in one existing checkout instead of a worktree each; verify then diffs content snapshots, ignores gitignored files, and reports siblings\' concurrent edits as foreign. `ambientFiles` (shared only) are globs such as lockfiles that any lane may touch. Direct completion: plan_init nodes may start `status:"done"`, and plan_update_node moves pending to done once prerequisites are done and no findings are open; file-owning nodes need notes and no launch history (adopted work), `attestedSha` names a commit that exists in the workspace. `reviewSlot` on a review node names one persistent reviewer that later review nodes of the slot reuse; one running node per slot.',
   parameters: PlanToolInput,
   success: PlanToolResult,
   failure: OrchestratorMcpFailure,
@@ -104,6 +121,26 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
   const rootThreadId = caller.membership.rootThreadId;
   const callerId = caller.thread.threadId;
   const callerKind = caller.membership.kind;
+
+  if (callerKind !== "root") {
+    const store = yield* OrchStore;
+    const live = yield* liveDelegation(store, caller.membership);
+    if (live === null) return yield* invalid(refusalText("t3_orch_plan"));
+    if (!live.canDelegate) {
+      const row = yield* store.getMember(callerId);
+      const isReviewer =
+        row !== null &&
+        row.deletedAt === null &&
+        row.rootThreadId === rootThreadId &&
+        row.roleSlug === "spec-reviewer";
+      if (!isReviewer) {
+        return yield* invalid(
+          "t3_orch_plan is for the coordinator, leads and assigned spec-reviewers. Ask your parent with t3_orch_ask_parent.",
+        );
+      }
+      if (!REVIEWER_ACTIONS.has(input.action)) return yield* invalid(REVIEWER_ONLY_TEXT);
+    }
+  }
 
   if (
     input.action !== "plan_init" &&
@@ -265,6 +302,55 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         tree: res.tree,
         gate: res.view.gate,
         counts: res.view.counts,
+        ...(res.view.plan?.review === undefined ? {} : { review: res.view.plan.review }),
+      } satisfies PlanToolResult;
+    }
+
+    case "plan_full": {
+      const res = yield* getPlanFull({
+        rootThreadId,
+        planId: input.planId,
+        cursor: input.cursor,
+        limit: input.limit,
+      });
+      return res satisfies PlanToolResult;
+    }
+
+    case "plan_request_review": {
+      yield* requireRoot(callerKind, input.action);
+      const threadId = yield* needs(input.threadId, "plan_request_review requires threadId.");
+      return {
+        action: "plan_request_review",
+        ...(yield* requestPlanReview({
+          rootThreadId,
+          planId: input.planId,
+          reviewerThreadId: threadId,
+        })),
+      } satisfies PlanToolResult;
+    }
+
+    case "plan_approve":
+    case "plan_reject": {
+      const planId = yield* needs(input.planId, `${input.action} requires planId.`);
+      const reviewRevision = yield* needs(
+        input.reviewRevision,
+        `${input.action} requires reviewRevision.`,
+      );
+      const reviewGeneration = yield* needs(
+        input.reviewGeneration,
+        `${input.action} requires reviewGeneration.`,
+      );
+      return {
+        action: input.action,
+        ...(yield* decidePlanReview({
+          rootThreadId,
+          callerId,
+          planId,
+          reviewRevision,
+          reviewGeneration,
+          verdict: input.action === "plan_approve" ? "approve" : "reject",
+          note: input.note,
+        })),
       } satisfies PlanToolResult;
     }
 

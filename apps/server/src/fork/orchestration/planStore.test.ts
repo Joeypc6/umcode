@@ -12,6 +12,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { delegateRequestKey } from "./admission.ts";
+import { V12_DROP_STATEMENTS } from "./planV9.testkit.ts";
 import { planDelegateNamespace } from "./plan.ts";
 import { PLAN_LIMITS, PlanView, PlanViewId } from "./planWire.ts";
 import {
@@ -76,6 +77,7 @@ const downgradeFileToV4 = (filename: string) => {
   try {
     db.exec("PRAGMA foreign_keys = OFF;");
     for (const statement of [
+      "ALTER TABLE fork_orch_modes DROP COLUMN require_reviewed_plan",
       "ALTER TABLE fork_orch_roles DROP COLUMN can_delegate",
       "ALTER TABLE fork_orch_modes DROP COLUMN unassigned_can_delegate",
       "DROP TABLE fork_orch_promotions",
@@ -2778,4 +2780,117 @@ it.effect("reports threadEnded per attempt when a reviewer thread is reused acro
       expect(ended(yield* store.plans.getPlanView("root"))).toEqual({ "rv-a": true, "rv-b": true });
     }),
   ),
+);
+
+it.effect("enforces the R1 review row invariant and never lowers revisions", () =>
+  withRawFile((_filename, store, db) =>
+    Effect.gen(function* () {
+      yield* store.putMode("root-r1", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_r1",
+        rootThreadId: "root-r1",
+        title: "R1",
+        createdBy: "root-r1",
+        nodes: [{ nodeId: "a", title: "A", kind: "lane" }],
+      });
+      const fresh = (yield* store.plans.get("plan_r1"))!;
+      expect(fresh).toMatchObject({
+        reviewState: "unreviewed",
+        structuralRevision: 1,
+        reviewRevision: null,
+        reviewGeneration: 0,
+        reviewerThreadId: null,
+      });
+      const update = (set: string) => `UPDATE fork_orch_plans SET ${set} WHERE plan_id = 'plan_r1'`;
+      const r1 = "R1 review state must match its pinned revision";
+      expectSqlFailure(db, update("review_state = 'in_review', review_revision = 1"), r1);
+      expectSqlFailure(
+        db,
+        update("review_state = 'approved', review_revision = 1, reviewer_thread_id = NULL"),
+        r1,
+      );
+      expectSqlFailure(db, update("review_revision = 1"), r1);
+      expectSqlFailure(db, update("review_state = 'bogus'"), r1);
+      expectSqlFailure(
+        db,
+        update("review_state = 'in_review', review_revision = 2, reviewer_thread_id = 'rv'"),
+        r1,
+      );
+
+      db.exec(update("review_state = 'owner_approved', review_revision = 1"));
+      db.exec(
+        update(
+          "review_state = 'unreviewed', review_revision = NULL, structural_revision = 3, review_generation = 2",
+        ),
+      );
+      expectSqlFailure(db, update("structural_revision = 2"), r1);
+      expectSqlFailure(db, update("review_generation = 1"), r1);
+      db.exec(
+        update(
+          "review_state = 'in_review', structural_revision = 3, review_revision = 3, reviewer_thread_id = 'rv'",
+        ),
+      );
+      expectSqlFailure(db, update("structural_revision = 4"), r1);
+
+      expectSqlFailure(
+        db,
+        `INSERT INTO fork_orch_plans (plan_id, root_thread_id, title, state, revision, created_by, created_at, updated_at, review_state, structural_revision, review_revision)
+          VALUES ('plan_r1_bad', 'root-r1', 'Bad', 'archived', 1, 'x', 'x', 'x', 'approved', 1, 1)`,
+        r1,
+      );
+    }),
+  ),
+);
+
+it.effect(
+  "migrates v11 to v12: active plans become owner-approved, archived ones stay unreviewed",
+  () =>
+    Effect.gen(function* () {
+      const filename = yield* tempFile;
+      yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        for (const root of ["root-live", "root-old"]) {
+          yield* store.putMode(root, { enabled: true, source: "owner" }, null);
+          yield* store.plans.init({
+            planId: `plan_${root.slice(5)}`,
+            rootThreadId: root,
+            title: root,
+            createdBy: root,
+            nodes: [{ nodeId: "a", title: "A", kind: "lane" }],
+          });
+        }
+        yield* store.plans.archive("plan_old", "owner_archive");
+      }).pipe(Effect.provide(layerFile(filename)));
+
+      const db = new NodeSqlite.DatabaseSync(filename);
+      try {
+        db.exec("PRAGMA foreign_keys = OFF;");
+        for (const statement of [...V12_DROP_STATEMENTS, "PRAGMA user_version = 11"]) {
+          db.exec(statement);
+        }
+      } finally {
+        db.close();
+      }
+
+      yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const live = (yield* store.plans.get("plan_live"))!;
+        const old = (yield* store.plans.get("plan_old"))!;
+        expect(live).toMatchObject({
+          reviewState: "owner_approved",
+          reviewRevision: 1,
+          structuralRevision: 1,
+          reviewGeneration: 1,
+          reviewerThreadId: null,
+          reviewNote: "Approved automatically: this plan predates plan review.",
+        });
+        expect(live.reviewedAt).not.toBeNull();
+        expect(old).toMatchObject({
+          reviewState: "unreviewed",
+          reviewRevision: null,
+          reviewGeneration: 0,
+        });
+        expect((yield* store.getMode("root-live"))?.requireReviewedPlan).toBe(false);
+      }).pipe(Effect.provide(layerFile(filename)));
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

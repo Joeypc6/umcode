@@ -29,6 +29,7 @@ import {
   verifyPlanLane,
 } from "./plan.ts";
 import { Phase3World, member } from "./phase3.testkit.ts";
+import { approvePlanForTest } from "./planV9.testkit.ts";
 import { runRawGit } from "./planVerify.ts";
 import { OrchStore } from "./store.ts";
 import { layerWithRoots } from "./testkit.ts";
@@ -250,6 +251,7 @@ describe("shared workspace plans", () => {
             workspace: { mode: "shared", path: lane },
           });
           const planId = view.plan!.planId;
+          yield* approvePlanForTest(ROOT, planId);
           const dispatched: Array<unknown> = [];
           const launch = (isolation?: "shared" | "worktree") =>
             launchPlanNode({
@@ -376,6 +378,7 @@ describe("shared workspace plans", () => {
             workspace: { mode: "shared", path: lane },
           });
           const planId = view.plan!.planId;
+          yield* approvePlanForTest(ROOT, planId);
           yield* launchPlanNode({
             scope: makeScope("session-1"),
             rootThreadId: ROOT,
@@ -443,6 +446,7 @@ describe("shared workspace plans", () => {
             workspace: { mode: "shared", path: lane },
           });
           const planId = view.plan!.planId;
+          yield* approvePlanForTest(ROOT, planId);
           yield* launchPlanNode({
             scope: makeScope("session-1"),
             rootThreadId: ROOT,
@@ -528,6 +532,7 @@ describe("shared workspace plans", () => {
             workspace: { mode: "shared", path: repo },
           });
           const planId = sharedView.plan!.planId;
+          yield* approvePlanForTest(ROOT, planId);
 
           const withBaseRef = yield* Effect.exit(
             updatePlanNode({
@@ -617,6 +622,7 @@ describe("shared workspace plans", () => {
             workspace: { mode: "shared", path: lane },
           });
           const planId = view.plan!.planId;
+          yield* approvePlanForTest(ROOT, planId);
 
           receipts.failReads = true;
           const entered = yield* Deferred.make<void>();
@@ -754,6 +760,7 @@ describe("shared workspace plans", () => {
             ambientFiles: ["Cargo.lock"],
           });
           const planId = view.plan!.planId;
+          yield* approvePlanForTest(ROOT, planId);
           for (const [nodeId, childThreadId] of [
             ["a", CHILD],
             ["b", CHILD2],
@@ -805,6 +812,7 @@ describe("shared workspace plans", () => {
           workspace: { mode: "shared", path: lane },
         });
         const planId = view.plan!.planId;
+        yield* approvePlanForTest(ROOT, planId);
         const entered = yield* Deferred.make<void>();
         const hold = yield* Deferred.make<void>();
         const launch = (nodeId: string, gated = false) =>

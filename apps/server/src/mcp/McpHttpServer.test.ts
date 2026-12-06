@@ -2799,7 +2799,11 @@ it.effect("hides tier-restricted tools on list, call, tool_call and tool_search"
         "thread-tier-worker",
         memberOf(1, "thread-tier-root", "implementer"),
       );
-      const tokens = ["root", "lead1", "leadn", "worker", "outsider"] as const;
+      MembershipCache.putMember(
+        "thread-tier-reviewer",
+        memberOf(1, "thread-tier-root", "spec-reviewer"),
+      );
+      const tokens = ["root", "lead1", "leadn", "worker", "reviewer", "outsider"] as const;
       const scopes = new Map(
         tokens.map((token) => [
           token,
@@ -2828,6 +2832,7 @@ it.effect("hides tier-restricted tools on list, call, tool_call and tool_search"
         "t3_orch_send",
         "t3_orch_ask_parent",
         "t3_orch_question",
+        "t3_orch_plan",
       ] as const;
       const tierTool = (name: string) =>
         Tool.make(name, {
@@ -2851,6 +2856,7 @@ it.effect("hides tier-restricted tools on list, call, tool_call and tool_search"
               t3_orch_send: reads,
               t3_orch_ask_parent: reads,
               t3_orch_question: reads,
+              t3_orch_plan: reads,
             }),
           ),
           McpHttpServer.layerToolSearch,
@@ -2940,6 +2946,7 @@ it.effect("hides tier-restricted tools on list, call, tool_call and tool_search"
         root: [
           "preview_open",
           "request_secret",
+          "t3_orch_plan",
           "t3_orch_question",
           "t3_orch_send",
           "t3_thread_send",
@@ -2949,6 +2956,7 @@ it.effect("hides tier-restricted tools on list, call, tool_call and tool_search"
           "preview_open",
           "request_secret",
           "t3_orch_ask_parent",
+          "t3_orch_plan",
           "t3_orch_question",
           "t3_orch_send",
           "t3_todos",
@@ -2956,11 +2964,13 @@ it.effect("hides tier-restricted tools on list, call, tool_call and tool_search"
         leadn: [
           "preview_open",
           "t3_orch_ask_parent",
+          "t3_orch_plan",
           "t3_orch_question",
           "t3_orch_send",
           "t3_todos",
         ],
         worker: ["preview_open", "t3_orch_ask_parent", "t3_todos"],
+        reviewer: ["preview_open", "t3_orch_ask_parent", "t3_orch_plan", "t3_todos"],
         outsider: [...names].sort(),
       } as const;
       for (const token of tokens) {
@@ -2984,6 +2994,261 @@ it.effect("hides tier-restricted tools on list, call, tool_call and tool_search"
       MembershipCache.resetForTests();
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live(
+  "lets only the assigned spec-reviewer read and decide the plan through the production layer",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        MembershipCache.resetForTests();
+        RolesStore.resetRolesSnapshotForTests();
+        const root = "thread-rv-root";
+        const members = {
+          "thread-rv-reviewer": "spec-reviewer",
+          "thread-rv-worker": "implementer",
+        } as const;
+        yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          applyMode(
+            yield* store.putMode(root, { enabled: true, maxDepth: 2, source: "owner" }, null),
+          );
+          for (const [threadId, roleSlug] of Object.entries(members)) {
+            yield* store.upsertMember({
+              threadId,
+              rootThreadId: root,
+              parentThreadId: root,
+              depth: 1,
+              kind: "subagent",
+              source: "delegate",
+              roleSlug,
+              roleSource: "orch_delegate",
+            });
+          }
+        }).pipe(Effect.provide(orchStoreLayer));
+        for (const [threadId, roleSlug] of Object.entries(members)) {
+          MembershipCache.putMember(threadId, {
+            rootThreadId: root,
+            depth: 1,
+            kind: "subagent",
+            roleSlug,
+            parentThreadId: root,
+          });
+        }
+        const tokens: ReadonlyArray<string> = ["root", "reviewer", "worker"];
+        const scopes = new Map(
+          tokens.map((token) => [
+            token,
+            {
+              environmentId,
+              requestNamespace: token,
+              thread: {
+                threadId: ThreadId.make(`thread-rv-${token}`),
+                providerSessionId: token,
+                providerInstanceId: ProviderInstanceId.make("codex"),
+              },
+              client: undefined,
+              capabilities: new Set(["orchestration"]),
+              issuedAt: 1,
+            } satisfies McpInvocationContext.McpThreadInvocationScope,
+          ]),
+        );
+        const threads = Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadShell: (id) => {
+            const base = McpToolAccessTestkit.liveThreadShell(id as never);
+            return Effect.succeed(
+              id in members
+                ? {
+                    ...base,
+                    lineage: {
+                      rootThreadId: ThreadId.make(root),
+                      parentThreadId: ThreadId.make(root),
+                      relationshipToParent: "subagent",
+                    },
+                  }
+                : base,
+            );
+          },
+          getThreadRecords: () => Effect.succeed({ subagents: [] } as never),
+        });
+        yield* HttpRouter.serve(McpHttpServer.layer, {
+          disableListenLog: true,
+          disableLogger: true,
+        }).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              handlerServices,
+              MilestoneHub.layer,
+              threads,
+              Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+                authenticateHttpRequest: () =>
+                  Effect.succeed({
+                    scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+                  } as never),
+              }),
+              Layer.succeed(SessionStore.SessionStore, {} as never),
+              Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+                resolve: (token) => Effect.succeed(scopes.get(token)),
+              }),
+              Layer.mock(OrchestrationCommandReceipts.OrchestrationCommandReceiptRepository)({
+                insertIfAbsent: () => Effect.succeed(true),
+                upsert: () => Effect.void,
+                getByCommandId: () => Effect.succeedNone,
+              }),
+            ),
+          ),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.build,
+        );
+        const httpClient = yield* HttpClient.HttpClient;
+        const rpcFor = (token: string) =>
+          Effect.gen(function* () {
+            const headers = {
+              accept: "application/json, text/event-stream",
+              authorization: `Bearer ${token}`,
+            };
+            const initialize = yield* httpClient.post("/mcp", {
+              headers,
+              body: HttpBody.text(
+                `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1.0.0"}}}`,
+                "application/json",
+              ),
+            });
+            return (method: string, params: object) =>
+              httpClient
+                .post("/mcp", {
+                  headers: {
+                    ...headers,
+                    "mcp-session-id": initialize.headers["mcp-session-id"]!,
+                    "mcp-protocol-version": "2025-06-18",
+                  },
+                  body: HttpBody.text(
+                    JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }),
+                    "application/json",
+                  ),
+                })
+                .pipe(
+                  Effect.flatMap((response) => response.text),
+                  Effect.map((text): any =>
+                    text
+                      .split("\n")
+                      .filter((line) => line.startsWith("data: ") || line.startsWith("{"))
+                      .map((line) => JSON.parse(line.replace(/^data: /u, "")) as { id?: number })
+                      .find((message) => message.id === 2),
+                  ),
+                );
+          });
+        const listed = (token: string) =>
+          Effect.gen(function* () {
+            const rpc = yield* rpcFor(token);
+            const body = yield* rpc("tools/list", {});
+            return (body.result.tools as ReadonlyArray<{ name: string }>).map((tool) => tool.name);
+          });
+        const searched = (token: string) =>
+          Effect.gen(function* () {
+            const rpc = yield* rpcFor(token);
+            const body = yield* rpc("tools/call", {
+              name: "tool_search",
+              arguments: { query: "orchestration plan DAG" },
+            });
+            return (body.result.structuredContent.tools as ReadonlyArray<{ name: string }>).map(
+              (tool) => tool.name,
+            );
+          });
+        const plan = (token: string, args: object) =>
+          Effect.gen(function* () {
+            const rpc = yield* rpcFor(token);
+            const body = yield* rpc("tools/call", { name: "t3_orch_plan", arguments: args });
+            return {
+              isError: body.error !== undefined || body.result?.isError === true,
+              text: JSON.stringify(body),
+              result: body.result?.structuredContent,
+            };
+          });
+
+        expect(yield* listed("reviewer")).toContain("t3_orch_plan");
+        expect(yield* searched("reviewer")).toContain("t3_orch_plan");
+        expect(yield* listed("worker")).not.toContain("t3_orch_plan");
+        expect(yield* searched("worker")).not.toContain("t3_orch_plan");
+        expect((yield* plan("worker", { action: "plan_tree" })).isError).toBe(true);
+
+        const init = yield* plan("root", {
+          action: "plan_init",
+          title: "Reviewed",
+          nodes: [{ nodeId: "a", title: "Review A", kind: "review" }],
+        });
+        expect(init.isError).toBe(false);
+        const planId = init.result.planId as string;
+
+        const unassigned = yield* plan("reviewer", {
+          action: "plan_approve",
+          planId,
+          reviewRevision: 1,
+          reviewGeneration: 0,
+        });
+        expect(unassigned.isError).toBe(true);
+        expect(unassigned.text).toContain("is not in review");
+
+        const requested = yield* plan("root", {
+          action: "plan_request_review",
+          planId,
+          threadId: "thread-rv-reviewer",
+        });
+        expect(requested.isError).toBe(false);
+        expect(requested.result.review.state).toBe("in_review");
+        const workerAssigned = yield* plan("root", {
+          action: "plan_request_review",
+          planId,
+          threadId: "thread-rv-worker",
+        });
+        expect(workerAssigned.isError).toBe(true);
+
+        const full = yield* plan("reviewer", { action: "plan_full", planId });
+        expect(full.isError).toBe(false);
+        expect(full.result.full.nodes.map((node: { nodeId: string }) => node.nodeId)).toEqual([
+          "a",
+        ]);
+        for (const refused of [
+          { action: "plan_add_node", planId, nodeId: "b", title: "B", kind: "review" },
+          { action: "finding_add", planId, source: "review", severity: "P2", summary: "x" },
+          { action: "plan_init", title: "Replace", replace: true },
+        ]) {
+          const result = yield* plan("reviewer", refused);
+          expect(result.isError, refused.action).toBe(true);
+          expect(result.text, refused.action).toContain("As a spec-reviewer you can read the plan");
+        }
+
+        const { reviewRevision, reviewGeneration } = full.result.review;
+        const stale = yield* plan("reviewer", {
+          action: "plan_approve",
+          planId,
+          reviewRevision,
+          reviewGeneration: reviewGeneration - 1,
+        });
+        expect(stale.isError).toBe(true);
+        expect(stale.text).toContain("Re-read with plan_full");
+        const approved = yield* plan("reviewer", {
+          action: "plan_approve",
+          planId,
+          reviewRevision,
+          reviewGeneration,
+        });
+        expect(approved.isError).toBe(false);
+        expect(approved.result.review.state).toBe("approved");
+        MembershipCache.resetForTests();
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          NodeHttpServer.layerTest,
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-reviewer-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
 );
 
 it.live("refuses intra-tree sends and over-granted owner asks through the production layer", () =>
@@ -3137,7 +3402,7 @@ it.live("refuses intra-tree sends and over-granted owner asks through the produc
         question: "May I?",
       });
       expect(overGrant).toContain(
-        "Only the orchestration root and depth-1 leads add owner decisions",
+        "t3_orch_plan is for the coordinator, leads and assigned spec-reviewers",
       );
       const overGrantFront = yield* call("plain", "t3_todos", {
         action: "front",

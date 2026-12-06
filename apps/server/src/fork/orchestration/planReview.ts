@@ -1,0 +1,448 @@
+import { ThreadId } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import { linkOf } from "./context.ts";
+import {
+  failInvalid,
+  failStale,
+  planUnreviewedText,
+  probeReceipt,
+  publishPlanAndDecisions,
+  readActiveSnapshotChecked,
+  requireLiveRootAndPlan,
+  truncateCodeUnits,
+  PlanForbidden,
+} from "./plan.ts";
+import { isPlanApproved, reviewViewOf, type PlanRow, type PlanSnapshot } from "./planStore.ts";
+import {
+  PLAN_FULL_PAGE_MAX_BYTES,
+  PLAN_LIMITS,
+  type PlanFullView,
+  type PlanReviewView,
+} from "./planWire.ts";
+import { OrchStore, type MemberRow, type RoleRow } from "./store.ts";
+
+const SPEC_REVIEWER_SLUG = "spec-reviewer";
+
+const isLiveSpecReviewer = (member: MemberRow | null, rootThreadId: string) =>
+  member !== null &&
+  member.deletedAt === null &&
+  member.rootThreadId === rootThreadId &&
+  member.roleSlug === SPEC_REVIEWER_SLUG;
+
+const reviewResult = (plan: PlanRow) => ({
+  planId: plan.planId,
+  planRevision: plan.revision,
+  review: reviewViewOf(plan),
+});
+
+const requireActivePlan = Effect.fn("OrchPlanReview.requireActivePlan")(function* (
+  store: OrchStore["Service"],
+  rootThreadId: string,
+  planId: string,
+) {
+  const mode = yield* store.getMode(rootThreadId);
+  if (mode === null || mode.deletedAt !== null) {
+    return yield* failStale("Orchestration root no longer exists.", { currentPlanId: null });
+  }
+  const plan = yield* store.plans.getActive(rootThreadId);
+  if (plan === null || plan.planId !== planId) {
+    return yield* failStale(`plan ${planId} is no longer active (now ${plan?.planId ?? "none"}).`, {
+      currentPlanId: plan?.planId ?? null,
+    });
+  }
+  return plan;
+});
+
+export const requestPlanReview = Effect.fn("OrchPlanReview.request")(function* (args: {
+  readonly rootThreadId: string;
+  readonly planId?: string | undefined;
+  readonly reviewerThreadId: string;
+}) {
+  const store = yield* OrchStore;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const updated = yield* store.withPlanLock(
+    args.rootThreadId,
+    store.transaction(
+      Effect.gen(function* () {
+        const { plan } = yield* requireLiveRootAndPlan(store, args.rootThreadId, args.planId);
+        const member = yield* store.getMember(args.reviewerThreadId);
+        const shell =
+          args.reviewerThreadId === args.rootThreadId
+            ? null
+            : yield* threads
+                .getThreadShell(ThreadId.make(args.reviewerThreadId))
+                .pipe(Effect.orElseSucceed(() => null));
+        if (
+          args.reviewerThreadId === args.rootThreadId ||
+          !isLiveSpecReviewer(member, args.rootThreadId) ||
+          shell === null
+        ) {
+          return yield* failInvalid(
+            `Thread ${linkOf(args.reviewerThreadId)} is not a live spec-reviewer of this tree yet. If t3_orch_delegate just returned it, retry plan_request_review once; otherwise delegate one locally with t3_orch_delegate role "spec-reviewer" (no target.environmentId; remote children cannot review plans).`,
+          );
+        }
+        if (isPlanApproved(plan)) {
+          return yield* failInvalid(
+            `Plan ${plan.planId} is already approved at structural revision ${plan.structuralRevision}; it needs review again only after a structural change.`,
+          );
+        }
+        const next = yield* store.plans.transitionReview(plan.planId, {
+          from: ["unreviewed", "in_review"],
+          generation: plan.reviewGeneration,
+          structuralRevision: plan.structuralRevision,
+          to: "in_review",
+          reviewerThreadId: args.reviewerThreadId,
+        });
+        if (next === null) {
+          return yield* failStale("Plan review changed; read the plan again and retry.", {
+            currentRevision: plan.structuralRevision,
+          });
+        }
+        return next;
+      }),
+    ),
+  );
+  publishPlanAndDecisions(args.rootThreadId);
+  return reviewResult(updated);
+});
+
+export const decidePlanReview = Effect.fn("OrchPlanReview.decide")(function* (args: {
+  readonly rootThreadId: string;
+  readonly callerId: string;
+  readonly planId: string;
+  readonly reviewRevision: number;
+  readonly reviewGeneration: number;
+  readonly verdict: "approve" | "reject";
+  readonly note?: string | null | undefined;
+}) {
+  const store = yield* OrchStore;
+  const note = args.note?.trim() ?? "";
+  if (args.verdict === "reject" && (note.length < 1 || note.length > PLAN_LIMITS.maxReviewNote)) {
+    return yield* failInvalid(
+      "plan_reject requires a note (1-1000 characters) with the problems the coordinator must fix.",
+    );
+  }
+  if (note.length > PLAN_LIMITS.maxReviewNote) {
+    return yield* failInvalid("note exceeds 1000 characters.");
+  }
+  const updated = yield* store.withPlanLock(
+    args.rootThreadId,
+    store.transaction(
+      Effect.gen(function* () {
+        const plan = yield* requireActivePlan(store, args.rootThreadId, args.planId);
+        if (plan.reviewState !== "in_review") {
+          return yield* failInvalid(
+            `Plan ${plan.planId} is not in review (state ${plan.reviewState}). Ask your parent with t3_orch_ask_parent to run plan_request_review with your thread, then wait for the assignment from t3_orch_send.`,
+          );
+        }
+        if (args.callerId !== plan.reviewerThreadId) {
+          return yield* new PlanForbidden({
+            message: `Only the assigned spec-reviewer ${linkOf(plan.reviewerThreadId ?? "none")} can approve or reject plan ${plan.planId}.`,
+          });
+        }
+        const member = yield* store.getMember(args.callerId);
+        if (!isLiveSpecReviewer(member, args.rootThreadId)) {
+          return yield* new PlanForbidden({
+            message: `Only a live spec-reviewer of this tree can approve or reject plan ${plan.planId}.`,
+          });
+        }
+        if (
+          args.reviewGeneration !== plan.reviewGeneration ||
+          args.reviewRevision !== plan.reviewRevision ||
+          args.reviewRevision !== plan.structuralRevision
+        ) {
+          return yield* failStale(
+            `you reviewed plan ${plan.planId} at structural revision ${args.reviewRevision}, generation ${args.reviewGeneration}; it is now ${plan.structuralRevision}/${plan.reviewGeneration}. Re-read with plan_full and review the current plan.`,
+            { currentRevision: plan.structuralRevision },
+          );
+        }
+        const next = yield* store.plans.transitionReview(plan.planId, {
+          from: ["in_review"],
+          generation: plan.reviewGeneration,
+          structuralRevision: plan.structuralRevision,
+          to: args.verdict === "approve" ? "approved" : "unreviewed",
+          reason: args.verdict === "approve" ? null : "rejected",
+          note: note === "" ? null : note,
+          reviewedAt: args.verdict === "approve" ? "now" : null,
+        });
+        if (next === null) {
+          return yield* failStale("Plan review changed; read the plan again and retry.", {
+            currentRevision: plan.structuralRevision,
+          });
+        }
+        return next;
+      }),
+    ),
+  );
+  publishPlanAndDecisions(args.rootThreadId);
+  return reviewResult(updated);
+});
+
+const OWNER_STALE = "Plan review changed since you opened it.";
+
+export const ownerSetPlanReview = Effect.fn("OrchPlanReview.ownerSet")(function* (args: {
+  readonly rootThreadId: string;
+  readonly planId: string;
+  readonly action: "approve" | "revoke";
+  readonly structuralRevision: number;
+  readonly reviewGeneration: number;
+}) {
+  const store = yield* OrchStore;
+  const updated = yield* store.withPlanLock(
+    args.rootThreadId,
+    store.transaction(
+      Effect.gen(function* () {
+        const plan = yield* requireActivePlan(store, args.rootThreadId, args.planId);
+        const approvedNow =
+          plan.reviewState === "approved" || plan.reviewState === "owner_approved";
+        if (
+          plan.structuralRevision !== args.structuralRevision ||
+          plan.reviewGeneration !== args.reviewGeneration ||
+          (args.action === "revoke" && !approvedNow)
+        ) {
+          return yield* failStale(OWNER_STALE, { currentRevision: plan.structuralRevision });
+        }
+        const next = yield* store.plans.transitionReview(
+          plan.planId,
+          args.action === "approve"
+            ? {
+                from: ["unreviewed", "in_review", "approved", "owner_approved"],
+                generation: plan.reviewGeneration,
+                structuralRevision: plan.structuralRevision,
+                to: "owner_approved",
+                reason: null,
+                note: null,
+                reviewedAt: "now",
+              }
+            : {
+                from: ["approved", "owner_approved"],
+                generation: plan.reviewGeneration,
+                structuralRevision: plan.structuralRevision,
+                to: "unreviewed",
+                reason: "revoked",
+                note: null,
+                reviewedAt: null,
+              },
+        );
+        if (next === null) {
+          return yield* failStale(OWNER_STALE, { currentRevision: plan.structuralRevision });
+        }
+        return next;
+      }),
+    ),
+  );
+  publishPlanAndDecisions(args.rootThreadId);
+  return reviewResult(updated);
+});
+
+const CURSOR_PATTERN = /^pf1:(plan_[A-Za-z0-9_-]{1,35}):([0-9]{1,9}):([0-9]{1,9})$/;
+const DEFAULT_FULL_LIMIT = 100;
+
+const fullNodesOf = (snap: PlanSnapshot) => {
+  const depsByNode = new Map<string, Array<string>>();
+  for (const edge of snap.edges) {
+    const list = depsByNode.get(edge.nodeId) ?? [];
+    list.push(edge.dependsOn);
+    depsByNode.set(edge.nodeId, list);
+  }
+  return snap.nodes.map((node) => ({
+    nodeId: node.nodeId,
+    title: node.title,
+    kind: node.kind,
+    status: node.status,
+    dependsOn: depsByNode.get(node.nodeId) ?? [],
+    ownedFiles: [...node.ownedFiles],
+    produces: [...node.produces],
+    consumes: [...node.consumes],
+    allowEmpty: node.allowEmpty,
+    artifactPath: node.artifactPath,
+    notes: node.notes,
+    reviewSlot: node.reviewSlot,
+    sortKey: node.sortKey,
+  }));
+};
+
+const numericSuffix = (id: string): number => Number(id.slice(1));
+
+const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
+
+const fullMetaOf = (snap: PlanSnapshot) => ({
+  meta: {
+    title: snap.plan.title,
+    policy: snap.plan.policy,
+    ...(snap.plan.workspacePath === null
+      ? {}
+      : { workspace: { mode: "shared" as const, path: snap.plan.workspacePath } }),
+    ...(snap.plan.workspacePath === null || snap.plan.ambientFiles.length === 0
+      ? {}
+      : { ambientFiles: [...snap.plan.ambientFiles] }),
+  },
+  decisions: snap.decisions
+    .toSorted((a, b) => numericSuffix(a.decisionId) - numericSuffix(b.decisionId))
+    .map((decision) => ({
+      decisionId: decision.decisionId,
+      nodeId: decision.nodeId,
+      question: decision.question,
+      options: [...decision.options],
+      status: decision.status,
+      answer:
+        decision.answer === null
+          ? null
+          : truncateCodeUnits(decision.answer, PLAN_LIMITS.maxDecisionAnswerView),
+    })),
+  openFindings: snap.findings
+    .filter((finding) => finding.status === "open" || finding.status === "assigned")
+    .toSorted((a, b) => numericSuffix(a.findingId) - numericSuffix(b.findingId))
+    .map((finding) => ({
+      findingId: finding.findingId,
+      severity: finding.severity,
+      summary: finding.summary,
+      nodeId: finding.nodeId,
+      status: finding.status,
+      note:
+        finding.note === null
+          ? null
+          : truncateCodeUnits(finding.note, PLAN_LIMITS.maxFindingNoteView),
+    })),
+});
+
+type PlanFullResult = {
+  readonly action: "plan_full";
+  readonly planId: string | null;
+  readonly planRevision?: number;
+  readonly review?: PlanReviewView;
+  readonly full: PlanFullView | null;
+  readonly nextCursor: string | null;
+};
+
+export const getPlanFull = Effect.fn("OrchPlanReview.full")(function* (args: {
+  readonly rootThreadId: string;
+  readonly planId?: string | undefined;
+  readonly cursor?: string | undefined;
+  readonly limit?: number | undefined;
+}) {
+  const cursor =
+    args.cursor === undefined
+      ? null
+      : (() => {
+          const match = CURSOR_PATTERN.exec(args.cursor);
+          return match === null
+            ? null
+            : { planId: match[1]!, structuralRevision: Number(match[2]), offset: Number(match[3]) };
+        })();
+  if (args.cursor !== undefined && cursor === null) {
+    return yield* failInvalid("cursor is not a plan_full cursor; omit it to start again.");
+  }
+  const snap = yield* readActiveSnapshotChecked(args.rootThreadId, args.planId ?? cursor?.planId);
+  if (snap === null) {
+    return { action: "plan_full", planId: null, full: null, nextCursor: null } as PlanFullResult;
+  }
+  const { plan } = snap;
+  if (
+    cursor !== null &&
+    (cursor.planId !== plan.planId || cursor.structuralRevision !== plan.structuralRevision)
+  ) {
+    return yield* failStale(
+      `plan ${plan.planId} changed (structural revision now ${plan.structuralRevision}) since page 1; call plan_full again without cursor.`,
+      { currentRevision: plan.structuralRevision },
+    );
+  }
+
+  const nodes = fullNodesOf(snap);
+  const total = nodes.length;
+  const offset = cursor?.offset ?? 0;
+  const limit = args.limit ?? DEFAULT_FULL_LIMIT;
+  const head = cursor === null ? fullMetaOf(snap) : {};
+  const page = { structuralRevision: plan.structuralRevision, offset, total };
+  const result = (full: PlanFullView, nextCursor: string | null): PlanFullResult => ({
+    action: "plan_full",
+    planId: plan.planId,
+    planRevision: plan.revision,
+    review: reviewViewOf(plan),
+    full,
+    nextCursor,
+  });
+  const worstCursor = `pf1:${plan.planId}:${plan.structuralRevision}:${total}`;
+  let bytes = jsonBytes(result({ ...head, nodes: [], page }, worstCursor));
+  const taken: Array<(typeof nodes)[number]> = [];
+  for (let index = offset; index < total && taken.length < limit; index += 1) {
+    const size = jsonBytes(nodes[index]) + 1;
+    if (taken.length > 0 && bytes + size > PLAN_FULL_PAGE_MAX_BYTES) break;
+    taken.push(nodes[index]!);
+    bytes += size;
+  }
+  const end = offset + taken.length;
+  const nextCursor = end < total ? `pf1:${plan.planId}:${plan.structuralRevision}:${end}` : null;
+  return result({ ...head, nodes: taken, page }, nextCursor);
+});
+
+const requireReviewedPlanText = (plan: PlanRow | null): string =>
+  plan === null
+    ? "This tree requires a reviewed plan before implementation work starts, and it has no active plan. Create one with t3_orch_plan plan_init, delegate a spec-reviewer, run plan_request_review, and delegate implementation after it approves; the owner can also approve the plan in the Ops dock."
+    : `This tree requires a reviewed plan before implementation work starts. ${planUnreviewedText(plan)}`;
+
+/** Roles that write code: the implementer family, plus any role whose upstream is implementation. An unknown role follows its upstream name. */
+const isImplementationRole = (
+  slug: string | null,
+  upstream: string | undefined,
+  roles: ReadonlyArray<RoleRow>,
+): boolean => {
+  const row = slug === null ? undefined : roles.find((candidate) => candidate.slug === slug);
+  if (row !== undefined) {
+    return (
+      row.slug === "implementer" ||
+      row.inheritsFrom === "implementer" ||
+      row.upstreamRole === "implementation"
+    );
+  }
+  return (
+    upstream === undefined ||
+    upstream === "implementation" ||
+    upstream === "test" ||
+    upstream === "general"
+  );
+};
+
+export type Admission =
+  | { readonly _tag: "Admitted" }
+  | { readonly _tag: "Refused"; readonly message: string };
+
+const ADMITTED: Admission = { _tag: "Admitted" };
+
+export const admitReviewedPlan = Effect.fn("OrchPlanReview.admit")(function* (input: {
+  readonly root: string;
+  readonly slug: string | null;
+  readonly upstream: string | undefined;
+  readonly commandId: string;
+}) {
+  const store = yield* OrchStore;
+  const { mode, roles, plan } = yield* store.withPlanLock(
+    input.root,
+    store.transaction(
+      Effect.gen(function* () {
+        return {
+          mode: yield* store.getMode(input.root),
+          roles: yield* store.listRoles(),
+          plan: yield* store.plans.getActive(input.root),
+        };
+      }),
+    ),
+  );
+  if (mode === null || !mode.enabled || mode.deletedAt !== null || !mode.requireReviewedPlan) {
+    return ADMITTED;
+  }
+  if (!isImplementationRole(input.slug, input.upstream, roles)) return ADMITTED;
+  if (plan !== null && isPlanApproved(plan)) return ADMITTED;
+  const receipt = yield* probeReceipt(input.commandId);
+  if (receipt === "accepted") return ADMITTED;
+  if (receipt === "store_error") {
+    return {
+      _tag: "Refused",
+      message:
+        "Could not check whether this delegation already started; retry the same call in a moment.",
+    } as Admission;
+  }
+  return { _tag: "Refused", message: requireReviewedPlanText(plan) } as Admission;
+});

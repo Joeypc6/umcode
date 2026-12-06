@@ -46,6 +46,7 @@ import {
 import { validatePolicyRegex, type PolicyScanOptions } from "./planPolicyWorker.ts";
 import {
   buildPlanView,
+  isPlanApproved,
   type PlanEdgeRow,
   type PlanFindingRow,
   type PlanNodeRow,
@@ -132,6 +133,14 @@ export class PlanForbidden extends Schema.TaggedError<PlanForbidden>()("PlanForb
   message: Schema.String,
 }) {}
 
+/** Internal: a launch replay was refused by the review gate; settled outside the plan lock. */
+export class PlanReplayGated extends Schema.TaggedError<PlanReplayGated>()("PlanReplayGated", {
+  message: Schema.String,
+  planId: Schema.String,
+  nodeId: Schema.String,
+  launchAttemptId: Schema.String,
+}) {}
+
 export type PlanError =
   | PlanStale
   | PlanNotFound
@@ -162,6 +171,7 @@ const POLICY_JSON_MAX_CHARS = 60_000;
 const OWNED_JSON_MAX_CHARS = 24_000;
 const SMALL_GIT_OUTPUT_BYTES = 64 * 1024;
 const isPlanThreadId = Schema.is(PlanThreadId);
+const isReplayGated = Schema.is(PlanReplayGated);
 
 const withSortedThreadLocks = <A, E, R>(
   store: OrchStore["Service"],
@@ -354,6 +364,36 @@ export const failStale = (
       ...(extra?.currentRevision !== undefined ? { currentRevision: extra.currentRevision } : {}),
     }),
   );
+export const planUnreviewedText = (plan: PlanRow): string => {
+  const head = `Plan ${plan.planId} is not approved`;
+  if (plan.reviewState === "in_review") {
+    const reviewer =
+      plan.reviewerThreadId === null ? "a spec-reviewer" : linkOf(plan.reviewerThreadId);
+    return `${head}: it is in review by ${reviewer}. Wait for the verdict.`;
+  }
+  if (plan.reviewState !== "unreviewed") {
+    return `${head} at structural revision ${plan.structuralRevision}. Request a new review.`;
+  }
+  const why =
+    plan.reviewReason === "rejected"
+      ? ` Its reviewer rejected it: ${plan.reviewNote ?? "no note"}`
+      : plan.reviewReason === "changed"
+        ? ` ${plan.reviewNote ?? "It changed after review."}`
+        : plan.reviewReason === "revoked"
+          ? " The owner revoked its approval."
+          : "";
+  return `${head}.${why} Delegate a spec-reviewer (t3_orch_delegate role "spec-reviewer"), assign it with t3_orch_plan plan_request_review, and launch work after it approves; the owner can also approve the plan in the Ops dock.`;
+};
+
+/** Review nodes run before approval so a plan can always be reviewed; every other node needs an approved plan. */
+const requirePlanApprovedFor = (
+  node: Pick<PlanNodeRow, "kind">,
+  plan: PlanRow,
+): Effect.Effect<void, PlanForbidden> =>
+  node.kind === "review" || isPlanApproved(plan)
+    ? Effect.void
+    : failForbidden(planUnreviewedText(plan));
+
 export const failConflict = (
   reason: PlanConflictReason,
   message: string,
@@ -910,6 +950,21 @@ export const probeReceipt = Effect.fn("OrchPlan.probeReceipt")(function* (
   return result.success.value.status;
 });
 
+const resolveActiveCommandId = Effect.fn("OrchPlan.resolveActiveCommandId")(function* (
+  store: OrchStore["Service"],
+  planId: string,
+  nodeId: string,
+  launchAttemptId: string,
+  dispatchCommandId: string,
+) {
+  const sendIds = dispatchCommandId.startsWith(PLAN_REUSE_PREFIX)
+    ? planReuseSendIds(planId, nodeId, launchAttemptId)
+    : null;
+  const route = sendIds === null ? yield* store.getRoute(dispatchCommandId) : null;
+  const activeCommandId = sendIds?.commandId ?? route?.activeCommandId ?? dispatchCommandId;
+  return { sendIds, route, activeCommandId };
+});
+
 /** The ids `sendToThread` derives for a plan re-check; mirrors stableCommandId and stableOperationMessageId in OrchestratorMcpService. */
 export const planReuseSendIds = (planId: string, nodeId: string, attemptId: string) => {
   const tail = `${encodeURIComponent(planDelegateNamespace(planId, nodeId))}:thread-send:${encodeURIComponent(`plan:${planId}:${nodeId}:${attemptId}`)}`;
@@ -1135,11 +1190,13 @@ export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function*
     return { outcome: "unknown", reason: "missing_dispatch_command_id" };
   }
 
-  const sendIds = snapshot.origin.startsWith(PLAN_REUSE_PREFIX)
-    ? planReuseSendIds(planId, nodeId, launchAttemptId)
-    : null;
-  const route = sendIds === null ? yield* store.getRoute(snapshot.origin) : null;
-  const activeCommandId = sendIds?.commandId ?? route?.activeCommandId ?? snapshot.origin;
+  const { sendIds, route, activeCommandId } = yield* resolveActiveCommandId(
+    store,
+    planId,
+    nodeId,
+    launchAttemptId,
+    snapshot.origin,
+  );
   const receipt = yield* probeReceipt(activeCommandId);
   const reservation =
     sendIds === null ? yield* store.reservationByKey("local_delegate", activeCommandId) : null;
@@ -2353,6 +2410,16 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
               }
               return yield* failInvalid(`Node "${node.nodeId}" is not ready to start.`);
             }
+            yield* requirePlanApprovedFor(node, currentSnap.plan).pipe(
+              Effect.catchTags({
+                PlanForbidden: (refusal) =>
+                  failForbidden(
+                    currentSnap.plan.structuralRevision === snap.plan.structuralRevision
+                      ? refusal.message
+                      : `${refusal.message} Apply plan edits in a separate plan_update_node call.`,
+                  ),
+              }),
+            );
             const claimed = yield* store.plans.claimNode(plan.planId, node.nodeId, {
               launchAttemptId: manualAttemptId,
               dispatchCommandId: `manual:${plan.planId}:${node.nodeId}:${manualAttemptId}`,
@@ -3084,7 +3151,7 @@ export const addPlanDecision = Effect.fn("OrchPlan.addPlanDecision")(function* (
   return result;
 });
 
-const readActiveSnapshotChecked = Effect.fn("OrchPlan.readActiveSnapshotChecked")(function* (
+export const readActiveSnapshotChecked = Effect.fn("OrchPlan.readActiveSnapshotChecked")(function* (
   rootThreadId: string,
   expectedPlanId?: string,
 ) {
@@ -4261,6 +4328,46 @@ export interface LaunchPlanNodeArgs<Res, E = never, R = never> {
   >;
 }
 
+const settleGatedReplay = Effect.fn("OrchPlan.settleGatedReplay")(function* (
+  rootThreadId: string,
+  gated: PlanReplayGated,
+) {
+  const store = yield* OrchStore;
+  const recovered = yield* recoverPlanClaim(
+    rootThreadId,
+    gated.planId,
+    gated.nodeId,
+    gated.launchAttemptId,
+  );
+  switch (recovered.outcome) {
+    case "released":
+      return yield* failForbidden(
+        `${gated.message} The unstarted launch ${gated.launchAttemptId} was released; launch the node again after approval.`,
+      );
+    case "live":
+    case "unknown":
+      return yield* failForbidden(
+        `${gated.message} Launch ${gated.launchAttemptId} is still settling; retry after approval.`,
+      );
+    case "bound":
+    case "already_bound":
+      return yield* failInvalid(
+        `node ${gated.nodeId} is running (attempt ${gated.launchAttemptId}, thread ${linkOf(recovered.threadId)}).`,
+      );
+    case "noop": {
+      const node = yield* store.plans.getNode(gated.planId, gated.nodeId);
+      const attempt =
+        node?.launchAttemptId != null && node.launchAttemptId !== gated.launchAttemptId
+          ? `, attempt ${node.launchAttemptId}`
+          : "";
+      return yield* failStale(
+        `Node ${gated.nodeId} changed while releasing launch ${gated.launchAttemptId} (now ${node?.status ?? "removed"}${attempt}); re-read with t3_orch_plan plan_tree and retry after approval.`,
+        node === null ? undefined : { currentRevision: node.revision },
+      );
+    }
+  }
+});
+
 export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
   Res,
   E = never,
@@ -4299,6 +4406,12 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
       `Only file-owning nodes or review nodes can be delegated via planNodeId (node "${prelim.node.nodeId}" is a fileless ${prelim.node.kind} node).`,
     );
   }
+  const replayCandidate =
+    prelim.node.status === "running" &&
+    args.clientRequestId !== undefined &&
+    prelim.node.clientRequestAlias === args.clientRequestId &&
+    prelim.node.dispatchCommandId !== null;
+  if (!replayCandidate) yield* requirePlanApprovedFor(prelim.node, prelim.plan);
   const sharedPlan = prelim.plan.workspacePath !== null;
   if (sharedPlan && args.isolation === "worktree") {
     return yield* failInvalid(
@@ -4405,7 +4518,7 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
     readonly taskId: string | null;
   } | null = null;
 
-  return yield* Effect.uninterruptibleMask((restore) =>
+  const launched = Effect.uninterruptibleMask((restore) =>
     Effect.gen(function* () {
       const claim = yield* store.withPlanLock(
         args.rootThreadId,
@@ -4443,6 +4556,29 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
                 ) {
                   if (inFlightLaunches.has(node.launchAttemptId)) {
                     return yield* failInvalid(`launch ${node.launchAttemptId} is still in flight`);
+                  }
+                  if (node.kind !== "review" && !isPlanApproved(snap.plan)) {
+                    const active = yield* resolveActiveCommandId(
+                      store,
+                      plan.planId,
+                      node.nodeId,
+                      node.launchAttemptId,
+                      node.dispatchCommandId,
+                    );
+                    const receipt = yield* probeReceipt(active.activeCommandId);
+                    if (receipt === "store_error") {
+                      return yield* failInvalid(
+                        `Could not read the launch receipt for node ${node.nodeId}; retry t3_orch_delegate with the same clientRequestId.`,
+                      );
+                    }
+                    if (receipt !== "accepted") {
+                      return yield* new PlanReplayGated({
+                        message: planUnreviewedText(snap.plan),
+                        planId: plan.planId,
+                        nodeId: node.nodeId,
+                        launchAttemptId: node.launchAttemptId,
+                      });
+                    }
                   }
                   const bumped = yield* store.plans.bumpNodeDispatchEpoch(
                     plan.planId,
@@ -4518,6 +4654,7 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
                   "Plan failed Gate-1 validation; fix errors before launching.",
                 );
               }
+              yield* requirePlanApprovedFor(node, snap.plan);
               if (node.status !== "pending") {
                 return yield* failInvalid(`Node "${node.nodeId}" is ${node.status}, not ready.`);
               }
@@ -4818,5 +4955,8 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
         );
       }),
     ),
+  );
+  return yield* launched.pipe(
+    Effect.catchIf(isReplayGated, (gated) => settleGatedReplay(args.rootThreadId, gated)),
   );
 });

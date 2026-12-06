@@ -18,6 +18,7 @@ import { publishRevision } from "./revisionFeed.ts";
 import {
   makePlanQueries,
   PLAN_MIGRATION,
+  PLAN_REVIEW_MIGRATION,
   PLAN_V2_MIGRATION,
   planOutboxPrefixRange,
   type PlanQueries,
@@ -99,6 +100,7 @@ export interface ModeRow {
   readonly maxActive: number;
   readonly scriptsForLeads: boolean;
   readonly unassignedCanDelegate: boolean;
+  readonly requireReviewedPlan: boolean;
   readonly quietAfterMs: number;
   readonly source: "owner" | "migration";
   readonly revision: number;
@@ -114,6 +116,7 @@ export interface ModePatch {
   readonly maxActive?: number | undefined;
   readonly scriptsForLeads?: boolean | undefined;
   readonly unassignedCanDelegate?: boolean | undefined;
+  readonly requireReviewedPlan?: boolean | undefined;
   readonly quietAfterMs?: number | undefined;
   readonly source: "owner" | "migration";
 }
@@ -871,6 +874,7 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
         ON CONFLICT (scope_kind, root_thread_id, slug) DO NOTHING`,
     ),
   ],
+  [13, PLAN_REVIEW_MIGRATION],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
@@ -888,6 +892,7 @@ interface ModeDb {
   readonly max_active: number;
   readonly scripts_for_leads: number;
   readonly unassigned_can_delegate: number;
+  readonly require_reviewed_plan: number;
   readonly quiet_after_ms: number;
   readonly source: "owner" | "migration";
   readonly revision: number;
@@ -904,6 +909,7 @@ const toMode = (row: ModeDb): ModeRow => ({
   maxActive: row.max_active,
   scriptsForLeads: bool(row.scripts_for_leads),
   unassignedCanDelegate: bool(row.unassigned_can_delegate),
+  requireReviewedPlan: bool(row.require_reviewed_plan),
   quietAfterMs: row.quiet_after_ms,
   source: row.source,
   revision: row.revision,
@@ -1490,6 +1496,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
       maxActive: patch.maxActive ?? current?.maxActive ?? MAX_ACTIVE_DEFAULT,
       scriptsForLeads: patch.scriptsForLeads ?? current?.scriptsForLeads ?? true,
       unassignedCanDelegate: patch.unassignedCanDelegate ?? current?.unassignedCanDelegate ?? false,
+      requireReviewedPlan: patch.requireReviewedPlan ?? current?.requireReviewedPlan ?? false,
       quietAfterMs: patch.quietAfterMs ?? current?.quietAfterMs ?? QUIET_AFTER_DEFAULT_MS,
       source: patch.source,
       revision: currentRevision + 1,
@@ -1504,16 +1511,17 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     };
     yield* sql`INSERT INTO fork_orch_modes (
                 thread_id, enabled, max_depth, max_active, scripts_for_leads, unassigned_can_delegate,
-                quiet_after_ms, source, revision, enabled_at, disabled_at, deleted_at, updated_at
+                require_reviewed_plan, quiet_after_ms, source, revision, enabled_at, disabled_at, deleted_at, updated_at
               ) VALUES (
                 ${threadId}, ${next.enabled ? 1 : 0}, ${next.maxDepth}, ${next.maxActive},
                 ${next.scriptsForLeads ? 1 : 0}, ${next.unassignedCanDelegate ? 1 : 0},
-                ${next.quietAfterMs}, ${next.source}, ${next.revision},
+                ${next.requireReviewedPlan ? 1 : 0}, ${next.quietAfterMs}, ${next.source}, ${next.revision},
                 ${next.enabledAt}, ${next.disabledAt}, ${next.deletedAt}, ${at}
               ) ON CONFLICT (thread_id) DO UPDATE SET
                 enabled = excluded.enabled, max_depth = excluded.max_depth,
                 max_active = excluded.max_active, scripts_for_leads = excluded.scripts_for_leads,
                 unassigned_can_delegate = excluded.unassigned_can_delegate,
+                require_reviewed_plan = excluded.require_reviewed_plan,
                 quiet_after_ms = excluded.quiet_after_ms, source = excluded.source,
                 revision = excluded.revision, enabled_at = excluded.enabled_at,
                 disabled_at = excluded.disabled_at, updated_at = excluded.updated_at`;

@@ -41,6 +41,8 @@ const seed = (over: Parameters<typeof mode>[0] = {}) => {
   putRoot("root", mode(over));
   putMember("lead", member(1, "lead"));
   putMember("implementer", member(1, "implementer"));
+  putMember("spec-reviewer", member(1, "spec-reviewer"));
+  putMember("lead-reviewer", member(1, "spec-reviewer"));
   putMember("plain", member(1, null));
   putMember("script", member(1, null, "script_worker"));
   putMember("edge-lead", member(3, "lead"));
@@ -73,6 +75,23 @@ it("resolves the root, a lead and a worker to their policy kinds", () => {
     canAskUser: false,
     key: "v2:worker:1/3:s1:t1:u0",
   });
+});
+
+it("marks only a spec-reviewer worker as a plan reviewer and keys it apart", () => {
+  seed();
+  const reviewer = agentPolicyOf("spec-reviewer")!;
+  const implementer = agentPolicyOf("implementer")!;
+  expect(reviewer).toMatchObject({
+    kind: "worker",
+    planReviewer: true,
+    key: "v2:worker:1/3:s1:t1:u0:r1",
+  });
+  expect(implementer.planReviewer).toBeFalsy();
+  expect(agentPolicyOf("lead")?.planReviewer).toBeFalsy();
+  expect(agentPolicyOf("root")?.planReviewer).toBeFalsy();
+  expect(reviewer.key).not.toBe(implementer.key);
+  seed({ unassignedCanDelegate: true });
+  expect(agentPolicyOf("spec-reviewer")?.planReviewer).toBe(true);
 });
 
 it("makes a role-less member a worker unless the root lets it delegate", () => {

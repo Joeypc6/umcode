@@ -50,6 +50,7 @@ import { buildPlanView } from "./planStore.ts";
 import { runRawGit } from "./planVerify.ts";
 import { PLAN_LIMITS, PLAN_VIEW_MAX_BYTES, PlanView, type Policy } from "./planWire.ts";
 import { Phase3World, member } from "./phase3.testkit.ts";
+import { approvePlanForTest } from "./planV9.testkit.ts";
 import { OrchStore } from "./store.ts";
 import { layerWithRoots } from "./testkit.ts";
 
@@ -1126,12 +1127,41 @@ describe("plan engine", () => {
             expect(String(sharedRoot.cause)).toContain("isolated worktree");
           }
 
+          // A structural edit plus a manual bind of an approved plan is refused and rolls back together.
+          yield* approvePlanForTest(ROOT, planId);
+          const combined = yield* Effect.exit(
+            updatePlanNode({
+              rootThreadId: ROOT,
+              planId,
+              nodeId: "lane-a",
+              ownedFiles: ["src/a.ts"],
+              status: "running",
+              threadId: CHILD,
+              baseRef: baseSha,
+            }),
+          );
+          expect(Exit.isFailure(combined)).toBe(true);
+          if (Exit.isFailure(combined)) {
+            expect(String(combined.cause)).toContain(
+              "Apply plan edits in a separate plan_update_node call.",
+            );
+          }
+          const store = yield* OrchStore;
+          expect((yield* store.plans.getNode(planId, "lane-a"))?.ownedFiles).toEqual([]);
+          expect((yield* store.plans.get(planId))?.reviewState).toBe("owner_approved");
+
           // Isolated worktree + explicit baseRef succeeds and commits both ownedFiles and manual base.
-          const okBind = yield* updatePlanNode({
+          yield* updatePlanNode({
             rootThreadId: ROOT,
             planId,
             nodeId: "lane-a",
             ownedFiles: ["src/a.ts"],
+          });
+          yield* approvePlanForTest(ROOT, planId);
+          const okBind = yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "lane-a",
             status: "running",
             threadId: CHILD,
             baseRef: baseSha,
@@ -2867,6 +2897,17 @@ describe("direct completion, adoption and review slots", () => {
     return Effect.gen(function* () {
       yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
       const { store, planId } = yield* setup([{ nodeId: "a", title: "Seam", kind: "seam" }]);
+      const refused = yield* flipMessage(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "a",
+          status: "running",
+          threadId: CHILD,
+        }),
+      );
+      expect(refused).toContain("is not approved");
+      yield* approvePlanForTest(ROOT, planId);
       yield* updatePlanNode({
         rootThreadId: ROOT,
         planId,
@@ -3209,6 +3250,62 @@ describe("direct completion, adoption and review slots", () => {
         ),
       ).toContain("can only change while");
       expect((yield* store.plans.getNode(planId, "rv"))?.reviewSlot).toBeNull();
+    }).pipe(Effect.provide(env(world)));
+  });
+});
+
+describe("plan review gate on manual bind", () => {
+  const flipMessage = <A, R>(effect: Effect.Effect<A, { readonly message: string }, R>) =>
+    Effect.map(Effect.flip(effect), (error) => error.message);
+
+  it.effect("binds only review nodes until the plan is approved", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT).working(CHILD).working(CHILD2);
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+      yield* member(CHILD2, ROOT, ROOT, { taskId: "task-child-2" });
+      const view = yield* initPlan({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        title: "Gated Bind",
+        nodes: [
+          { nodeId: "rv", title: "Review", kind: "review" },
+          { nodeId: "b", title: "Build", kind: "build" },
+        ],
+      });
+      const planId = view.plan!.planId;
+      const refusal = yield* flipMessage(
+        updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "b",
+          status: "running",
+          threadId: CHILD2,
+        }),
+      );
+      expect(refusal).toContain(`Plan ${planId} is not approved.`);
+      expect(refusal).toContain('Delegate a spec-reviewer (t3_orch_delegate role "spec-reviewer")');
+      expect((yield* store.plans.getNode(planId, "b"))?.status).toBe("pending");
+
+      const review = yield* updatePlanNode({
+        rootThreadId: ROOT,
+        planId,
+        nodeId: "rv",
+        status: "running",
+        threadId: CHILD,
+      });
+      expect(review.node.status).toBe("running");
+
+      yield* approvePlanForTest(ROOT, planId);
+      const bound = yield* updatePlanNode({
+        rootThreadId: ROOT,
+        planId,
+        nodeId: "b",
+        status: "running",
+        threadId: CHILD2,
+      });
+      expect(bound.node.status).toBe("running");
     }).pipe(Effect.provide(env(world)));
   });
 });

@@ -71,6 +71,7 @@ import {
   noTargetText,
   resolveRoleTarget,
 } from "./roles/resolve.ts";
+import { admitReviewedPlan } from "./planReview.ts";
 import { replayCommitted } from "./replay.ts";
 import { OrchStore, type RequestRoute, type ReservationRow, type RoleSource } from "./store.ts";
 import { RoleTarget, SkipReason, type GuidelinesDelivery, type RoleRoute } from "./wire.ts";
@@ -440,6 +441,16 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
       const launchTarget = routed && route?.target != null ? route.target : pinned;
       const next = launchTarget === undefined ? base : withTarget(base, launchTarget);
       const requestKey = delegateRequestKey(scope.requestNamespace, clientRequestId, remote);
+      const dispatchSlug = route?.roleSlug ?? roleSlug;
+      const admission = yield* services(
+        admitReviewedPlan({
+          root,
+          slug: dispatchSlug,
+          upstream: input.role,
+          commandId: requestKey,
+        }),
+      ).pipe(storeError);
+      if (admission._tag === "Refused") return yield* refuse(admission.message);
       const shown =
         route === null || review?.freshReason == null
           ? route

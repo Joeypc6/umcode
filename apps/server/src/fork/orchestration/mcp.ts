@@ -123,7 +123,11 @@ export const withForkTools =
   (register: typeof McpHttpServer.toolkitRegistration) =>
   <A, E, R>(upstream: Layer.Layer<A, E, R>) =>
     Layer.mergeAll(
-      upstream.pipe(Layer.provide(sendGuardLayer)),
+      upstream.pipe(
+        Layer.provide(sendGuardLayer),
+        Layer.provide(CommandReceiptStore.layerFromApplicationReceipts),
+        Layer.provide(ThreadCommandExecutor.layer),
+      ),
       register(OrchToolkit, handlersLayer),
       register(TodosToolkit, todosHandlersLayer),
       register(QuestionToolkit, questionHandlersLayer),

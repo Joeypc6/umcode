@@ -31,6 +31,8 @@ import {
   type PlanNodeKind,
   type PlanNodeStatus,
   type PlanNodeView,
+  type PlanReviewState,
+  type PlanReviewView,
   type PlanState,
   type PlanView,
   type Policy,
@@ -892,6 +894,49 @@ export const PLAN_V2_MIGRATION: ReadonlyArray<string> = [
   END`,
 ];
 
+const REVIEW_ROW_OK = (r: "NEW") => `(
+  (${r}.review_state = 'unreviewed' AND ${r}.review_revision IS NULL)
+  OR (${r}.review_state IN ('in_review', 'approved', 'owner_approved')
+    AND ${r}.review_revision IS NOT NULL AND ${r}.review_revision = ${r}.structural_revision
+    AND (${r}.review_state = 'owner_approved' OR ${r}.reviewer_thread_id IS NOT NULL))
+)`;
+
+export const PLAN_REVIEW_MIGRATION: ReadonlyArray<string> = [
+  `ALTER TABLE fork_orch_plans ADD COLUMN structural_revision INTEGER NOT NULL DEFAULT 1`,
+  `ALTER TABLE fork_orch_plans ADD COLUMN review_state TEXT NOT NULL DEFAULT 'unreviewed'
+    CHECK (review_state IN ('unreviewed', 'in_review', 'approved', 'owner_approved'))`,
+  `ALTER TABLE fork_orch_plans ADD COLUMN review_revision INTEGER`,
+  `ALTER TABLE fork_orch_plans ADD COLUMN review_generation INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE fork_orch_plans ADD COLUMN reviewer_thread_id TEXT
+    CHECK (reviewer_thread_id IS NULL OR length(reviewer_thread_id) <= ${PLAN_LIMITS.maxThreadIdBytes})`,
+  `ALTER TABLE fork_orch_plans ADD COLUMN review_reason TEXT
+    CHECK (review_reason IS NULL OR review_reason IN ('rejected', 'changed', 'revoked'))`,
+  `ALTER TABLE fork_orch_plans ADD COLUMN review_note TEXT
+    CHECK (review_note IS NULL OR length(review_note) <= ${PLAN_LIMITS.maxReviewNote})`,
+  `ALTER TABLE fork_orch_plans ADD COLUMN reviewed_at TEXT`,
+  `ALTER TABLE fork_orch_modes ADD COLUMN require_reviewed_plan INTEGER NOT NULL DEFAULT 0
+    CHECK (require_reviewed_plan IN (0, 1))`,
+  `UPDATE fork_orch_plans SET review_state = 'owner_approved', review_revision = 1,
+      review_generation = 1,
+      review_note = 'Approved automatically: this plan predates plan review.',
+      reviewed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE state = 'active'`,
+  `CREATE TRIGGER fork_orch_plans_review_ins BEFORE INSERT ON fork_orch_plans
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: R1 review state must match its pinned revision')
+    WHERE NOT COALESCE(${REVIEW_ROW_OK("NEW")}, 0);
+  END`,
+  `CREATE TRIGGER fork_orch_plans_review_upd BEFORE UPDATE OF
+    structural_revision, review_state, review_revision, reviewer_thread_id, review_generation
+    ON fork_orch_plans
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: R1 review state must match its pinned revision')
+    WHERE NOT COALESCE(${REVIEW_ROW_OK("NEW")}, 0)
+      OR NEW.structural_revision < OLD.structural_revision
+      OR NEW.review_generation < OLD.review_generation;
+  END`,
+];
+
 export type PlanDoneVia = "verify" | "report" | "direct" | "decision";
 
 export type PlanEvidenceKind = "commit" | "tree";
@@ -914,7 +959,34 @@ export interface PlanRow {
   readonly workspacePath: string | null;
   readonly workspaceCommonDir: string | null;
   readonly ambientFiles: ReadonlyArray<string>;
+  readonly structuralRevision: number;
+  readonly reviewState: PlanReviewState;
+  readonly reviewRevision: number | null;
+  readonly reviewGeneration: number;
+  readonly reviewerThreadId: string | null;
+  readonly reviewReason: PlanReviewReason | null;
+  readonly reviewNote: string | null;
+  readonly reviewedAt: string | null;
 }
+
+export type PlanReviewReason = NonNullable<PlanReviewView["reason"]>;
+
+export const isPlanApproved = (
+  plan: Pick<PlanRow, "reviewState" | "reviewRevision" | "structuralRevision">,
+): boolean =>
+  (plan.reviewState === "approved" || plan.reviewState === "owner_approved") &&
+  plan.reviewRevision === plan.structuralRevision;
+
+export const reviewViewOf = (plan: PlanRow): PlanReviewView => ({
+  state: plan.reviewState,
+  structuralRevision: plan.structuralRevision,
+  reviewRevision: plan.reviewRevision,
+  reviewGeneration: plan.reviewGeneration,
+  reviewerThreadId: plan.reviewerThreadId,
+  reason: plan.reviewReason,
+  note: plan.reviewNote,
+  reviewedAt: plan.reviewedAt,
+});
 
 export interface PlanNodeRow {
   readonly planId: string;
@@ -1223,6 +1295,14 @@ interface PlanDb {
   readonly workspace_path: string | null;
   readonly workspace_common_dir: string | null;
   readonly ambient_json: string;
+  readonly structural_revision: number;
+  readonly review_state: PlanReviewState;
+  readonly review_revision: number | null;
+  readonly review_generation: number;
+  readonly reviewer_thread_id: string | null;
+  readonly review_reason: PlanReviewReason | null;
+  readonly review_note: string | null;
+  readonly reviewed_at: string | null;
 }
 
 interface PlanNodeDb {
@@ -1398,6 +1478,14 @@ const toPlan = (row: PlanDb): PlanRow => ({
   workspacePath: row.workspace_path,
   workspaceCommonDir: row.workspace_common_dir,
   ambientFiles: parseStringArray(row.ambient_json),
+  structuralRevision: row.structural_revision,
+  reviewState: row.review_state,
+  reviewRevision: row.review_revision,
+  reviewGeneration: row.review_generation,
+  reviewerThreadId: row.reviewer_thread_id,
+  reviewReason: row.review_reason,
+  reviewNote: row.review_note,
+  reviewedAt: row.reviewed_at,
 });
 
 const toNode = (row: PlanNodeDb): PlanNodeRow => ({
@@ -1776,6 +1864,7 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
             workspace: { mode: "shared" as const, path: plan.workspacePath },
             ...(plan.ambientFiles.length === 0 ? {} : { ambientFiles: [...plan.ambientFiles] }),
           }),
+      review: reviewViewOf(plan),
     },
     nodes: nodeViews,
     edges: edgeViews,
@@ -1798,6 +1887,27 @@ export const planOutboxPrefixRange = (planId: string) => ({
   low: `${planId}/`,
   high: `${planId}0`,
 });
+
+/** S1: a node's notes change outside completion rewrites the plan; S2: reopening a done non-decision node invalidates the review. */
+const isStructuralTransition = (
+  current: PlanNodeRow | null,
+  status: PlanNodeStatus,
+  notes: string | null | undefined,
+): boolean =>
+  current !== null &&
+  ((notes !== undefined && notes !== current.notes && status !== "done") ||
+    (current.status === "done" && status !== "done" && current.kind !== "decision"));
+
+export interface PlanReviewTransitionInput {
+  readonly from: ReadonlyArray<PlanReviewState>;
+  readonly generation: number;
+  readonly structuralRevision: number;
+  readonly to: PlanReviewState;
+  readonly reviewerThreadId?: string | undefined;
+  readonly reason?: PlanReviewReason | null | undefined;
+  readonly note?: string | null | undefined;
+  readonly reviewedAt?: "now" | null | undefined;
+}
 
 export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
   const readPlan = (planId: string) =>
@@ -1836,6 +1946,55 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       SET revision = revision + 1, updated_at = ${at}
       WHERE plan_id = ${planId} AND state = 'active'
       RETURNING revision`.pipe(Effect.map((rows) => rows[0]?.revision ?? null));
+
+  const structuralSetSql = (at: string) => sql`structural_revision = structural_revision + 1,
+      review_generation = review_generation + (review_state <> 'unreviewed'),
+      review_reason = CASE WHEN review_state <> 'unreviewed' THEN 'changed' ELSE review_reason END,
+      review_note = CASE WHEN review_state <> 'unreviewed'
+        THEN 'Plan changed at structural revision ' || (structural_revision + 1) || ' after review; request a new review.'
+        ELSE review_note END,
+      reviewed_at = CASE WHEN review_state <> 'unreviewed' THEN NULL ELSE reviewed_at END,
+      review_revision = NULL,
+      review_state = 'unreviewed',
+      revision = revision + 1,
+      updated_at = ${at}`;
+
+  const markStructuralSql = (planId: string, at: string) =>
+    sql<{ readonly revision: number }>`UPDATE fork_orch_plans SET ${structuralSetSql(at)}
+      WHERE plan_id = ${planId} AND state = 'active'
+      RETURNING revision`.pipe(Effect.map((rows) => rows[0]?.revision ?? null));
+
+  const transitionReview = (
+    planId: string,
+    input: PlanReviewTransitionInput,
+  ): StoreResult<PlanRow | null> =>
+    query(
+      "Could not update the plan review.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const pinned = input.to === "unreviewed" ? 0 : 1;
+        const rows = yield* sql<PlanDb>`UPDATE fork_orch_plans SET
+            review_state = ${input.to},
+            review_revision = CASE WHEN ${pinned} = 1 THEN structural_revision ELSE NULL END,
+            reviewer_thread_id = CASE WHEN ${input.reviewerThreadId === undefined ? 0 : 1} = 1
+              THEN ${input.reviewerThreadId ?? null} ELSE reviewer_thread_id END,
+            review_reason = CASE WHEN ${input.reason === undefined ? 0 : 1} = 1
+              THEN ${input.reason ?? null} ELSE review_reason END,
+            review_note = CASE WHEN ${input.note === undefined ? 0 : 1} = 1
+              THEN ${input.note ?? null} ELSE review_note END,
+            reviewed_at = CASE WHEN ${input.reviewedAt === undefined ? 0 : 1} = 1
+              THEN ${input.reviewedAt === "now" ? at : null} ELSE reviewed_at END,
+            review_generation = review_generation + 1,
+            revision = revision + 1,
+            updated_at = ${at}
+          WHERE plan_id = ${planId} AND state = 'active'
+            AND review_state IN (SELECT value FROM json_each(${encodeJson(input.from)}))
+            AND review_generation = ${input.generation}
+            AND structural_revision = ${input.structuralRevision}
+          RETURNING *`;
+        return rows[0] === undefined ? null : toPlan(rows[0]);
+      }),
+    );
 
   const abandonDecisionOutboxSql = (
     planId: string,
@@ -2048,8 +2207,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         const rows = yield* sql<PlanDb>`UPDATE fork_orch_plans
           SET policy_json = ${encodeJson(policy)},
             policy_revision = policy_revision + 1,
-            revision = revision + 1,
-            updated_at = ${at}
+            ${structuralSetSql(at)}
           WHERE plan_id = ${planId} AND state = 'active'
           RETURNING *`;
         return rows[0] === undefined ? null : toPlan(rows[0]);
@@ -2143,7 +2301,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         const at = yield* now;
         const sortKey = input.sortKey ?? (yield* nextNodeSortKeySql(planId));
         yield* insertNodeSql(planId, input, sortKey, at);
-        yield* bumpPlanSql(planId, at);
+        yield* markStructuralSql(planId, at);
         return (yield* readNode(planId, input.nodeId))!;
       }),
     );
@@ -2163,6 +2321,31 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         const hasExpectedAttempt = patch.expectedAttemptId !== undefined;
         const expectedAttempt = patch.expectedAttemptId ?? null;
         const expectedEpoch = patch.expectedEpoch ?? null;
+        const next = {
+          title: patch.title ?? current.title,
+          notes: patch.notes !== undefined ? patch.notes : current.notes,
+          artifactPath:
+            patch.artifactPath !== undefined ? patch.artifactPath : current.artifactPath,
+          reviewSlot: patch.reviewSlot !== undefined ? patch.reviewSlot : current.reviewSlot,
+          ownedFiles: patch.ownedFiles ?? current.ownedFiles,
+          produces: patch.produces ?? current.produces,
+          consumes: patch.consumes ?? current.consumes,
+          allowEmpty: patch.allowEmpty ?? current.allowEmpty,
+          sortKey: patch.sortKey ?? current.sortKey,
+        };
+        const structural =
+          encodeJson(next) !==
+          encodeJson({
+            title: current.title,
+            notes: current.notes,
+            artifactPath: current.artifactPath,
+            reviewSlot: current.reviewSlot,
+            ownedFiles: current.ownedFiles,
+            produces: current.produces,
+            consumes: current.consumes,
+            allowEmpty: current.allowEmpty,
+            sortKey: current.sortKey,
+          });
         const rows = yield* sql<PlanNodeDb>`UPDATE fork_orch_plan_nodes SET
             title = ${patch.title ?? current.title},
             allow_empty = ${(patch.allowEmpty ?? current.allowEmpty) ? 1 : 0},
@@ -2182,7 +2365,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             AND (${expectedEpoch} IS NULL OR dispatch_epoch = ${expectedEpoch})
           RETURNING *`;
         if (rows[0] === undefined) return null;
-        yield* bumpPlanSql(planId, at);
+        yield* structural ? markStructuralSql(planId, at) : bumpPlanSql(planId, at);
         return toNode(rows[0]);
       }),
     );
@@ -2197,7 +2380,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
         const rows = yield* sql<{ readonly node_id: string }>`DELETE FROM fork_orch_plan_nodes
           WHERE plan_id = ${planId} AND node_id = ${nodeId} RETURNING node_id`;
         if (rows.length === 0) return false;
-        yield* bumpPlanSql(planId, yield* now);
+        yield* markStructuralSql(planId, yield* now);
         return true;
       }),
     );
@@ -2216,8 +2399,13 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       "Could not reset the plan node to pending.",
       Effect.gen(function* () {
         const at = yield* now;
+        const current = yield* readNode(planId, nodeId);
         const updated = yield* resetNodeToPendingSql(planId, nodeId, at, options);
-        if (updated !== null) yield* bumpPlanSql(planId, at);
+        if (updated !== null) {
+          yield* isStructuralTransition(current, "pending", options?.notes)
+            ? markStructuralSql(planId, at)
+            : bumpPlanSql(planId, at);
+        }
         return updated;
       }),
     );
@@ -2238,6 +2426,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
           "Could not update the plan node status.",
           Effect.gen(function* () {
             const at = yield* now;
+            const current = yield* readNode(planId, nodeId);
             const setNotes = input.notes !== undefined;
             const setStamp = input.stampId !== undefined;
             const setHead = input.verifiedHeadSha !== undefined;
@@ -2267,7 +2456,9 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
               RETURNING *`;
             if (rows[0] === undefined) return null;
             yield* closeAttemptsSql(planId, nodeId, at);
-            yield* bumpPlanSql(planId, at);
+            yield* isStructuralTransition(current, input.status, input.notes)
+              ? markStructuralSql(planId, at)
+              : bumpPlanSql(planId, at);
             return toNode(rows[0]);
           }),
         );
@@ -2418,7 +2609,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
           ON CONFLICT (plan_id, node_id, depends_on) DO NOTHING
           RETURNING node_id`;
         if (rows.length === 0) return false;
-        yield* bumpPlanSql(planId, yield* now);
+        yield* markStructuralSql(planId, yield* now);
         return true;
       }),
     );
@@ -2431,7 +2622,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
           WHERE plan_id = ${planId} AND node_id = ${nodeId} AND depends_on = ${dependsOn}
           RETURNING node_id`;
         if (rows.length === 0) return false;
-        yield* bumpPlanSql(planId, yield* now);
+        yield* markStructuralSql(planId, yield* now);
         return true;
       }),
     );
@@ -2463,7 +2654,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             changed = true;
           }
         }
-        if (changed) yield* bumpPlanSql(planId, yield* now);
+        if (changed) yield* markStructuralSql(planId, yield* now);
       }),
     );
 
@@ -2571,7 +2762,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
       Effect.gen(function* () {
         const at = yield* now;
         const [allocated] = yield* sql<{ readonly allocated: number }>`UPDATE fork_orch_plans
-          SET next_decision = next_decision + 1, revision = revision + 1, updated_at = ${at}
+          SET next_decision = next_decision + 1, ${structuralSetSql(at)}
           WHERE plan_id = ${planId} AND state = 'active'
           RETURNING next_decision - 1 AS allocated`;
         const decisionId = `D${allocated?.allocated ?? 1}`;
@@ -2963,6 +3154,7 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
     archive,
     replace,
     updatePolicy,
+    transitionReview,
     bumpPlan,
     getNode,
     listNodes,

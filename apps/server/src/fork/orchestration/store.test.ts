@@ -17,6 +17,7 @@ import { PLAN_LIMITS, PLAN_VIEW_MAX_BYTES, PlanView } from "./planWire.ts";
 import {
   V10_DROP_STATEMENTS,
   V10_TO_V9_STATEMENTS,
+  V12_DROP_STATEMENTS,
   V9_RESTORE_STATEMENTS,
 } from "./planV9.testkit.ts";
 import { QUESTION_MIGRATION } from "./questionStore.ts";
@@ -1283,6 +1284,7 @@ it.effect("migrates a v10 file keeping flag and outbox rows and accepting worker
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       for (const statement of [
+        ...V12_DROP_STATEMENTS,
         "DROP TABLE fork_orch_flags",
         v10Flags,
         v10FlagIndex,

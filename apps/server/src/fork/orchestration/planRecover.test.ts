@@ -41,6 +41,8 @@ import {
   verifyPlanLane,
 } from "./plan.ts";
 import { buildPlanView } from "./planStore.ts";
+import { approvePlanForTest } from "./planV9.testkit.ts";
+import { requestPlanReview } from "./planReview.ts";
 import { runRawGit } from "./planVerify.ts";
 import { PLAN_LIMITS, PlanView } from "./planWire.ts";
 import { Phase3World, member } from "./phase3.testkit.ts";
@@ -724,6 +726,7 @@ describe("plan claim recovery and server-owned dispatch", () => {
             nodes: [{ nodeId: "lane-a", title: "Lane A", kind: "lane", ownedFiles: ["src/**"] }],
           });
           const planId = view.plan!.planId;
+          yield* approvePlanForTest(ROOT, planId);
 
           // 1. Initial launch settles with baseSource: "unknown".
           yield* launchPlanNode({
@@ -814,6 +817,7 @@ describe("plan claim recovery and server-owned dispatch", () => {
             ],
           });
           const planId = view.plan!.planId;
+          yield* approvePlanForTest(ROOT, planId);
 
           // Occupy wt1Dir with another running lane.
           yield* store.plans.claimNode(planId, "lane-other", {
@@ -1012,6 +1016,7 @@ describe("plan claim recovery and server-owned dispatch", () => {
           });
           const firstPlanId = initial.plan!.planId;
           const firstRevision = initial.nodes[0]!.revision;
+          yield* approvePlanForTest(ROOT, firstPlanId);
 
           const pausedBeforeClaim = yield* Deferred.make<void>();
           const allowClaim = yield* Deferred.make<void>();
@@ -1223,6 +1228,7 @@ describe("plan claim recovery and server-owned dispatch", () => {
             ],
           });
           const planId = view.plan!.planId;
+          yield* approvePlanForTest(ROOT, planId);
 
           // 1. Settlement bind: fail root shell right after resolveRootHead succeeds (during dispatch).
           yield* launchPlanNode({
@@ -1800,5 +1806,172 @@ describe("plan re-check claim recovery", () => {
       const out = yield* recoverPlanClaim(ROOT, planId, "rv", "la_2");
       expect(out).toEqual({ outcome: "bound", threadId: REV, taskId: "task-recheck" });
     }).pipe(Effect.provide(layer(receipts, "task-recheck")));
+  });
+});
+
+describe("plan review gate on launch", () => {
+  const flipMessage = <A, R>(effect: Effect.Effect<A, { readonly message: string }, R>) =>
+    Effect.map(Effect.flip(effect), (error) => error.message);
+
+  it.effect(
+    "refuses a file-owning launch until the plan is approved but still runs review nodes",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD1).idle(CHILD2);
+      const receipts = new FakeReceiptStore();
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* member(CHILD2, ROOT, ROOT, {
+          roleSlug: "spec-reviewer",
+          roleSource: "orch_delegate",
+        });
+        const view = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Gated Launch",
+          nodes: [
+            { nodeId: "rv", title: "Review", kind: "review" },
+            { nodeId: "lane", title: "Lane", kind: "lane", ownedFiles: ["src/**"] },
+          ],
+        });
+        const planId = view.plan!.planId;
+        let dispatched = 0;
+        const launch = (planNodeId: string, childThreadId: string) =>
+          launchPlanNode({
+            scope: makeScope("session-gate"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId,
+            task: `Do ${planNodeId}`,
+            dispatch: () =>
+              Effect.sync(() => {
+                dispatched += 1;
+                return { childThreadId, taskId: `task-${planNodeId}`, raw: "ok" };
+              }),
+          });
+
+        const unreviewed = yield* flipMessage(launch("lane", CHILD1));
+        expect(unreviewed).toContain(`Plan ${planId} is not approved.`);
+        expect(unreviewed).toContain("t3_orch_plan plan_request_review");
+        expect(dispatched).toBe(0);
+        expect((yield* store.plans.getNode(planId, "lane"))?.status).toBe("pending");
+
+        yield* requestPlanReview({ rootThreadId: ROOT, planId, reviewerThreadId: CHILD2 });
+        expect(yield* flipMessage(launch("lane", CHILD1))).toContain("it is in review by");
+        expect(dispatched).toBe(0);
+
+        yield* launch("rv", CHILD1);
+        expect(dispatched).toBe(1);
+        expect((yield* store.plans.getNode(planId, "rv"))?.status).toBe("running");
+      }).pipe(Effect.provide(env(world, receipts)));
+    },
+  );
+
+  it.effect(
+    "releases an unstarted replay on an unapproved plan but replays an accepted one",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD1);
+      const receipts = new FakeReceiptStore();
+      return Effect.gen(function* () {
+        const { repoDir, wt1Dir } = yield* makeTempGitWorktree;
+        world.idle(ROOT, { worktreePath: repoDir } as never);
+        world.idle(CHILD1, { worktreePath: wt1Dir } as never);
+        yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Gated Replay",
+            nodes: [{ nodeId: "lane", title: "Lane", kind: "lane", ownedFiles: ["src/**"] }],
+          });
+          const planId = view.plan!.planId;
+          const commandId = delegateRequestKey(
+            planDelegateNamespace(planId, "lane"),
+            "req-g",
+            false,
+          );
+          const claim = (attempt: string) =>
+            store.plans.claimNode(planId, "lane", {
+              launchAttemptId: attempt,
+              dispatchCommandId: commandId,
+              clientRequestAlias: "req-g",
+              claimRootHead: null,
+            });
+          let dispatched = 0;
+          const replay = launchPlanNode({
+            scope: makeScope("session-replay"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "lane",
+            task: "Build lane",
+            clientRequestId: "req-g",
+            dispatch: () =>
+              Effect.sync(() => {
+                dispatched += 1;
+                return { childThreadId: CHILD1, taskId: "task-lane", raw: "ok" };
+              }),
+          });
+
+          yield* claim("la_unstarted");
+          const released = yield* flipMessage(replay);
+          expect(released).toContain(`Plan ${planId} is not approved.`);
+          expect(released).toContain("The unstarted launch la_unstarted was released");
+          expect(dispatched).toBe(0);
+          expect((yield* store.plans.getNode(planId, "lane"))?.status).toBe("pending");
+
+          yield* claim("la_started");
+          receipts.put(commandId, "accepted");
+          expect(yield* replay).toBe("ok");
+          expect(dispatched).toBe(1);
+          expect((yield* store.plans.getNode(planId, "lane"))?.threadId).toBe(CHILD1);
+        }).pipe(Effect.provide(env(world, receipts)));
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, vcsLayer)));
+    },
+  );
+
+  it.effect("fails closed when the receipt store cannot be read during a gated replay", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT).idle(CHILD1);
+    const receipts = new FakeReceiptStore();
+    return Effect.gen(function* () {
+      const { repoDir, wt1Dir } = yield* makeTempGitWorktree;
+      world.idle(ROOT, { worktreePath: repoDir } as never);
+      world.idle(CHILD1, { worktreePath: wt1Dir } as never);
+      yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const view = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Gated Replay Store Error",
+          nodes: [{ nodeId: "lane", title: "Lane", kind: "lane", ownedFiles: ["src/**"] }],
+        });
+        const planId = view.plan!.planId;
+        yield* store.plans.claimNode(planId, "lane", {
+          launchAttemptId: "la_err",
+          dispatchCommandId: delegateRequestKey(
+            planDelegateNamespace(planId, "lane"),
+            "req-e",
+            false,
+          ),
+          clientRequestAlias: "req-e",
+          claimRootHead: null,
+        });
+        receipts.failReads = true;
+        const message = yield* flipMessage(
+          launchPlanNode({
+            scope: makeScope("session-err"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "lane",
+            task: "Build lane",
+            clientRequestId: "req-e",
+            dispatch: () => Effect.die("must not dispatch"),
+          }),
+        );
+        expect(message).toContain("Could not read the launch receipt");
+        expect((yield* store.plans.getNode(planId, "lane"))?.status).toBe("running");
+      }).pipe(Effect.provide(env(world, receipts)));
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, vcsLayer)));
   });
 });

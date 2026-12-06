@@ -56,6 +56,7 @@ const seedCache = (over: Partial<typeof mode> = {}) => {
     maxActive: 24,
     scriptsForLeads: over.scriptsForLeads ?? true,
     unassignedCanDelegate: false,
+    requireReviewedPlan: false,
     quietAfterMs: 540_000,
     source: "owner",
     revision: 1,

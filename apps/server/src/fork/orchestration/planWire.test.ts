@@ -35,6 +35,11 @@ import {
   PlanEdgeView,
   PlanHeader,
   PlanNodeView,
+  PLAN_FULL_PAGE_MAX_BYTES,
+  PlanFullView,
+  PlanReviewView,
+  PlanToolResult,
+  computePlanFullPageMaxBytes,
   type ValidationIssue,
 } from "./planWire.ts";
 import { HoldItem, HoldKind, OpsPartialResponse, OpsSection, OrchErrorResponse } from "./wire.ts";
@@ -53,6 +58,9 @@ const decodePlanDiffHash = Schema.decodeUnknownExit(PlanDiffHash);
 const decodePlanViewId = Schema.decodeUnknownExit(PlanViewId);
 const decodePlanThreadId = Schema.decodeUnknownExit(PlanThreadId);
 const decodePlanViewExit = Schema.decodeUnknownExit(PlanView);
+const decodePlanToolResult = Schema.decodeUnknownSync(PlanToolResult);
+const isPlanFullView = Schema.is(PlanFullView);
+const decodePlanReviewViewExit = Schema.decodeUnknownExit(PlanReviewView);
 const decodePlanToolInput = Schema.decodeUnknownExit(PlanToolInput);
 const decodeResolveDecisionRequest = Schema.decodeUnknownExit(ResolveDecisionRequest);
 const decodeResolveDecisionResponse = Schema.decodeUnknownExit(ResolveDecisionResponse);
@@ -249,6 +257,16 @@ const buildWorstCasePlanView = (
       createdBy: id64,
       createdAt: ts,
       updatedAt: ts,
+      review: {
+        state: "in_review",
+        structuralRevision: 99999,
+        reviewRevision: 99999,
+        reviewGeneration: 99999,
+        reviewerThreadId: rootThreadId,
+        reason: "rejected",
+        note: fillToUnits(freeTextUnit, PLAN_LIMITS.maxReviewNote),
+        reviewedAt: ts,
+      },
     },
     nodes,
     edges,
@@ -292,10 +310,10 @@ describe("planWire parity and §2.6 bounds", () => {
 
   it("satisfies the §2.6 formula bound under ×6 JSON expansion", () => {
     const bound = computePlanViewMaxBytes(PLAN_LIMITS);
-    expect(bound.freeTextUnits).toBe(246_744);
-    expect(bound.freeTextBytes).toBe(1_480_464);
-    expect(bound.asciiStructureBytes).toBe(936_430);
-    expect(bound.totalBytes).toBe(2_416_894);
+    expect(bound.freeTextUnits).toBe(251_840);
+    expect(bound.freeTextBytes).toBe(1_511_040);
+    expect(bound.asciiStructureBytes).toBe(936_686);
+    expect(bound.totalBytes).toBe(2_447_726);
     expect(PLAN_VIEW_MAX_BYTES).toBe(4_194_304);
     expect(bound.totalBytes).toBeLessThanOrEqual(PLAN_VIEW_MAX_BYTES);
 
@@ -346,6 +364,137 @@ describe("planWire parity and §2.6 bounds", () => {
       idx === lastNullIdx ? { ...node, threadId: "z" } : node,
     );
     expect(decodePlanViewExit({ ...overBudget, nodes: overBudgetNodes })._tag).toBe("Failure");
+  });
+});
+
+describe("plan review wire bounds", () => {
+  const worstFullPage = (freeTextUnit: string) => {
+    const id64 = "u".repeat(PLAN_LIMITS.maxViewIdBytes);
+    const iface80 = `I${"a".repeat(79)}`;
+    const node = {
+      nodeId: padId("n", 1, 48),
+      title: fillToUnits(freeTextUnit, PLAN_LIMITS.maxNodeTitle),
+      kind: "lane" as const,
+      status: "running" as const,
+      dependsOn: Array.from({ length: PLAN_LIMITS.maxDependsOnPerNode }, (_, idx) =>
+        padId("n", idx, 48),
+      ),
+      ownedFiles: Array.from({ length: PLAN_LIMITS.maxOwnedFilesPerNode }, () =>
+        fillToUnits(freeTextUnit, PLAN_LIMITS.maxPatternLength),
+      ),
+      produces: Array.from({ length: PLAN_LIMITS.maxInterfacesPerList }, () => iface80),
+      consumes: Array.from({ length: PLAN_LIMITS.maxInterfacesPerList }, () => iface80),
+      allowEmpty: true,
+      artifactPath: fillToUnits(freeTextUnit, PLAN_LIMITS.maxArtifactPath),
+      notes: fillToUnits(freeTextUnit, PLAN_LIMITS.maxNodeNotesStored),
+      reviewSlot: "s".repeat(48),
+      sortKey: 99999,
+    };
+    return {
+      action: "plan_full" as const,
+      planId: `plan_${"a".repeat(35)}`,
+      planRevision: 99999,
+      review: {
+        state: "in_review" as const,
+        structuralRevision: 99999,
+        reviewRevision: 99999,
+        reviewGeneration: 99999,
+        reviewerThreadId: "r".repeat(PLAN_LIMITS.maxThreadIdBytes),
+        reason: "rejected" as const,
+        note: fillToUnits(freeTextUnit, PLAN_LIMITS.maxReviewNote),
+        reviewedAt: "2026-12-04T23:59:59.999999+00:00",
+      },
+      full: {
+        meta: {
+          title: fillToUnits(freeTextUnit, PLAN_LIMITS.maxPlanTitle),
+          policy: {
+            rules: Array.from({ length: PLAN_LIMITS.maxPolicyRules }, (_, idx) => ({
+              id: padId("r", idx, PLAN_LIMITS.maxPolicyRuleId),
+              description: fillToUnits(freeTextUnit, PLAN_LIMITS.maxPolicyRuleDescription),
+              pattern: fillToUnits(freeTextUnit, PLAN_LIMITS.maxPolicyRulePattern),
+              flags: "i" as const,
+              pathGlob: fillToUnits(freeTextUnit, PLAN_LIMITS.maxPolicyRulePathGlob),
+              scope: "added_lines" as const,
+            })),
+            builtins: ["no_multiline_comments" as const],
+          },
+          workspace: {
+            mode: "shared" as const,
+            path: fillToUnits(freeTextUnit, PLAN_LIMITS.maxWorkspacePath),
+          },
+          ambientFiles: Array.from({ length: PLAN_LIMITS.maxAmbientFiles }, () =>
+            fillToUnits(freeTextUnit, PLAN_LIMITS.maxPatternLength),
+          ),
+        },
+        decisions: Array.from({ length: PLAN_LIMITS.maxDecisions }, (_, idx) => ({
+          decisionId: `D${10000 + idx}`,
+          nodeId: padId("n", idx, 48),
+          question: fillToUnits(freeTextUnit, PLAN_LIMITS.maxDecisionQuestion),
+          options: Array.from({ length: PLAN_LIMITS.maxDecisionOptions }, (__, optIdx) => ({
+            id: padId("opt", optIdx, PLAN_LIMITS.maxDecisionOptionId),
+            label: fillToUnits(freeTextUnit, PLAN_LIMITS.maxDecisionOptionLabel),
+          })),
+          status: "resolved" as const,
+          answer: fillToUnits(freeTextUnit, PLAN_LIMITS.maxDecisionAnswerView),
+        })),
+        openFindings: Array.from({ length: PLAN_LIMITS.maxFindings }, (_, idx) => ({
+          findingId: `F${10000 + idx}`,
+          severity: "P0" as const,
+          summary: fillToUnits(freeTextUnit, PLAN_LIMITS.maxFindingSummary),
+          nodeId: padId("n", idx % PLAN_LIMITS.maxNodes, 48),
+          status: "open" as const,
+          note: fillToUnits(freeTextUnit, PLAN_LIMITS.maxFindingNoteView),
+        })),
+        nodes: [node],
+        page: { structuralRevision: 99999, offset: 0, total: PLAN_LIMITS.maxNodes },
+      },
+      nextCursor: `pf1:plan_${"a".repeat(35)}:99999:${PLAN_LIMITS.maxNodes}`,
+      id64,
+    };
+  };
+
+  it("keeps the worst valid plan_full page 1 with one node inside its bound and the page cap", () => {
+    const bound = computePlanFullPageMaxBytes(PLAN_LIMITS);
+    expect(bound.total).toBe(bound.metaBytes + bound.nodeBytes);
+    expect(bound.total).toBeLessThanOrEqual(PLAN_FULL_PAGE_MAX_BYTES);
+    for (const unit of ["\u0001", '\u0001"\\\u0800😀']) {
+      const { id64: _ignored, ...page } = worstFullPage(unit);
+      const decoded = decodePlanToolResult(page);
+      expect(decoded.full).not.toBeNull();
+      expect(isPlanFullView(decoded.full)).toBe(true);
+      const bytes = Buffer.byteLength(JSON.stringify(page), "utf8");
+      expect(bytes).toBeLessThanOrEqual(bound.total);
+      expect(bytes).toBeLessThanOrEqual(PLAN_FULL_PAGE_MAX_BYTES);
+    }
+  });
+
+  it("decodes the review view and refuses an over-long note", () => {
+    const view = {
+      state: "approved",
+      structuralRevision: 3,
+      reviewRevision: 3,
+      reviewGeneration: 2,
+      reviewerThreadId: "thread:r",
+      reason: null,
+      note: null,
+      reviewedAt: "2026-12-04T00:00:00.000Z",
+    };
+    expect(decodePlanReviewViewExit(view)._tag).toBe("Success");
+    expect(
+      decodePlanReviewViewExit({
+        ...view,
+        note: "x".repeat(PLAN_LIMITS.maxReviewNote + 1),
+      })._tag,
+    ).toBe("Failure");
+  });
+
+  it("bounds plan_full cursor and limit inputs", () => {
+    const ok = (input: unknown) => decodePlanToolInput(input)._tag === "Success";
+    expect(ok({ action: "plan_full", cursor: "pf1:plan_a:1:0", limit: 100 })).toBe(true);
+    expect(ok({ action: "plan_full", limit: 0 })).toBe(false);
+    expect(ok({ action: "plan_full", limit: 101 })).toBe(false);
+    expect(ok({ action: "plan_full", cursor: "c".repeat(121) })).toBe(false);
+    expect(ok({ action: "plan_approve", reviewRevision: 1, reviewGeneration: 1 })).toBe(true);
   });
 });
 

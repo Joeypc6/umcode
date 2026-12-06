@@ -70,7 +70,12 @@ export const PLAN_LIMITS = {
   maxGateDpCells: 8_000_000,
   maxAmbientFiles: 16,
   maxWorkspacePath: 1024,
+  maxReviewNote: 1000,
+  maxPlanFullPageBytes: 512 * 1024,
 } as const;
+
+/** @public */
+export const PLAN_FULL_PAGE_MAX_BYTES = PLAN_LIMITS.maxPlanFullPageBytes;
 
 const PLAN_ID_PATTERN = /^plan_[A-Za-z0-9_-]{1,35}$/;
 const PLAN_NODE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/;
@@ -261,6 +266,10 @@ export const PlanToolAction = Schema.Literals([
   "plan_coverage",
   "plan_decisions",
   "plan_verify_lane",
+  "plan_full",
+  "plan_request_review",
+  "plan_approve",
+  "plan_reject",
   "finding_add",
   "finding_update",
   "decision_add",
@@ -523,6 +532,26 @@ export const DecisionView = Schema.Struct({
 });
 export type DecisionView = typeof DecisionView.Type;
 
+export const PlanReviewState = Schema.Literals([
+  "unreviewed",
+  "in_review",
+  "approved",
+  "owner_approved",
+]);
+export type PlanReviewState = typeof PlanReviewState.Type;
+
+export const PlanReviewView = Schema.Struct({
+  state: PlanReviewState,
+  structuralRevision: Schema.Int,
+  reviewRevision: Schema.NullOr(Schema.Int),
+  reviewGeneration: Schema.Int,
+  reviewerThreadId: Schema.NullOr(PlanThreadId),
+  reason: Schema.NullOr(Schema.Literals(["rejected", "changed", "revoked"])),
+  note: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxReviewNote))),
+  reviewedAt: Schema.NullOr(PlanTimestamp),
+});
+export type PlanReviewView = typeof PlanReviewView.Type;
+
 export const PlanHeader = Schema.Struct({
   planId: PlanId,
   rootThreadId: PlanThreadId,
@@ -538,6 +567,7 @@ export const PlanHeader = Schema.Struct({
   ambientFiles: Schema.optionalKey(
     Schema.Array(OwnedPattern).check(Schema.isMaxLength(PLAN_LIMITS.maxAmbientFiles)),
   ),
+  review: Schema.optionalKey(PlanReviewView),
 });
 export type PlanHeader = typeof PlanHeader.Type;
 
@@ -559,6 +589,84 @@ export const PlanView = Schema.Struct({
   ),
 );
 export type PlanView = typeof PlanView.Type;
+
+export const PlanFullNode = Schema.Struct({
+  nodeId: PlanNodeId,
+  title: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxNodeTitle)),
+  kind: PlanNodeKind,
+  status: PlanNodeStatus,
+  dependsOn: Schema.Array(PlanNodeId).check(Schema.isMaxLength(PLAN_LIMITS.maxDependsOnPerNode)),
+  ownedFiles: Schema.Array(OwnedPattern).check(
+    Schema.isMaxLength(PLAN_LIMITS.maxOwnedFilesPerNode),
+  ),
+  produces: Schema.Array(PlanInterfaceName).check(
+    Schema.isMaxLength(PLAN_LIMITS.maxInterfacesPerList),
+  ),
+  consumes: Schema.Array(PlanInterfaceName).check(
+    Schema.isMaxLength(PLAN_LIMITS.maxInterfacesPerList),
+  ),
+  allowEmpty: Schema.Boolean,
+  artifactPath: Schema.NullOr(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxArtifactPath)),
+  ),
+  notes: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxNodeNotesStored))),
+  reviewSlot: Schema.NullOr(PlanReviewSlot),
+  sortKey: Schema.Int,
+});
+export type PlanFullNode = typeof PlanFullNode.Type;
+
+export const PlanFullMeta = Schema.Struct({
+  title: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxPlanTitle)),
+  policy: Policy,
+  workspace: Schema.optionalKey(PlanWorkspace),
+  ambientFiles: Schema.optionalKey(
+    Schema.Array(OwnedPattern).check(Schema.isMaxLength(PLAN_LIMITS.maxAmbientFiles)),
+  ),
+});
+export type PlanFullMeta = typeof PlanFullMeta.Type;
+
+export const PlanFullDecision = Schema.Struct({
+  decisionId: PlanDecisionId,
+  nodeId: PlanNodeId,
+  question: Schema.String.check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(PLAN_LIMITS.maxDecisionQuestion),
+  ),
+  options: Schema.Array(DecisionOption).check(Schema.isMaxLength(PLAN_LIMITS.maxDecisionOptions)),
+  status: PlanDecisionStatus,
+  answer: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxDecisionAnswerView))),
+});
+export type PlanFullDecision = typeof PlanFullDecision.Type;
+
+export const PlanFullFinding = Schema.Struct({
+  findingId: PlanFindingId,
+  severity: PlanFindingSeverity,
+  summary: Schema.String.check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(PLAN_LIMITS.maxFindingSummary),
+  ),
+  nodeId: Schema.NullOr(PlanNodeId),
+  status: PlanFindingStatus,
+  note: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxFindingNoteView))),
+});
+export type PlanFullFinding = typeof PlanFullFinding.Type;
+
+export const PlanFullView = Schema.Struct({
+  meta: Schema.optionalKey(PlanFullMeta),
+  decisions: Schema.optionalKey(
+    Schema.Array(PlanFullDecision).check(Schema.isMaxLength(PLAN_LIMITS.maxDecisions)),
+  ),
+  openFindings: Schema.optionalKey(
+    Schema.Array(PlanFullFinding).check(Schema.isMaxLength(PLAN_LIMITS.maxFindings)),
+  ),
+  nodes: Schema.Array(PlanFullNode).check(Schema.isMaxLength(100)),
+  page: Schema.Struct({
+    structuralRevision: Schema.Int,
+    offset: Schema.Int,
+    total: Schema.Int,
+  }),
+});
+export type PlanFullView = typeof PlanFullView.Type;
 
 export const PlanPolicyViolation = Schema.Struct({
   ruleId: Schema.String,
@@ -690,6 +798,10 @@ export const PlanToolInput = Schema.Struct({
   linkedFindingIds: Schema.optionalKey(
     Schema.Array(PlanFindingId).check(Schema.isMaxLength(PLAN_LIMITS.maxDecisionLinkedFindings)),
   ),
+  reviewRevision: Schema.optionalKey(Schema.Int),
+  reviewGeneration: Schema.optionalKey(Schema.Int),
+  cursor: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(120))),
+  limit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100 }))),
 });
 export type PlanToolInput = typeof PlanToolInput.Type;
 
@@ -712,6 +824,9 @@ export const PlanToolResult = Schema.Struct({
   policyRevision: Schema.optionalKey(Schema.Int),
   verify: Schema.optionalKey(PlanVerifyResult),
   removedNodeId: Schema.optionalKey(PlanNodeId),
+  review: Schema.optionalKey(PlanReviewView),
+  full: Schema.optionalKey(Schema.NullOr(PlanFullView)),
+  nextCursor: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 export type PlanToolResult = typeof PlanToolResult.Type;
 
@@ -827,6 +942,8 @@ export const computePlanViewMaxBytes = (
   const freeTextUnits =
     limits.maxPlanTitle +
     limits.maxWorkspacePath +
+    limits.maxReviewNote +
+    limits.maxThreadIdBytes +
     limits.maxAmbientFiles * limits.maxPatternLength +
     limits.maxNodes * limits.maxNodeTitle +
     limits.maxNodes * limits.maxNodeNotesView +
@@ -843,6 +960,7 @@ export const computePlanViewMaxBytes = (
         limits.maxPolicyRulePathGlob);
 
   const asciiStructureBytes =
+    256 +
     760 +
     110 +
     limits.maxNodes * 188 +
@@ -864,4 +982,43 @@ export const computePlanViewMaxBytes = (
     asciiStructureBytes,
     totalBytes: freeTextUnits * PLAN_VIEW_JSON_EXPANSION + asciiStructureBytes,
   };
+};
+
+/** @public */
+export const computePlanFullPageMaxBytes = (
+  limits: Readonly<Record<keyof typeof PLAN_LIMITS, number>> = PLAN_LIMITS,
+) => {
+  const policyUnits =
+    limits.maxPolicyRules *
+    (limits.maxPolicyRuleDescription + limits.maxPolicyRulePattern + limits.maxPolicyRulePathGlob);
+  const metaUnits =
+    limits.maxPlanTitle +
+    limits.maxWorkspacePath +
+    limits.maxAmbientFiles * limits.maxPatternLength +
+    policyUnits +
+    limits.maxDecisions *
+      (limits.maxDecisionQuestion +
+        limits.maxDecisionOptions * limits.maxDecisionOptionLabel +
+        limits.maxDecisionAnswerView) +
+    limits.maxFindings * (limits.maxFindingSummary + limits.maxFindingNoteView);
+  const metaStructure =
+    512 +
+    limits.maxPolicyRules * 140 +
+    limits.maxDecisions * (150 + 48 + limits.maxDecisionOptions * (40 + 48)) +
+    limits.maxFindings * (150 + 48) +
+    256 +
+    limits.maxThreadIdBytes;
+  const nodeUnits =
+    limits.maxNodeTitle +
+    limits.maxNodeNotesStored +
+    limits.maxArtifactPath +
+    limits.maxOwnedFilesPerNode * limits.maxPatternLength;
+  const nodeStructure =
+    400 +
+    limits.maxDependsOnPerNode * (limits.maxViewIdBytes + 4) +
+    limits.maxOwnedFilesPerNode * 4 +
+    2 * limits.maxInterfacesPerList * (limits.maxInterfaceName + 4);
+  const metaBytes = metaUnits * PLAN_VIEW_JSON_EXPANSION + metaStructure;
+  const nodeBytes = nodeUnits * PLAN_VIEW_JSON_EXPANSION + nodeStructure;
+  return { metaBytes, nodeBytes, total: metaBytes + nodeBytes };
 };
