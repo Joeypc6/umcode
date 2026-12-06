@@ -1737,3 +1737,65 @@ it.effect("hands requireLive to upstream and leaves nothing behind when upstream
     expect(barrierOver("worker")).toBeUndefined();
   }).pipe(Effect.provide(env(fake)));
 });
+
+it.effect(
+  "ignores the delayed interrupted event of a direct Stop whose cascade already settled",
+  () => {
+    const fake = tree();
+    const stopped: Array<string> = [];
+    const run = () =>
+      Effect.sync(() => {
+        const task = fake.threads.get("root")!.tasks.find((entry) => entry.id === "task-lead")!;
+        task.status = "interrupted";
+        task.cancelledRunId = "run-1";
+        return cancelled;
+      });
+    return Effect.gen(function* () {
+      const store = yield* seed;
+      yield* withScript("lead", { runtimeMode: "full-access", interactionMode: "default" });
+      yield* forkCancelTask(scopeOf("root"), cancelInput("task-lead"), run);
+      expect(stopped).toEqual(["run-lead"]);
+      expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+      yield* startScript("lead", "later");
+      yield* handleStoredEvent({
+        sequence: 1,
+        commandId: null,
+        event: {
+          eventId: "e-late",
+          occurredAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+          type: "subagent.updated",
+          payload: {
+            id: "task-lead",
+            threadId: "root",
+            childThreadId: "lead",
+            origin: "app_owned",
+            status: "interrupted",
+            cancelledRunId: "run-1",
+          },
+        },
+      } as never);
+      expect(yield* store.metaWithPrefix("cascade:")).toEqual([]);
+      expect(yield* drainPendingCascades()).toBe(0);
+      expect(stopped).toEqual(["run-lead"]);
+    }).pipe(Effect.provide(Layer.mergeAll(env(fake, true), workflowsSpy(stopped))));
+  },
+);
+
+it.effect(
+  "rejects a requireLive cancel without calling upstream once orchestration is off for the caller",
+  () => {
+    const fake = tree();
+    fake.add("off");
+    fake.child("off", "kid", "task-kid");
+    const { seen, run } = recorder();
+    return Effect.gen(function* () {
+      const refused = yield* forkCancelTask(scopeOf("off"), cancelInput("task-kid"), run, {
+        requireLive: true,
+      }).pipe(Effect.flip);
+      expect(refused.code).toBe("task_not_cancellable");
+      expect(seen).toHaveLength(0);
+      yield* forkCancelTask(scopeOf("off"), cancelInput("task-kid"), run);
+      expect(seen).toHaveLength(1);
+    }).pipe(Effect.provide(env(fake)));
+  },
+);

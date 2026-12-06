@@ -28,6 +28,7 @@ import { linkOf } from "./context.ts";
 import {
   acknowledgeCascadeActions,
   activatePreparedCascade,
+  claimForkStop,
   discardPreparedCascade,
   recordCascadeIntent,
   resolveMembership,
@@ -796,7 +797,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
   const store = yield* Effect.serviceOption(OrchStore);
   const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
   if (scope.thread === undefined || Option.isNone(store) || Option.isNone(threads)) {
-    return yield* run(scope, input);
+    return yield* run(scope, input, options);
   }
   const caller = scope as McpInvocationContext.McpThreadInvocationScope;
   const callerId = caller.thread.threadId;
@@ -820,7 +821,15 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
   const membership = yield* provided(resolveMembership(callerId)).pipe(
     Effect.orElseSucceed(() => null),
   );
-  if (membership === null && input.clientRequestId === undefined) return yield* run(scope, input);
+  if (membership === null && options?.requireLive === true) {
+    return yield* failure(
+      "task_not_cancellable",
+      "Orchestration is no longer on for this thread. Nothing was stopped.",
+    );
+  }
+  if (membership === null && input.clientRequestId === undefined) {
+    return yield* run(scope, input, options);
+  }
   const own = yield* services.threads
     .getThreadRecords(callerId, ["subagents"], { subagentIds: [input.taskId] })
     .pipe(Effect.mapError(unexpected));
@@ -829,7 +838,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
   );
   if (ownTask !== undefined) {
     const ownChild = ownTask.childThreadId;
-    if (ownChild === null) return yield* run(scope, input);
+    if (ownChild === null) return yield* run(scope, input, options);
     const directToken = yield* newId;
     const directIds = yield* provided(subtreeThreadIds(ownChild, [])).pipe(
       Effect.orElseSucceed(() => [ownChild]),
@@ -865,6 +874,26 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
           yield* provided(closeSubtree(ownChild, directIds, QUESTIONS_CANCELLED)).pipe(
             Effect.catch(warnQuestions),
           );
+          const settled = yield* services.threads
+            .getThreadRecords(ThreadId.make(callerId), ["subagents"], {
+              subagentIds: [NodeId.make(input.taskId)],
+            })
+            .pipe(
+              Effect.map(({ subagents }) => subagents.find((task) => task.id === input.taskId)),
+              Effect.orElseSucceed(() => undefined),
+            );
+          yield* claimForkStop(services.store, {
+            childThreadId: ownChild,
+            taskId: input.taskId,
+            cancelledRunId: settled?.cancelledRunId,
+          }).pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("Could not mark a direct Stop as owned by its cascade.", {
+                taskId: input.taskId,
+                message: String(error),
+              }),
+            ),
+          );
           return {
             result,
             cascade: yield* provided(snapshotCascade(services, callerId, ownChild, input.taskId)),
@@ -876,10 +905,10 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
     yield* provided(runCascade(stopped.cascade.key, stopped.cascade.intent));
     return stopped.result;
   }
-  if (membership === null) return yield* run(scope, input);
+  if (membership === null) return yield* run(scope, input, options);
   const target = yield* services.store.memberByTask(input.taskId).pipe(Effect.mapError(unexpected));
   if (target === null || target.deletedAt !== null || target.kind !== "subagent") {
-    return yield* run(scope, input);
+    return yield* run(scope, input, options);
   }
   const path: Array<string> = [];
   let cursor: string = target.parentThreadId;
@@ -894,7 +923,7 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
     if (row === null || row.deletedAt !== null) break;
     cursor = row.parentThreadId;
   }
-  if (!reaches) return yield* run(scope, input);
+  if (!reaches) return yield* run(scope, input, options);
   const ownerId = target.parentThreadId;
   const record = yield* services.threads
     .getThreadRecords(ThreadId.make(ownerId), ["subagents"], { subagentIds: [input.taskId] })
@@ -905,14 +934,14 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
     task.origin === "app_owned" &&
     (task.childThreadId === target.threadId || task.remoteChild !== undefined) &&
     task.completionDelivery?.state !== "disposed";
-  if (!bound) return yield* run(scope, input);
+  if (!bound) return yield* run(scope, input, options);
   const shellOf = (id: string) =>
     services.threads.getThreadShell(ThreadId.make(id)).pipe(Effect.mapError(unexpected));
   const ownerShell = yield* shellOf(ownerId);
   const callerShell = yield* shellOf(callerId);
   const targetShell = yield* shellOf(target.threadId);
   if (ownerShell === null || callerShell === null || targetShell === null)
-    return yield* run(scope, input);
+    return yield* run(scope, input, options);
   const pathModes: Array<Modes> = [callerShell, targetShell];
   for (const id of path) {
     const shell = yield* shellOf(id);

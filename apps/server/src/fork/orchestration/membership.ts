@@ -489,6 +489,37 @@ type CascadeIntent = typeof CascadeIntent.Type;
 const decodeIntent = Schema.decodeUnknownEffect(Schema.fromJsonString(CascadeIntent));
 const encodeIntent = Schema.encodeEffect(Schema.fromJsonString(CascadeIntent));
 
+const FORK_STOP_PREFIX = "fork-stopped:";
+
+const forkStopKey = (childThreadId: string, taskId: string) =>
+  `${FORK_STOP_PREFIX}${childThreadId}:${taskId}`;
+
+/** Marks a Stop whose cascade the fork cancel runs itself, so a late task event for it never starts a second, unbound one. */
+export const claimForkStop = (
+  store: OrchStore["Service"],
+  input: {
+    readonly childThreadId: string;
+    readonly taskId: string;
+    readonly cancelledRunId: string | null | undefined;
+  },
+) => store.setMeta(forkStopKey(input.childThreadId, input.taskId), input.cancelledRunId ?? "");
+
+const forkStopClaimed = Effect.fn("OrchMembership.forkStopClaimed")(function* (
+  store: OrchStore["Service"],
+  task: {
+    readonly id: string;
+    readonly childThreadId: string | null;
+    readonly cancelledRunId?: string | null | undefined;
+  },
+) {
+  if (task.childThreadId === null) return false;
+  const claimed = yield* store.getMeta(forkStopKey(task.childThreadId, task.id));
+  return (
+    claimed !== null &&
+    (claimed === "" || task.cancelledRunId == null || claimed === task.cancelledRunId)
+  );
+});
+
 const cascadeKey = (intent: Pick<CascadeIntent, "childThreadId" | "taskId">) =>
   `${CASCADE_PREFIX}${intent.childThreadId}:${intent.taskId}`;
 
@@ -505,7 +536,9 @@ export const recordCascadeIntent = Effect.fn("OrchMembership.recordCascade")(fun
       const priorPlan = Option.isSome(prior) ? prior.value.plan : undefined;
       const priorSweep = Option.isSome(prior) ? prior.value.sweepPending === true : false;
       const priorActive = Option.isSome(prior) ? prior.value.state !== "prepared" : false;
-      const bound = intent.bound === true && (Option.isNone(prior) || prior.value.bound === true);
+      const bound =
+        intent.bound === true &&
+        (Option.isNone(prior) || prior.value.bound === true || prior.value.plan === undefined);
       const stopCommandId =
         intent.stopCommandId ?? (Option.isSome(prior) ? prior.value.stopCommandId : undefined);
       const plan =
@@ -1013,7 +1046,8 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         (task.status === "cancelled" || task.cancelledRunId != null) &&
         task.childThreadId !== null &&
         owner !== undefined &&
-        !superseded
+        !superseded &&
+        !(yield* forkStopClaimed(store, task))
       ) {
         const recorded = yield* recordCascadeIntent(store, {
           ownerThreadId: task.threadId,
