@@ -5881,6 +5881,7 @@ interface ActiveClaudeTurnContext {
         readonly uuid: string;
         readonly offered: ReadonlyMap<string, string>;
         readonly pdfReservation: Effect.Success<ReturnType<typeof reserveClaudePdfBudget>>;
+        readonly liveQuery: ClaudeLiveQueryContext;
       }
     | undefined;
   promptStarted: boolean;
@@ -10504,9 +10505,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const reattachAppContextAfterCompaction = Effect.fnUntraced(
           function* (context: ActiveClaudeTurnContext, liveQuery: ClaudeLiveQueryContext) {
             const appContext = context.currentAppContext;
+            // Only a CLI proven to echo prompt uuids lets us tell whether the refresh was read.
             if (
               appContext.length === 0 ||
               context.steersClosed ||
+              (liveQuery.promptEchoMode !== "early" &&
+                liveQuery.promptEchoMode !== "result_only") ||
               (yield* Ref.get(activeTurn)) !== context
             ) {
               return;
@@ -10540,6 +10544,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               uuid,
               offered: claudeAppContextDigests(appContext),
               pdfReservation,
+              liveQuery,
             };
             yield* Effect.uninterruptibleMask((restore) =>
               restore(liveQuery.query.offer(message, commitOffer)).pipe(
@@ -10588,6 +10593,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           } else {
             yield* cutOffStreamedText(input.context);
           }
+          const unreadRefresh = input.context.pendingCompactionRefresh;
           yield* discardCompactionRefresh(input.context);
           if (input.status === "completed" && input.context.appContextOffered !== undefined) {
             deliveredAppContext.set(input.context.nativeThreadId, input.context.appContextOffered);
@@ -10968,6 +10974,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             current?.providerTurnId === input.context.providerTurnId ? null : current,
           );
           const live = yield* Ref.get(queryContext);
+          // The queued refresh would still run as an unowned native turn; the next turn reopens and resumes.
+          if (unreadRefresh !== undefined && live === unreadRefresh.liveQuery && !live.stopping) {
+            live.stopping = true;
+            yield* live.query.close.pipe(Effect.ignore);
+          }
           const pendingSelection = live?.pendingSelection;
           if (
             live !== null &&

@@ -8307,6 +8307,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       assert.notInclude(yield* runTurn(3, "Created Jira issue PROJ-44"), "PROJ-44");
       yield* finishTurn(3);
       assert.include(yield* runTurn(4, "Created Jira issue PROJ-43"), "PROJ-43");
+      // An echoed prompt proves this CLI reports which prompts it reads.
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          ...makeAssistantTextFrame({
+            uuid: "00000000-0000-4000-8000-000000038283",
+            text: "Looking.",
+          }),
+          user_message_uuid: harness.offeredMessages.at(-1)!.uuid!,
+        }),
+      );
       yield* harness.offerAndWait(
         claudeSdkFrame({
           type: "system",
@@ -8445,7 +8455,18 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       );
       yield* Queue.take(harness.terminalReceipts);
     });
-    return { harness, note, contentOf, runTurn, compact, finishTurn };
+    // Echoing the prompt puts the live query in the mode where a refresh's fate is observable.
+    const echoPrompt = (ordinal: number) =>
+      harness.offerAndWait(
+        claudeSdkFrame({
+          ...makeAssistantTextFrame({
+            uuid: `00000000-0000-4000-8000-00000003832${ordinal}`,
+            text: "Looking.",
+          }),
+          user_message_uuid: harness.promptUuid(harness.offeredMessages.length - 1),
+        }),
+      );
+    return { harness, note, contentOf, runTurn, compact, finishTurn, echoPrompt };
   });
   const compactionRefreshLayer = Layer.mergeAll(
     IdAllocator.layer,
@@ -8458,23 +8479,45 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     "keeps a mid-turn compaction refresh's notes undelivered when Claude never reads it",
     () =>
       Effect.gen(function* () {
-        const { harness, note, contentOf, runTurn, compact, finishTurn } =
+        const { harness, note, contentOf, runTurn, compact, finishTurn, echoPrompt } =
           yield* compactionRefreshHarness();
         assert.include(yield* runTurn(0), note);
+        yield* echoPrompt(0);
         yield* compact(1);
         assert.include(contentOf(harness.offeredMessages.at(-1)), note);
         const offered = harness.offeredMessages.length;
         // The turn ends before Claude consumed the queued refresh.
         yield* finishTurn(0);
+        // The queued refresh must not run as an unowned native turn, so the process is closed.
+        assert.equal(harness.processQueues[0]!.state._tag, "Done");
+        assert.lengthOf(harness.terminalEvents(), 1);
         assert.include(yield* runTurn(1), note);
         assert.equal(harness.offeredMessages.length, offered + 1);
+        assert.lengthOf(harness.processQueues, 2);
+      }).pipe(Effect.provide(compactionRefreshLayer)),
+  );
+
+  it.effect(
+    "sends no compaction refresh when the CLI has not shown it echoes prompts, and the next turn re-attaches the notes",
+    () =>
+      Effect.gen(function* () {
+        const { harness, note, runTurn, compact, finishTurn } = yield* compactionRefreshHarness();
+        assert.include(yield* runTurn(0), note);
+        const offered = harness.offeredMessages.length;
+        yield* compact(6);
+        assert.equal(harness.offeredMessages.length, offered);
+        yield* finishTurn(0);
+        assert.notEqual(harness.processQueues[0]!.state._tag, "Done");
+        assert.include(yield* runTurn(1), note);
       }).pipe(Effect.provide(compactionRefreshLayer)),
   );
 
   it.effect("keeps a mid-turn compaction refresh's notes undelivered when Claude discards it", () =>
     Effect.gen(function* () {
-      const { harness, note, runTurn, compact, finishTurn } = yield* compactionRefreshHarness();
+      const { harness, note, runTurn, compact, finishTurn, echoPrompt } =
+        yield* compactionRefreshHarness();
       yield* runTurn(0);
+      yield* echoPrompt(0);
       yield* compact(2);
       yield* harness.offerAndWait(
         claudeSdkFrame({
@@ -8494,8 +8537,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     "holds the turn's result while the compaction refresh is queued, then settles on its answer",
     () =>
       Effect.gen(function* () {
-        const { harness, note, runTurn, compact } = yield* compactionRefreshHarness();
+        const { harness, note, runTurn, compact, echoPrompt } = yield* compactionRefreshHarness();
         yield* runTurn(0);
+        yield* echoPrompt(0);
         yield* compact(4);
         const refreshUuid = harness.offeredMessages.at(-1)!.uuid!;
         // Claude ends its native turn while the refresh is still queued.
@@ -8528,8 +8572,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
 
   it.effect("settles a held result when Claude discards the queued compaction refresh", () =>
     Effect.gen(function* () {
-      const { harness, note, runTurn, compact } = yield* compactionRefreshHarness();
+      const { harness, note, runTurn, compact, echoPrompt } = yield* compactionRefreshHarness();
       yield* runTurn(0);
+      yield* echoPrompt(0);
       yield* compact(5);
       const refreshUuid = harness.offeredMessages.at(-1)!.uuid!;
       yield* harness.offerAndWait(
