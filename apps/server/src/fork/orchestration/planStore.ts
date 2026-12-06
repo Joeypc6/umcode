@@ -1637,6 +1637,12 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
       updatedAt: node.updatedAt,
       startedAt: node.startedAt,
       finishedAt: node.finishedAt,
+      doneVia: node.doneVia,
+      attestedSha: node.attestedSha,
+      reviewSlot: node.reviewSlot,
+      ...(node.reuseThreadId !== null && node.reuseThreadId !== node.threadId
+        ? { reuseThreadId: node.reuseThreadId }
+        : {}),
     };
   });
 

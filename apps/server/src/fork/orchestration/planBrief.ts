@@ -33,6 +33,8 @@ export interface PlanBriefNode {
   readonly baseCommitSha?: string | null | undefined;
   readonly baseSource?: PlanBaseSource | null | undefined;
   readonly verifiedHeadSha?: string | null | undefined;
+  readonly verifiedCommitSha?: string | null | undefined;
+  readonly attestedSha?: string | null | undefined;
   readonly artifactPath?: string | null | undefined;
   readonly notes?: string | null | undefined;
   readonly sortKey?: number | undefined;
@@ -223,7 +225,12 @@ export const renderPlanBrief = (input: PlanBriefInput): string => {
               if (producer.artifactPath != null) {
                 parts.push(`artifact: \`${producer.artifactPath}\``);
               }
-              const commit = producer.verifiedHeadSha ?? producer.baseCommitSha ?? null;
+              const commit =
+                producer.verifiedCommitSha ??
+                producer.verifiedHeadSha ??
+                producer.attestedSha ??
+                producer.baseCommitSha ??
+                null;
               parts.push(`commit: ${commit === null ? "pending" : commit.slice(0, 12)}`);
               return parts.join(", ");
             });

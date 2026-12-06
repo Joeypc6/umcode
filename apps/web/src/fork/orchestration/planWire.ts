@@ -158,6 +158,13 @@ export type PlanNodeStatus = typeof PlanNodeStatus.Type;
 export const PlanBaseSource = Schema.Literals(["prepared", "manual", "unknown"]);
 export type PlanBaseSource = typeof PlanBaseSource.Type;
 
+export const PlanDoneVia = Schema.Literals(["verify", "report", "direct", "decision"]);
+export type PlanDoneVia = typeof PlanDoneVia.Type;
+
+const PLAN_REVIEW_SLOT_PATTERN = /^[a-z0-9._:-]{1,48}$/;
+export const PlanReviewSlot = Schema.String.check(Schema.isPattern(PLAN_REVIEW_SLOT_PATTERN));
+export type PlanReviewSlot = typeof PlanReviewSlot.Type;
+
 export const PlanFindingSeverity = Schema.Literals(["P0", "P1", "P2", "info"]);
 export type PlanFindingSeverity = typeof PlanFindingSeverity.Type;
 
@@ -312,6 +319,9 @@ export const NodeInput = Schema.Struct({
     Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxNodeNotesStored))),
   ),
   sortKey: Schema.optionalKey(Schema.Int),
+  status: Schema.optionalKey(Schema.Literals(["pending", "done"])),
+  attestedSha: Schema.optionalKey(PlanCommitSha),
+  reviewSlot: Schema.optionalKey(PlanReviewSlot),
 });
 export type NodeInput = typeof NodeInput.Type;
 
@@ -410,6 +420,10 @@ export const PlanNodeView = Schema.Struct({
   updatedAt: PlanTimestamp,
   startedAt: Schema.NullOr(PlanTimestamp),
   finishedAt: Schema.NullOr(PlanTimestamp),
+  doneVia: Schema.optionalKey(Schema.NullOr(PlanDoneVia)),
+  attestedSha: Schema.optionalKey(Schema.NullOr(PlanCommitSha)),
+  reviewSlot: Schema.optionalKey(Schema.NullOr(PlanReviewSlot)),
+  reuseThreadId: Schema.optionalKey(Schema.NullOr(PlanThreadId)),
 });
 export type PlanNodeView = typeof PlanNodeView.Type;
 
@@ -510,8 +524,10 @@ export const PlanView = Schema.Struct({
 }).check(
   Schema.makeFilter(
     (view) =>
-      view.nodes.reduce((sum, node) => sum + (node.threadId?.length ?? 0), 0) <=
-      PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal,
+      view.nodes.reduce(
+        (sum, node) => sum + (node.threadId?.length ?? 0) + (node.reuseThreadId?.length ?? 0),
+        0,
+      ) <= PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal,
   ),
 );
 export type PlanView = typeof PlanView.Type;
@@ -614,6 +630,8 @@ export const PlanToolInput = Schema.Struct({
   sortKey: Schema.optionalKey(Schema.Int),
   threadId: Schema.optionalKey(PlanThreadId),
   baseRef: Schema.optionalKey(PlanBaseRef),
+  attestedSha: Schema.optionalKey(PlanCommitSha),
+  reviewSlot: Schema.optionalKey(Schema.NullOr(PlanReviewSlot)),
   markDone: Schema.optionalKey(Schema.Boolean),
   policy: Schema.optionalKey(Policy),
   findingId: Schema.optionalKey(PlanFindingId),
@@ -789,7 +807,7 @@ export const computePlanViewMaxBytes = (
     limits.maxThreadIdBytes +
     limits.maxViewIdBytes +
     limits.maxPlanNodeThreadIdBytesTotal +
-    limits.maxNodes * (1240 + 2 * limits.maxViewIdBytes) +
+    limits.maxNodes * (1240 + 184 + 2 * limits.maxViewIdBytes) +
     limits.maxEdges * 126 +
     limits.maxOwnedFilesPerPlan * 4 +
     limits.maxInterfaceRefsPerPlan * 84 +

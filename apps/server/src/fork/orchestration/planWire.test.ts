@@ -153,6 +153,10 @@ const buildWorstCasePlanView = (
       updatedAt: ts,
       startedAt: ts,
       finishedAt: ts,
+      doneVia: "decision",
+      attestedSha: sha64,
+      reviewSlot: "s".repeat(48),
+      reuseThreadId: null,
     };
   });
 
@@ -290,8 +294,8 @@ describe("planWire parity and §2.6 bounds", () => {
     const bound = computePlanViewMaxBytes(PLAN_LIMITS);
     expect(bound.freeTextUnits).toBe(243_800);
     expect(bound.freeTextBytes).toBe(1_462_800);
-    expect(bound.asciiStructureBytes).toBe(843_320);
-    expect(bound.totalBytes).toBe(2_306_120);
+    expect(bound.asciiStructureBytes).toBe(889_320);
+    expect(bound.totalBytes).toBe(2_352_120);
     expect(PLAN_VIEW_MAX_BYTES).toBe(4_194_304);
     expect(bound.totalBytes).toBeLessThanOrEqual(PLAN_VIEW_MAX_BYTES);
 
@@ -465,6 +469,75 @@ describe("planWire schemas and shared wire extensions", () => {
       });
       expect(resolved._tag).toBe("Success");
     }
+  });
+
+  it("decodes direct-done and reviewer-slot tool input and rejects malformed values", () => {
+    const sha = "a".repeat(40);
+    const node = { nodeId: "n1", title: "t", kind: "review" as const };
+    const input = (extra: Record<string, unknown>) => ({
+      action: "plan_init",
+      title: "p",
+      nodes: [{ ...node, ...extra }],
+    });
+    expect(decodePlanToolInput(input({ status: "done", attestedSha: sha }))._tag).toBe("Success");
+    expect(decodePlanToolInput(input({ status: "pending", reviewSlot: "rev-a" }))._tag).toBe(
+      "Success",
+    );
+    expect(decodePlanToolInput(input({ status: "running" }))._tag).toBe("Failure");
+    expect(decodePlanToolInput(input({ status: "failed" }))._tag).toBe("Failure");
+    expect(decodePlanToolInput(input({ attestedSha: "xyz" }))._tag).toBe("Failure");
+    expect(decodePlanToolInput(input({ reviewSlot: "Rev A" }))._tag).toBe("Failure");
+    expect(decodePlanToolInput(input({ reviewSlot: "a".repeat(49) }))._tag).toBe("Failure");
+    expect(decodePlanToolInput(input({ reviewSlot: "" }))._tag).toBe("Failure");
+
+    const update = (extra: Record<string, unknown>) => ({
+      action: "plan_update_node",
+      nodeId: "n1",
+      ...extra,
+    });
+    expect(decodePlanToolInput(update({ status: "done", attestedSha: sha }))._tag).toBe("Success");
+    expect(decodePlanToolInput(update({ reviewSlot: "rev-a" }))._tag).toBe("Success");
+    expect(decodePlanToolInput(update({ attestedSha: "A".repeat(40) }))._tag).toBe("Failure");
+  });
+
+  it("decodes a v9-shaped node view without the new optional keys", () => {
+    const base = buildWorstCasePlanView("x");
+    const legacyNodes = base.nodes.map(
+      ({ doneVia: _a, attestedSha: _b, reviewSlot: _c, reuseThreadId: _d, ...rest }) => rest,
+    );
+    const view = decodePlanView({ ...base, nodes: legacyNodes });
+    expect(view.nodes[0]?.doneVia).toBeUndefined();
+    expect(view.nodes[0]?.reuseThreadId).toBeUndefined();
+  });
+
+  it("sums a reserved reuseThreadId into the thread-id budget but never doubles a bound row", () => {
+    const base = buildWorstCasePlanView("x", "concentrated");
+    const bound = base.nodes.findIndex((node) => node.threadId !== null);
+    const free = base.nodes.findIndex((node) => node.threadId === null);
+    const withNodes = (patch: (node: PlanNodeView, idx: number) => PlanNodeView) => ({
+      ...base,
+      nodes: base.nodes.map(patch),
+    });
+
+    const atBudget = decodePlanViewExit(base);
+    expect(atBudget._tag).toBe("Success");
+
+    const reservedOverBudget = withNodes((node, idx) =>
+      idx === free ? { ...node, reuseThreadId: "z" } : node,
+    );
+    expect(decodePlanViewExit(reservedOverBudget)._tag).toBe("Failure");
+
+    const boundRowEqual = withNodes((node, idx) =>
+      idx === bound ? { ...node, reuseThreadId: node.threadId } : node,
+    );
+    expect(decodePlanViewExit(boundRowEqual)._tag).toBe("Failure");
+
+    const boundRowOmitted = withNodes((node, idx) => {
+      if (idx !== bound) return node;
+      const { reuseThreadId: _omit, ...rest } = node;
+      return rest;
+    });
+    expect(decodePlanViewExit(boundRowOmitted)._tag).toBe("Success");
   });
 
   it("enforces ResolveDecisionRequest decode vs 422 semantic boundary", () => {

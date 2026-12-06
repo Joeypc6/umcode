@@ -32,7 +32,7 @@ import { putMember } from "./membershipCache.ts";
 import { resetPlanRuntimeForTests } from "./plan.ts";
 import { PlanToolkit, planHandlersLayer } from "./planTool.ts";
 import { runRawGit } from "./planVerify.ts";
-import type { PlanToolInput, PlanToolResult } from "./planWire.ts";
+import type { PlanToolInput, PlanToolResult, PlanView } from "./planWire.ts";
 import { Phase3World, member } from "./phase3.testkit.ts";
 import { OrchRolesToolkit, rolesHandlersLayer } from "./roles/mcp.ts";
 import { resetLiveRolesForTests } from "./roles/cache.ts";
@@ -783,6 +783,109 @@ describe("t3_orch_plan MCP tool", () => {
       }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, vcsLayer)));
     },
   );
+});
+
+describe("t3_orch_plan direct completion and review slots", () => {
+  const failureMessage = (out: { isFailure: boolean; result: unknown }) => {
+    expect(out.isFailure).toBe(true);
+    return (out.result as OrchestratorMcpFailure).message;
+  };
+
+  it.effect("starts from done nodes, completes directly and manages reviewSlot", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().thread(ROOT);
+    return Effect.gen(function* () {
+      yield* setupTree;
+      const init = yield* invokePlan(ROOT, {
+        action: "plan_init",
+        title: "Direct",
+        nodes: [
+          { nodeId: "a", title: "A", kind: "build", status: "done" },
+          { nodeId: "rv", title: "R", kind: "review", dependsOn: ["a"], reviewSlot: "rev-a" },
+          { nodeId: "b", title: "B", kind: "build" },
+        ],
+      });
+      expect(init.isFailure).toBe(false);
+      const view = (init.result as { readonly view: PlanView }).view;
+      expect(view.nodes.find((n) => n.nodeId === "a")).toMatchObject({
+        status: "done",
+        doneVia: "direct",
+      });
+      expect(view.nodes.find((n) => n.nodeId === "rv")?.reviewSlot).toBe("rev-a");
+
+      const done = yield* invokePlan(ROOT, {
+        action: "plan_update_node",
+        nodeId: "b",
+        status: "done",
+        notes: "finished by hand",
+      });
+      expect(done.isFailure).toBe(false);
+      expect((done.result as { readonly node: { readonly doneVia: string } }).node.doneVia).toBe(
+        "direct",
+      );
+
+      const noGit = yield* invokePlan(ROOT, {
+        action: "plan_update_node",
+        nodeId: "rv",
+        status: "done",
+        attestedSha: "a".repeat(40),
+      });
+      expect(failureMessage(noGit)).toContain("workspace_invalid");
+
+      const cleared = yield* invokePlan(ROOT, {
+        action: "plan_update_node",
+        nodeId: "rv",
+        reviewSlot: null,
+      });
+      expect(cleared.isFailure).toBe(false);
+      expect(
+        (cleared.result as { readonly node: { readonly reviewSlot: string | null } }).node
+          .reviewSlot,
+      ).toBeNull();
+
+      const added = yield* invokePlan(ROOT, {
+        action: "plan_add_node",
+        nodeId: "rv2",
+        title: "R2",
+        kind: "review",
+        reviewSlot: "rev-a",
+      });
+      expect(added.isFailure).toBe(false);
+      expect(
+        failureMessage(
+          yield* invokePlan(ROOT, {
+            action: "plan_add_node",
+            nodeId: "rv3",
+            title: "R3",
+            kind: "review",
+            attestedSha: "a".repeat(40),
+          }),
+        ),
+      ).toContain("does not take attestedSha");
+      expect(
+        failureMessage(
+          yield* invokePlan(ROOT, {
+            action: "plan_add_node",
+            nodeId: "rv4",
+            title: "R4",
+            kind: "review",
+            reviewSlot: null,
+          }),
+        ),
+      ).toContain("reviewSlot cannot be null");
+      expect(
+        failureMessage(
+          yield* invokePlan(ROOT, {
+            action: "plan_add_node",
+            nodeId: "x",
+            title: "X",
+            kind: "build",
+            reviewSlot: "rev-a",
+          }),
+        ),
+      ).toContain("only valid on review nodes");
+    }).pipe(Effect.provide(baseLayer(world)));
+  });
 });
 
 describe("t3_orch_plan decision_add depth gate", () => {

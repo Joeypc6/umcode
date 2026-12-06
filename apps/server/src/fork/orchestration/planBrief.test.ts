@@ -337,6 +337,44 @@ describe("renderPlanTree and renderPlanStatusLine", () => {
     expect(tree).toContain("Fronts:");
   });
 
+  it("names the producer commit from the strongest available evidence", () => {
+    const sha = (char: string) => char.repeat(40);
+    const brief = (producer: Partial<PlanBriefNode>) =>
+      renderPlanBrief({
+        planId: "plan_alpha",
+        planTitle: "Plan",
+        nodeId: "consumer",
+        nodes: [
+          makeNode("producer", {
+            kind: "seam",
+            status: "done",
+            ownedFiles: ["src/p.ts"],
+            produces: ["Wire"],
+            ...producer,
+          }),
+          makeNode("consumer", { consumes: ["Wire"] }),
+        ],
+        edges: [{ nodeId: "consumer", dependsOn: "producer" }],
+        findings: [],
+        policy: { rules: [], builtins: [] },
+      });
+    const all = {
+      verifiedCommitSha: sha("1"),
+      verifiedHeadSha: sha("2"),
+      attestedSha: sha("3"),
+      baseCommitSha: sha("4"),
+    };
+    expect(brief(all)).toContain("commit: 111111111111");
+    expect(brief({ ...all, verifiedCommitSha: null })).toContain("commit: 222222222222");
+    expect(brief({ ...all, verifiedCommitSha: null, verifiedHeadSha: null })).toContain(
+      "commit: 333333333333",
+    );
+    expect(
+      brief({ ...all, verifiedCommitSha: null, verifiedHeadSha: null, attestedSha: null }),
+    ).toContain("commit: 444444444444");
+    expect(brief({})).toContain("commit: pending");
+  });
+
   it("caps renderPlanStatusLine at 220 characters", () => {
     const shortLine = renderPlanStatusLine("Phase 6", makeCounts());
     expect(shortLine.length).toBeLessThanOrEqual(PLAN_STATUS_LINE_MAX_CHARS);

@@ -34,6 +34,8 @@ import {
   addPlanDecision,
   addPlanFinding,
   addPlanNode,
+  getPlanBrief,
+  getPlanReady,
   initPlan,
   planDelegateNamespace,
   removePlanNode,
@@ -2812,6 +2814,401 @@ describe("plan caps and ownership globs", () => {
         },
       });
       expect(updated.policy.rules[0]!.pathGlob).toBe("**");
+    }).pipe(Effect.provide(env(world)));
+  });
+});
+
+describe("direct completion, adoption and review slots", () => {
+  const flipMessage = <A, R>(effect: Effect.Effect<A, { readonly message: string }, R>) =>
+    Effect.map(Effect.flip(effect), (error) => error.message);
+
+  const setup = (nodes: Parameters<typeof initPlan>[0]["nodes"]) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const view = yield* initPlan({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        title: "Direct Plan",
+        nodes,
+      });
+      return { store, planId: view.plan!.planId, view };
+    });
+
+  const mark = (planId: string, nodeId: string, over: Record<string, unknown> = {}) =>
+    updatePlanNode({ rootThreadId: ROOT, planId, nodeId, status: "done", ...over });
+
+  it.effect("completes a fileless node directly once its prerequisites are done", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT);
+    return Effect.gen(function* () {
+      const { store, planId } = yield* setup([
+        { nodeId: "a", title: "Seam", kind: "build" },
+        { nodeId: "b", title: "Build", kind: "build", dependsOn: ["a"] },
+      ]);
+      expect(yield* flipMessage(mark(planId, "b"))).toContain(
+        'Node "b" is waiting on prerequisites: a.',
+      );
+      const done = yield* mark(planId, "a", { notes: "done by the coordinator" });
+      expect(done.node).toMatchObject({
+        status: "done",
+        doneVia: "direct",
+        attestedSha: null,
+        notes: "done by the coordinator",
+      });
+      expect(done.node.finishedAt).not.toBeNull();
+      expect((yield* mark(planId, "b")).node.doneVia).toBe("direct");
+      expect((yield* store.plans.getNode(planId, "b"))?.status).toBe("done");
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("completes a fileless node directly after a failed launch was reset", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT).idle(CHILD);
+    return Effect.gen(function* () {
+      yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+      const { store, planId } = yield* setup([{ nodeId: "a", title: "Seam", kind: "seam" }]);
+      yield* updatePlanNode({
+        rootThreadId: ROOT,
+        planId,
+        nodeId: "a",
+        status: "running",
+        threadId: CHILD,
+      });
+      yield* updatePlanNode({
+        rootThreadId: ROOT,
+        planId,
+        nodeId: "a",
+        status: "failed",
+        notes: "child crashed",
+      });
+      yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "a", status: "pending" });
+      expect((yield* store.plans.getNode(planId, "a"))?.launchCount).toBe(1);
+      const done = yield* mark(planId, "a");
+      expect(done.node.doneVia).toBe("direct");
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("adopts a never-launched file-owning node only with notes", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT);
+    return Effect.gen(function* () {
+      const { planId } = yield* setup([
+        { nodeId: "lane", title: "Lane", kind: "lane", ownedFiles: ["src/lane.ts"] },
+      ]);
+      for (const notes of [undefined, null, "   "]) {
+        const message = yield* flipMessage(
+          mark(planId, "lane", notes === undefined ? {} : { notes }),
+        );
+        expect(message).toContain("requires notes describing the evidence");
+      }
+      const adopted = yield* mark(planId, "lane", { notes: "landed in commit abc, tests green" });
+      expect(adopted.node).toMatchObject({ status: "done", doneVia: "direct" });
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("refuses to adopt a file-owning node that has launch history", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT);
+    return Effect.gen(function* () {
+      const { store, planId } = yield* setup([
+        { nodeId: "lane", title: "Lane", kind: "lane", ownedFiles: ["src/lane.ts"] },
+      ]);
+      yield* store.plans.claimNode(planId, "lane", {
+        launchAttemptId: "la_hist",
+        dispatchCommandId: "cmd-hist",
+        clientRequestAlias: null,
+        claimRootHead: null,
+      });
+      yield* store.plans.transitionNodeToPending(planId, "lane");
+      const message = yield* flipMessage(mark(planId, "lane", { notes: "it is fine" }));
+      expect(message).toContain("can only be marked done through plan_verify_lane");
+      expect((yield* store.plans.getNode(planId, "lane"))?.status).toBe("pending");
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect(
+    "keeps decision nodes owner-only and refuses direct completion with open findings",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT);
+      return Effect.gen(function* () {
+        const { planId } = yield* setup([{ nodeId: "a", title: "Seam", kind: "build" }]);
+        const decision = yield* addPlanDecision({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          canGate: true,
+          planId,
+          question: "Which way?",
+        });
+        expect(yield* flipMessage(mark(planId, decision.node.nodeId))).toContain(
+          "Decision nodes are resolved or reopened by the owner",
+        );
+        yield* addPlanFinding({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          planId,
+          source: "review",
+          severity: "P1",
+          summary: "still wrong",
+          nodeId: "a",
+        });
+        expect(yield* flipMessage(mark(planId, "a"))).toContain("while findings are open: F1");
+      }).pipe(Effect.provide(env(world)));
+    },
+  );
+
+  it.effect("starts a plan from a down-closed done set and offers the next wave", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT);
+    return Effect.gen(function* () {
+      const { view, planId } = yield* setup([
+        { nodeId: "c", title: "Next", kind: "build", dependsOn: ["b"] },
+        { nodeId: "b", title: "Second", kind: "build", dependsOn: ["a"], status: "done" },
+        { nodeId: "a", title: "First", kind: "build", status: "done" },
+      ]);
+      const byId = new Map(view.nodes.map((node) => [node.nodeId, node]));
+      expect(byId.get("a")).toMatchObject({ status: "done", doneVia: "direct" });
+      expect(byId.get("b")).toMatchObject({ status: "done", doneVia: "direct" });
+      expect(byId.get("c")?.status).toBe("pending");
+      expect(view.counts).toMatchObject({ done: 2, pending: 1, ready: 1 });
+      const ready = yield* getPlanReady(ROOT, planId);
+      expect(ready.ready.map((node) => node.nodeId)).toEqual(["c"]);
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("rejects a non-down-closed done set before writing anything", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT);
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const message = yield* flipMessage(
+        initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Bad Plan",
+          nodes: [
+            { nodeId: "a", title: "First", kind: "build" },
+            { nodeId: "b", title: "Second", kind: "build", dependsOn: ["a"], status: "done" },
+          ],
+        }),
+      );
+      expect(message).toBe("Node b is done but prerequisite a is not");
+      expect(yield* store.plans.getActive(ROOT)).toBeNull();
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("requires notes to start a plan with a file-owning node already done", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT);
+    return Effect.gen(function* () {
+      const nodes = (notes?: string) =>
+        [
+          {
+            nodeId: "lane",
+            title: "Lane",
+            kind: "lane" as const,
+            ownedFiles: ["src/lane.ts"],
+            status: "done" as const,
+            ...(notes === undefined ? {} : { notes }),
+          },
+        ] as const;
+      const message = yield* flipMessage(
+        initPlan({ rootThreadId: ROOT, callerId: ROOT, title: "P", nodes: nodes() }),
+      );
+      expect(message).toContain("requires notes describing the evidence");
+      const view = yield* initPlan({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        title: "P",
+        nodes: nodes("landed in main"),
+      });
+      expect(view.nodes[0]).toMatchObject({ status: "done", doneVia: "direct" });
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("verifies attestedSha as a commit in the root checkout", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT);
+    return Effect.gen(function* () {
+      const { repoDir, baseSha } = yield* makeTempGitWorktree;
+      world.idle(ROOT, { worktreePath: repoDir } as never);
+      const store = yield* OrchStore;
+      const missing = "b".repeat(40);
+      const bad = yield* flipMessage(
+        initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Attested",
+          nodes: [{ nodeId: "a", title: "A", kind: "build", status: "done", attestedSha: missing }],
+        }),
+      );
+      expect(bad).toContain("workspace_invalid");
+      expect(yield* store.plans.getActive(ROOT)).toBeNull();
+
+      const view = yield* initPlan({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        title: "Attested",
+        nodes: [
+          {
+            nodeId: "a",
+            title: "A",
+            kind: "build",
+            status: "done",
+            attestedSha: baseSha,
+            produces: ["Wire"],
+          },
+          { nodeId: "b", title: "B", kind: "build", dependsOn: ["a"], consumes: ["Wire"] },
+        ],
+      });
+      const planId = view.plan!.planId;
+      expect(view.nodes.find((n) => n.nodeId === "a")?.attestedSha).toBe(baseSha);
+      const brief = yield* getPlanBrief(ROOT, "b", planId);
+      expect(brief.brief).toContain(`commit: ${baseSha.slice(0, 12)}`);
+
+      expect(yield* flipMessage(mark(planId, "b", { attestedSha: missing }))).toContain(
+        "workspace_invalid",
+      );
+      expect((yield* store.plans.getNode(planId, "b"))?.status).toBe("pending");
+      const done = yield* mark(planId, "b", { attestedSha: baseSha });
+      expect(done.node).toMatchObject({ doneVia: "direct", attestedSha: baseSha });
+      expect(yield* flipMessage(mark(planId, "b", { attestedSha: baseSha }))).toContain(
+        'only accepted together with status "done"',
+      );
+    }).pipe(Effect.scoped, Effect.provide(env(world)));
+  });
+
+  it.effect("rejects attestedSha without a git checkout or without status done", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT);
+    return Effect.gen(function* () {
+      const { planId } = yield* setup([{ nodeId: "a", title: "A", kind: "build" }]);
+      const sha = "a".repeat(40);
+      expect(yield* flipMessage(mark(planId, "a", { attestedSha: sha }))).toContain(
+        "workspace_invalid",
+      );
+      expect(
+        yield* flipMessage(
+          updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "a", attestedSha: sha }),
+        ),
+      ).toContain('only accepted together with status "done"');
+      expect(
+        yield* flipMessage(
+          initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "P",
+            replace: true,
+            nodes: [{ nodeId: "a", title: "A", kind: "build", attestedSha: sha }],
+          }),
+        ),
+      ).toContain('attestedSha requires status "done"');
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("reopens a directly completed node only while nothing downstream progressed", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT);
+    return Effect.gen(function* () {
+      const { store, planId } = yield* setup([
+        { nodeId: "a", title: "A", kind: "build" },
+        { nodeId: "b", title: "B", kind: "build", dependsOn: ["a"] },
+        { nodeId: "lane", title: "Lane", kind: "lane", ownedFiles: ["src/x.ts"] },
+      ]);
+      yield* mark(planId, "a");
+      yield* mark(planId, "b");
+      const refused = yield* flipMessage(
+        updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "a", status: "pending" }),
+      );
+      expect(refused).toContain("downstream nodes are running or done: b");
+      yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", status: "pending" });
+      const reopened = yield* updatePlanNode({
+        rootThreadId: ROOT,
+        planId,
+        nodeId: "a",
+        status: "pending",
+      });
+      expect(reopened.node).toMatchObject({ status: "pending", doneVia: null, attestedSha: null });
+
+      yield* mark(planId, "lane", { notes: "adopted from main" });
+      yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "lane", status: "pending" });
+      const again = yield* mark(planId, "lane", { notes: "adopted again" });
+      expect(again.node.doneVia).toBe("direct");
+      expect((yield* store.plans.getNode(planId, "lane"))?.launchCount).toBe(0);
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("accepts reviewSlot only on review nodes and only while pending", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().idle(ROOT).idle(CHILD);
+    return Effect.gen(function* () {
+      yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+      const bad = yield* flipMessage(
+        initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "P",
+          nodes: [{ nodeId: "a", title: "A", kind: "build", reviewSlot: "rev-a" }],
+        }),
+      );
+      expect(bad).toContain("reviewSlot is only valid on review nodes");
+
+      const { store, planId, view } = yield* setup([
+        { nodeId: "rv", title: "Review", kind: "review", reviewSlot: "rev-a" },
+        { nodeId: "b", title: "B", kind: "build" },
+      ]);
+      expect(view.nodes.find((n) => n.nodeId === "rv")?.reviewSlot).toBe("rev-a");
+      expect(view.nodes.find((n) => n.nodeId === "b")?.reviewSlot).toBeNull();
+
+      const added = yield* addPlanNode({
+        rootThreadId: ROOT,
+        planId,
+        node: { nodeId: "rv2", title: "Review 2", kind: "review", reviewSlot: "rev-a" },
+      });
+      expect(added.node.reviewSlot).toBe("rev-a");
+      expect(
+        yield* flipMessage(
+          addPlanNode({
+            rootThreadId: ROOT,
+            planId,
+            node: { nodeId: "c", title: "C", kind: "lane", reviewSlot: "rev-a" },
+          }),
+        ),
+      ).toContain("reviewSlot is only valid on review nodes");
+
+      const moved = yield* updatePlanNode({
+        rootThreadId: ROOT,
+        planId,
+        nodeId: "rv",
+        reviewSlot: "rev-b",
+      });
+      expect(moved.node.reviewSlot).toBe("rev-b");
+      const cleared = yield* updatePlanNode({
+        rootThreadId: ROOT,
+        planId,
+        nodeId: "rv",
+        reviewSlot: null,
+      });
+      expect(cleared.node.reviewSlot).toBeNull();
+      expect(
+        yield* flipMessage(
+          updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "b", reviewSlot: "rev-a" }),
+        ),
+      ).toContain("reviewSlot is only valid on review nodes");
+
+      yield* updatePlanNode({
+        rootThreadId: ROOT,
+        planId,
+        nodeId: "rv",
+        status: "running",
+        threadId: CHILD,
+      });
+      expect(
+        yield* flipMessage(
+          updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "rv", reviewSlot: "rev-a" }),
+        ),
+      ).toContain("can only change while");
+      expect((yield* store.plans.getNode(planId, "rv"))?.reviewSlot).toBeNull();
     }).pipe(Effect.provide(env(world)));
   });
 });

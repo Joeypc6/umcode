@@ -1704,4 +1704,101 @@ describe("plan re-check claim recovery", () => {
       expect((yield* store.plans.getNode(planId, "rv"))?.status).toBe("pending");
     }).pipe(Effect.provide(layer(receipts, null)));
   });
+
+  const claimCrossNodeReuse = (lastThreadId: string | null) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const view = yield* initPlan({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        title: "Slot Plan",
+        nodes: [
+          { nodeId: "rv-a", title: "Review A", kind: "review", reviewSlot: "rev-a" },
+          { nodeId: "rv-b", title: "Review B", kind: "review", reviewSlot: "rev-a" },
+        ],
+      });
+      const planId = view.plan!.planId;
+      yield* store.plans.claimNode(planId, "rv-a", {
+        launchAttemptId: "la_a",
+        dispatchCommandId: "cmd-a",
+        clientRequestAlias: null,
+        claimRootHead: null,
+      });
+      yield* store.plans.bindNodeExecution(planId, "rv-a", {
+        launchAttemptId: "la_a",
+        threadId: REV,
+        taskId: "task-a",
+      });
+      yield* store.plans.transitionNodeStatus(planId, "rv-a", {
+        status: "done",
+        doneVia: "report",
+      });
+      if (lastThreadId !== null) {
+        yield* store.plans.claimNode(planId, "rv-b", {
+          launchAttemptId: "la_b0",
+          dispatchCommandId: "cmd-b0",
+          clientRequestAlias: null,
+          claimRootHead: null,
+        });
+        yield* store.plans.bindNodeExecution(planId, "rv-b", {
+          launchAttemptId: "la_b0",
+          threadId: lastThreadId,
+          taskId: "task-b0",
+        });
+        yield* store.plans.transitionNodeToPending(planId, "rv-b");
+      }
+      yield* store.plans.claimNode(planId, "rv-b", {
+        launchAttemptId: "la_b",
+        dispatchCommandId: `plan-reuse:${planId}:rv-b:la_b`,
+        clientRequestAlias: null,
+        claimRootHead: null,
+        reuseThreadId: REV,
+      });
+      return { store, planId, ids: planReuseSendIds(planId, "rv-b", "la_b") };
+    });
+
+  it.effect("recovers a cross-node reviewer send through reuseThreadId", () => {
+    resetPlanRuntimeForTests();
+    asked.length = 0;
+    const receipts = new FakeReceiptStore();
+    return Effect.gen(function* () {
+      const { store, planId, ids } = yield* claimCrossNodeReuse(null);
+      expect((yield* store.plans.getNode(planId, "rv-b"))?.lastThreadId).toBeNull();
+      receipts.put(ids.commandId, "accepted", REV);
+      const out = yield* recoverPlanClaim(ROOT, planId, "rv-b", "la_b");
+      expect(out).toEqual({ outcome: "bound", threadId: REV, taskId: "task-recheck" });
+      expect(asked).toEqual([ids.messageId]);
+      expect(yield* store.plans.getNode(planId, "rv-b")).toMatchObject({
+        status: "running",
+        threadId: REV,
+        reuseThreadId: REV,
+      });
+    }).pipe(Effect.provide(layer(receipts, "task-recheck")));
+  });
+
+  it.effect("prefers reuseThreadId over a different lastThreadId", () => {
+    resetPlanRuntimeForTests();
+    asked.length = 0;
+    const receipts = new FakeReceiptStore();
+    return Effect.gen(function* () {
+      const { store, planId, ids } = yield* claimCrossNodeReuse("thread:rec-older");
+      expect((yield* store.plans.getNode(planId, "rv-b"))?.lastThreadId).toBe("thread:rec-older");
+      receipts.put(ids.commandId, "accepted", REV);
+      const out = yield* recoverPlanClaim(ROOT, planId, "rv-b", "la_b");
+      expect(out).toEqual({ outcome: "bound", threadId: REV, taskId: "task-recheck" });
+    }).pipe(Effect.provide(layer(receipts, "task-recheck")));
+  });
+
+  it.effect("keeps the legacy lastThreadId fallback for a v9 reuse claim", () => {
+    resetPlanRuntimeForTests();
+    asked.length = 0;
+    const receipts = new FakeReceiptStore();
+    return Effect.gen(function* () {
+      const { store, planId, ids } = yield* claimReuse;
+      expect((yield* store.plans.getNode(planId, "rv"))?.reuseThreadId).toBeNull();
+      receipts.put(ids.commandId, "accepted", REV);
+      const out = yield* recoverPlanClaim(ROOT, planId, "rv", "la_2");
+      expect(out).toEqual({ outcome: "bound", threadId: REV, taskId: "task-recheck" });
+    }).pipe(Effect.provide(layer(receipts, "task-recheck")));
+  });
 });

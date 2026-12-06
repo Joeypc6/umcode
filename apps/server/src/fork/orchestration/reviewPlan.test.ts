@@ -13,6 +13,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
@@ -62,7 +63,7 @@ const recorder =
   (launch) =>
     Effect.sync(() => {
       seen.push(launch);
-      return { childThreadId: child, taskId: task, raw: "ok" };
+      return { childThreadId: launch.reuse?.threadId ?? child, taskId: task, raw: "ok" };
     });
 
 const reviewerWorld = () =>
@@ -225,6 +226,7 @@ describe("a review plan node's relaunch", () => {
       yield* git(["commit", "-m", "one"]);
       const first = yield* head;
       world.thread(ROOT, { projectId: PROJECT_ID, worktreePath: dir } as never);
+      world.idle(REV, { worktreePath: dir } as never);
       const { store, planId } = yield* reviewPlan;
       const seen: Array<Launch> = [];
       yield* launch(recorder(seen));
@@ -700,4 +702,380 @@ describe("t3_orch_delegate reviewer continuity", () => {
       }).pipe(Effect.provide(env(world)));
     },
   );
+});
+
+describe("review slots and cross-node reviewer reuse", () => {
+  const slotNodes = [
+    { nodeId: "rv-a", title: "Review A", kind: "review" as const, reviewSlot: "rev-a" },
+    { nodeId: "rv-b", title: "Review B", kind: "review" as const, reviewSlot: "rev-a" },
+  ];
+
+  const slotWorld = () =>
+    reviewerWorld().idle(FRESH).task(ROOT, {
+      id: "task-fresh",
+      childThreadId: FRESH,
+      status: "completed",
+    });
+
+  const slotPlan = (
+    nodes: ReadonlyArray<(typeof slotNodes)[number] | Record<string, unknown>>,
+    slotted = true,
+  ) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const view = yield* initPlan({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        title: "Slot Plan",
+        nodes: nodes as never,
+      });
+      const planId = view.plan!.planId;
+      const reviewSubject = `plan:${planId}:@rev-a`;
+      const memberSubject = slotted ? reviewSubject : undefined;
+      yield* member(REV, ROOT, ROOT, {
+        roleSlug: "reviewer",
+        roleSource: "orch_delegate",
+        taskId: "task-rev",
+        reviewSubject: memberSubject,
+      });
+      yield* member(FRESH, ROOT, ROOT, {
+        roleSlug: "reviewer",
+        roleSource: "orch_delegate",
+        taskId: "task-fresh",
+        reviewSubject: memberSubject,
+      });
+      return { store, planId, reviewSubject };
+    });
+
+  const finish = (store: OrchStore["Service"], planId: string, nodeId: string) =>
+    store.plans.transitionNodeStatus(planId, nodeId, { status: "done", doneVia: "report" });
+
+  const launchNode = (
+    nodeId: string,
+    dispatch: Dispatch,
+    over: {
+      clientRequestId?: string;
+      freshReview?: boolean;
+      reviewerThreadId?: string;
+      reviewer?: { roleSlug: string };
+    } = {},
+  ) =>
+    launchPlanNode({
+      scope: makeScope("session-1"),
+      rootThreadId: ROOT,
+      callerKind: "root",
+      planNodeId: nodeId,
+      task: `Review ${nodeId}.`,
+      dispatch,
+      ...over,
+    });
+
+  it.effect("reuses the slot reviewer on the next node with that node's full brief", () => {
+    resetPlanRuntimeForTests();
+    const world = slotWorld();
+    return Effect.gen(function* () {
+      const { store, planId, reviewSubject } = yield* slotPlan(slotNodes);
+      const seen: Array<Launch> = [];
+      yield* launchNode("rv-a", recorder(seen));
+      expect(seen[0]!.subject).toBe(reviewSubject);
+      yield* finish(store, planId, "rv-a");
+
+      yield* launchNode("rv-b", recorder(seen, FRESH, "task-fresh"));
+      const second = seen[1]!;
+      expect(second.subject).toBe(reviewSubject);
+      expect(second.reuse).toEqual({ threadId: REV, round: 1 });
+      expect(second.task.split("\n")[0]).toBe(
+        `[Plan ${planId} node rv-b, reviewer slot rev-a, continuing from node rv-a]`,
+      );
+      expect(second.task).toContain("## Plan Scope: rv-b");
+      expect(second.task).toContain("Review rv-b.");
+      expect(second.task).not.toContain("re-check round");
+      const node = (yield* store.plans.getNode(planId, "rv-b"))!;
+      expect(node).toMatchObject({
+        status: "running",
+        threadId: REV,
+        reuseThreadId: REV,
+        launchCount: 1,
+      });
+      expect(node.dispatchCommandId).toMatch(/^plan-reuse:/);
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("picks the most recently finished other node of the slot", () => {
+    resetPlanRuntimeForTests();
+    const world = slotWorld();
+    return Effect.gen(function* () {
+      const { store, planId } = yield* slotPlan([
+        ...slotNodes,
+        { nodeId: "rv-c", title: "Review C", kind: "review", reviewSlot: "rev-a" },
+      ]);
+      const seen: Array<Launch> = [];
+      yield* launchNode("rv-a", recorder(seen));
+      yield* finish(store, planId, "rv-a");
+      yield* TestClock.adjust("1 second");
+      yield* launchNode("rv-c", recorder(seen, FRESH, "task-fresh"), {
+        freshReview: true,
+      });
+      expect(seen[1]!.reuse).toBeUndefined();
+      yield* finish(store, planId, "rv-c");
+      yield* TestClock.adjust("1 second");
+      yield* launchNode("rv-b", recorder(seen));
+      expect(seen[2]!.reuse).toEqual({ threadId: FRESH, round: 1 });
+      expect(seen[2]!.task.split("\n")[0]).toContain("continuing from node rv-c");
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("rejects a busy slot before any reviewer is chosen, even with freshReview", () => {
+    resetPlanRuntimeForTests();
+    const world = slotWorld();
+    return Effect.gen(function* () {
+      const { store, planId } = yield* slotPlan(slotNodes);
+      const seen: Array<Launch> = [];
+      yield* launchNode("rv-a", recorder(seen));
+      for (const over of [{}, { freshReview: true }]) {
+        const failure = yield* Effect.flip(
+          launchNode("rv-b", recorder(seen, FRESH, "task-fresh"), over),
+        );
+        expect(failure.message).toContain("slot rev-a is busy on node rv-a");
+        expect(failure.message).toContain(REV);
+      }
+      expect(seen).toHaveLength(1);
+      expect(yield* store.plans.getNode(planId, "rv-b")).toMatchObject({
+        status: "pending",
+        launchCount: 0,
+        reuseThreadId: null,
+      });
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("rejects an explicit reviewerThreadId that a running node holds", () => {
+    resetPlanRuntimeForTests();
+    const world = slotWorld();
+    return Effect.gen(function* () {
+      const { store, planId } = yield* slotPlan([
+        { nodeId: "rv-a", title: "Review A", kind: "review" },
+        { nodeId: "rv-b", title: "Review B", kind: "review" },
+      ]);
+      const seen: Array<Launch> = [];
+      yield* launchNode("rv-a", recorder(seen));
+      const failure = yield* Effect.flip(
+        launchNode("rv-b", recorder(seen, FRESH, "task-fresh"), {
+          reviewerThreadId: REV,
+          reviewer: { roleSlug: "reviewer" },
+        }),
+      );
+      expect(failure.message).toContain(`is busy on node rv-a of plan ${planId}`);
+      expect(seen).toHaveLength(1);
+      expect((yield* store.plans.getNode(planId, "rv-b"))?.status).toBe("pending");
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("rejects a reviewerThreadId reserved by an unbound reuse claim", () => {
+    resetPlanRuntimeForTests();
+    const world = slotWorld();
+    return Effect.gen(function* () {
+      const { store, planId } = yield* slotPlan([
+        { nodeId: "rv-a", title: "Review A", kind: "review" },
+        { nodeId: "rv-b", title: "Review B", kind: "review" },
+      ]);
+      yield* store.plans.claimNode(planId, "rv-a", {
+        launchAttemptId: "la_res",
+        dispatchCommandId: `plan-reuse:${planId}:rv-a:la_res`,
+        clientRequestAlias: null,
+        claimRootHead: null,
+        reuseThreadId: REV,
+      });
+      const seen: Array<Launch> = [];
+      const failure = yield* Effect.flip(
+        launchNode("rv-b", recorder(seen, FRESH, "task-fresh"), { reviewerThreadId: REV }),
+      );
+      expect(failure.message).toContain("is busy on node rv-a");
+      expect(seen).toHaveLength(0);
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("starts a fresh reviewer with a note when the implicit candidate is busy", () => {
+    resetPlanRuntimeForTests();
+    const world = slotWorld();
+    return Effect.gen(function* () {
+      const { store, planId } = yield* slotPlan(
+        [
+          { nodeId: "rv-a", title: "Review A", kind: "review" },
+          { nodeId: "rv-b", title: "Review B", kind: "review" },
+        ],
+        false,
+      );
+      const seen: Array<Launch> = [];
+      yield* launchNode("rv-b", recorder(seen));
+      yield* store.plans.transitionNodeToPending(planId, "rv-b");
+      yield* launchNode("rv-a", recorder(seen));
+      yield* launchNode("rv-b", recorder(seen, FRESH, "task-fresh"));
+      expect(seen[2]!.reuse).toBeUndefined();
+      expect(seen[2]!.note).toContain("it is busy on node rv-a");
+      expect(yield* store.plans.getNode(planId, "rv-b")).toMatchObject({
+        threadId: FRESH,
+        reuseThreadId: null,
+      });
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("replays a cross-node reuse from the persisted reuseThreadId", () => {
+    resetPlanRuntimeForTests();
+    const world = slotWorld();
+    return Effect.gen(function* () {
+      const { store, planId } = yield* slotPlan(slotNodes);
+      const seen: Array<Launch> = [];
+      yield* launchNode("rv-a", recorder(seen));
+      yield* finish(store, planId, "rv-a");
+      yield* launchNode("rv-b", recorder(seen, FRESH, "task-fresh"), {
+        clientRequestId: "alias-b",
+      });
+      yield* launchNode("rv-b", recorder(seen, FRESH, "task-fresh"), {
+        clientRequestId: "alias-b",
+      });
+      expect(seen[2]).toMatchObject({
+        reuse: { threadId: REV, round: 1 },
+        task: seen[1]!.task,
+        clientRequestId: seen[1]!.clientRequestId,
+        subject: seen[1]!.subject,
+      });
+      expect((yield* store.plans.getNode(planId, "rv-b"))?.launchCount).toBe(1);
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("starts fresh when the candidate sits on another checkout and fails a replay", () => {
+    resetPlanRuntimeForTests();
+    const world = slotWorld();
+    return Effect.gen(function* () {
+      const { store, planId } = yield* slotPlan(slotNodes);
+      const seen: Array<Launch> = [];
+      yield* launchNode("rv-a", recorder(seen));
+      yield* finish(store, planId, "rv-a");
+      world.idle(REV, { worktreePath: "/wt/elsewhere" } as never);
+      yield* launchNode("rv-b", recorder(seen, FRESH, "task-fresh"), {
+        clientRequestId: "alias-b",
+      });
+      expect(seen[1]!.reuse).toBeUndefined();
+      expect(seen[1]!.note).toContain("different checkout");
+      expect(yield* store.plans.getNode(planId, "rv-b")).toMatchObject({
+        threadId: FRESH,
+        reuseThreadId: null,
+      });
+
+      yield* store.plans.transitionNodeToPending(planId, "rv-b");
+      yield* launchNode("rv-b", recorder(seen), { clientRequestId: "alias-c" });
+      expect(seen[2]!.reuse).toEqual({ threadId: FRESH, round: 2 });
+      world.idle(FRESH, { worktreePath: "/wt/elsewhere" } as never);
+      const failure = yield* Effect.flip(
+        launchNode("rv-b", recorder(seen), { clientRequestId: "alias-c" }),
+      );
+      expect(failure.message).toContain("is on a different checkout; reset the node");
+      expect(seen).toHaveLength(3);
+      expect((yield* store.plans.getNode(planId, "rv-b"))?.status).toBe("running");
+    }).pipe(Effect.provide(env(world)));
+  });
+
+  it.effect("rejects reviewerThreadId on a node that is not a review node", () => {
+    resetPlanRuntimeForTests();
+    const world = slotWorld();
+    return Effect.gen(function* () {
+      yield* slotPlan([{ nodeId: "ln", title: "Lane", kind: "lane", ownedFiles: ["src/a.ts"] }]);
+      const failure = yield* Effect.flip(launchNode("ln", recorder([]), { reviewerThreadId: REV }));
+      expect(failure.message).toContain("reviewerThreadId is only valid for review nodes");
+    }).pipe(Effect.provide(env(world)));
+  });
+});
+
+describe("t3_orch_delegate reviewerThreadId", () => {
+  const twoReviews = Effect.gen(function* () {
+    yield* enableMode;
+    const store = yield* OrchStore;
+    const view = yield* initPlan({
+      rootThreadId: ROOT,
+      callerId: ROOT,
+      title: "Plan",
+      nodes: [
+        { nodeId: "rv-a", title: "Review A", kind: "review" },
+        { nodeId: "rv-b", title: "Review B", kind: "review" },
+        { nodeId: "ln", title: "Lane", kind: "lane", ownedFiles: ["src/a.ts"] },
+      ],
+    });
+    return { store, planId: view.plan!.planId };
+  });
+
+  it.effect("sends the node to the named reviewer with the node's brief", () => {
+    resetPlanRuntimeForTests();
+    resetRolesSnapshotForTests();
+    resetLiveRolesForTests();
+    const world = new Phase3World().working(ROOT, { projectId: PROJECT_ID } as never);
+    const { delegated, sent, layer } = handlerEnv(world);
+    return Effect.gen(function* () {
+      const { store, planId } = yield* twoReviews;
+      const first = yield* callDelegate({ role: "reviewer", planNodeId: "rv-a", task: "A" });
+      expect(first.isFailure).toBe(false);
+      yield* store.plans.transitionNodeStatus(planId, "rv-a", {
+        status: "done",
+        doneVia: "report",
+      });
+
+      const second = yield* callDelegate({
+        role: "reviewer",
+        planNodeId: "rv-b",
+        task: "Review B please.",
+        reviewerThreadId: REV,
+      });
+      expect(second.isFailure).toBe(false);
+      expect(delegated).toEqual([REV]);
+      expect(sent).toHaveLength(1);
+      const message = String(sent[0]!.message);
+      expect(message.split("\n")[0]).toBe(`[Plan ${planId} node rv-b, continuing from node rv-a]`);
+      expect(message).toContain("## Plan Scope: rv-b");
+      expect(message).toContain("Review B please.");
+      expect(second.result).toMatchObject({
+        childThreadId: REV,
+        reused: { previousThreadId: REV, round: 1 },
+      });
+      expect(yield* store.plans.getNode(planId, "rv-b")).toMatchObject({
+        threadId: REV,
+        reuseThreadId: REV,
+      });
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("rejects reviewerThreadId without a review plan node or with freshReview", () => {
+    resetPlanRuntimeForTests();
+    resetRolesSnapshotForTests();
+    resetLiveRolesForTests();
+    const world = new Phase3World().working(ROOT, { projectId: PROJECT_ID } as never);
+    const { delegated, layer } = handlerEnv(world);
+    return Effect.gen(function* () {
+      yield* twoReviews;
+      const bare = yield* callDelegate({ role: "reviewer", task: "x", reviewerThreadId: REV });
+      expect(failureOf(bare)).toContain("reviewerThreadId requires planNodeId");
+      const fresh = yield* callDelegate({
+        role: "reviewer",
+        planNodeId: "rv-b",
+        task: "x",
+        reviewerThreadId: REV,
+        freshReview: true,
+        reason: "second opinion",
+      });
+      expect(failureOf(fresh)).toContain("cannot be combined with freshReview");
+      const lane = yield* callDelegate({
+        role: "reviewer",
+        planNodeId: "ln",
+        task: "x",
+        reviewerThreadId: REV,
+      });
+      expect(failureOf(lane)).toContain("only valid for review nodes");
+      const stranger = yield* callDelegate({
+        role: "reviewer",
+        planNodeId: "rv-b",
+        task: "x",
+        reviewerThreadId: "thread:not-in-tree",
+      });
+      expect(failureOf(stranger)).toContain("is not a live reviewer in this tree");
+      expect(delegated).toHaveLength(0);
+    }).pipe(Effect.provide(layer));
+  });
 });

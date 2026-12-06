@@ -1,6 +1,8 @@
 import { isProviderAvailable, NodeId, ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { linkOf } from "./context.ts";
@@ -20,6 +22,15 @@ export const PLAN_REUSE_PREFIX = "plan-reuse:";
 
 /** The subject a plan node's reviewer is recorded under. */
 export const planSubject = (planId: string, nodeId: string): string => `plan:${planId}:${nodeId}`;
+
+/** The subject for a plan review node: shared across a slot, per node otherwise. */
+export const planReviewSubject = (
+  planId: string,
+  node: { readonly nodeId: string; readonly reviewSlot: string | null },
+): string =>
+  node.reviewSlot === null
+    ? planSubject(planId, node.nodeId)
+    : `plan:${planId}:@${node.reviewSlot}`;
 
 /** Trimmed, lower-cased subject, or undefined when it is empty or outside the allowed characters. */
 export const normalizeSubject = (raw: string): string | undefined => {
@@ -380,17 +391,57 @@ const planReuseMismatch = Effect.fn("OrchReview.planReuseMismatch")(function* (
   ) {
     return `it runs in ${found.interactionMode} interaction mode, not ${wants.interactionMode}`;
   }
-  if (wants.isolation === "worktree") {
-    const threads = yield* ThreadManagementService.ThreadManagementService;
-    const parent = yield* threads
-      .getThreadShell(ThreadId.make(rootThreadId))
-      .pipe(Effect.orElseSucceed(() => null));
-    if (found.worktreePath === null || found.worktreePath === (parent?.worktreePath ?? null)) {
-      return "it works in a shared checkout, not an isolated worktree";
-    }
-  }
-  return null;
+  return yield* checkoutMismatch(found.worktreePath, rootThreadId, wants.isolation);
 });
+
+const sameCheckout = Effect.fn("OrchReview.sameCheckout")(function* (
+  left: string | null,
+  right: string | null,
+) {
+  if (left === null || right === null) return left === right;
+  if (left === right) return true;
+  const fs = yield* Effect.serviceOption(FileSystem.FileSystem);
+  if (Option.isNone(fs)) return false;
+  const real = (path: string) => fs.value.realPath(path).pipe(Effect.orElseSucceed(() => path));
+  return (yield* real(left)) === (yield* real(right));
+});
+
+const checkoutMismatch = Effect.fn("OrchReview.checkoutMismatch")(function* (
+  worktreePath: string | null,
+  rootThreadId: string,
+  isolation: "shared" | "worktree" | undefined,
+) {
+  if (isolation === undefined) return null;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const parent = yield* threads
+    .getThreadShell(ThreadId.make(rootThreadId))
+    .pipe(Effect.orElseSucceed(() => null));
+  const same = yield* sameCheckout(worktreePath, parent?.worktreePath ?? null);
+  if (isolation === "worktree") {
+    return worktreePath === null || same
+      ? "it works in a shared checkout, not an isolated worktree"
+      : null;
+  }
+  return same ? null : "it works in a different checkout than the root's";
+});
+
+/** Why a reviewer thread cannot take a node that runs on `isolation`'s checkout, or null when it can. */
+export const reviewerCheckoutMismatch = Effect.fn("OrchReview.reviewerCheckoutMismatch")(
+  function* (input: {
+    readonly rootThreadId: string;
+    readonly threadId: string;
+    readonly isolation: "shared" | "worktree" | undefined;
+  }) {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const shell = yield* threads
+      .getThreadShell(ThreadId.make(input.threadId))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (shell === null || shell === undefined || shell.deletedAt != null) {
+      return "its thread was deleted";
+    }
+    return yield* checkoutMismatch(shell.worktreePath, input.rootThreadId, input.isolation);
+  },
+);
 
 /** Whether a relaunched `review` node can send its re-check to the reviewer it ran last. */
 export const decidePlanReuse = Effect.fn("OrchReview.planReuse")(function* (
@@ -411,6 +462,17 @@ export const decidePlanReuse = Effect.fn("OrchReview.planReuse")(function* (
         note: `Previous reviewer ${linkOf(found.threadId)} was not reused: ${why}; launched a new one.`,
       } as PlanReuse);
 });
+
+/** The first line of a cross-node reviewer message; the new node's brief follows it. */
+export const planCrossNodeHeader = (input: {
+  readonly planId: string;
+  readonly nodeId: string;
+  readonly slot: string | null;
+  readonly fromNodeId: string | null;
+}): string =>
+  `[Plan ${input.planId} node ${input.nodeId}${
+    input.slot === null ? "" : `, reviewer slot ${input.slot}`
+  }${input.fromNodeId === null ? "" : `, continuing from node ${input.fromNodeId}`}]`;
 
 /** The first line of a plan re-check message. */
 export const planRecheckHeader = (input: {

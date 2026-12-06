@@ -133,6 +133,12 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
       const nodeId = yield* needs(input.nodeId, "plan_add_node requires nodeId.");
       const title = yield* needs(input.title, "plan_add_node requires title.");
       const kind = yield* needs(input.kind, "plan_add_node requires kind.");
+      if (input.attestedSha !== undefined) {
+        return yield* invalid("plan_add_node does not take attestedSha; use plan_update_node.");
+      }
+      if (input.reviewSlot === null) {
+        return yield* invalid("plan_add_node reviewSlot cannot be null.");
+      }
       const added = yield* addPlanNode({
         rootThreadId,
         planId: input.planId,
@@ -149,6 +155,7 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
           ...(input.artifactPath === undefined ? {} : { artifactPath: input.artifactPath }),
           ...(input.notes === undefined ? {} : { notes: input.notes }),
           ...(input.sortKey === undefined ? {} : { sortKey: input.sortKey }),
+          ...(input.reviewSlot === undefined ? {} : { reviewSlot: input.reviewSlot }),
         },
       });
       return {
@@ -190,6 +197,8 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         sortKey: input.sortKey,
         threadId: input.threadId,
         baseRef: input.baseRef,
+        attestedSha: input.attestedSha,
+        reviewSlot: input.reviewSlot,
       });
       return {
         action: "plan_update_node",

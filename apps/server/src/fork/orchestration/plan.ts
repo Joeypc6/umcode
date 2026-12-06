@@ -21,9 +21,13 @@ import { MEMBER_TASK_LIMIT } from "./instructions.ts";
 import type { PlanMetadataUpdate } from "./membership.ts";
 import {
   decidePlanReuse,
+  isReviewRole,
   PLAN_REUSE_PREFIX,
+  planCrossNodeHeader,
   planRecheckHeader,
-  planSubject,
+  planReviewSubject,
+  reviewerCheckoutMismatch,
+  type PlanReuse,
 } from "./reviewContinuity.ts";
 import { renderPlanBrief, renderPlanTree } from "./planBrief.ts";
 import {
@@ -167,8 +171,109 @@ const withChildCommandLock = Effect.fn("OrchPlan.withChildCommandLock")(function
   return yield* executorOpt.value.withLock(ThreadId.make(threadId), effect);
 });
 
+const reuseTargetOf = (node: PlanNodeRow): string | null =>
+  node.reuseThreadId ??
+  (node.dispatchCommandId?.startsWith(PLAN_REUSE_PREFIX) === true ? node.lastThreadId : null);
+
+const runningHolderOf = (
+  running: ReadonlyArray<PlanNodeRow>,
+  threadId: string,
+): PlanNodeRow | undefined =>
+  running.find((n) => n.threadId === threadId || n.reuseThreadId === threadId);
+
+const newestFirst = (a: PlanNodeRow, b: PlanNodeRow): number =>
+  compareUtf8(b.finishedAt ?? b.updatedAt, a.finishedAt ?? a.updatedAt);
+
+const pickReviewCandidate = (
+  snap: PlanSnapshot,
+  node: PlanNodeRow,
+  reviewerThreadId: string | undefined,
+): string | null => {
+  if (reviewerThreadId !== undefined) return reviewerThreadId;
+  if (node.lastThreadId !== null) return node.lastThreadId;
+  if (node.reviewSlot === null) return null;
+  const sibling = snap.nodes
+    .filter(
+      (other) =>
+        other.nodeId !== node.nodeId &&
+        other.reviewSlot === node.reviewSlot &&
+        other.status !== "running" &&
+        (other.threadId ?? other.lastThreadId) !== null,
+    )
+    .toSorted(newestFirst)[0];
+  return sibling === undefined ? null : (sibling.threadId ?? sibling.lastThreadId);
+};
+
+const planReviewBusy = (input: {
+  readonly snap: PlanSnapshot;
+  readonly node: PlanNodeRow;
+  readonly running: ReadonlyArray<PlanNodeRow>;
+  readonly reviewerThreadId: string | undefined;
+}): string | null => {
+  const { node } = input;
+  if (node.reviewSlot !== null) {
+    const other = input.snap.nodes.find(
+      (candidate) =>
+        candidate.nodeId !== node.nodeId &&
+        candidate.reviewSlot === node.reviewSlot &&
+        candidate.status === "running",
+    );
+    if (other !== undefined) {
+      return `slot ${node.reviewSlot} is busy on node ${other.nodeId} (thread ${
+        other.threadId === null ? "pending" : linkOf(other.threadId)
+      }); finish or reset it first`;
+    }
+  }
+  if (input.reviewerThreadId !== undefined) {
+    const holder = runningHolderOf(input.running, input.reviewerThreadId);
+    if (holder !== undefined) {
+      return `reviewer ${linkOf(input.reviewerThreadId)} is busy on node ${holder.nodeId} of plan ${holder.planId}; finish or reset it first`;
+    }
+  }
+  return null;
+};
+
+const reuseMessage = (input: {
+  readonly planId: string;
+  readonly node: PlanNodeRow;
+  readonly snap: PlanSnapshot;
+  readonly brief: string;
+  readonly task: string;
+  readonly threadId: string;
+  readonly round: number;
+  readonly head: string | null;
+}): string => {
+  const { node } = input;
+  if (input.threadId === node.lastThreadId) {
+    return `${planRecheckHeader({
+      planId: input.planId,
+      nodeId: node.nodeId,
+      round: input.round,
+      head: input.head,
+      previousHead: node.lastHead,
+    })}\n\n${input.task}`;
+  }
+  const from = input.snap.nodes
+    .filter(
+      (other) =>
+        other.nodeId !== node.nodeId &&
+        (other.threadId === input.threadId || other.lastThreadId === input.threadId),
+    )
+    .toSorted(newestFirst)[0];
+  const header = planCrossNodeHeader({
+    planId: input.planId,
+    nodeId: node.nodeId,
+    slot: node.reviewSlot,
+    fromNodeId: from?.nodeId ?? null,
+  });
+  return `${header}\n\n${input.brief}\n\n${input.task}`;
+};
+
 const reservedNodeThreadIdBytes = (node: PlanNodeRow): number => {
   if (node.threadId !== null) return node.threadId.length;
+  if (node.status === "running" && node.reuseThreadId !== null) {
+    return node.reuseThreadId.length;
+  }
   if (node.status === "running" && node.dispatchCommandId?.startsWith(PLAN_REUSE_PREFIX) === true) {
     return node.lastThreadId?.length ?? 0;
   }
@@ -577,14 +682,13 @@ const hasConflictingRunningWorktree = Effect.fn("OrchPlan.hasConflictingRunningW
   },
 );
 
-const resolveRootHead = Effect.fn("OrchPlan.resolveRootHead")(function* (rootThreadId: string) {
-  const vcsOpt = yield* Effect.serviceOption(VcsProcess.VcsProcess);
-  if (Option.isNone(vcsOpt)) {
-    return yield* failInvalid("git is unavailable here");
+const resolveRootCwd = Effect.fn("OrchPlan.resolveRootCwd")(function* (rootThreadId: string) {
+  const threadsOpt = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
+  if (Option.isNone(threadsOpt)) {
+    return yield* failInvalid("Root thread checkout could not be resolved.");
   }
-  const threads = yield* ThreadManagementService.ThreadManagementService;
   const projects = yield* Effect.serviceOption(ProjectService.ProjectService);
-  const rootShell = yield* threads
+  const rootShell = yield* threadsOpt.value
     .getThreadShell(ThreadId.make(rootThreadId))
     .pipe(Effect.orElseSucceed(() => null));
   if (rootShell === null) {
@@ -598,6 +702,46 @@ const resolveRootHead = Effect.fn("OrchPlan.resolveRootHead")(function* (rootThr
     );
     cwd = project?.workspaceRoot ?? null;
   }
+  return cwd;
+});
+
+const verifyAttestedSha = Effect.fn("OrchPlan.verifyAttestedSha")(function* (
+  rootThreadId: string,
+  sha: string,
+) {
+  const vcsOpt = yield* Effect.serviceOption(VcsProcess.VcsProcess);
+  if (Option.isNone(vcsOpt)) {
+    return yield* failInvalid("workspace_invalid: git is unavailable here.");
+  }
+  const cwd = yield* resolveRootCwd(rootThreadId);
+  if (cwd === null) {
+    return yield* failInvalid("workspace_invalid: attestedSha needs a git repository checkout.");
+  }
+  const res = yield* runRawGit({
+    operation: "OrchPlan.verifyAttestedSha",
+    cwd,
+    args: ["--no-optional-locks", "cat-file", "-e", `${sha}^{commit}`],
+    maxOutputBytes: SMALL_GIT_OUTPUT_BYTES,
+  }).pipe(
+    Effect.provideService(VcsProcess.VcsProcess, vcsOpt.value),
+    Effect.orElseSucceed(() => null),
+  );
+  if (res === null) {
+    return yield* failInvalid("workspace_invalid: the root checkout is not a git repository.");
+  }
+  if (res.exitCode !== 0) {
+    return yield* failInvalid(
+      `workspace_invalid: attestedSha ${sha.slice(0, 12)} is not a commit in the root checkout.`,
+    );
+  }
+});
+
+const resolveRootHead = Effect.fn("OrchPlan.resolveRootHead")(function* (rootThreadId: string) {
+  const vcsOpt = yield* Effect.serviceOption(VcsProcess.VcsProcess);
+  if (Option.isNone(vcsOpt)) {
+    return yield* failInvalid("git is unavailable here");
+  }
+  const cwd = yield* resolveRootCwd(rootThreadId);
   if (cwd === null) {
     return yield* failInvalid("File-owning plan nodes require a git repository checkout.");
   }
@@ -840,7 +984,7 @@ export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function*
         kind: "probe" as const,
         epoch: node.dispatchEpoch,
         origin: node.dispatchCommandId,
-        lastThreadId: node.lastThreadId,
+        reuseThreadId: reuseTargetOf(node),
         ownedFiles: node.ownedFiles,
       };
     }),
@@ -879,9 +1023,9 @@ export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function*
     const resolved =
       sendIds === null
         ? yield* resolveChildForAcceptedCommand(store, rootThreadId, activeCommandId)
-        : snapshot.lastThreadId === null
+        : snapshot.reuseThreadId === null
           ? null
-          : yield* resolveSentRecheck(snapshot.lastThreadId, sendIds.messageId);
+          : yield* resolveSentRecheck(snapshot.reuseThreadId, sendIds.messageId);
     if (resolved === null) {
       return { outcome: "unknown", reason: "child_not_projected" };
     }
@@ -1115,6 +1259,36 @@ export const bootPlanRecover = Effect.fn("OrchPlan.bootPlanRecover")(function* (
 
 const emptyGateResult: GateValidationResult = validatePlanGate1([], [], []);
 
+const topoOrderDoneNodes = Effect.fn("OrchPlan.topoOrderDoneNodes")(function* (
+  nodes: ReadonlyArray<{
+    readonly nodeId: string;
+    readonly dependsOn: ReadonlyArray<string>;
+    readonly done: boolean;
+  }>,
+) {
+  const doneIds = new Set(nodes.filter((n) => n.done).map((n) => n.nodeId));
+  for (const node of nodes) {
+    if (!node.done) continue;
+    for (const dep of node.dependsOn) {
+      if (!doneIds.has(dep)) {
+        return yield* failInvalid(`Node ${node.nodeId} is done but prerequisite ${dep} is not`);
+      }
+    }
+  }
+  const order: Array<string> = [];
+  const placed = new Set<string>();
+  const remaining = nodes.filter((n) => n.done).toSorted((a, b) => compareUtf8(a.nodeId, b.nodeId));
+  while (placed.size < doneIds.size) {
+    const next = remaining.find(
+      (n) => !placed.has(n.nodeId) && n.dependsOn.every((dep) => placed.has(dep)),
+    );
+    if (next === undefined) return yield* failInvalid("Done nodes contain a dependency cycle.");
+    placed.add(next.nodeId);
+    order.push(next.nodeId);
+  }
+  return order;
+});
+
 export interface PlanInitArgs {
   readonly rootThreadId: string;
   readonly callerId: string;
@@ -1155,6 +1329,9 @@ export const initPlan = Effect.fn("OrchPlan.initPlan")(function* (args: PlanInit
     readonly notes: string | null;
     readonly sortKey: number;
     readonly dependsOn: ReadonlyArray<string>;
+    readonly reviewSlot: string | null;
+    readonly done: boolean;
+    readonly attestedSha: string | null;
   }> = [];
   const edges: Array<{ readonly nodeId: string; readonly dependsOn: string }> = [];
 
@@ -1167,7 +1344,22 @@ export const initPlan = Effect.fn("OrchPlan.initPlan")(function* (args: PlanInit
       return yield* failInvalid(`Duplicate nodeId "${item.nodeId}" in plan_init.`);
     }
     seenNodeIds.add(item.nodeId);
+    if (item.reviewSlot !== undefined && item.kind !== "review") {
+      return yield* failInvalid(`reviewSlot is only valid on review nodes ("${item.nodeId}").`);
+    }
+    if (item.attestedSha !== undefined && item.status !== "done") {
+      return yield* failInvalid(`attestedSha requires status "done" ("${item.nodeId}").`);
+    }
     const ownedFiles = yield* canonicalizeNodePatterns(item.kind, item.ownedFiles);
+    if (
+      item.status === "done" &&
+      ownedFiles.length > 0 &&
+      (item.notes === undefined || item.notes === null || item.notes.trim().length === 0)
+    ) {
+      return yield* failInvalid(
+        `Adopting file-owning node "${item.nodeId}" as done requires notes describing the evidence.`,
+      );
+    }
     const produces = yield* canonicalizeInterfaces(item.produces, "produces");
     const consumes = yield* canonicalizeInterfaces(item.consumes, "consumes");
     const deps = [...new Set(item.dependsOn ?? [])].toSorted(compareUtf8);
@@ -1194,6 +1386,9 @@ export const initPlan = Effect.fn("OrchPlan.initPlan")(function* (args: PlanInit
       notes: item.notes ?? null,
       sortKey: item.sortKey ?? i,
       dependsOn: deps,
+      reviewSlot: item.reviewSlot ?? null,
+      done: item.status === "done",
+      attestedSha: item.attestedSha ?? null,
     });
   }
 
@@ -1211,6 +1406,14 @@ export const initPlan = Effect.fn("OrchPlan.initPlan")(function* (args: PlanInit
   }));
   const afterGate = validatePlanGate1(gateNodes, [], []);
   yield* enforceGateWrite(emptyGateResult, afterGate);
+
+  const doneOrder = yield* topoOrderDoneNodes(normalizedNodes);
+  const attestedShas = [
+    ...new Set(normalizedNodes.flatMap((n) => (n.attestedSha === null ? [] : [n.attestedSha]))),
+  ];
+  for (const sha of attestedShas) {
+    yield* verifyAttestedSha(args.rootThreadId, sha);
+  }
 
   const planId = yield* newPlanId;
   const runBody = store.transaction(
@@ -1274,6 +1477,15 @@ export const initPlan = Effect.fn("OrchPlan.initPlan")(function* (args: PlanInit
           edges,
         });
       }
+      for (const doneId of doneOrder) {
+        const doneNode = normalizedNodes.find((n) => n.nodeId === doneId)!;
+        yield* store.plans.transitionNodeStatus(planId, doneId, {
+          status: "done",
+          doneVia: "direct",
+          attestedSha: doneNode.attestedSha,
+          expectedStatus: "pending",
+        });
+      }
       const snapshot = (yield* store.plans.getSnapshot(planId))!;
       return buildPlanView(snapshot);
     }),
@@ -1303,6 +1515,14 @@ export const addPlanNode = Effect.fn("OrchPlan.addPlanNode")(function* (args: Pl
   const store = yield* OrchStore;
   if (args.node.kind === "decision") {
     return yield* failInvalid("Use decision_add to create decision nodes.");
+  }
+  if (args.node.reviewSlot !== undefined && args.node.kind !== "review") {
+    return yield* failInvalid("reviewSlot is only valid on review nodes.");
+  }
+  if (args.node.status === "done") {
+    return yield* failInvalid(
+      "plan_add_node creates pending nodes; mark it done with plan_update_node.",
+    );
   }
   const ownedFiles = yield* canonicalizeNodePatterns(args.node.kind, args.node.ownedFiles);
   const produces = yield* canonicalizeInterfaces(args.node.produces, "produces");
@@ -1381,6 +1601,7 @@ export const addPlanNode = Effect.fn("OrchPlan.addPlanNode")(function* (args: Pl
           artifactPath: args.node.artifactPath,
           notes: args.node.notes,
           sortKey: args.node.sortKey,
+          reviewSlot: args.node.reviewSlot ?? null,
         });
         for (const dep of deps) {
           yield* store.plans.addEdge(plan.planId, args.node.nodeId, dep);
@@ -1414,6 +1635,8 @@ export interface PlanUpdateNodeArgs {
   readonly sortKey?: number | undefined;
   readonly threadId?: string | undefined;
   readonly baseRef?: string | undefined;
+  readonly attestedSha?: string | undefined;
+  readonly reviewSlot?: string | null | undefined;
 }
 
 export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
@@ -1443,6 +1666,23 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
     args.status !== prelim.node.status
   ) {
     return yield* failForbidden(DECISION_ONLY_OWNER);
+  }
+
+  if (args.reviewSlot !== undefined) {
+    if (prelim.node.kind !== "review") {
+      return yield* failInvalid(`reviewSlot is only valid on review nodes ("${args.nodeId}").`);
+    }
+    if (prelim.node.status !== "pending") {
+      return yield* failInvalid(
+        `reviewSlot can only change while "${args.nodeId}" is pending (it is ${prelim.node.status}).`,
+      );
+    }
+  }
+  if (args.attestedSha !== undefined) {
+    if (args.status !== "done" || prelim.node.status === "done") {
+      return yield* failInvalid('attestedSha is only accepted together with status "done".');
+    }
+    yield* verifyAttestedSha(args.rootThreadId, args.attestedSha);
   }
 
   const normalizedOwned =
@@ -1834,7 +2074,8 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
           args.allowEmpty !== undefined ||
           args.artifactPath !== undefined ||
           (args.notes !== undefined && args.status === undefined) ||
-          args.sortKey !== undefined;
+          args.sortKey !== undefined ||
+          args.reviewSlot !== undefined;
 
         const guard = {
           expectedStatus: node.status,
@@ -1852,6 +2093,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
             ...(args.artifactPath === undefined ? {} : { artifactPath: args.artifactPath }),
             ...(args.notes !== undefined && args.status === undefined ? { notes: args.notes } : {}),
             ...(args.sortKey === undefined ? {} : { sortKey: args.sortKey }),
+            ...(args.reviewSlot === undefined ? {} : { reviewSlot: args.reviewSlot }),
             ...guard,
           });
           if (patched === null) {
@@ -1950,6 +2192,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
             const transitioned = yield* store.plans.transitionNodeStatus(plan.planId, node.nodeId, {
               status: "done",
               doneVia: "report",
+              ...(args.attestedSha === undefined ? {} : { attestedSha: args.attestedSha }),
               ...(args.notes === undefined ? {} : { notes: args.notes }),
               ...guard,
             });
@@ -1959,6 +2202,56 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
               });
             }
             if (node.threadId !== null) planThreads.delete(node.threadId);
+          } else if (from === "pending" && to === "done") {
+            const doneIds = new Set(
+              snap.nodes.filter((n) => n.status === "done").map((n) => n.nodeId),
+            );
+            const waiting = snap.edges
+              .filter((e) => e.nodeId === node.nodeId && !doneIds.has(e.dependsOn))
+              .map((e) => e.dependsOn)
+              .toSorted(compareUtf8);
+            if (waiting.length > 0) {
+              return yield* failInvalid(
+                `Node "${node.nodeId}" is waiting on prerequisites: ${waiting.join(", ")}.`,
+              );
+            }
+            const openOnNode = snap.findings.filter(
+              (f) => f.nodeId === node.nodeId && (f.status === "open" || f.status === "assigned"),
+            );
+            if (openOnNode.length > 0) {
+              return yield* failInvalid(
+                `Cannot mark "${node.nodeId}" done while findings are open: ${openOnNode.map((f) => f.findingId).join(", ")}.`,
+              );
+            }
+            if (node.ownedFiles.length > 0) {
+              const attempts = yield* store.plans.listAttempts(plan.planId, node.nodeId);
+              if (node.launchCount > 0 || attempts.length > 0) {
+                return yield* failInvalid(
+                  `"${node.nodeId}" owns files and has launch history; it can only be marked done through plan_verify_lane with markDone: true.`,
+                );
+              }
+              if (
+                args.notes === undefined ||
+                args.notes === null ||
+                args.notes.trim().length === 0
+              ) {
+                return yield* failInvalid(
+                  `Adopting file-owning node "${node.nodeId}" as done requires notes describing the evidence.`,
+                );
+              }
+            }
+            const transitioned = yield* store.plans.transitionNodeStatus(plan.planId, node.nodeId, {
+              status: "done",
+              doneVia: "direct",
+              ...(args.attestedSha === undefined ? {} : { attestedSha: args.attestedSha }),
+              ...(args.notes === undefined ? {} : { notes: args.notes }),
+              ...guard,
+            });
+            if (transitioned === null) {
+              return yield* failStale("Node execution state changed during transition.", {
+                currentRevision: node.revision,
+              });
+            }
           } else if (from === "running" && to === "failed") {
             if (args.notes === undefined || args.notes === null || args.notes.trim().length === 0) {
               return yield* failInvalid('Transitioning a running node to "failed" requires notes.');
@@ -2797,6 +3090,12 @@ const renderBriefFromSnapshot = (snap: PlanSnapshot, nodeId: string): string =>
       baseCommitSha: n.baseCommitSha,
       baseSource: n.baseSource,
       verifiedHeadSha: n.verifiedHeadSha,
+      verifiedCommitSha:
+        n.stampId === null
+          ? null
+          : (snap.stamps.find((s) => s.nodeId === n.nodeId && s.stampId === n.stampId)
+              ?.verifiedCommitSha ?? null),
+      attestedSha: n.attestedSha,
       artifactPath: n.artifactPath,
       notes: n.notes,
       sortKey: n.sortKey,
@@ -3319,6 +3618,7 @@ export interface LaunchPlanNodeArgs<Res, E = never, R = never> {
   readonly isolation?: "shared" | "worktree" | undefined;
   readonly clientRequestId?: string | undefined;
   readonly freshReview?: boolean | undefined;
+  readonly reviewerThreadId?: string | undefined;
   readonly reviewer?:
     | {
         readonly roleSlug: string;
@@ -3339,6 +3639,7 @@ export interface LaunchPlanNodeArgs<Res, E = never, R = never> {
     readonly clientRequestId: string;
     readonly planId: string;
     readonly nodeId: string;
+    readonly subject: string;
     readonly reuse?: { readonly threadId: string; readonly round: number } | undefined;
     readonly note?: string | undefined;
   }) => Effect.Effect<
@@ -3373,12 +3674,16 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
           currentRevision: node.revision,
         });
       }
-      return { plan, node };
+      const snap = (yield* store.plans.getSnapshot(plan.planId))!;
+      return { plan, node, snap };
     }),
   );
 
   if (prelim.node.kind === "decision") {
     return yield* failForbidden(DECISION_ONLY_OWNER);
+  }
+  if (args.reviewerThreadId !== undefined && prelim.node.kind !== "review") {
+    return yield* failInvalid("reviewerThreadId is only valid for review nodes.");
   }
   const isFileOwning = prelim.node.ownedFiles.length > 0;
   if (!isFileOwning && prelim.node.kind !== "review") {
@@ -3394,16 +3699,60 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
     : args.isolation;
 
   const reviewing = prelim.node.kind === "review";
-  const decision =
-    reviewing && args.freshReview !== true
-      ? yield* decidePlanReuse({
-          rootThreadId: args.rootThreadId,
-          lastThreadId: prelim.node.lastThreadId,
-          subject: planSubject(prelim.plan.planId, prelim.node.nodeId),
-          isolation: effectiveIsolation,
-          ...args.reviewer,
-        })
-      : null;
+  const reuseIsolation = effectiveIsolation ?? "shared";
+  let decision: PlanReuse | null = null;
+  if (reviewing && prelim.node.status === "running") {
+    const target = reuseTargetOf(prelim.node);
+    if (
+      target !== null &&
+      args.clientRequestId !== undefined &&
+      prelim.node.clientRequestAlias === args.clientRequestId
+    ) {
+      const mismatch = yield* reviewerCheckoutMismatch({
+        rootThreadId: args.rootThreadId,
+        threadId: target,
+        isolation: reuseIsolation,
+      });
+      if (mismatch !== null) {
+        return yield* failInvalid(
+          `reviewer ${linkOf(target)} is on a different checkout; reset the node`,
+        );
+      }
+    }
+  } else if (reviewing && prelim.node.status === "pending") {
+    const busy = planReviewBusy({
+      snap: prelim.snap,
+      node: prelim.node,
+      running: yield* store.plans.listRunningNodes(),
+      reviewerThreadId: args.reviewerThreadId,
+    });
+    if (busy !== null) return yield* failInvalid(busy);
+    if (args.reviewerThreadId !== undefined) {
+      const member = yield* store.getMember(args.reviewerThreadId);
+      if (
+        member === null ||
+        member.deletedAt !== null ||
+        member.rootThreadId !== args.rootThreadId ||
+        !isReviewRole(member.roleSlug)
+      ) {
+        return yield* failInvalid(
+          `reviewerThreadId ${args.reviewerThreadId} is not a live reviewer in this tree.`,
+        );
+      }
+    }
+    if (args.freshReview !== true) {
+      decision = yield* decidePlanReuse({
+        rootThreadId: args.rootThreadId,
+        lastThreadId: pickReviewCandidate(prelim.snap, prelim.node, args.reviewerThreadId),
+        subject:
+          args.reviewerThreadId === undefined
+            ? planReviewSubject(prelim.plan.planId, prelim.node)
+            : undefined,
+        isolation: reuseIsolation,
+        ...args.reviewer,
+      });
+    }
+  }
   const claimRootHead = isFileOwning
     ? yield* resolveRootHead(args.rootThreadId)
     : reviewing
@@ -3472,23 +3821,28 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
                   }
                   const planNamespace = planDelegateNamespace(plan.planId, node.nodeId);
                   const requestKey = `plan:${plan.planId}:${node.nodeId}:${node.launchAttemptId}`;
-                  const replayReuse =
-                    node.kind === "review" &&
-                    node.lastThreadId !== null &&
-                    node.dispatchCommandId.startsWith(PLAN_REUSE_PREFIX)
-                      ? { threadId: node.lastThreadId, round: node.launchCount }
+                  const replayTarget =
+                    node.kind === "review" && node.dispatchCommandId.startsWith(PLAN_REUSE_PREFIX)
+                      ? reuseTargetOf(node)
                       : null;
+                  const replayReuse =
+                    replayTarget === null
+                      ? null
+                      : { threadId: replayTarget, round: node.launchCount };
                   const brief = renderBriefFromSnapshot(snap, node.nodeId);
                   const combinedTask =
                     replayReuse === null
                       ? `${brief}\n\n${args.task}`
-                      : `${planRecheckHeader({
+                      : reuseMessage({
                           planId: plan.planId,
-                          nodeId: node.nodeId,
+                          node,
+                          snap,
+                          brief,
+                          task: args.task,
+                          threadId: replayReuse.threadId,
                           round: node.launchCount,
                           head: node.claimRootHead,
-                          previousHead: node.lastHead,
-                        })}\n\n${args.task}`;
+                        });
                   if (combinedTask.length > MEMBER_TASK_LIMIT) {
                     return yield* failInvalid(
                       `Task plus plan brief exceeds the ${MEMBER_TASK_LIMIT}-character limit (${combinedTask.length} chars).`,
@@ -3505,6 +3859,7 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
                     ownedFiles: node.ownedFiles,
                     combinedTask,
                     reuse: replayReuse,
+                    subject: planReviewSubject(plan.planId, node),
                     note: undefined as string | undefined,
                   };
                 }
@@ -3530,6 +3885,16 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
               }
               if (node.status !== "pending") {
                 return yield* failInvalid(`Node "${node.nodeId}" is ${node.status}, not ready.`);
+              }
+              const runningAll = yield* store.plans.listRunningNodes();
+              if (node.kind === "review") {
+                const busy = planReviewBusy({
+                  snap,
+                  node,
+                  running: runningAll,
+                  reviewerThreadId: args.reviewerThreadId,
+                });
+                if (busy !== null) return yield* failInvalid(busy);
               }
               if (node.launchCount >= PLAN_LIMITS.maxLaunchesPerNode) {
                 return yield* failInvalid(
@@ -3558,12 +3923,21 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
 
               const planNamespace = planDelegateNamespace(plan.planId, node.nodeId);
               const requestKey = `plan:${plan.planId}:${node.nodeId}:${freshAttemptId}`;
-              const reuseThreadId =
+              let reuseThreadId: string | null = null;
+              let reuseNote: string | undefined =
+                decision?._tag === "Fresh" ? (decision.note ?? undefined) : undefined;
+              if (
                 decision?._tag === "Reuse" &&
                 node.kind === "review" &&
-                node.lastThreadId === decision.threadId
-                  ? decision.threadId
-                  : null;
+                pickReviewCandidate(snap, node, args.reviewerThreadId) === decision.threadId
+              ) {
+                const holder = runningHolderOf(runningAll, decision.threadId);
+                if (holder === undefined) {
+                  reuseThreadId = decision.threadId;
+                } else {
+                  reuseNote = `Previous reviewer ${linkOf(decision.threadId)} was not reused: it is busy on node ${holder.nodeId}; launched a new one.`;
+                }
+              }
               const dispatchCommandId =
                 reuseThreadId === null
                   ? delegateRequestKey(planNamespace, requestKey, false)
@@ -3585,6 +3959,7 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
                 dispatchCommandId,
                 clientRequestAlias: args.clientRequestId ?? null,
                 claimRootHead,
+                reuseThreadId,
               });
               if (claimed === null) {
                 return yield* failStale(`Node "${node.nodeId}" could not be claimed.`);
@@ -3594,13 +3969,16 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
               const combinedTask =
                 reuseThreadId === null
                   ? `${brief}\n\n${args.task}`
-                  : `${planRecheckHeader({
+                  : reuseMessage({
                       planId: plan.planId,
-                      nodeId: node.nodeId,
+                      node,
+                      snap: claimedSnap,
+                      brief,
+                      task: args.task,
+                      threadId: reuseThreadId,
                       round: claimed.launchCount,
                       head: claimRootHead,
-                      previousHead: node.lastHead,
-                    })}\n\n${args.task}`;
+                    });
               if (combinedTask.length > MEMBER_TASK_LIMIT) {
                 return yield* failInvalid(
                   `Task plus plan brief exceeds the ${MEMBER_TASK_LIMIT}-character limit (${combinedTask.length} chars).`,
@@ -3620,7 +3998,8 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
                   reuseThreadId === null
                     ? null
                     : { threadId: reuseThreadId, round: claimed.launchCount },
-                note: decision?._tag === "Fresh" ? (decision.note ?? undefined) : undefined,
+                subject: planReviewSubject(plan.planId, node),
+                note: reuseNote,
               };
             }),
           );
@@ -3649,6 +4028,7 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
           clientRequestId: claim.requestKey,
           planId: claim.planId,
           nodeId: claim.nodeId,
+          subject: claim.subject,
           ...(claim.reuse === null ? {} : { reuse: claim.reuse }),
           ...(claim.note === undefined ? {} : { note: claim.note }),
         }),

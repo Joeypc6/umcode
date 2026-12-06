@@ -19,7 +19,9 @@ import {
   lineKeyOf,
   normalizeReason,
   normalizeSubject,
+  planCrossNodeHeader,
   planRecheckHeader,
+  planReviewSubject,
   planSubject,
   type ReviewOptions,
 } from "./reviewContinuity.ts";
@@ -122,6 +124,31 @@ it("keys a line by root, caller, role and subject", () => {
   expect(lineKeyOf(line)).not.toBe(lineKeyOf({ ...line, roleSlug: "spec-reviewer" }));
   expect(lineKeyOf(line)).not.toBe(lineKeyOf({ ...line, parentThreadId: "q" }));
   expect(planSubject("plan_1", "rv")).toBe("plan:plan_1:rv");
+});
+
+it("shares one reviewer subject per slot and keeps a per-node subject otherwise", () => {
+  expect(planReviewSubject("plan_1", { nodeId: "rv", reviewSlot: null })).toBe("plan:plan_1:rv");
+  expect(planReviewSubject("plan_1", { nodeId: "rv", reviewSlot: "rev-a" })).toBe(
+    "plan:plan_1:@rev-a",
+  );
+  expect(planReviewSubject("plan_1", { nodeId: "other", reviewSlot: "rev-a" })).toBe(
+    planReviewSubject("plan_1", { nodeId: "rv", reviewSlot: "rev-a" }),
+  );
+  expect(planReviewSubject("plan_1", { nodeId: "rv", reviewSlot: "rev-a" })).not.toBe(
+    planReviewSubject("plan_2", { nodeId: "rv", reviewSlot: "rev-a" }),
+  );
+});
+
+it("writes the cross-node header with and without a slot and source node", () => {
+  expect(planCrossNodeHeader({ planId: "p1", nodeId: "b", slot: "rev-a", fromNodeId: "a" })).toBe(
+    "[Plan p1 node b, reviewer slot rev-a, continuing from node a]",
+  );
+  expect(planCrossNodeHeader({ planId: "p1", nodeId: "b", slot: null, fromNodeId: "a" })).toBe(
+    "[Plan p1 node b, continuing from node a]",
+  );
+  expect(planCrossNodeHeader({ planId: "p1", nodeId: "b", slot: "rev-a", fromNodeId: null })).toBe(
+    "[Plan p1 node b, reviewer slot rev-a]",
+  );
 });
 
 it("writes the re-check header with and without heads", () => {

@@ -21,11 +21,10 @@ import { delegateRouted } from "../delegate.ts";
 import { requireMember } from "../gate.ts";
 import { MEMBER_TASK_LIMIT } from "../instructions.ts";
 import { launchPlanNode, type PlanError } from "../plan.ts";
-import { PlanId, PlanNodeId } from "../planWire.ts";
+import { PlanId, PlanNodeId, PlanThreadId } from "../planWire.ts";
 import {
   normalizeReason,
   normalizeSubject,
-  planSubject,
   REASON_MAX,
   SUBJECT_MAX,
   type ReviewOptions,
@@ -141,6 +140,12 @@ const OrchDelegateInput = Schema.Struct({
   reason: Schema.optional(
     Schema.String.check(Schema.isMaxLength(REASON_MAX)).annotate({
       description: "Why a second reviewer is wanted; required with freshReview.",
+    }),
+  ),
+  reviewerThreadId: Schema.optional(
+    PlanThreadId.annotate({
+      description:
+        "With planNodeId on a review node: send the node to this existing reviewer thread of the tree instead of a new one. Rejected while another running node holds it.",
     }),
   ),
 });
@@ -339,8 +344,23 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
     subject: rawSubject,
     freshReview,
     reason: rawReason,
+    reviewerThreadId,
     ...rest
   } = input;
+  if (reviewerThreadId !== undefined) {
+    if (planNodeId === undefined) {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "reviewerThreadId requires planNodeId of a review node.",
+      });
+    }
+    if (freshReview === true) {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "reviewerThreadId cannot be combined with freshReview.",
+      });
+    }
+  }
   const subject = rawSubject === undefined ? null : normalizeSubject(rawSubject);
   if (subject === undefined) {
     return yield* new OrchestratorMcpFailure({
@@ -385,6 +405,7 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
       isolation: rest.isolation,
       clientRequestId: rest.clientRequestId,
       freshReview: fresh !== null,
+      reviewerThreadId,
       reviewer: {
         roleSlug: role.slug,
         excludeModels,
@@ -413,7 +434,7 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
               {
                 roleSlug: role.slug,
                 excludeModels,
-                review: reviewOf(planSubject(launch.planId, launch.nodeId), true),
+                review: reviewOf(launch.subject, true),
               },
             ).pipe(
               Effect.map((delegated) => {

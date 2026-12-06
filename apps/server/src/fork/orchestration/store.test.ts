@@ -7,9 +7,11 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { PLAN_MIGRATION } from "./planStore.ts";
+import { buildPlanView, PLAN_MIGRATION } from "./planStore.ts";
+import { PLAN_LIMITS, PLAN_VIEW_MAX_BYTES, PlanView } from "./planWire.ts";
 import {
   V10_DROP_STATEMENTS,
   V10_TO_V9_STATEMENTS,
@@ -1483,5 +1485,69 @@ it.effect("backfills done_via, in-flight reuse claims and running attempts from 
         "SELECT evidence_kind, base_tree FROM fork_orch_plan_stamps WHERE plan_id = 'plan_a'",
       ),
     ).toEqual([{ evidence_kind: "commit", base_tree: null }]);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+const decodePlanViewSync = Schema.decodeSync(PlanView);
+
+const buildNearBudgetV9Fixture = (filename: string) => {
+  const db = new NodeSqlite.DatabaseSync(filename);
+  try {
+    db.exec("PRAGMA foreign_keys = ON");
+    for (const statement of V10_DROP_STATEMENTS) db.exec(statement);
+    db.exec(
+      `INSERT INTO fork_orch_plans (plan_id, root_thread_id, title, state, revision, created_by, created_at, updated_at)
+      VALUES ('plan_b', 'root-b', 'Budget', 'active', 1, 'root', 'x', 'x')`,
+    );
+    const maxId = PLAN_LIMITS.maxThreadIdBytes;
+    const bound = Math.floor(PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal / maxId) - 1;
+    const remainder = PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal - (bound + 1) * maxId;
+    for (let i = 0; i < 100; i++) {
+      db.exec(
+        `INSERT INTO fork_orch_plan_nodes (plan_id, node_id, title, kind, status, owned_json, sort_key, revision, created_at, updated_at)
+        VALUES ('plan_b', 'n${i}', 'T', 'review', 'pending', '[]', ${i}, 1, 'x', 'x')`,
+      );
+    }
+    const run = (index: number, set: string) =>
+      db.exec(
+        `UPDATE fork_orch_plan_nodes SET status = 'running', launch_attempt_id = 'la_${index}', launch_count = 1,
+          claimed_at = '2026-02-01T00:00:00.000Z', started_at = '2026-02-01T00:00:00.000Z',
+          dispatch_command_id = 'plan-reuse:plan_b:n${index}:la_${index}', ${set}
+        WHERE plan_id = 'plan_b' AND node_id = 'n${index}'`,
+      );
+    for (let i = 0; i < bound; i++) {
+      run(i, `thread_id = '${"r".repeat(maxId)}', last_thread_id = 'older-${i}'`);
+    }
+    run(bound, `last_thread_id = '${"u".repeat(maxId)}'`);
+    run(bound + 1, `thread_id = '${"s".repeat(remainder)}', last_thread_id = 'older-last'`);
+    for (const statement of V9_RESTORE_STATEMENTS) db.exec(statement);
+  } finally {
+    db.close();
+  }
+};
+
+it.effect("keeps a near-budget v9 plan's migrated view under the thread-id and size bounds", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+    buildNearBudgetV9Fixture(filename);
+    const view = yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const snapshot = (yield* store.plans.getSnapshot("plan_b"))!;
+      return buildPlanView(snapshot);
+    }).pipe(Effect.provide(layerFile(filename)));
+
+    const reserved = view.nodes.filter((node) => node.reuseThreadId !== undefined);
+    expect(reserved).toHaveLength(1);
+    expect(reserved[0]).toMatchObject({ threadId: null });
+    expect(reserved[0]?.reuseThreadId).toBe("u".repeat(PLAN_LIMITS.maxThreadIdBytes));
+
+    const counted = view.nodes.reduce(
+      (sum, node) => sum + (node.threadId?.length ?? 0) + (node.reuseThreadId?.length ?? 0),
+      0,
+    );
+    expect(counted).toBe(PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal);
+    expect(() => decodePlanViewSync(view)).not.toThrow();
+    expect(Buffer.byteLength(JSON.stringify(view), "utf8")).toBeLessThan(PLAN_VIEW_MAX_BYTES);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
