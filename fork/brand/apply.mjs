@@ -9,9 +9,11 @@ const FORK_REPO_URL = "https://github.com/UMCEKO/umcode";
 const UNOFFICIAL_NOTICE = "Unofficial fork based on the T3 Code source code";
 const UNOFFICIAL_NOTICE_LOWER = "unofficial fork based on the T3 Code source code";
 
+const IS_WINDOWS = process.platform === "win32";
+
 function commandExists(cmd) {
   try {
-    NodeChildProcess.execFileSync("which", [cmd], { stdio: "ignore" });
+    NodeChildProcess.execFileSync(IS_WINDOWS ? "where" : "which", [cmd], { stdio: "ignore" });
     return true;
   } catch {
     return false;
@@ -20,7 +22,13 @@ function commandExists(cmd) {
 
 function resolveImageTools() {
   const rsvg = commandExists("rsvg-convert") ? "rsvg-convert" : null;
-  const magick = commandExists("magick") ? "magick" : commandExists("convert") ? "convert" : null;
+  // On Windows, `convert` resolves to System32\convert.exe (the FAT-to-NTFS disk
+  // converter), not ImageMagick, so only ImageMagick 7's `magick` is accepted there.
+  const magick = commandExists("magick")
+    ? "magick"
+    : !IS_WINDOWS && commandExists("convert")
+      ? "convert"
+      : null;
   if (!magick && !rsvg) {
     throw new Error("Need ImageMagick (magick/convert) or rsvg-convert to render Umcode icons.");
   }
