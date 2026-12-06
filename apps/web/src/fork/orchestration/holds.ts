@@ -1,5 +1,11 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
-import type { ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
+import {
+  hasThreadLinks,
+  replaceThreadLinks,
+  threadLinkCandidates,
+  type ThreadLink,
+} from "@t3tools/shared/threadLinks";
 
 import type { FlagView, HoldItem, HoldsView, TodoItem, TreeFlag } from "./wire";
 
@@ -24,6 +30,47 @@ export const checklistProgress = (todo: TodoItem) =>
 
 /** The last five journal lines, oldest first. */
 export const recentJournal = (todo: TodoItem) => todo.journal.slice(-5);
+
+type JournalSegment =
+  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "thread"; readonly link: ThreadLink; readonly label: string | undefined };
+
+/** A journal line split into plain text and the thread links outside code spans. */
+export function splitThreadLinkSegments(text: string): ReadonlyArray<JournalSegment> {
+  if (!hasThreadLinks(text)) return [{ kind: "text", text }];
+  let sentinel = "\u0000t3tl";
+  while (text.includes(sentinel)) sentinel += "x";
+  const links: Array<{ link: ThreadLink; label: string | undefined }> = [];
+  const rewritten = replaceThreadLinks(text, (link, label) => {
+    links.push({ link, label });
+    return sentinel;
+  });
+  if (links.length === 0) return [{ kind: "text", text }];
+  const segments: Array<JournalSegment> = [];
+  rewritten.split(sentinel).forEach((part, index) => {
+    if (part !== "") segments.push({ kind: "text", text: part });
+    const found = links[index];
+    if (found !== undefined) segments.push({ kind: "thread", ...found });
+  });
+  return segments;
+}
+
+/** The thread a journal link opens and its chip label: the live title when known, else the link's own label. */
+export function resolveJournalThreadLink(
+  link: ThreadLink,
+  label: string | undefined,
+  shownEnvironmentId: EnvironmentId,
+  threadTitles: ReadonlyMap<string, string>,
+): { readonly threadRef: ScopedThreadRef; readonly label: string } {
+  const candidates = threadLinkCandidates(link, shownEnvironmentId);
+  if (link.environmentId === null || link.environmentId === shownEnvironmentId) {
+    for (const candidate of candidates) {
+      const title = threadTitles.get(candidate.threadId)?.trim();
+      if (title) return { threadRef: candidate, label: title };
+    }
+  }
+  return { threadRef: candidates[0]!, label: label?.trim() || "Agent" };
+}
 
 /** What the Todos tab counts: the shown thread's open todos plus every open flag. */
 export const todosBadgeCount = (

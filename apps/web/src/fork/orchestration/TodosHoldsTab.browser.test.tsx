@@ -146,6 +146,101 @@ describe("owner links", () => {
   });
 });
 
+describe("journal thread links", () => {
+  const DELEGATED =
+    "thread:delegated-task:command%3Amcp%3Aabc%3Adelegate-task%3Aumcode-1" as ThreadId;
+  const entry = (text: string, at = "2026-12-04T10:00:00.000Z") => ({
+    at,
+    by: "system" as const,
+    text,
+  });
+  const last = (id: string) => row(id).querySelector<HTMLElement>("[data-umcode-journal-last]")!;
+
+  it("renders a clickable thread chip in the collapsed preview instead of the raw link", async () => {
+    const opened: Array<string> = [];
+    await using _screen = await mount({
+      todos: [
+        todo("a", {
+          journal: [entry(`owner <t3-thread://v2/${ENVIRONMENT}/${DELEGATED}> ended completed`)],
+        }),
+      ],
+      threadTitles: new Map([[DELEGATED, "Fix flaky test"]]),
+      onOpenThread: (threadId) => opened.push(threadId),
+    });
+    await expect
+      .element(page.getByRole("button", { name: "Open thread Fix flaky test" }))
+      .toBeVisible();
+    expect(last("a").textContent).toBe("owner Fix flaky test ended completed");
+    expect(row("a").textContent).not.toContain("t3-thread://");
+    await press("Open thread Fix flaky test");
+    expect(opened).toEqual([DELEGATED]);
+  });
+
+  it("keeps a plain preview's text exactly", async () => {
+    await using _screen = await mount({
+      todos: [todo("a", { journal: [entry("just <b> text")] })],
+    });
+    await expect.element(page.getByText("just <b> text")).toBeVisible();
+    expect(last("a").textContent).toBe("just <b> text");
+    expect(last("a").querySelector("button")).toBeNull();
+  });
+
+  it("renders chips in the expanded journal and falls back to the label, then to Agent", async () => {
+    const opened: Array<string> = [];
+    await using _screen = await mount({
+      todos: [
+        todo("a", {
+          journal: [
+            entry(`handed to <t3-thread://v2/${ENVIRONMENT}/live-1>`, "2026-12-04T10:00:00.000Z"),
+            entry(
+              `see [Old name](t3-thread://v2/${ENVIRONMENT}/live-2)`,
+              "2026-12-04T10:01:00.000Z",
+            ),
+            entry(
+              `see [Old name](t3-thread://v2/${ENVIRONMENT}/gone-1)`,
+              "2026-12-04T10:02:00.000Z",
+            ),
+            entry(`lost <t3-thread://v2/${ENVIRONMENT}/gone-2>`, "2026-12-04T10:03:00.000Z"),
+          ],
+        }),
+      ],
+      threadTitles: new Map([
+        ["live-1", "Live One"],
+        ["live-2", "Live Two"],
+      ]),
+      onOpenThread: (threadId) => opened.push(threadId),
+    });
+    await press("Journal");
+    await expect.element(page.getByRole("button", { name: "Open thread Live One" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Open thread Live Two" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Open thread Old name" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Open thread Agent" })).toBeVisible();
+    expect(row("a").textContent).not.toContain("t3-thread://");
+    await press("Open thread Live One");
+    await press("Open thread Live Two");
+    await press("Open thread Old name");
+    await press("Open thread Agent");
+    expect(opened).toEqual(["live-1", "live-2", "gone-1", "gone-2"]);
+  });
+
+  it("does not hand a cross-environment link to the same-environment opener", async () => {
+    const opened: Array<string> = [];
+    await using _screen = await mount({
+      todos: [
+        todo("a", {
+          journal: [entry("<t3-thread://v2/environment-elsewhere/remote-1> ended")],
+        }),
+      ],
+      threadTitles: new Map([["remote-1", "Local namesake"]]),
+      onOpenThread: (threadId) => opened.push(threadId),
+    });
+    await expect.element(page.getByRole("button", { name: "Open thread Agent" })).toBeVisible();
+    expect(last("a").textContent).toBe("Agent ended");
+    await press("Open thread Agent");
+    expect(opened).toEqual([]);
+  });
+});
+
 describe("todo list", () => {
   it("renders each status with its glyph, strikes done ones and mutes dropped ones", async () => {
     await using _screen = await mount({

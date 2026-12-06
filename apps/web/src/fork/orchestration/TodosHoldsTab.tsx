@@ -4,6 +4,7 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import {
   AuthOrchestrationOperateScope,
+  type EnvironmentId,
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -21,7 +22,7 @@ import {
   SquareCheckIcon,
   SquareIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { Fragment, useState } from "react";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -42,6 +43,8 @@ import {
   holdSections,
   holdTarget,
   recentJournal,
+  resolveJournalThreadLink,
+  splitThreadLinkSegments,
   todosForThread,
 } from "./holds";
 import { AgentQuestions } from "./AgentQuestions";
@@ -80,12 +83,13 @@ function useOpenThread(
 ) {
   const trigger = useSideThreadTrigger();
   const navigate = useNavigate();
-  return (threadId: ThreadId) =>
-    onOpenThread !== undefined
+  return (threadId: ThreadId, linkEnvironmentId?: EnvironmentId) => {
+    const environmentId = linkEnvironmentId ?? shown.environmentId;
+    return onOpenThread !== undefined && environmentId === shown.environmentId
       ? { onClick: () => onOpenThread(threadId) }
       : trigger((intent) =>
           openSideThread({
-            threadRef: scopeThreadRef(shown.environmentId, threadId),
+            threadRef: scopeThreadRef(environmentId, threadId),
             panelRef,
             intent,
             navigate: (target) =>
@@ -95,9 +99,45 @@ function useOpenThread(
               }),
           }),
         );
+  };
 }
 
 type OpenThread = ReturnType<typeof useOpenThread>;
+
+function JournalText({
+  text,
+  shown,
+  threadTitles,
+  openThread,
+}: {
+  readonly text: string;
+  readonly shown: ScopedThreadRef;
+  readonly threadTitles: ReadonlyMap<string, string>;
+  readonly openThread: OpenThread;
+}) {
+  let position = 0;
+  return splitThreadLinkSegments(text).map((segment) => {
+    const key = position++;
+    if (segment.kind === "text") return <Fragment key={key}>{segment.text}</Fragment>;
+    const resolved = resolveJournalThreadLink(
+      segment.link,
+      segment.label,
+      shown.environmentId,
+      threadTitles,
+    );
+    return (
+      <button
+        key={key}
+        type="button"
+        className="inline-block max-w-40 truncate rounded-full border px-1.5 align-bottom text-xs text-foreground hover:bg-accent/50"
+        aria-label={`Open thread ${resolved.label}`}
+        {...openThread(resolved.threadRef.threadId, resolved.threadRef.environmentId)}
+      >
+        {resolved.label}
+      </button>
+    );
+  });
+}
 
 interface Actions {
   readonly busy: boolean;
@@ -138,12 +178,16 @@ function Disclosure({
 function TodoRow({
   todo,
   flags,
+  shown,
+  threadTitles,
   titleOf,
   openThread,
   actions,
 }: {
   readonly todo: TodoItem;
   readonly flags: ReadonlyArray<FlagView>;
+  readonly shown: ScopedThreadRef;
+  readonly threadTitles: ReadonlyMap<string, string>;
   readonly titleOf: (threadId: string) => string;
   readonly openThread: OpenThread;
   readonly actions: Actions;
@@ -261,15 +305,28 @@ function TodoRow({
             />
           ) : null}
           {journalOpen ? (
-            <ul aria-label="Journal" className="flex flex-col gap-0.5">
+            <ul aria-label="Journal" className="flex min-w-0 flex-1 flex-col gap-0.5">
               {journal.map((entry) => (
-                <li key={`${entry.at}:${entry.text}`}>
-                  {entry.by} · {entry.text}
+                <li key={`${entry.at}:${entry.text}`} className="break-words">
+                  {entry.by} ·{" "}
+                  <JournalText
+                    text={entry.text}
+                    shown={shown}
+                    threadTitles={threadTitles}
+                    openThread={openThread}
+                  />
                 </li>
               ))}
             </ul>
           ) : (
-            <span data-umcode-journal-last>{last.text}</span>
+            <span data-umcode-journal-last className="min-w-0 flex-1 break-words">
+              <JournalText
+                text={last.text}
+                shown={shown}
+                threadTitles={threadTitles}
+                openThread={openThread}
+              />
+            </span>
           )}
         </div>
       )}
@@ -347,6 +404,7 @@ function TodoList({
   todos,
   flags,
   shown,
+  threadTitles,
   titleOf,
   openThread,
   actions,
@@ -354,6 +412,7 @@ function TodoList({
   readonly todos: ReadonlyArray<TodoItem>;
   readonly flags: ReadonlyArray<FlagView>;
   readonly shown: ScopedThreadRef;
+  readonly threadTitles: ReadonlyMap<string, string>;
   readonly titleOf: (threadId: string) => string;
   readonly openThread: OpenThread;
   readonly actions: Actions;
@@ -365,6 +424,8 @@ function TodoList({
       key={todo.id}
       todo={todo}
       flags={flags}
+      shown={shown}
+      threadTitles={threadTitles}
       titleOf={titleOf}
       openThread={openThread}
       actions={actions}
@@ -688,6 +749,7 @@ export function TodosHoldsTab({
         todos={todos}
         flags={flags}
         shown={shown}
+        threadTitles={threadTitles}
         titleOf={titleOf}
         openThread={openThread}
         actions={actions}

@@ -1,3 +1,5 @@
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { formatThreadLink, type ThreadLink } from "@t3tools/shared/threadLinks";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -10,6 +12,8 @@ import {
   holdTarget,
   planBadgeCount,
   recentJournal,
+  resolveJournalThreadLink,
+  splitThreadLinkSegments,
   todosBadgeCount,
   todosForThread,
 } from "./holds";
@@ -246,5 +250,138 @@ describe("flags", () => {
     expect(
       findFlag(flags, { threadId: "root", kind: "needs_recheck", todoId: "z" }),
     ).toBeUndefined();
+  });
+});
+
+describe("journal thread links", () => {
+  const env = "environment-local" as EnvironmentId;
+  const other = "environment-other" as EnvironmentId;
+  const encodedId =
+    "thread:delegated-task:command%3Amcp%3Aabc%3Adelegate-task%3Aumcode-1" as ThreadId;
+  const decodedId = "thread:delegated-task:command:mcp:abc:delegate-task:umcode-1" as ThreadId;
+  const v2 = (environmentId: EnvironmentId, threadId: ThreadId) =>
+    `t3-thread://v2/${environmentId}/${threadId}`;
+  const link = (threadId: ThreadId, environmentId: EnvironmentId | null = env): ThreadLink => ({
+    environmentId,
+    threadId,
+  });
+
+  describe("splitThreadLinkSegments", () => {
+    it("returns plain text as a single segment", () => {
+      expect(splitThreadLinkSegments("owner ended completed")).toEqual([
+        { kind: "text", text: "owner ended completed" },
+      ]);
+    });
+
+    it("splits a server-emitted autolink out of its sentence, keeping the literal id", () => {
+      const text = `owner <${v2(env, encodedId)}> ended completed`;
+      expect(splitThreadLinkSegments(text)).toEqual([
+        { kind: "text", text: "owner " },
+        { kind: "thread", link: link(encodedId), label: undefined },
+        { kind: "text", text: " ended completed" },
+      ]);
+    });
+
+    it("keeps a markdown link's own label", () => {
+      expect(
+        splitThreadLinkSegments(`see ${formatThreadLink(link("t-1" as ThreadId), "Old")}`),
+      ).toEqual([
+        { kind: "text", text: "see " },
+        { kind: "thread", link: link("t-1" as ThreadId), label: "Old" },
+      ]);
+    });
+
+    it("splits several links in one line", () => {
+      const text = `<${v2(env, "a" as ThreadId)}> then <${v2(env, "b" as ThreadId)}>`;
+      expect(splitThreadLinkSegments(text).map((segment) => segment.kind)).toEqual([
+        "thread",
+        "text",
+        "thread",
+      ]);
+    });
+
+    it("leaves a code-spanned link as literal text", () => {
+      const text = `run \`<${v2(env, "a" as ThreadId)}>\` now`;
+      expect(splitThreadLinkSegments(text)).toEqual([{ kind: "text", text }]);
+    });
+
+    it("survives text that already holds the sentinel", () => {
+      const text = `\u0000t3tl <${v2(env, "a" as ThreadId)}> \u0000t3tlx`;
+      expect(splitThreadLinkSegments(text)).toEqual([
+        { kind: "text", text: "\u0000t3tl " },
+        { kind: "thread", link: link("a" as ThreadId), label: undefined },
+        { kind: "text", text: " \u0000t3tlx" },
+      ]);
+    });
+  });
+
+  describe("resolveJournalThreadLink", () => {
+    it("matches the id as written first", () => {
+      const titles = new Map([
+        [encodedId, "Written"],
+        [decodedId, "Decoded"],
+      ]);
+      expect(resolveJournalThreadLink(link(encodedId), undefined, env, titles)).toEqual({
+        threadRef: { environmentId: env, threadId: encodedId },
+        label: "Written",
+      });
+    });
+
+    it("falls back to the percent-decoded id", () => {
+      expect(
+        resolveJournalThreadLink(
+          link(encodedId),
+          undefined,
+          env,
+          new Map([[decodedId, "Decoded"]]),
+        ),
+      ).toEqual({ threadRef: { environmentId: env, threadId: decodedId }, label: "Decoded" });
+    });
+
+    it("lets the live title override a stale label", () => {
+      expect(
+        resolveJournalThreadLink(link("t-1" as ThreadId), "Old", env, new Map([["t-1", "Live"]])),
+      ).toMatchObject({ label: "Live" });
+    });
+
+    it("falls back to the markdown label, then to Agent", () => {
+      const titles = new Map<string, string>();
+      expect(resolveJournalThreadLink(link("t-1" as ThreadId), " Old ", env, titles)).toEqual({
+        threadRef: { environmentId: env, threadId: "t-1" },
+        label: "Old",
+      });
+      expect(resolveJournalThreadLink(link("t-1" as ThreadId), undefined, env, titles).label).toBe(
+        "Agent",
+      );
+    });
+
+    it("ignores a blank title", () => {
+      expect(
+        resolveJournalThreadLink(link("t-1" as ThreadId), "Old", env, new Map([["t-1", "  "]]))
+          .label,
+      ).toBe("Old");
+    });
+
+    it("uses the shown environment for a v1 link", () => {
+      expect(
+        resolveJournalThreadLink(
+          link("t-1" as ThreadId, null),
+          undefined,
+          env,
+          new Map([["t-1", "T"]]),
+        ),
+      ).toEqual({ threadRef: { environmentId: env, threadId: "t-1" }, label: "T" });
+    });
+
+    it("keeps a cross-environment link's own environment and never reads local titles", () => {
+      expect(
+        resolveJournalThreadLink(
+          link("t-1" as ThreadId, other),
+          undefined,
+          env,
+          new Map([["t-1", "Local"]]),
+        ),
+      ).toEqual({ threadRef: { environmentId: other, threadId: "t-1" }, label: "Agent" });
+    });
   });
 });
