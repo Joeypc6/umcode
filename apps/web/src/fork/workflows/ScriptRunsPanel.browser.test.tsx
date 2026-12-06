@@ -624,7 +624,7 @@ describe("Scripts tab", () => {
     await using screen = await mount();
     await selectTab(/^Scripts 1$/);
     await expect.poll(() => stub.streamsOpened).toBe(1);
-    await selectTab(/^Agents/);
+    await selectTab(/^Tree/);
     await expect.poll(() => stub.streamsCancelled).toBe(1);
     await selectTab(/^Scripts 1$/);
     await expect.poll(() => stub.streamsOpened).toBe(2);

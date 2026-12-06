@@ -47,6 +47,7 @@ export interface RoleView {
 export interface CatalogRole extends RoleView {
   readonly base: string | null;
   readonly upstreamRole: "implementation" | "research" | "review" | "design" | "test" | "general";
+  readonly canDelegate: boolean;
 }
 
 export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
@@ -58,6 +59,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     upstreamRole: "implementation",
     glyph: "hammer",
     tint: "blue",
+    canDelegate: false,
   },
   {
     slug: "speccer",
@@ -67,6 +69,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     upstreamRole: "design",
     glyph: "pencil-ruler",
     tint: "violet",
+    canDelegate: false,
   },
   {
     slug: "reviewer",
@@ -76,6 +79,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     upstreamRole: "review",
     glyph: "scan-eye",
     tint: "amber",
+    canDelegate: false,
   },
   {
     slug: "high-reasoning-implementer",
@@ -85,6 +89,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     upstreamRole: "implementation",
     glyph: "brain-circuit",
     tint: "indigo",
+    canDelegate: false,
   },
   {
     slug: "spec-reviewer",
@@ -94,6 +99,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     upstreamRole: "review",
     glyph: "file-search",
     tint: "orange",
+    canDelegate: false,
   },
   {
     slug: "researcher",
@@ -103,6 +109,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     upstreamRole: "research",
     glyph: "telescope",
     tint: "cyan",
+    canDelegate: false,
   },
   {
     slug: "tester",
@@ -112,6 +119,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     upstreamRole: "test",
     glyph: "flask-conical",
     tint: "emerald",
+    canDelegate: false,
   },
   {
     slug: "lead",
@@ -121,6 +129,7 @@ export const ROLE_CATALOG: ReadonlyArray<CatalogRole> = [
     upstreamRole: "general",
     glyph: "users-round",
     tint: "slate",
+    canDelegate: true,
   },
 ];
 
