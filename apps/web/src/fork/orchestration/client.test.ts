@@ -1379,30 +1379,35 @@ describe("phase 3 wire schemas", () => {
     expect(decodes(FlagView, { ...FLAG, kind: "other" })).toBe(false);
     expect(decodes(HoldsView, HOLDS)).toBe(true);
     expect(decodes(TreeNode, { ...NODE, flags: [{ kind: "needs_recheck" }] })).toBe(true);
-    expect(
-      decodes(TreeNode, {
-        ...NODE,
-        flags: [{ kind: "worker_bloat", tokens: 412_000, items: 183 }],
-      }),
-    ).toBe(true);
+    const bloatNode = {
+      ...NODE,
+      flags: [{ kind: "worker_bloat", tokens: 412_000, items: 183 }],
+    };
+    const bloatFlag = {
+      ...FLAG,
+      kind: "worker_bloat",
+      episode: "b1",
+      detail: { tokens: 412_000, items: 183, message: "412k tokens · 183 items" },
+    };
+    expect(decodes(TreeNode, bloatNode)).toBe(true);
     expect(decodes(TreeNode, { ...NODE, flags: [{ kind: "worker_bloat", items: 1.5 }] })).toBe(
       false,
     );
-    expect(
-      decodes(FlagView, {
-        ...FLAG,
-        kind: "worker_bloat",
-        episode: "b1",
-        detail: { tokens: 412_000, items: 183, message: "412k tokens · 183 items" },
-      }),
-    ).toBe(true);
+    expect(decodes(FlagView, bloatFlag)).toBe(true);
     const ops = decodeOps({
       version: 1,
       mode: MODE,
       summary: { active: 0, activeScripts: 0, holds: 4 },
-      tree: [],
+      tree: [bloatNode],
+      flags: [bloatFlag],
     });
     expect(ops.summary.holds).toBe(4);
+    expect(ops.tree[0]?.flags[0]).toEqual({ kind: "worker_bloat", tokens: 412_000, items: 183 });
+    expect(ops.flags?.[0]?.detail).toEqual({
+      tokens: 412_000,
+      items: 183,
+      message: "412k tokens · 183 items",
+    });
   });
 });
 

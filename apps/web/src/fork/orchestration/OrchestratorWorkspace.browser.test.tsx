@@ -8,6 +8,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 
 import { act, render } from "../../../test/render";
+import { SharedTooltipProvider } from "~/components/ui/shared-tooltip";
 import { SidebarProvider } from "~/components/ui/sidebar";
 import { ToastProvider } from "~/components/ui/toast";
 import type { DraftId } from "~/composerDraftStore";
@@ -409,17 +410,19 @@ const clickElement = async (el: Element | null) => {
 };
 
 const workspace = (rootId: string, initialFocusThreadId: string | null = null) => (
-  <ToastProvider>
-    <SidebarProvider>
-      <OrchestratorWorkspace
-        key={rootId}
-        shown={ref(rootId)}
-        root={ref(rootId)}
-        initialFocusThreadId={initialFocusThreadId}
-        background={false}
-      />
-    </SidebarProvider>
-  </ToastProvider>
+  <SharedTooltipProvider>
+    <ToastProvider>
+      <SidebarProvider>
+        <OrchestratorWorkspace
+          key={rootId}
+          shown={ref(rootId)}
+          root={ref(rootId)}
+          initialFocusThreadId={initialFocusThreadId}
+          background={false}
+        />
+      </SidebarProvider>
+    </ToastProvider>
+  </SharedTooltipProvider>
 );
 
 describe("OrchestratorWorkspace", () => {

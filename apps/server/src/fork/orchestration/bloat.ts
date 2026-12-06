@@ -192,7 +192,6 @@ export const sweepBloat = Effect.fn("OrchBloat.sweep")(function* (
   liveIds: ReadonlySet<string>,
 ) {
   const store = yield* OrchStore;
-  const touched = new Set<string>();
   for (const flag of yield* store.todos.openFlags(null)) {
     if (flag.kind !== "worker_bloat") continue;
     const kept = keep.get(flag.threadId);
@@ -209,9 +208,8 @@ export const sweepBloat = Effect.fn("OrchBloat.sweep")(function* (
         });
       }),
     );
-    touched.add(flag.threadId);
+    yield* publishTodoChange(store, flag.threadId).pipe(Effect.ignore);
   }
-  for (const threadId of touched) yield* publishTodoChange(store, threadId).pipe(Effect.ignore);
   for (const { key } of yield* store.metaWithPrefix(CTX_PREFIX)) {
     if (!liveIds.has(key.slice(CTX_PREFIX.length))) yield* store.deleteMeta(key);
   }
