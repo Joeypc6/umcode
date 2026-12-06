@@ -130,7 +130,11 @@ function renderBrandIcons(repoRoot, isNightly) {
     renderPng(tools, ch.svg, png192, 192);
     renderPng(tools, ch.svg, png512, 512);
     renderIco(tools, [png16, png32], NodePath.join(base, ch.files.favIco));
-    renderIco(tools, [png16, png32, png192], NodePath.join(base, ch.files.winIco));
+    // electron-builder's Windows packager rejects .ico files smaller than 256x256.
+    const png256 = NodePath.join(base, `.win-ico-256-${NodePath.basename(ch.files.winIco)}.png`);
+    renderPng(tools, ch.svg, png256, 256);
+    renderIco(tools, [png16, png32, png192, png256], NodePath.join(base, ch.files.winIco));
+    NodeFS.rmSync(png256, { force: true });
   }
 
   NodeFS.copyFileSync(prodSvg, NodePath.join(repoRoot, "assets/prod/logo.svg"));
