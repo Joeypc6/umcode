@@ -9,9 +9,11 @@ const FORK_REPO_URL = "https://github.com/UMCEKO/umcode";
 const UNOFFICIAL_NOTICE = "Unofficial fork based on the T3 Code source code";
 const UNOFFICIAL_NOTICE_LOWER = "unofficial fork based on the T3 Code source code";
 
+const IS_WINDOWS = process.platform === "win32";
+
 function commandExists(cmd) {
   try {
-    NodeChildProcess.execFileSync("which", [cmd], { stdio: "ignore" });
+    NodeChildProcess.execFileSync(IS_WINDOWS ? "where" : "which", [cmd], { stdio: "ignore" });
     return true;
   } catch {
     return false;
@@ -20,7 +22,13 @@ function commandExists(cmd) {
 
 function resolveImageTools() {
   const rsvg = commandExists("rsvg-convert") ? "rsvg-convert" : null;
-  const magick = commandExists("magick") ? "magick" : commandExists("convert") ? "convert" : null;
+  // On Windows, `convert` resolves to System32\convert.exe (the FAT-to-NTFS disk
+  // converter), not ImageMagick, so only ImageMagick 7's `magick` is accepted there.
+  const magick = commandExists("magick")
+    ? "magick"
+    : !IS_WINDOWS && commandExists("convert")
+      ? "convert"
+      : null;
   if (!magick && !rsvg) {
     throw new Error("Need ImageMagick (magick/convert) or rsvg-convert to render Umcode icons.");
   }
@@ -130,7 +138,11 @@ function renderBrandIcons(repoRoot, isNightly) {
     renderPng(tools, ch.svg, png192, 192);
     renderPng(tools, ch.svg, png512, 512);
     renderIco(tools, [png16, png32], NodePath.join(base, ch.files.favIco));
-    renderIco(tools, [png16, png32, png192], NodePath.join(base, ch.files.winIco));
+    // electron-builder's Windows packager rejects .ico files smaller than 256x256.
+    const png256 = NodePath.join(base, `.win-ico-256-${NodePath.basename(ch.files.winIco)}.png`);
+    renderPng(tools, ch.svg, png256, 256);
+    renderIco(tools, [png16, png32, png192, png256], NodePath.join(base, ch.files.winIco));
+    NodeFS.rmSync(png256, { force: true });
   }
 
   NodeFS.copyFileSync(prodSvg, NodePath.join(repoRoot, "assets/prod/logo.svg"));
