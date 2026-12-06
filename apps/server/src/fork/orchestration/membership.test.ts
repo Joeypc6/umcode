@@ -51,6 +51,7 @@ import {
   negativeSize,
   putRoot,
   resetForTests,
+  setMemberRole,
   walkToRoot,
   type ThreadFacts,
 } from "./membershipCache.ts";
@@ -2115,55 +2116,35 @@ const reserveRole = (requestKey: string, roleSlug: string | null) =>
     reviewSubject: null,
   });
 
-const allowRoleless = Effect.gen(function* () {
-  const store = yield* OrchStore;
-  const mode = yield* store.getMode("root");
-  applyMode(
-    yield* store.putMode(
-      "root",
-      { enabled: true, unassignedCanDelegate: true, source: "owner" },
-      mode!.revision,
-    ),
-  );
-});
-
 it.effect(
-  "resolves a child reserved as a worker role as a worker before its reservation binds",
+  "keeps an existing role-less worker role-less while a sibling's lead reservation is live",
   () => {
     const world = new FakeWorld();
     world.add("root");
-    world.child("root", "kid", "task-kid");
-    world.child("root", "other", "task-other");
+    world.child("root", "plain", "task-plain");
     return Effect.gen(function* () {
-      yield* allowRoleless;
-      yield* reserveRole("command:implementer", "implementer");
-      yield* resolveMembership("kid");
-      expect(membershipOf("kid")?.roleSlug).toBe("implementer");
-      expect(agentPolicyOf("kid")?.kind).toBe("worker");
-      expect(effectiveCanDelegate("kid")).toBe(false);
-    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
-  },
-);
-
-it.effect(
-  "stays restrictive while several delegations are in flight, and role-less without one",
-  () => {
-    const world = new FakeWorld();
-    world.add("root");
-    world.child("root", "kid", "task-kid");
-    world.child("root", "free", "task-free");
-    return Effect.gen(function* () {
-      yield* allowRoleless;
-      yield* resolveMembership("free");
-      expect(agentPolicyOf("free")?.kind).toBe("lead");
+      yield* resolveMembership("plain");
       yield* reserveRole("command:lead", "lead");
-      yield* reserveRole("command:implementer", "implementer");
-      yield* resolveMembership("kid");
-      expect(membershipOf("kid")?.roleSlug).toBe("implementer");
-      expect(effectiveCanDelegate("kid")).toBe(false);
+      yield* resolveMembership("plain");
+      expect(membershipOf("plain")?.roleSlug).toBeNull();
+      expect(agentPolicyOf("plain")?.kind).toBe("worker");
+      expect(effectiveCanDelegate("plain")).toBe(false);
     }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
   },
 );
+
+it.effect("clears a cached role that the stored member no longer carries", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  world.child("root", "kid", "task-kid");
+  return Effect.gen(function* () {
+    yield* resolveMembership("kid");
+    setMemberRole("kid", "lead");
+    expect(membershipOf("kid")?.roleSlug).toBe("lead");
+    yield* resolveMembership("kid");
+    expect(membershipOf("kid")?.roleSlug).toBeNull();
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
 
 it.effect("reads persisted roles when the cache loads, before any background refresh", () => {
   const world = new FakeWorld();

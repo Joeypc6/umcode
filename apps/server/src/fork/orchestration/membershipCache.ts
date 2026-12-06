@@ -112,19 +112,44 @@ export const replaceCache = (
       roleSlug: null,
     });
   }
-  for (const [id, membership] of nextMembers) members.set(id, membership);
+  for (const [id, membership] of nextMembers) members.set(id, withPendingRole(id, membership));
   for (const [runId, origin] of nextWorkers) workerRows.set(runId, origin);
   negative.clear();
 };
 
+/** Roles of local delegations launching now, by the child thread id its command derives. */
+const pendingRoles = new Map<string, string>();
+
+/** Lets the child's first lookup see its role before the follower or the delegate binds it. */
+export const bindPendingRole = (threadId: string, roleSlug: string | null): void => {
+  if (roleSlug === null) return;
+  pendingRoles.set(threadId, roleSlug);
+  const known = members.get(threadId);
+  if (known !== undefined && known.kind !== "root") {
+    members.set(threadId, { ...known, roleSlug });
+  }
+};
+
+export const clearPendingRole = (threadId: string): void => {
+  pendingRoles.delete(threadId);
+};
+
+const withPendingRole = (threadId: string, membership: Membership): Membership => {
+  const pending = pendingRoles.get(threadId);
+  return membership.kind === "subagent" && membership.roleSlug === null && pending !== undefined
+    ? { ...membership, roleSlug: pending }
+    : membership;
+};
+
 export const putMember = (threadId: string, membership: Membership): void => {
-  members.set(threadId, membership);
+  members.set(threadId, withPendingRole(threadId, membership));
   negative.delete(threadId);
 };
 
 export const setMemberRole = (threadId: string, roleSlug: string | null): void => {
   const known = members.get(threadId);
-  if (known !== undefined && known.kind !== "root") members.set(threadId, { ...known, roleSlug });
+  if (known === undefined || known.kind === "root") return;
+  members.set(threadId, withPendingRole(threadId, { ...known, roleSlug }));
 };
 
 export const putRoot = (rootThreadId: string, mode: RootMode): void => {
@@ -515,5 +540,6 @@ export const resetForTests = (): void => {
   negative.clear();
   admittedWorkers.clear();
   workerRows.clear();
+  pendingRoles.clear();
   pendingUpserts.length = 0;
 };

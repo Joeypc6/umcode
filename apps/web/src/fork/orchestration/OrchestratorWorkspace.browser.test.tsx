@@ -127,6 +127,11 @@ const modeFor = (threadId: string) => ({
   unassignedCanDelegate: false,
 });
 
+const withoutDelegation = ({
+  unassignedCanDelegate: _unassigned,
+  ...rest
+}: ReturnType<typeof modeFor>) => rest;
+
 interface Stub {
   modes: {
     roots: Array<{
@@ -149,6 +154,7 @@ interface Stub {
   cancels: Array<string>;
   cancelReply: { status: number; body: object };
   cancelHold: Promise<void> | undefined;
+  legacyMode: boolean;
   pushModes: (event: object) => void;
 }
 
@@ -211,6 +217,7 @@ function installStub(rootId: string): Stub & Disposable {
     cancels: [],
     cancelReply: { status: 200, body: { version: 1, ok: true } },
     cancelHold: undefined,
+    legacyMode: false,
     pushModes: (event) =>
       modesController?.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`)),
   };
@@ -254,7 +261,7 @@ function installStub(rootId: string): Stub & Disposable {
       const threadId = decodeURIComponent(opsMatch[1]!);
       return json(200, {
         version: 1,
-        mode: modeFor(threadId),
+        mode: active.legacyMode ? withoutDelegation(modeFor(threadId)) : modeFor(threadId),
         summary: { active: 1, activeScripts: 0 },
         tree: active.tree,
         roles: {
@@ -1073,6 +1080,25 @@ describe("OrchestratorWorkspace", () => {
     expect(stub.puts).toEqual([
       { enabled: true, expectedRevision: 3, unassignedCanDelegate: true },
     ]);
+  });
+
+  it("disables the delegation toggle and sends nothing for it when the server omits the setting", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    stub.legacyMode = true;
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    await userEvent.click(page.getByRole("button", { name: "Orchestrator settings" }));
+    const toggle = page.getByRole("switch", { name: "Role-less children can delegate" });
+    await expect.element(toggle).toBeVisible();
+    await expect.element(toggle).toBeDisabled();
+    await expect.element(page.getByText(/This server is too old to set this/)).toBeVisible();
+    await userEvent.fill(page.getByLabelText(/^Max depth/), "2");
+    await userEvent.click(page.getByRole("button", { name: "Save settings" }));
+    await expect.element(page.getByText("Settings saved.")).toBeVisible();
+    expect(stub.puts).toEqual([{ enabled: true, expectedRevision: 3, maxDepth: 2 }]);
   });
 
   it("opens a Todos owner in the Tree stage instead of the right panel", async () => {

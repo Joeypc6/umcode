@@ -5,6 +5,7 @@ import {
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpDelegateTaskResult,
 } from "@t3tools/contracts";
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
@@ -42,7 +43,13 @@ import {
 } from "./instructions.ts";
 import { resolveMembership } from "./membership.ts";
 import { delegationRefusal, memberCanDelegate } from "./agentPolicy.ts";
-import { cachedMembership, putMember, rootModeOf } from "./membershipCache.ts";
+import {
+  bindPendingRole,
+  cachedMembership,
+  clearPendingRole,
+  putMember,
+  rootModeOf,
+} from "./membershipCache.ts";
 import {
   checkReviewLine,
   isReviewRole,
@@ -515,6 +522,10 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
           `${linkOf(blocked)} is being cancelled; this delegation was not started.`,
         );
       }
+      const childThreadId = remote
+        ? null
+        : derive.delegatedTaskThread({ commandId: CommandId.make(requestKey) });
+      if (childThreadId !== null) bindPendingRole(childThreadId, roleSlug);
       const exit = yield* Effect.exit(
         whileDispatching(
           slot.row,
@@ -550,6 +561,11 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
                       }),
                 }),
               ).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    if (childThreadId !== null) clearPendingRole(childThreadId);
+                  }),
+                ),
                 Effect.catch((error) =>
                   Effect.logWarning("Could not settle an orchestration reservation.", {
                     message: String(error),

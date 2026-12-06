@@ -259,15 +259,17 @@ function LimitFields({
         <span className="flex items-center gap-2">
           <Switch
             size="sm"
-            checked={role.canDelegate}
-            disabled={disabled}
+            checked={role.canDelegate ?? false}
+            disabled={disabled || role.canDelegate === undefined}
             aria-label={`Can delegate, ${role.label}`}
             onCheckedChange={(canDelegate) => void onSave({ canDelegate })}
           />
           Can delegate
         </span>
         <span className="text-muted-foreground">
-          Roles that can delegate may start their own subagents; others do the work themselves.
+          {role.canDelegate === undefined
+            ? "This server is too old to set this. Update it to change who can delegate."
+            : "Roles that can delegate may start their own subagents; others do the work themselves."}
         </span>
       </label>
     </div>

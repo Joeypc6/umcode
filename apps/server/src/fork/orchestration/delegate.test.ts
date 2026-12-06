@@ -1,4 +1,6 @@
 import { expect, it } from "@effect/vitest";
+import { CommandId, OrchestratorMcpFailure } from "@t3tools/contracts";
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import type {
   OrchestratorMcpDelegateTaskInput,
   OrchestratorMcpDelegateTaskResult,
@@ -14,7 +16,8 @@ import { lowerBarrier, raiseBarrier, sweep } from "./admission.ts";
 import { delegateRouted, forkDelegate } from "./delegate.ts";
 import { hasRoleGuidelines, MEMBER_TASK_LIMIT } from "./instructions.ts";
 import { applyMode } from "./membership.ts";
-import { putMember } from "./membershipCache.ts";
+import { adoptChain, membershipOf, putMember } from "./membershipCache.ts";
+import { agentPolicyOf } from "./agentPolicy.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
 import { layerMemory, OrchStore, OrchStoreError } from "./store.ts";
 
@@ -610,6 +613,16 @@ it.effect(
     for (const id of ["worker", "plain"]) fake.child("root", id, `task-${id}`);
     return Effect.gen(function* () {
       const store = yield* OrchStore;
+      yield* store.upsertMember({
+        threadId: "worker",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        roleSlug: "implementer",
+        roleSource: "orch_delegate",
+        source: "delegate",
+      });
       asMember("worker", "implementer");
       asMember("plain", null);
       const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
@@ -663,5 +676,73 @@ it.effect("tells a delegated worker role and a role-less child that they may not
     yield* delegateRouted(scopeOf("root"), input({ role: "general" }), runWith(seen));
     expect(seen[0]!.task).toContain("You may not delegate sub-tasks");
     expect(seen[1]!.task).toContain("You may not delegate sub-tasks");
+  }).pipe(Effect.provide(env(fake)));
+});
+
+const firstTurn = (next: OrchestratorMcpDelegateTaskInput) => {
+  const key = `command:mcp:ns:delegate-task:${encodeURIComponent(next.clientRequestId!)}`;
+  const id = derive.delegatedTaskThread({ commandId: CommandId.make(key) });
+  adoptChain(
+    [{ id, parent: "root", kind: "subagent", taskId: null, childRunId: null, origin: null }],
+    {
+      rootThreadId: "root",
+      depth: 0,
+      kind: "root",
+      parentThreadId: null,
+      roleSlug: null,
+    },
+  );
+  return { id, roleSlug: membershipOf(id)?.roleSlug, policy: agentPolicyOf(id)?.kind };
+};
+
+it.effect("gives each delegated child its own role on its very first turn", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const mode = yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+    applyMode(
+      yield* store.putMode(
+        "root",
+        { enabled: true, unassignedCanDelegate: true, source: "owner" },
+        mode.revision,
+      ),
+    );
+    const seen: Array<ReturnType<typeof firstTurn>> = [];
+    const launch = (next: OrchestratorMcpDelegateTaskInput) =>
+      Effect.sync(() => {
+        seen.push(firstTurn(next));
+        return resultOf(`task-${seen.length}`, `child-${seen.length}`);
+      });
+    yield* forkDelegate(scopeOf("root"), input({ role: "implementation" }), launch);
+    yield* forkDelegate(scopeOf("root"), input({ task: "Plan it" }), launch, { roleSlug: "lead" });
+    yield* forkDelegate(scopeOf("root"), input({ task: "Free" }), launch);
+    expect(seen.map((turn) => [turn.roleSlug, turn.policy])).toEqual([
+      ["implementer", "worker"],
+      ["lead", "lead"],
+      [null, "lead"],
+    ]);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("forgets the pending role of a delegation that failed to launch", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    let failed: ReturnType<typeof firstTurn> | undefined;
+    const launch = (next: OrchestratorMcpDelegateTaskInput) =>
+      Effect.suspend(() => {
+        failed = { id: firstTurn(next).id, roleSlug: undefined, policy: undefined };
+        return Effect.fail(new OrchestratorMcpFailure({ code: "invalid_request", message: "no" }));
+      });
+    yield* forkDelegate(scopeOf("root"), input({ role: "implementation" }), launch).pipe(
+      Effect.flip,
+    );
+    putMember(failed!.id, {
+      rootThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      parentThreadId: "root",
+      roleSlug: null,
+    });
+    expect(membershipOf(failed!.id)?.roleSlug).toBeNull();
   }).pipe(Effect.provide(env(fake)));
 });

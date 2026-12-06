@@ -963,6 +963,25 @@ describe("roles view", () => {
     expect(lastCall(stub)?.body).not.toHaveProperty("poolName");
   });
 
+  it("disables the delegation switch when the server omits canDelegate", async () => {
+    const withoutDelegate = ({ canDelegate: _canDelegate, ...rest }: any) => rest;
+    const { stub, screen } = await openRoles({
+      roles: [IMPLEMENTER, SPECCER, REVIEWER, SPEC_REVIEWER, TESTER].map(withoutDelegate),
+    });
+    using _s = stub;
+    await using _m = screen;
+    await clickButton("Limits for Reviewer");
+    const toggle = page.getByRole("switch", { name: "Can delegate, Reviewer" });
+    await expect.element(toggle).toBeDisabled();
+    await expect
+      .element(page.getByText(/This server is too old to set this/).first())
+      .toBeVisible();
+    const before = stub.calls.length;
+    await act(() => (toggle.element() as HTMLElement).click());
+    expect(stub.calls.filter((call) => call.method === "PUT")).toHaveLength(0);
+    expect(stub.calls).toHaveLength(before);
+  });
+
   const STALE = { status: 409, body: { error: "stale", message: "Stale.", currentRevision: 9 } };
   const CHANGED = "Changed elsewhere; reloaded.";
 

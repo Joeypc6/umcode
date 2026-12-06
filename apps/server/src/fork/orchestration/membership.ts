@@ -38,7 +38,7 @@ import { requestBubble } from "./bubbleUp.ts";
 import * as Bus from "./bus.ts";
 import { retargetQuestionsOf } from "./questions.ts";
 import { enqueueFailoverNote, intakeTurnError } from "./roles/intake.ts";
-import { loadRoles, roleRow } from "./roles/store.ts";
+import { loadRoles } from "./roles/store.ts";
 import {
   actionKey,
   awaitCancelRunner,
@@ -292,27 +292,6 @@ const workerOriginAuthoritative = Effect.fn("OrchMembership.workerOrigin")(funct
   return readWorkerOrigin(runId);
 });
 
-/** The role of a local delegation reserved but not yet bound to its child; restrictive when several are in flight. */
-const pendingReservedRole = Effect.fn("OrchMembership.pendingReservedRole")(function* (
-  rootThreadId: string,
-  parentThreadId: string,
-) {
-  const store = yield* OrchStore;
-  const roles = (yield* store.liveReservations(rootThreadId))
-    .filter(
-      (row) =>
-        row.kind === "local_delegate" &&
-        row.parentThreadId === parentThreadId &&
-        row.state === "reserved" &&
-        row.childThreadId === null,
-    )
-    .map((row) => row.roleSlug);
-  return (
-    roles.find((slug) => slug !== null && roleRow(slug)?.canDelegate !== true) ?? roles[0] ?? null
-  );
-});
-
-/** Authoritative, asynchronous membership: live shells and stores only, never the caches. */
 export const resolveMembership = Effect.fn("OrchMembership.resolve")(function* (threadId: string) {
   const store = yield* OrchStore;
   const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -356,12 +335,7 @@ export const resolveMembership = Effect.fn("OrchMembership.resolve")(function* (
       for (const upsert of upserts) {
         yield* store.upsertMember(toMemberUpsert(upsert, "fallback"));
         const stored = yield* store.getMember(upsert.threadId);
-        const role =
-          stored?.roleSlug ??
-          (upsert.kind === "subagent"
-            ? yield* pendingReservedRole(current, upsert.parentThreadId)
-            : null);
-        if (role !== null) setMemberRole(upsert.threadId, role);
+        setMemberRole(upsert.threadId, stored?.roleSlug ?? null);
       }
       const found = membershipOf(threadId);
       const row = yield* store.getMember(threadId);
@@ -429,10 +403,6 @@ const upsertChild = Effect.fn("OrchMembership.upsertChild")(function* (input: {
       input.source,
     ),
   );
-  const roleSlug =
-    input.kind === "subagent"
-      ? yield* pendingReservedRole(input.parent.rootThreadId, input.parentThreadId)
-      : null;
   input.defer(
     Effect.sync(() => {
       putMember(input.threadId, {
@@ -440,7 +410,7 @@ const upsertChild = Effect.fn("OrchMembership.upsertChild")(function* (input: {
         depth,
         kind: input.kind,
         parentThreadId: input.parentThreadId,
-        roleSlug,
+        roleSlug: null,
       });
       if (input.childRunId !== null && input.origin !== null) {
         registerWorkerRow(input.childRunId, input.origin);

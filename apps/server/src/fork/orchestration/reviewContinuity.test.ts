@@ -505,6 +505,8 @@ it.effect("checks only the caller's own children, local subagents and review rol
       depth: 1,
       kind: "subagent",
       taskId: "task-lead",
+      roleSlug: "lead",
+      roleSource: "orch_delegate",
       source: "delegate",
     });
     putMember("lead", {

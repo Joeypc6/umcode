@@ -1012,9 +1012,10 @@ function RuntimeLimitsForm({
   const [active, setActive] = useState(String(loaded.maxActive));
   const [quiet, setQuiet] = useState(String(minutesOf(loaded)));
   const [scripts, setScripts] = useState(loaded.scriptsForLeads);
-  const [unassigned, setUnassigned] = useState(loaded.unassignedCanDelegate);
+  const [unassigned, setUnassigned] = useState(loaded.unassignedCanDelegate ?? false);
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const unassignedSupported = baseline.unassignedCanDelegate !== undefined;
 
   const submit = async () => {
     const nextDepth = Number(depth);
@@ -1044,9 +1045,9 @@ function RuntimeLimitsForm({
       ...(activeChanged ? { maxActive: nextActive } : {}),
       ...(quietChanged ? { quietAfterMs: nextQuiet * 60_000 } : {}),
       ...(scripts === baseline.scriptsForLeads ? {} : { scriptsForLeads: scripts }),
-      ...(unassigned === baseline.unassignedCanDelegate
-        ? {}
-        : { unassignedCanDelegate: unassigned }),
+      ...(unassignedSupported && unassigned !== baseline.unassignedCanDelegate
+        ? { unassignedCanDelegate: unassigned }
+        : {}),
     };
     if (Object.keys(changes).length === 0) {
       setMessage("No changes to save.");
@@ -1129,8 +1130,17 @@ function RuntimeLimitsForm({
       </label>
       <label className="flex items-center justify-between gap-2 text-xs">
         <span>Role-less children can delegate</span>
-        <Switch checked={unassigned} disabled={!canOperate} onCheckedChange={setUnassigned} />
+        <Switch
+          checked={unassigned}
+          disabled={!canOperate || !unassignedSupported}
+          onCheckedChange={setUnassigned}
+        />
       </label>
+      {unassignedSupported ? null : (
+        <p className="text-xs text-muted-foreground">
+          This server is too old to set this. Update it to change who can delegate.
+        </p>
+      )}
       {message === null ? null : <p className="text-xs text-muted-foreground">{message}</p>}
       <Button size="sm" disabled={busy || !canOperate} onClick={() => void submit()}>
         {busy ? "Saving…" : "Save settings"}
