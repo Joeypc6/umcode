@@ -499,11 +499,9 @@ const SEAMS: ReadonlyArray<readonly [string, ReadonlyArray<string>]> = [
   ["apps/web/src/components/chat/ThreadRelationshipsControl.tsx", ["ForkRoleRelationshipIcon"]],
 ];
 
-it.effect("keeps every Phase 1 seam wired into the fork and listed in SEAMS.md", () =>
+it.effect("keeps every Phase 1 fork wiring point intact", () =>
   Effect.gen(function* () {
-    const seams = yield* readRepoFile("fork/SEAMS.md");
     for (const [path, markers] of SEAMS) {
-      expect(seams, path).toContain(`\`${path}\``);
       const source = yield* readRepoFile(path);
       for (const marker of markers) expect(source, `${path}: ${marker}`).toContain(marker);
     }

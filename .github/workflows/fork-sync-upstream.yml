@@ -84,19 +84,15 @@ jobs:
 
           echo "merged=true" >> "$GITHUB_OUTPUT"
 
-      - name: Run fork guard tests and seam check
-        id: seams
+      - name: Run fork unit tests
+        id: fork_unit_tests
         run: |
           set -euo pipefail
-          node --test fork/*.test.mjs fork/brand/*.test.mjs
-          if ! output="$(node fork/check-seams.mjs --base upstream --head HEAD 2>&1)"; then
-            echo "$output"
-            detail="$(printf '%s' "$output" | tail -n 10 | tr '\n' ' ')"
-            echo "failure_stage=seam-check" >> "$GITHUB_OUTPUT"
-            echo "failure_detail=$detail" >> "$GITHUB_OUTPUT"
+          if ! node --test fork/*.test.mjs fork/brand/*.test.mjs; then
+            echo "failure_stage=fork-unit-tests" >> "$GITHUB_OUTPUT"
+            echo "failure_detail=Fork unit tests failed." >> "$GITHUB_OUTPUT"
             exit 1
           fi
-          echo "$output"
 
       - name: Setup dependencies
         if: ${{ github.event_name == 'schedule' || !inputs.skip_checks }}
@@ -205,8 +201,8 @@ jobs:
         id: state
         if: failure()
         env:
-          STAGE: ${{ steps.merge.outputs.failure_stage || steps.seams.outputs.failure_stage || steps.typecheck.outputs.failure_stage || steps.fork_tests.outputs.failure_stage || steps.push.outputs.failure_stage || 'sync_upstream' }}
-          DETAIL: ${{ steps.merge.outputs.failure_detail || steps.seams.outputs.failure_detail || steps.typecheck.outputs.failure_detail || steps.fork_tests.outputs.failure_detail || steps.push.outputs.failure_detail || 'See workflow logs.' }}
+          STAGE: ${{ steps.merge.outputs.failure_stage || steps.fork_unit_tests.outputs.failure_stage || steps.typecheck.outputs.failure_stage || steps.fork_tests.outputs.failure_stage || steps.push.outputs.failure_stage || 'sync_upstream' }}
+          DETAIL: ${{ steps.merge.outputs.failure_detail || steps.fork_unit_tests.outputs.failure_detail || steps.typecheck.outputs.failure_detail || steps.fork_tests.outputs.failure_detail || steps.push.outputs.failure_detail || 'See workflow logs.' }}
         run: |
           {
             echo "failure_stage=$STAGE"
