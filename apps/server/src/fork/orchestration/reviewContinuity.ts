@@ -228,7 +228,7 @@ const FOOTER =
   "Different subject: t3_orch_delegate {role, subject}. Independent second opinion: t3_orch_delegate {role, freshReview:true, reason}.";
 
 const sendCall = (threadId: string, mode: "queue" | "steer", overflow: boolean, message: string) =>
-  `t3_thread_send(${JSON.stringify({
+  `t3_orch_send(${JSON.stringify({
     threadId,
     mode,
     message,
@@ -326,7 +326,7 @@ export const checkReviewLine = Effect.fn("OrchReview.check")(function* (line: Re
       _tag: "Refuse",
       message: `Reviewer continuity: a ${line.roleSlug} for this ${
         line.subject === null ? "work" : `subject "${line.subject}"`
-      } is being started. Wait for it, then send re-checks there with t3_thread_send.\n${FOOTER}`,
+      } is being started. Wait for it, then send re-checks there with t3_orch_send.\n${FOOTER}`,
     } as Verdict;
   }
   return {

@@ -925,7 +925,9 @@ describe("t3_orch_plan decision_add depth gate", () => {
           question: "Worker asks?",
         });
         expect(refused.isFailure).toBe(true);
-        expect(JSON.stringify(refused.result)).toContain("t3_orch_question ask_parent");
+        expect(JSON.stringify(refused.result)).toContain(
+          "Only the orchestration root and depth-1 leads add owner decisions. Ask your parent with t3_orch_ask_parent; it escalates if the owner must decide.",
+        );
         expect(
           (yield* invokePlan(LEAD, { action: "decision_add", planId, question: "Lead asks?" }))
             .isFailure,

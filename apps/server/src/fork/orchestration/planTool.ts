@@ -405,7 +405,7 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
       if (live === null) return yield* invalid(refusalText("t3_orch_plan"));
       if (!live.canAskUser) {
         return yield* invalid(
-          "Only the orchestration root and depth-1 leads add owner decisions. Ask your parent with t3_orch_question ask_parent; it escalates if the owner must decide.",
+          "Only the orchestration root and depth-1 leads add owner decisions. Ask your parent with t3_orch_ask_parent; it escalates if the owner must decide.",
         );
       }
       const question = yield* needs(input.question, "decision_add requires question.");

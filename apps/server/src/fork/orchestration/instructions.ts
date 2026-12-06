@@ -19,7 +19,8 @@ export const PHASE_TOOLS: ReadonlyArray<string> = [
   "t3_orch_tree",
   "t3_orch_plan",
   "t3_thread_read",
-  "t3_thread_send",
+  "t3_orch_send",
+  "t3_orch_ask_parent",
   "task_cancel",
   "t3_workflow_script",
   "t3_achat",
@@ -54,9 +55,9 @@ export const memberNote = (input: {
 const BRIEF_PREFIX = "\n\n[Umcode orchestration: you are depth ";
 
 const LEAD_BRIEF_TAIL =
-  "Questions: ask root with t3_orch_question ask_parent first; ask the owner only for owner-only decisions.";
+  "Questions: ask root with t3_orch_ask_parent first; ask the owner only for owner-only decisions.";
 const DEEP_BRIEF_TAIL =
-  "Questions go to your parent (t3_orch_question ask_parent), never the user; don't re-decide what's settled.";
+  "Questions go to your parent (t3_orch_ask_parent), never the user; don't re-decide what's settled.";
 
 /** The one line `forkDelegate` appends to a child's brief; at most 240 characters. */
 export const briefLine = (input: {
@@ -66,7 +67,7 @@ export const briefLine = (input: {
 }): string =>
   `${BRIEF_PREFIX}${input.childDepth} of ${input.maxDepth}. You ${
     input.canDelegate ? "may" : "may not"
-  } delegate sub-tasks. ${input.childDepth === 1 ? LEAD_BRIEF_TAIL : DEEP_BRIEF_TAIL}]`;
+  } delegate sub-tasks. ${input.childDepth === 1 && input.canDelegate ? LEAD_BRIEF_TAIL : DEEP_BRIEF_TAIL}]`;
 
 export const hasBriefLine = (task: string): boolean => task.includes(BRIEF_PREFIX);
 
@@ -190,7 +191,7 @@ export const promotionPassiveNote = (input: {
   fitLines(
     [
       `Orchestration Mode was switched on at ${input.at}; nothing was running.${
-        input.idle.length === 0 ? "" : " Idle children you can resume with t3_thread_send:"
+        input.idle.length === 0 ? "" : " Idle children you can resume with t3_orch_send:"
       }`,
     ],
     input.idle.map((child) => `- ${child.link} "${oneLine(child.title).slice(0, 40)}"`),
@@ -260,7 +261,7 @@ export const promotionStoppedNote = (input: {
       (agent) =>
         `- ${agent.link} "${oneLine(agent.title)}" (role ${agent.roleSlug ?? "none"}, depth ${agent.depth}${
           agent.taskId === null ? "" : `, taskId ${agent.taskId}`
-        }); resume with t3_thread_send on it`,
+        }); resume with t3_orch_send on it`,
     ),
     ...input.natives.map(
       (native) =>
@@ -285,7 +286,7 @@ export const promotionStoppedNote = (input: {
             input.settleSeconds,
           ),
         ]),
-    "You coordinate now. Resume what is worth keeping (t3_thread_send), re-shape the rest (t3_todos, t3_orch_plan, t3_orch_delegate), and task_cancel leftovers.",
+    "You coordinate now. Resume what is worth keeping (t3_orch_send), re-shape the rest (t3_todos, t3_orch_plan, t3_orch_delegate), and task_cancel leftovers.",
   ];
   return fitLines(head, lines, tail, PROMOTION_STOPPED_MAX_BYTES);
 };

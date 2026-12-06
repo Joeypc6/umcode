@@ -3680,29 +3680,42 @@ it.effect("a message waits for the worktree a launch is still preparing", () =>
   }).pipe(Effect.provide(Layer.mergeAll(layerTest, WorktreeSetupTracker.layer))),
 );
 
-const policyOf = (kind: "root" | "lead" | "worker") =>
+const POLICY_CASES = {
+  root: { kind: "root", depth: 0 },
+  lead1: { kind: "lead", depth: 1 },
+  leadN: { kind: "lead", depth: 2 },
+  worker: { kind: "worker", depth: 1 },
+} as const;
+
+const policyOf = (label: keyof typeof POLICY_CASES) =>
   makeAgentPolicy({
-    kind,
-    depth: kind === "root" ? 0 : 1,
+    ...POLICY_CASES[label],
     maxDepth: 3,
     scriptsForLeads: true,
     nativeTodos: false,
   });
 
+const WAKE_CLAUSES = {
+  root: "otherwise ask the user, then answer it",
+  lead1:
+    "otherwise ask root with t3_orch_ask_parent, and the owner only for an owner-only decision, then answer it",
+  leadN:
+    "otherwise ask your own parent with t3_orch_ask_parent, then answer it when the reply arrives; never ask the user directly",
+  worker:
+    "otherwise ask your own parent with t3_orch_ask_parent, then answer it when the reply arrives; never ask the user directly",
+} as const;
+
 it("words the question wake by the parent's agent policy", () => {
-  const upstream = "otherwise ask the user, then answer it";
-  assert.equal(DelegatedTaskQuestionReactor.questionWakeClause(null), upstream);
-  assert.equal(DelegatedTaskQuestionReactor.questionWakeClause(policyOf("root")), upstream);
-  for (const kind of ["lead", "worker"] as const) {
-    assert.notInclude(DelegatedTaskQuestionReactor.questionWakeClause(policyOf(kind)), "escalate");
-    assert.equal(
-      DelegatedTaskQuestionReactor.questionWakeClause(policyOf(kind)),
-      "otherwise ask your own parent with t3_orch_question ask_parent, then answer it when the reply arrives; never ask the user directly",
-    );
+  assert.equal(DelegatedTaskQuestionReactor.questionWakeClause(null), WAKE_CLAUSES.root);
+  for (const label of Object.keys(POLICY_CASES) as Array<keyof typeof POLICY_CASES>) {
+    const clause = DelegatedTaskQuestionReactor.questionWakeClause(policyOf(label));
+    assert.equal(clause, WAKE_CLAUSES[label]);
+    assert.notInclude(clause, "escalate");
+    assert.notInclude(clause, "t3_orch_question");
   }
 });
 
-it.effect.each(["root", "lead", "worker"] as const)(
+it.effect.each(["root", "lead1", "leadN", "worker"] as const)(
   "sends a %s parent the question wake for its policy",
   (kind) =>
     Effect.gen(function* () {
@@ -3777,12 +3790,7 @@ it.effect.each(["root", "lead", "worker"] as const)(
       const wake = (yield* projections.getThreadProjection(parentThreadId)).messages.find(
         (message) => message.notification !== undefined,
       );
-      assert.include(
-        wake?.text,
-        kind === "root"
-          ? "otherwise ask the user, then answer it."
-          : "otherwise ask your own parent with t3_orch_question ask_parent, then answer it when the reply arrives; never ask the user directly.",
-      );
+      assert.include(wake?.text, `${WAKE_CLAUSES[kind]}.`);
     }).pipe(
       Effect.provide(
         DelegatedTaskQuestionReactor.layer.pipe(

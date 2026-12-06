@@ -263,9 +263,27 @@ it("keeps the brief line within 240 characters at every depth and detects it", (
     }
   }
   expect(briefLine({ childDepth: 1, maxDepth: 3, canDelegate: true })).toContain(
-    "ask root with t3_orch_question",
+    "ask root with t3_orch_ask_parent",
   );
   expect(briefLine({ childDepth: 2, maxDepth: 3, canDelegate: true })).toContain("never the user");
+});
+
+it("gives a depth-1 worker the deep brief tail and a depth-1 lead the lead tail", () => {
+  const worker = briefLine({ childDepth: 1, maxDepth: 3, canDelegate: false });
+  expect(worker).toContain("Questions go to your parent (t3_orch_ask_parent), never the user");
+  expect(worker).not.toContain("ask root");
+  const lead = briefLine({ childDepth: 1, maxDepth: 3, canDelegate: true });
+  expect(lead).toContain("ask root with t3_orch_ask_parent first");
+  for (const line of [worker, lead]) {
+    expect(line.length).toBeLessThanOrEqual(240);
+    expect(line).not.toContain("t3_orch_question");
+  }
+});
+
+it("lists the intra-tree send and ask tools and no longer t3_thread_send", () => {
+  expect(PHASE_TOOLS).toContain("t3_orch_send");
+  expect(PHASE_TOOLS).toContain("t3_orch_ask_parent");
+  expect(PHASE_TOOLS).not.toContain("t3_thread_send");
 });
 
 it("keeps every note under the byte cap for every depth", () => {

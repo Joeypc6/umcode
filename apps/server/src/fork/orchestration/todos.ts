@@ -307,8 +307,8 @@ export interface UpsertInput {
   readonly front?: FrontInput | undefined;
 }
 
-const DEEP_OWNER_FRONT =
-  "At depth ≥ 2, owner questions go through your parent: t3_orch_question ask_parent. Park it with front parked if it waits on something else.";
+const OWNER_FRONT_REFUSAL =
+  "Only root and depth-1 leads raise owner fronts; ask your parent with t3_orch_ask_parent. Park it with front parked if it waits on something else.";
 
 export interface OwnerFrontOptions {
   readonly requireEnabledTree?: boolean;
@@ -339,7 +339,7 @@ const refuseOwnerFront = Effect.fn("OrchTodos.refuseOwnerFront")(function* (
     }
     return;
   }
-  if (!live.canAskUser) return yield* new TodoInvalid({ message: DEEP_OWNER_FRONT });
+  if (!live.canAskUser) return yield* new TodoInvalid({ message: OWNER_FRONT_REFUSAL });
 });
 
 /** Creates or edits a todo; a closed one is revived (the fronts rule). `front` makes or keeps it a front. */

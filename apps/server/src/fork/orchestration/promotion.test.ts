@@ -386,10 +386,10 @@ const flakyStore = (fails: { left: number }) =>
 
 const STOPPED_NOTE = [
   "[Umcode] Orchestration Mode is on. I stopped this thread and the 3 agents running under it:",
-  `- ${link(KID)} "Title ${KID}" (role reviewer, depth 1, taskId task-kid); resume with t3_thread_send on it`,
+  `- ${link(KID)} "Title ${KID}" (role reviewer, depth 1, taskId task-kid); resume with t3_orch_send on it`,
   '- (native claudeAgent Workflow) "Deep research": can\'t be resumed; re-delegate with t3_orch_delegate',
   "- (script) run run-1: stopped; start it again with t3_workflow_script",
-  "You coordinate now. Resume what is worth keeping (t3_thread_send), re-shape the rest (t3_todos, t3_orch_plan, t3_orch_delegate), and task_cancel leftovers.",
+  "You coordinate now. Resume what is worth keeping (t3_orch_send), re-shape the rest (t3_todos, t3_orch_plan, t3_orch_delegate), and task_cancel leftovers.",
 ].join("\n");
 
 const withActiveWork = (promo: PromoWorld) => {
@@ -490,7 +490,7 @@ it.effect("sends no message and no turn when nothing was running, and keeps a pa
     expect(row?.state).toBe("pending_passive");
     expect(new TextEncoder().encode(row!.noteText!).length).toBeLessThanOrEqual(600);
     expect(row!.noteText).toBe(
-      `Orchestration Mode was switched on at ${row!.createdAt}; nothing was running. Idle children you can resume with t3_thread_send:\n- ${link(KID)} "Title ${KID}"`,
+      `Orchestration Mode was switched on at ${row!.createdAt}; nothing was running. Idle children you can resume with t3_orch_send:\n- ${link(KID)} "Title ${KID}"`,
     );
     expect(barrierOver(ROOT)).toBeUndefined();
     const notes = yield* forkOrchestrationNotes(ROOT);

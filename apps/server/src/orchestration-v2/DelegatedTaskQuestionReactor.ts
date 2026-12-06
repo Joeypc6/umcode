@@ -24,7 +24,9 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 export const questionWakeClause = (policy: AgentPolicy.AgentPolicy | null) =>
   policy === null || policy.kind === "root"
     ? "otherwise ask the user, then answer it"
-    : "otherwise ask your own parent with t3_orch_question ask_parent, then answer it when the reply arrives; never ask the user directly";
+    : policy.canAskUser
+      ? "otherwise ask root with t3_orch_ask_parent, and the owner only for an owner-only decision, then answer it"
+      : "otherwise ask your own parent with t3_orch_ask_parent, then answer it when the reply arrives; never ask the user directly";
 
 export class DelegatedTaskQuestionReactor extends Context.Service<
   DelegatedTaskQuestionReactor,

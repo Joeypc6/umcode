@@ -128,7 +128,7 @@ const OrchDelegateInput = Schema.Struct({
       Schema.isPattern(/^[A-Za-z0-9#._:/ -]+$/),
     ).annotate({
       description:
-        "Reviewer roles: what is reviewed, such as pr-123 or lane:auth. A running or finished reviewer of the same subject is reused with t3_thread_send; a new subject starts a new reviewer.",
+        "Reviewer roles: what is reviewed, such as pr-123 or lane:auth. A running or finished reviewer of the same subject is reused with t3_orch_send; a new subject starts a new reviewer.",
     }),
   ),
   freshReview: Schema.optional(

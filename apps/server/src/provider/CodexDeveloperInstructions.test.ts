@@ -90,6 +90,51 @@ describe("Codex orchestration context", () => {
     NodeAssert.ok(!text("worker").includes("t3_orch_delegate"));
     NodeAssert.ok(!text("worker").includes("spawn_agent"));
   });
+
+  it("keeps the non-tree context byte-identical to main and tree text free of retired tools", async () => {
+    const sha = async (value: string) =>
+      Array.from(
+        new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))),
+        (byte) => byte.toString(16).padStart(2, "0"),
+      ).join("");
+    const orchestration = Object.entries(buildCodexAdditionalContext({ model: "gpt-6.1-sol" }))
+      .filter(([key]) => key.startsWith("t3_code_orchestration_"))
+      .map(([, entry]) => entry.value);
+    NodeAssert.deepEqual(await Promise.all(orchestration.map(sha)), [
+      "44b89045ef7b3a961f05077ef3764896e264d56cea607e4cd21bbd23e4d5302e",
+      "74c059dc589f2ae262039aad71fe9c5fa014368dad39f5202e774031248bb5e7",
+      "ac7bb65afd9126b9de59b27c3cf4643f702f3b0cbe65b99af149014fe6ec7597",
+    ]);
+
+    for (const [kind, depth] of [
+      ["root", 0],
+      ["lead", 1],
+      ["lead", 2],
+      ["worker", 1],
+      ["worker", 3],
+    ] as const) {
+      const policy = makeAgentPolicy({
+        kind,
+        depth,
+        maxDepth: 3,
+        scriptsForLeads: true,
+        nativeTodos: kind === "worker",
+      });
+      const text = Object.entries(
+        buildCodexAdditionalContext(
+          { model: "gpt-6.1-sol" },
+          { browser: false, device: false, agentPolicy: policy },
+        ),
+      )
+        .filter(([key]) => key.startsWith("t3_code_orchestration_"))
+        .map(([, entry]) => entry.value)
+        .join("\n");
+      NodeAssert.ok(!text.includes("t3_thread_wait"), `${kind}${depth}`);
+      NodeAssert.ok(!text.includes("t3_orch_question ask_parent"), `${kind}${depth}`);
+      NodeAssert.equal(text.includes("request_secret"), policy.canAskUser, `${kind}${depth}`);
+      if (kind !== "root") NodeAssert.ok(!text.includes("t3_thread_send"), `${kind}${depth}`);
+    }
+  });
 });
 
 describe("Codex device context", () => {

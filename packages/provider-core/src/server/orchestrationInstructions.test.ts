@@ -1,6 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 
-import { makeAgentPolicy } from "./agentPolicy.ts";
+import { makeAgentPolicy, type AgentPolicy } from "./agentPolicy.ts";
 import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
@@ -127,7 +127,53 @@ const policyFor = (kind: "root" | "lead" | "worker", depth: number) =>
     nativeTodos: kind === "worker",
   });
 
+const TIERS = {
+  root: policyFor("root", 0),
+  lead1: policyFor("lead", 1),
+  leadN: policyFor("lead", 2),
+  worker1: policyFor("worker", 1),
+  workerN: policyFor("worker", 3),
+} as const;
+
 const bytes = (text: string) => new TextEncoder().encode(text).length;
+const sha256 = async (text: string) =>
+  Array.from(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))),
+    (byte) => byte.toString(16).padStart(2, "0"),
+  ).join("");
+const sectionsOf = (policy: AgentPolicy | undefined) =>
+  t3CodeOrchestrationSections({ agentPolicy: policy });
+const textOf = (policy: AgentPolicy | undefined) => sectionsOf(policy).join("\n\n");
+const proxyOf = (policy?: AgentPolicy) =>
+  t3AcpPromptWithInstructions({
+    prompt: "x",
+    state: {
+      interactionMode: "default",
+      hasT3Mcp: true,
+      hasDeviceTools: false,
+      toolExposure: "deferred-proxy",
+    },
+    agentPolicy: policy,
+  });
+const proxyLine = (policy?: AgentPolicy) => {
+  const prompt = proxyOf(policy);
+  const start = prompt.indexOf("Deferred T3 tools");
+  return prompt.slice(start, prompt.indexOf("\n", start));
+};
+
+// sha256 and byte length of each section on main (5803e48ca5), without and with nativeSubagents.
+const MAIN_SECTIONS: Array<[number, string]> = [
+  [1197, "44b89045ef7b3a961f05077ef3764896e264d56cea607e4cd21bbd23e4d5302e"],
+  [1752, "74c059dc589f2ae262039aad71fe9c5fa014368dad39f5202e774031248bb5e7"],
+  [867, "ac7bb65afd9126b9de59b27c3cf4643f702f3b0cbe65b99af149014fe6ec7597"],
+];
+const MAIN_NATIVE_FIRST: [number, string] = [
+  1508,
+  "30987e5b81dd7b078848180c7e80c439a03c6ef7eb03c12410fcc6142a28b478",
+];
+const MAIN_FULL = "80def8505d5217e1606fe5ef54802df85e90a6a6d96205f1d9c7a35cd54bf1a9";
+const MAIN_PROXY =
+  "Deferred T3 tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any T3 tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it.";
 
 describe("T3 orchestration instructions by agent policy", () => {
   it("never steers non-members to native subagents unless asked", () => {
@@ -147,29 +193,98 @@ describe("T3 orchestration instructions by agent policy", () => {
     );
   });
 
-  it("keeps every section of every variant under Codex's 4,000-byte entry limit", () => {
-    for (const policy of [
-      undefined,
-      policyFor("root", 0),
-      policyFor("lead", 1),
-      policyFor("worker", 1),
-      policyFor("worker", 2),
-    ]) {
-      for (const section of t3CodeOrchestrationSections({ agentPolicy: policy })) {
+  it("keeps the non-tree text byte-identical to main", async () => {
+    const measured = async (sections: ReadonlyArray<string>) =>
+      Promise.all(
+        sections.map(async (section): Promise<[number, string]> => [
+          bytes(section),
+          await sha256(section),
+        ]),
+      );
+    assert.deepEqual(await measured(t3CodeOrchestrationSections()), MAIN_SECTIONS);
+    assert.deepEqual(
+      await measured(t3CodeOrchestrationSections({ agentPolicy: null })),
+      MAIN_SECTIONS,
+    );
+    assert.deepEqual(await measured(t3CodeOrchestrationSections({ nativeSubagents: true })), [
+      MAIN_NATIVE_FIRST,
+      MAIN_SECTIONS[1]!,
+      MAIN_SECTIONS[2]!,
+    ]);
+    assert.equal(await sha256(T3_CODE_ORCHESTRATION_INSTRUCTIONS), MAIN_FULL);
+    assert.equal(proxyLine(), MAIN_PROXY);
+    assert.equal(proxyLine(TIERS.root), MAIN_PROXY);
+  });
+
+  it("keeps every section of every tier under Codex's 4,000-byte entry limit", () => {
+    for (const policy of [undefined, ...Object.values(TIERS)]) {
+      for (const section of sectionsOf(policy)) {
         assert.isAtMost(bytes(section), 4000);
+      }
+    }
+    for (const section of sectionsOf(TIERS.root)) assert.isAtMost(bytes(section), 3200);
+  });
+
+  it("never tells a tree member to wait, or to use the retired ask_parent form", () => {
+    for (const tier of Object.values(TIERS)) {
+      for (const text of [textOf(tier), proxyOf(tier)]) {
+        assert.notInclude(text, "t3_thread_wait");
+        assert.notInclude(text, "t3_orch_question ask_parent");
+        assert.notInclude(text, "t3_thread_interrupt");
       }
     }
   });
 
-  it("tells the root to coordinate and delegate edits and heavy verification", () => {
-    const [section] = t3CodeOrchestrationSections({ agentPolicy: policyFor("root", 0) });
+  it("hides the outside-the-tree tools from leads and workers", () => {
+    for (const tier of [TIERS.lead1, TIERS.leadN, TIERS.worker1, TIERS.workerN]) {
+      for (const text of [textOf(tier), proxyLine(tier)]) {
+        for (const hidden of [
+          "t3_thread_send",
+          "t3_project_",
+          "schedule_task",
+          "t3_thread_launch",
+        ]) {
+          assert.notInclude(text, hidden);
+        }
+      }
+    }
+  });
+
+  it("offers request_secret only to members who can ask the user", () => {
+    for (const [name, tier] of Object.entries(TIERS)) {
+      const expected = tier.canAskUser;
+      assert.equal(textOf(tier).includes("request_secret"), expected, name);
+      assert.equal(proxyLine(tier).includes("request_secret"), expected, name);
+    }
+  });
+
+  it("gives leads and workers only the tool bullets they can use", () => {
+    for (const tier of [TIERS.lead1, TIERS.leadN, TIERS.worker1, TIERS.workerN]) {
+      const tools = sectionsOf(tier)[1]!;
+      assert.include(tools, "`t3_thread_read`");
+      assert.include(tools, "`link`");
+      assert.include(tools, "T3 tools may load late.");
+      for (const hidden of ["t3_environment_link", "t3_mcp_server_update", "t3_thread_organize"]) {
+        assert.notInclude(tools, hidden);
+      }
+    }
+    const [, rootTools] = sectionsOf(TIERS.root);
+    assert.include(rootTools, "`t3_thread_launch`");
+    assert.include(rootTools, "`request_secret`");
+    assert.include(rootTools, "`schedule_task`");
+  });
+
+  it("tells the root to give each feature to a lead and message its own agents with t3_orch_send", () => {
+    const [section] = sectionsOf(TIERS.root);
     for (const part of [
-      "Delegate implementation, code edits and heavy verification to subagents",
+      "Give each independent feature or task to its own lead (`t3_orch_delegate` role `lead`)",
+      "delegate straight to a worker role only for one small, single-area task",
       "quick reads and triage yourself",
-      "`t3_orch_delegate`",
       "`delegate_task` only for a specific model or a linked environment",
       "Native subagent and Workflow tools are off",
-      "`t3_thread_send` on its `childThreadId`",
+      "Message your own agents only with `t3_orch_send`: prefer your direct children",
+      "`t3_thread_send` is only for threads outside your tree",
+      "with `t3_orch_send` on its `childThreadId`",
       "`freshReview` with a `reason`",
       "`task_cancel`",
       "end your turn while delegates run",
@@ -179,11 +294,12 @@ describe("T3 orchestration instructions by agent policy", () => {
     ]) {
       assert.include(section, part);
     }
+    assert.notInclude(section, "ask_parent");
   });
 
   it("drops the contradicting generic bullets for every policy kind", () => {
-    for (const policy of [policyFor("root", 0), policyFor("lead", 1), policyFor("worker", 1)]) {
-      const [section] = t3CodeOrchestrationSections({ agentPolicy: policy });
+    for (const tier of Object.values(TIERS)) {
+      const [section] = sectionsOf(tier);
       for (const stale of [
         "never a `t3_thread_send`",
         "Every new delegate review or re-check is a new",
@@ -196,26 +312,61 @@ describe("T3 orchestration instructions by agent policy", () => {
     }
   });
 
-  it("adds the parent-first question rule for leads and the owner rule only for the root", () => {
-    const [lead] = t3CodeOrchestrationSections({ agentPolicy: policyFor("lead", 1) });
-    assert.include(lead, "`t3_orch_question ask_parent`");
-    assert.include(lead, "`t3_orch_question escalate`");
-    assert.include(lead, "Never ask the user directly");
-    assert.include(lead, "you coordinate your part of the tree");
-    const [root] = t3CodeOrchestrationSections({ agentPolicy: policyFor("root", 0) });
-    assert.notInclude(root, "ask_parent");
+  it("makes leads own one feature, slice before delegating, and ask their parent", () => {
+    for (const lead of [TIERS.lead1, TIERS.leadN]) {
+      const [section] = sectionsOf(lead);
+      for (const part of [
+        "You are a lead: you own one feature or task of the tree.",
+        "Slice before you delegate",
+        "`t3_orch_plan`",
+        '`plan_init` `workspace:{mode:"shared"}`',
+        "Never hand a whole feature to one implementer",
+        "`t3_orch_delegate`",
+        "Message your own agents only with `t3_orch_send`, preferably your direct children",
+        "with `t3_orch_send` on its `childThreadId`",
+        "`t3_orch_question answer`",
+        "`t3_orch_question escalate`",
+        "`t3_orch_ask_parent`",
+      ]) {
+        assert.include(section, part);
+      }
+    }
+    const [lead1] = sectionsOf(TIERS.lead1);
+    assert.include(lead1, "Ask root with `t3_orch_ask_parent` before the owner");
+    assert.include(lead1, "`decision_add`");
+    const [leadN] = sectionsOf(TIERS.leadN);
+    assert.include(leadN, "Questions go to your parent with `t3_orch_ask_parent`");
+    assert.include(leadN, "never ask the user (no ask-user tool, `decision_add` or `needs_owner`)");
+    assert.notInclude(leadN, "Ask root");
   });
 
   it("tells workers at every depth to do the work themselves and never ask the user", () => {
-    const [shallow] = t3CodeOrchestrationSections({ agentPolicy: policyFor("worker", 1) });
-    const [deep] = t3CodeOrchestrationSections({ agentPolicy: policyFor("worker", 2) });
-    for (const section of [shallow, deep]) {
+    for (const worker of [TIERS.worker1, TIERS.workerN]) {
+      const [section] = sectionsOf(worker);
       assert.include(section, "Do the work yourself. You cannot start subagents");
+      assert.include(section, "Questions go to your parent with `t3_orch_ask_parent`");
       assert.include(section, "never ask the user directly");
+      assert.include(section, "`t3_todos`");
       assert.notInclude(section, "before asking the user");
       assert.notInclude(section, "t3_orch_delegate");
       assert.notInclude(section, "task_cancel");
+      assert.notInclude(section, "t3_orch_send");
     }
+  });
+
+  it("lists in the deferred-proxy text only the tools each tier can call", () => {
+    for (const tier of [TIERS.lead1, TIERS.leadN, TIERS.worker1, TIERS.workerN]) {
+      const line = proxyLine(tier);
+      for (const part of ["`preview_*`", "`device_*`", "`html_preview`", "`html_render`"]) {
+        assert.include(line, part);
+      }
+      for (const part of ["`t3_orch_*`", "`t3_todos`", "pull requests"]) {
+        assert.include(line, part);
+      }
+      assert.include(line, "`tool_call({ name, arguments })`");
+    }
+    assert.include(proxyLine(TIERS.leadN), "including `delegate_task` if omitted");
+    assert.notInclude(proxyLine(TIERS.workerN), "delegate_task");
   });
 
   it("carries the policy into every prompt channel", () => {

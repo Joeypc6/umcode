@@ -504,6 +504,9 @@ it.effect("keeps needs_owner for the root and depth-1 leads", () =>
   ),
 );
 
+const OWNER_FRONT_REFUSAL_TEXT =
+  "Only root and depth-1 leads raise owner fronts; ask your parent with t3_orch_ask_parent. Park it with front parked if it waits on something else.";
+
 it.effect(
   "refuses needs_owner for a depth-1 worker, a role-less depth-1 member and a depth-2 lead",
   () =>
@@ -517,10 +520,10 @@ it.effect(
             title: "Ask",
             front: OWNER_FRONT,
           }).pipe(Effect.flip);
-          expect(message(viaUpsert), thread).toContain("ask_parent");
+          expect(message(viaUpsert), thread).toContain(OWNER_FRONT_REFUSAL_TEXT);
           yield* upsertTodo(store, thread, { id: "ask", title: "Ask" });
           const viaFront = yield* setFront(store, thread, "ask", OWNER_FRONT).pipe(Effect.flip);
-          expect(message(viaFront), thread).toContain("ask_parent");
+          expect(message(viaFront), thread).toContain(OWNER_FRONT_REFUSAL_TEXT);
           yield* setFront(store, thread, "ask", {
             state: "parked",
             why: "w",
@@ -543,7 +546,7 @@ it.effect("reads the live mode and roles, not the caches, when it grants needs_o
         title: "Ask",
         front: OWNER_FRONT,
       }).pipe(Effect.flip);
-      expect(message(overGrant)).toContain("ask_parent");
+      expect(message(overGrant)).toContain(OWNER_FRONT_REFUSAL_TEXT);
       applyMode({ ...live, maxDepth: 1 });
       yield* upsertTodo(store, LEAD1, { id: "ask", title: "Ask", front: OWNER_FRONT });
       expect((yield* store.todos.get(LEAD1, "ask"))?.frontState).toBe("needs_owner");

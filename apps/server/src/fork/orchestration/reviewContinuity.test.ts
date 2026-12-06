@@ -184,7 +184,7 @@ it("keeps the review-rounds rule in the system instructions, not in the fork not
       }),
     });
     expect(section).toContain("Review rounds:");
-    expect(section).toContain("t3_thread_send");
+    expect(section).toContain("t3_orch_send");
     expect(section).toContain("freshReview");
   }
 });
@@ -208,7 +208,7 @@ it.effect(
       expect(refused.message).toContain("Reviewer continuity:");
       expect(refused.message).toContain("thread rev1, role reviewer");
       expect(refused.message).toContain(
-        't3_thread_send({"threadId":"rev1","mode":"queue","message":"Round 2: <fixes and new head SHA>; verify each prior finding and review the new diff."})',
+        't3_orch_send({"threadId":"rev1","mode":"queue","message":"Round 2: <fixes and new head SHA>; verify each prior finding and review the new diff."})',
       );
       expect(refused.message).toContain("Its completion wakes you like a delegate.");
       expect(refused.message).toContain("t3_orch_delegate {role, subject}");
@@ -228,7 +228,7 @@ it.effect("refuses delegate_task with the review role the same way", () => {
     const refused = yield* forkDelegate(scopeOf("root"), input(), () =>
       Effect.succeed(resultOf("t2", "rev2")),
     ).pipe(Effect.flip);
-    expect(refused.message).toContain("t3_thread_send(");
+    expect(refused.message).toContain("t3_orch_send(");
     expect(refused.message).toContain("rev1");
   }).pipe(Effect.provide(env(fake)));
 });
@@ -292,7 +292,7 @@ it.effect("keeps a failed reviewer reachable unless its model is cooling down", 
     yield* spawn(fake, "rev1", "t1");
     setTask(fake, "root", "t1", "failed");
     const reachable = yield* attemptSpawn(fake, "rev2", "t2").pipe(Effect.flip);
-    expect(reachable.message).toContain("t3_thread_send(");
+    expect(reachable.message).toContain("t3_orch_send(");
     expect(reachable.message).not.toContain("freshContext");
     yield* store.putCooldown({
       providerInstanceId: "codex",
@@ -314,7 +314,7 @@ it.effect("allows a new reviewer when an interrupted one's provider is unavailab
     yield* spawn(fake, "rev1", "t1");
     setTask(fake, "root", "t1", "interrupted");
     const reachable = yield* attemptSpawn(fake, "rev2", "t2").pipe(Effect.flip);
-    expect(reachable.message).toContain("t3_thread_send(");
+    expect(reachable.message).toContain("t3_orch_send(");
     setProviders([fakeProvider({ instanceId: "codex", enabled: false, models: ["gpt-5"] })]);
     const unavailable = yield* attemptSpawn(fake, "rev2", "t2");
     expect(unavailable.note).toContain("its provider is unavailable");
@@ -355,7 +355,7 @@ it.effect("mentions a changed role route and still reuses the reviewer", () => {
     expect(refused.message).toContain(
       "The reviewer runs codex/gpt-5; role reviewer now routes to claudeAgent/opus; add freshReview to switch.",
     );
-    expect(refused.message).toContain("t3_thread_send(");
+    expect(refused.message).toContain("t3_orch_send(");
   }).pipe(Effect.ensuring(Effect.sync(resetLiveRolesForTests)), Effect.provide(env(fake)));
 });
 
@@ -454,7 +454,7 @@ it.effect("does not refuse the replay of the request that started the reviewer",
       run,
       { ...reviewer, review: review({ subject: "pr-1" }) },
     ).pipe(Effect.flip);
-    expect(fresh.message).toContain("t3_thread_send(");
+    expect(fresh.message).toContain("t3_orch_send(");
   }).pipe(Effect.provide(env(fake)));
 });
 
@@ -715,6 +715,6 @@ it.effect("refuses a duplicate when a bound reservation's member appears mid-che
       Effect.flip,
     );
     expect(err.message).toContain("rev1");
-    expect(err.message).toContain("t3_thread_send");
+    expect(err.message).toContain("t3_orch_send");
   }).pipe(Effect.provide(env(fake)));
 });
