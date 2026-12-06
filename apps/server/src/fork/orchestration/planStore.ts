@@ -1592,6 +1592,13 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
       changedCount: stamp.changedCount,
       verifiedBy: formatPlanViewActorId(stamp.verifiedBy),
       verifiedAt: stamp.verifiedAt,
+      ...(stamp.evidenceKind === "tree"
+        ? {
+            evidenceKind: stamp.evidenceKind,
+            baseTree: stamp.baseTree,
+            verifiedCommitSha: stamp.verifiedCommitSha,
+          }
+        : {}),
     });
   }
 
@@ -1761,6 +1768,12 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
       createdBy: formatPlanViewActorId(plan.createdBy),
       createdAt: plan.createdAt,
       updatedAt: plan.updatedAt,
+      ...(plan.workspacePath === null
+        ? {}
+        : {
+            workspace: { mode: "shared" as const, path: plan.workspacePath },
+            ...(plan.ambientFiles.length === 0 ? {} : { ambientFiles: [...plan.ambientFiles] }),
+          }),
     },
     nodes: nodeViews,
     edges: edgeViews,

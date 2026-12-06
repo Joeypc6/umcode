@@ -57,6 +57,9 @@ export interface PlanBriefInput {
   readonly planId: string;
   readonly planTitle: string;
   readonly nodeId: string;
+  readonly workspace?:
+    | { readonly path: string; readonly branch?: string | null | undefined }
+    | undefined;
   readonly nodes: ReadonlyArray<PlanBriefNode>;
   readonly edges: ReadonlyArray<PlanBriefEdge>;
   readonly findings: ReadonlyArray<PlanBriefFinding>;
@@ -197,6 +200,19 @@ export const renderPlanBrief = (input: PlanBriefInput): string => {
   ].join(" | ");
   sections.push(`## Plan Scope: ${target.nodeId} (${target.title})\n${headerMeta}`);
 
+  if (input.workspace !== undefined) {
+    const branch = input.workspace.branch == null ? "" : ` (branch \`${input.workspace.branch}\`)`;
+    sections.push(
+      [
+        "### shared_workspace",
+        `- You work in the shared checkout \`${input.workspace.path}\`${branch}.`,
+        "- Other lanes edit sibling files concurrently in this same checkout.",
+        "- Do not run `git commit`, `git stash`, `git checkout`, `git reset`, `git clean` or `git restore`, and do not touch files outside owned_files.",
+        "- The coordinator commits at wave barriers. Ignored files are not verified.",
+      ].join("\n"),
+    );
+  }
+
   const ownedSorted = [...new Set(target.ownedFiles)].toSorted(compareUtf8);
   const ownedLines =
     ownedSorted.length === 0
@@ -224,6 +240,16 @@ export const renderPlanBrief = (input: PlanBriefInput): string => {
               const parts = [`producer: ${producer.nodeId} (${producer.status})`];
               if (producer.artifactPath != null) {
                 parts.push(`artifact: \`${producer.artifactPath}\``);
+              }
+              if (input.workspace !== undefined) {
+                parts.push(
+                  producer.attestedSha != null
+                    ? `commit: ${producer.attestedSha.slice(0, 12)}`
+                    : producer.verifiedHeadSha != null
+                      ? "commit: uncommitted in shared workspace"
+                      : "commit: pending",
+                );
+                return parts.join(", ");
               }
               const commit =
                 producer.verifiedCommitSha ??

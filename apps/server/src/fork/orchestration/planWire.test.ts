@@ -292,10 +292,10 @@ describe("planWire parity and §2.6 bounds", () => {
 
   it("satisfies the §2.6 formula bound under ×6 JSON expansion", () => {
     const bound = computePlanViewMaxBytes(PLAN_LIMITS);
-    expect(bound.freeTextUnits).toBe(243_800);
-    expect(bound.freeTextBytes).toBe(1_462_800);
-    expect(bound.asciiStructureBytes).toBe(889_320);
-    expect(bound.totalBytes).toBe(2_352_120);
+    expect(bound.freeTextUnits).toBe(246_744);
+    expect(bound.freeTextBytes).toBe(1_480_464);
+    expect(bound.asciiStructureBytes).toBe(936_430);
+    expect(bound.totalBytes).toBe(2_416_894);
     expect(PLAN_VIEW_MAX_BYTES).toBe(4_194_304);
     expect(bound.totalBytes).toBeLessThanOrEqual(PLAN_VIEW_MAX_BYTES);
 

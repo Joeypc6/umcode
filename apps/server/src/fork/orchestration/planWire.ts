@@ -68,6 +68,8 @@ export const PLAN_LIMITS = {
   maxPolicyViolations: 500,
   maxPolicyViolationText: 200,
   maxGateDpCells: 8_000_000,
+  maxAmbientFiles: 16,
+  maxWorkspacePath: 1024,
 } as const;
 
 const PLAN_ID_PATTERN = /^plan_[A-Za-z0-9_-]{1,35}$/;
@@ -239,6 +241,10 @@ export const PlanVerifyFailureCode = Schema.Literals([
   "unparseable_patch",
   "policy_timeout",
   "policy_crash",
+  "workspace_invalid",
+  "baseline_lost",
+  "foreign_idle",
+  "submodule_dirty",
 ]);
 export type PlanVerifyFailureCode = typeof PlanVerifyFailureCode.Type;
 
@@ -292,6 +298,21 @@ const OwnedPattern = Schema.String.check(
   Schema.isMinLength(1),
   Schema.isMaxLength(PLAN_LIMITS.maxPatternLength),
 );
+
+export const PlanWorkspace = Schema.Union([
+  Schema.Struct({ mode: Schema.Literal("worktree") }),
+  Schema.Struct({
+    mode: Schema.Literal("shared"),
+    path: Schema.String.check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(PLAN_LIMITS.maxWorkspacePath),
+    ),
+  }),
+]);
+export type PlanWorkspace = typeof PlanWorkspace.Type;
+
+export const PlanEvidenceKind = Schema.Literals(["commit", "tree"]);
+export type PlanEvidenceKind = typeof PlanEvidenceKind.Type;
 
 export const NodeInput = Schema.Struct({
   nodeId: PlanNodeId,
@@ -381,6 +402,9 @@ export const StampView = Schema.Struct({
   changedCount: Schema.Int,
   verifiedBy: PlanViewId,
   verifiedAt: PlanTimestamp,
+  evidenceKind: Schema.optionalKey(PlanEvidenceKind),
+  baseTree: Schema.optionalKey(Schema.NullOr(PlanCommitSha)),
+  verifiedCommitSha: Schema.optionalKey(Schema.NullOr(PlanCommitSha)),
 });
 export type StampView = typeof StampView.Type;
 
@@ -510,6 +534,10 @@ export const PlanHeader = Schema.Struct({
   createdBy: PlanViewId,
   createdAt: PlanTimestamp,
   updatedAt: PlanTimestamp,
+  workspace: Schema.optionalKey(PlanWorkspace),
+  ambientFiles: Schema.optionalKey(
+    Schema.Array(OwnedPattern).check(Schema.isMaxLength(PLAN_LIMITS.maxAmbientFiles)),
+  ),
 });
 export type PlanHeader = typeof PlanHeader.Type;
 
@@ -586,6 +614,12 @@ export const PlanVerifyResult = Schema.Struct({
   done: Schema.Boolean,
   stampId: Schema.optionalKey(Schema.NullOr(Schema.Int)),
   blockedBy: Schema.optionalKey(Schema.Struct({ findings: Schema.Array(PlanFindingId) })),
+  mode: Schema.optionalKey(Schema.Literals(["worktree", "shared"])),
+  foreign: Schema.optionalKey(
+    Schema.Array(Schema.String).check(Schema.isMaxLength(PLAN_LIMITS.maxVerifyListItems)),
+  ),
+  foreignCount: Schema.optionalKey(Schema.Int),
+  ambientCount: Schema.optionalKey(Schema.Int),
 });
 export type PlanVerifyResult = typeof PlanVerifyResult.Type;
 
@@ -632,6 +666,10 @@ export const PlanToolInput = Schema.Struct({
   baseRef: Schema.optionalKey(PlanBaseRef),
   attestedSha: Schema.optionalKey(PlanCommitSha),
   reviewSlot: Schema.optionalKey(Schema.NullOr(PlanReviewSlot)),
+  workspace: Schema.optionalKey(PlanWorkspace),
+  ambientFiles: Schema.optionalKey(
+    Schema.Array(OwnedPattern).check(Schema.isMaxLength(PLAN_LIMITS.maxAmbientFiles)),
+  ),
   markDone: Schema.optionalKey(Schema.Boolean),
   policy: Schema.optionalKey(Policy),
   findingId: Schema.optionalKey(PlanFindingId),
@@ -788,6 +826,8 @@ export const computePlanViewMaxBytes = (
 ) => {
   const freeTextUnits =
     limits.maxPlanTitle +
+    limits.maxWorkspacePath +
+    limits.maxAmbientFiles * limits.maxPatternLength +
     limits.maxNodes * limits.maxNodeTitle +
     limits.maxNodes * limits.maxNodeNotesView +
     limits.maxNodes * limits.maxArtifactPath +
@@ -804,6 +844,8 @@ export const computePlanViewMaxBytes = (
 
   const asciiStructureBytes =
     760 +
+    110 +
+    limits.maxNodes * 188 +
     limits.maxThreadIdBytes +
     limits.maxViewIdBytes +
     limits.maxPlanNodeThreadIdBytesTotal +

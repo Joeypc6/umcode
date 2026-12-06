@@ -1456,6 +1456,39 @@ it.effect("runs a Scratch scheduled task saved with a worktree in its own folder
   }).pipe(Effect.provide(harness.layer));
 });
 
+it.effect.each(["lane-1", "t3/0123abcd"])(
+  "a launch in an existing worktree on %s that names no branch never renames it",
+  (checkedOut) => {
+    let nameRequests = 0;
+    const harness = makeHarness({
+      git: { currentBranch: () => Effect.succeed(checkedOut) },
+      generateBranchName: () =>
+        Effect.sync(() => {
+          nameRequests += 1;
+          return { branch: "feature/renamed" };
+        }),
+    });
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const launched = yield* launches.launch(
+        launchInput({
+          command: `command:launch:no-rename-${checkedOut.length}`,
+          thread: `thread:launch:no-rename-${checkedOut.length}`,
+          message: "Work in the shared workspace",
+          workspace: { type: "existing_worktree", worktreePath: "/wt/shared" },
+        }),
+      );
+      const projection = yield* preparationSettled(launched.threadId);
+      assert.equal(projection.runs[0]?.status, "starting");
+      assert.equal(projection.thread.worktreePath, "/wt/shared");
+      assert.equal(projection.thread.branch, checkedOut);
+      assert.equal(harness.renameBranch.mock.calls.length, 0);
+      assert.equal(harness.createWorktree.mock.calls.length, 0);
+      assert.equal(nameRequests, 0);
+    }).pipe(Effect.provide(harness.layer));
+  },
+);
+
 it.effect.each([
   {
     name: "an existing worktree",

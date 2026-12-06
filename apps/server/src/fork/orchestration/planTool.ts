@@ -105,6 +105,13 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
   const callerId = caller.thread.threadId;
   const callerKind = caller.membership.kind;
 
+  if (
+    input.action !== "plan_init" &&
+    (input.workspace !== undefined || input.ambientFiles !== undefined)
+  ) {
+    return yield* invalid("workspace and ambientFiles are set only by plan_init.");
+  }
+
   switch (input.action) {
     case "plan_init": {
       yield* requireRoot(callerKind, input.action);
@@ -117,6 +124,8 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         expectedRevision: input.expectedRevision,
         policy: input.policy,
         nodes: input.nodes,
+        workspace: input.workspace,
+        ambientFiles: input.ambientFiles,
       });
       return {
         action: "plan_init",

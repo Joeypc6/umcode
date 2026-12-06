@@ -348,6 +348,7 @@ export interface PlanReuseWants {
   readonly subject?: string | undefined;
   readonly excludeModels?: ReadonlyArray<string> | undefined;
   readonly isolation?: "shared" | "worktree" | undefined;
+  readonly workspace?: string | null | undefined;
   readonly runtimeMode?: string | undefined;
   readonly interactionMode?: string | undefined;
 }
@@ -391,7 +392,12 @@ const planReuseMismatch = Effect.fn("OrchReview.planReuseMismatch")(function* (
   ) {
     return `it runs in ${found.interactionMode} interaction mode, not ${wants.interactionMode}`;
   }
-  return yield* checkoutMismatch(found.worktreePath, rootThreadId, wants.isolation);
+  return yield* checkoutMismatch(
+    found.worktreePath,
+    rootThreadId,
+    wants.isolation,
+    wants.workspace,
+  );
 });
 
 const sameCheckout = Effect.fn("OrchReview.sameCheckout")(function* (
@@ -410,7 +416,13 @@ const checkoutMismatch = Effect.fn("OrchReview.checkoutMismatch")(function* (
   worktreePath: string | null,
   rootThreadId: string,
   isolation: "shared" | "worktree" | undefined,
+  workspace?: string | null | undefined,
 ) {
+  if (workspace != null) {
+    return (yield* sameCheckout(worktreePath, workspace))
+      ? null
+      : "it works in a different checkout than the plan workspace";
+  }
   if (isolation === undefined) return null;
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const parent = yield* threads
@@ -431,6 +443,7 @@ export const reviewerCheckoutMismatch = Effect.fn("OrchReview.reviewerCheckoutMi
     readonly rootThreadId: string;
     readonly threadId: string;
     readonly isolation: "shared" | "worktree" | undefined;
+    readonly workspace?: string | null | undefined;
   }) {
     const threads = yield* ThreadManagementService.ThreadManagementService;
     const shell = yield* threads
@@ -439,7 +452,12 @@ export const reviewerCheckoutMismatch = Effect.fn("OrchReview.reviewerCheckoutMi
     if (shell === null || shell === undefined || shell.deletedAt != null) {
       return "its thread was deleted";
     }
-    return yield* checkoutMismatch(shell.worktreePath, input.rootThreadId, input.isolation);
+    return yield* checkoutMismatch(
+      shell.worktreePath,
+      input.rootThreadId,
+      input.isolation,
+      input.workspace,
+    );
   },
 );
 

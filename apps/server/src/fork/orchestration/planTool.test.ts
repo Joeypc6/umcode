@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
@@ -24,7 +25,9 @@ import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapter
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
+import * as ServerConfig from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import { MEMBER_TASK_LIMIT } from "./instructions.ts";
 import { applyMode } from "./membership.ts";
@@ -933,4 +936,98 @@ describe("t3_orch_plan decision_add depth gate", () => {
       }).pipe(Effect.provide(baseLayer(world)));
     },
   );
+});
+
+describe("t3_orch_plan shared workspace", () => {
+  const gitLayer = GitVcsDriver.layer.pipe(
+    Layer.provideMerge(VcsProcess.layer),
+    Layer.provideMerge(
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-plan-tool-shared-" }).pipe(
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+  const git = (cwd: string, args: ReadonlyArray<string>) =>
+    runRawGit({ operation: "planTool.test.git", cwd, args, maxOutputBytes: 1024 * 1024 }).pipe(
+      Effect.tap((res) =>
+        res.exitCode === 0 ? Effect.void : Effect.die(`git ${args.join(" ")}: ${res.stderr}`),
+      ),
+    );
+
+  it.effect("accepts workspace and ambientFiles on plan_init only", () => {
+    resetPlanRuntimeForTests();
+    const world = new Phase3World().thread(ROOT);
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "pt-shared-" }));
+      yield* git(dir, ["init", "-b", "main"]);
+      yield* git(dir, [
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@e.x",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "seed",
+      ]);
+      world.thread(ROOT, { projectId: PROJECT_ID, worktreePath: dir } as never);
+      yield* Effect.gen(function* () {
+        yield* setupTree;
+        const init = yield* invokePlan(ROOT, {
+          action: "plan_init",
+          title: "Shared",
+          nodes: [{ nodeId: "a", title: "A", kind: "lane", ownedFiles: ["src/a/**"] }],
+          workspace: { mode: "shared", path: dir },
+          ambientFiles: ["docs/**"],
+        });
+        expect(init.isFailure, JSON.stringify(init.result)).toBe(false);
+        const view = (init.result as { readonly view: PlanView }).view;
+        expect(view.plan?.workspace).toEqual({ mode: "shared", path: dir });
+        expect(view.plan?.ambientFiles).toEqual(["docs/**"]);
+        const planId = (init.result as PlanToolResult).planId!;
+
+        for (const extra of [
+          { workspace: { mode: "shared" as const, path: dir } },
+          { ambientFiles: ["docs/**"] },
+        ]) {
+          const refused = yield* invokePlan(ROOT, {
+            action: "plan_update_node",
+            planId,
+            nodeId: "a",
+            title: "A2",
+            ...extra,
+          });
+          expect(refused.isFailure).toBe(true);
+          expect(JSON.stringify(refused.result)).toContain("set only by plan_init");
+        }
+
+        const outside = yield* invokePlan(ROOT, {
+          action: "plan_init",
+          title: "Elsewhere",
+          replace: true,
+          workspace: { mode: "shared", path: "/tmp" },
+        });
+        expect(outside.isFailure).toBe(true);
+        expect(JSON.stringify(outside.result)).toContain("workspace_invalid");
+      }).pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(planHandlersLayer).pipe(
+            Layer.provideMerge(
+              Layer.mergeAll(
+                world.layer,
+                layerWithRoots([ROOT]),
+                gitLayer,
+                Layer.mock(ProjectService.ProjectService)({
+                  getById: () =>
+                    Effect.succeedSome({ id: PROJECT_ID, workspaceRoot: dir } as never),
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, vcsLayer)));
+  });
 });

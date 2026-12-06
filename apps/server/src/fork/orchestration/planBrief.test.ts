@@ -375,6 +375,45 @@ describe("renderPlanTree and renderPlanStatusLine", () => {
     expect(brief({})).toContain("commit: pending");
   });
 
+  it("renders the shared workspace rules and labels shared producer evidence", () => {
+    const sha = (char: string) => char.repeat(40);
+    const brief = (producer: Partial<PlanBriefNode>, workspace?: PlanBriefInput["workspace"]) =>
+      renderPlanBrief({
+        planId: "plan_alpha",
+        planTitle: "Plan",
+        nodeId: "consumer",
+        nodes: [
+          makeNode("producer", {
+            kind: "seam",
+            status: "done",
+            ownedFiles: ["src/p.ts"],
+            produces: ["Wire"],
+            ...producer,
+          }),
+          makeNode("consumer", { consumes: ["Wire"], ownedFiles: ["src/c.ts"] }),
+        ],
+        edges: [{ nodeId: "consumer", dependsOn: "producer" }],
+        findings: [],
+        policy: { rules: [], builtins: [] },
+        ...(workspace === undefined ? {} : { workspace }),
+      });
+    const shared = brief({ verifiedHeadSha: sha("2") }, { path: "/work/lane", branch: "feat/x" });
+    expect(shared).toContain("### shared_workspace");
+    expect(shared).toContain("`/work/lane` (branch `feat/x`)");
+    expect(shared).toContain("Other lanes edit sibling files concurrently");
+    expect(shared).toContain("Do not run `git commit`");
+    expect(shared).toContain("The coordinator commits at wave barriers.");
+    expect(shared).toContain("commit: uncommitted in shared workspace");
+    expect(shared.indexOf("### shared_workspace")).toBeLessThan(shared.indexOf("### owned_files"));
+
+    expect(
+      brief({ verifiedHeadSha: sha("2"), attestedSha: sha("3") }, { path: "/work/lane" }),
+    ).toContain("commit: 333333333333");
+    expect(brief({}, { path: "/work/lane" })).toContain("commit: pending");
+    expect(brief({ verifiedHeadSha: sha("2") })).not.toContain("shared_workspace");
+    expect(brief({ verifiedHeadSha: sha("2") })).toContain("commit: 222222222222");
+  });
+
   it("caps renderPlanStatusLine at 220 characters", () => {
     const shortLine = renderPlanStatusLine("Phase 6", makeCounts());
     expect(shortLine.length).toBeLessThanOrEqual(PLAN_STATUS_LINE_MAX_CHARS);

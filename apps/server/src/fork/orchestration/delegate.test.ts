@@ -1,5 +1,9 @@
 import { expect, it } from "@effect/vitest";
-import { CommandId, OrchestratorMcpFailure } from "@t3tools/contracts";
+import {
+  CommandId,
+  OrchestratorMcpDelegateTaskInput as DelegateTaskInputSchema,
+  OrchestratorMcpFailure,
+} from "@t3tools/contracts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import type {
   OrchestratorMcpDelegateTaskInput,
@@ -9,6 +13,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
@@ -991,4 +996,19 @@ it.effect("gives a retried request key the new role, not the refused attempt's",
     expect(membershipOf(childId)?.roleSlug).toBe("implementer");
     expect(agentPolicyOf(childId)?.kind).toBe("worker");
   }).pipe(Effect.provide(env(fake)));
+});
+
+const decodeDelegateInput = Schema.decodeSync(DelegateTaskInputSchema);
+const decodeDelegateInputStrict = Schema.decodeSync(DelegateTaskInputSchema, {
+  onExcessProperty: "error",
+});
+
+it("keeps the plan workspace out of the agent-facing delegate_task input", () => {
+  const fields = Object.keys(DelegateTaskInputSchema.fields);
+  expect(fields.filter((name) => /workspace|worktree|path|cwd/i.test(name))).toEqual([]);
+
+  const hostile = { task: "x", worktreePath: "/tmp/x", planWorkspace: { worktreePath: "/tmp/x" } };
+  const decoded = decodeDelegateInput(hostile);
+  expect(Object.keys(decoded)).toEqual(["task"]);
+  expect(() => decodeDelegateInputStrict(hostile)).toThrow();
 });

@@ -430,7 +430,12 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
                 clientRequestId: launch.clientRequestId,
                 ...(upstreamRole === undefined ? {} : { role: upstreamRole }),
               },
-              (next) => service.delegateTask(launch.planScope, next),
+              (next) =>
+                service.delegateTask(
+                  launch.planScope,
+                  next,
+                  launch.workspace === undefined ? undefined : { planWorkspace: launch.workspace },
+                ),
               {
                 roleSlug: role.slug,
                 excludeModels,

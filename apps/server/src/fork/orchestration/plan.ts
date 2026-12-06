@@ -1,4 +1,4 @@
-import { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
+import { CommandId, MessageId, ThreadId, type ProjectId } from "@t3tools/contracts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -13,6 +13,7 @@ import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore
 import * as ThreadCommandExecutor from "../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
+import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import { delegateRequestKey, isDispatching } from "./admission.ts";
 import * as Bus from "./bus.ts";
@@ -48,15 +49,24 @@ import {
   type PlanEdgeRow,
   type PlanFindingRow,
   type PlanNodeRow,
+  type PlanRow,
   type PlanSnapshot,
 } from "./planStore.ts";
 import {
   resolveExplicitBaseRef,
   runRawGit,
+  snapshotTree,
   verifyCheckoutDiff,
+  verifySharedFreshness,
+  verifySharedWorkspace,
   verifyWorktreeFreshness,
   type VerifyCheckoutDiffHooks,
 } from "./planVerify.ts";
+import {
+  authorizePlanWorkspace,
+  type AuthorizedWorkspace,
+  type WorkspaceAuthResult,
+} from "./planWorkspace.ts";
 import {
   emptyPlanView,
   PLAN_COMMIT_SHA_PATTERN,
@@ -76,6 +86,7 @@ import {
   type PlanNodeStatus,
   type PlanNodeView,
   type PlanVerifyResult,
+  type PlanWorkspace,
   type Policy,
 } from "./planWire.ts";
 import { OrchStore, type OrchStoreError } from "./store.ts";
@@ -708,12 +719,13 @@ const resolveRootCwd = Effect.fn("OrchPlan.resolveRootCwd")(function* (rootThrea
 const verifyAttestedSha = Effect.fn("OrchPlan.verifyAttestedSha")(function* (
   rootThreadId: string,
   sha: string,
+  workspacePath: string | null = null,
 ) {
   const vcsOpt = yield* Effect.serviceOption(VcsProcess.VcsProcess);
   if (Option.isNone(vcsOpt)) {
     return yield* failInvalid("workspace_invalid: git is unavailable here.");
   }
-  const cwd = yield* resolveRootCwd(rootThreadId);
+  const cwd = workspacePath ?? (yield* resolveRootCwd(rootThreadId));
   if (cwd === null) {
     return yield* failInvalid("workspace_invalid: attestedSha needs a git repository checkout.");
   }
@@ -737,13 +749,17 @@ const verifyAttestedSha = Effect.fn("OrchPlan.verifyAttestedSha")(function* (
 });
 
 const resolveRootHead = Effect.fn("OrchPlan.resolveRootHead")(function* (rootThreadId: string) {
-  const vcsOpt = yield* Effect.serviceOption(VcsProcess.VcsProcess);
-  if (Option.isNone(vcsOpt)) {
-    return yield* failInvalid("git is unavailable here");
-  }
   const cwd = yield* resolveRootCwd(rootThreadId);
   if (cwd === null) {
     return yield* failInvalid("File-owning plan nodes require a git repository checkout.");
+  }
+  return yield* resolveHeadAt(cwd);
+});
+
+const resolveHeadAt = Effect.fn("OrchPlan.resolveHeadAt")(function* (cwd: string) {
+  const vcsOpt = yield* Effect.serviceOption(VcsProcess.VcsProcess);
+  if (Option.isNone(vcsOpt)) {
+    return yield* failInvalid("git is unavailable here");
   }
   const headRes = yield* runRawGit({
     operation: "OrchPlan.resolveRootHead",
@@ -779,6 +795,106 @@ const resolveBaseRefWithServices = Effect.fn("OrchPlan.resolveBaseRefWithService
   );
   if (!resolved.ok) return yield* failInvalid(resolved.detail);
   return resolved;
+});
+
+const sharedWorkspaceOf = (plan: PlanRow): AuthorizedWorkspace | null =>
+  plan.workspacePath === null
+    ? null
+    : { path: plan.workspacePath, commonDir: plan.workspaceCommonDir ?? "" };
+
+const authorizeWorkspaceResult = Effect.fn("OrchPlan.authorizeWorkspaceResult")(function* (
+  rootThreadId: string,
+  path: string,
+  expected: AuthorizedWorkspace | null,
+): Effect.fn.Return<WorkspaceAuthResult> {
+  const git = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
+  const fsOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
+  const projects = yield* Effect.serviceOption(ProjectService.ProjectService);
+  if (Option.isNone(git) || Option.isNone(fsOpt) || Option.isNone(threads)) {
+    return { ok: false, detail: "git is unavailable here" };
+  }
+  if (Option.isNone(projects)) return { ok: false, detail: "the project is unavailable" };
+  return yield* authorizePlanWorkspace(rootThreadId, path, expected).pipe(
+    Effect.provideService(GitVcsDriver.GitVcsDriver, git.value),
+    Effect.provideService(FileSystem.FileSystem, fsOpt.value),
+    Effect.provideService(ThreadManagementService.ThreadManagementService, threads.value),
+    Effect.provideService(ProjectService.ProjectService, projects.value),
+  );
+});
+
+const requireSharedWorkspace = Effect.fn("OrchPlan.requireSharedWorkspace")(function* (
+  rootThreadId: string,
+  plan: PlanRow,
+) {
+  const expected = sharedWorkspaceOf(plan);
+  if (expected === null) return yield* failInvalid("The plan has no shared workspace.");
+  const result = yield* authorizeWorkspaceResult(rootThreadId, expected.path, expected);
+  if (!result.ok) return yield* failInvalid(`workspace_invalid: ${result.detail}`);
+  return result.workspace;
+});
+
+/** The checkout a thread works in: its worktree, else the project's own checkout. */
+const effectiveCheckoutOf = Effect.fn("OrchPlan.effectiveCheckoutOf")(function* (
+  shell: { readonly worktreePath: string | null; readonly projectId: ProjectId | null } | null,
+) {
+  if (shell === null) return null;
+  const projectId = shell.projectId;
+  const checkout =
+    shell.worktreePath ??
+    (yield* Effect.serviceOption(ProjectService.ProjectService).pipe(
+      Effect.flatMap((projects) =>
+        Option.isNone(projects) || projectId === null
+          ? Effect.succeed(null)
+          : projects.value.getById(projectId).pipe(
+              Effect.map((project) => Option.getOrNull(project)?.workspaceRoot ?? null),
+              Effect.orElseSucceed(() => null),
+            ),
+      ),
+    ));
+  return checkout === null ? null : yield* resolveRealpathOrSelf(checkout);
+});
+
+const takeBaseTree = Effect.fn("OrchPlan.takeBaseTree")(function* (workspace: string) {
+  const vcsOpt = yield* Effect.serviceOption(VcsProcess.VcsProcess);
+  const fsOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
+  if (Option.isNone(vcsOpt) || Option.isNone(fsOpt)) {
+    return yield* failInvalid("workspace_invalid: git is unavailable here.");
+  }
+  const snap = yield* snapshotTree(workspace).pipe(
+    Effect.provideService(VcsProcess.VcsProcess, vcsOpt.value),
+    Effect.provideService(FileSystem.FileSystem, fsOpt.value),
+  );
+  if (!snap.ok) return yield* failInvalid(`${snap.code}: ${snap.detail}`);
+  return snap.tree;
+});
+
+/** Where a child may bind: the plan workspace in shared mode, an isolated worktree otherwise. */
+const resolveBindWorktree = Effect.fn("OrchPlan.resolveBindWorktree")(function* (
+  store: OrchStore["Service"],
+  rootThreadId: string,
+  planId: string,
+  nodeId: string,
+  shell: { readonly worktreePath: string | null; readonly projectId: ProjectId | null } | null,
+  isFileOwning: boolean,
+) {
+  const plan = yield* store.plans.get(planId);
+  const expected = plan === null ? null : sharedWorkspaceOf(plan);
+  if (expected === null) {
+    const worktree = yield* resolveIsolatedWorktree(
+      store,
+      rootThreadId,
+      planId,
+      nodeId,
+      shell?.worktreePath ?? null,
+      isFileOwning,
+    );
+    return { worktree, shared: false };
+  }
+  const auth = yield* authorizeWorkspaceResult(rootThreadId, expected.path, expected);
+  if (!auth.ok) return { worktree: null, shared: true };
+  const checkout = yield* effectiveCheckoutOf(shell);
+  return { worktree: checkout === auth.workspace.path ? auth.workspace.path : null, shared: true };
 });
 
 export const probeReceipt = Effect.fn("OrchPlan.probeReceipt")(function* (
@@ -861,19 +977,19 @@ const pinPlanNodeWorktree = Effect.fn("OrchPlan.pinPlanNodeWorktree")(function* 
     return false;
   }
   const isFileOwning = prelimNode.ownedFiles.length > 0;
-  let worktreePath = input.worktreePathHint ?? null;
-  if (worktreePath === null) {
-    const shell = yield* threads
-      .getThreadShell(ThreadId.make(input.threadId))
-      .pipe(Effect.orElseSucceed(() => null));
-    worktreePath = shell?.worktreePath ?? null;
-  }
-  const realWorktree = yield* resolveIsolatedWorktree(
+  const liveShell = yield* threads
+    .getThreadShell(ThreadId.make(input.threadId))
+    .pipe(Effect.orElseSucceed(() => null));
+  const shell = {
+    worktreePath: input.worktreePathHint ?? liveShell?.worktreePath ?? null,
+    projectId: liveShell?.projectId ?? null,
+  };
+  const { worktree: realWorktree, shared } = yield* resolveBindWorktree(
     store,
     input.rootThreadId,
     input.planId,
     input.nodeId,
-    worktreePath,
+    shell,
     isFileOwning,
   );
   if (realWorktree === null) return false;
@@ -893,6 +1009,16 @@ const pinPlanNodeWorktree = Effect.fn("OrchPlan.pinPlanNodeWorktree")(function* 
           node.threadId !== input.threadId
         ) {
           return false;
+        }
+        if (shared) {
+          if (node.worktreePath !== null) return false;
+          const boundShared = yield* store.plans.bindNodeExecution(input.planId, input.nodeId, {
+            launchAttemptId: input.launchAttemptId,
+            threadId: input.threadId,
+            taskId: node.taskId,
+            worktreePath: realWorktree,
+          });
+          return boundShared !== null;
         }
         if (node.ownedFiles.length === 0) {
           if (node.worktreePath !== null) return false;
@@ -1033,13 +1159,12 @@ export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function*
     const childShell = yield* threads
       .getThreadShell(ThreadId.make(resolved.threadId))
       .pipe(Effect.orElseSucceed(() => null));
-    const rawWorktree = childShell?.worktreePath ?? null;
-    const isolatedWorktree = yield* resolveIsolatedWorktree(
+    const { worktree: isolatedWorktree, shared: sharedBind } = yield* resolveBindWorktree(
       store,
       rootThreadId,
       planId,
       nodeId,
-      rawWorktree,
+      childShell,
       snapshot.ownedFiles.length > 0,
     );
 
@@ -1080,6 +1205,7 @@ export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function*
             return "noop" as const;
           }
           const worktreeToBind =
+            !sharedBind &&
             isolatedWorktree !== null &&
             node.ownedFiles.length > 0 &&
             (yield* hasConflictingRunningWorktree(store, planId, nodeId, isolatedWorktree))
@@ -1297,7 +1423,25 @@ export interface PlanInitArgs {
   readonly expectedRevision?: number | undefined;
   readonly policy?: Policy | undefined;
   readonly nodes?: ReadonlyArray<NodeInput> | undefined;
+  readonly workspace?: PlanWorkspace | undefined;
+  readonly ambientFiles?: ReadonlyArray<string> | undefined;
 }
+
+const canonicalizeAmbientFiles = (
+  raw: ReadonlyArray<string>,
+): Effect.Effect<ReadonlyArray<string>, PlanInvalid> => {
+  if (raw.length > PLAN_LIMITS.maxAmbientFiles) {
+    return failInvalid(`ambientFiles exceeds ${PLAN_LIMITS.maxAmbientFiles} patterns.`);
+  }
+  const canonical = canonicalizeNewOwnedPatterns(raw);
+  if (!canonical.ok) {
+    return failInvalid(`Invalid ambientFiles[${canonical.index}]: ${canonical.reason}.`);
+  }
+  if (JSON.stringify(canonical.patterns).length > 4000) {
+    return failInvalid("ambientFiles serialize to more than 4000 characters.");
+  }
+  return Effect.succeed(canonical.patterns);
+};
 
 export const initPlan = Effect.fn("OrchPlan.initPlan")(function* (args: PlanInitArgs) {
   const store = yield* OrchStore;
@@ -1314,6 +1458,18 @@ export const initPlan = Effect.fn("OrchPlan.initPlan")(function* (args: PlanInit
     args.policy === undefined
       ? { rules: [], builtins: [] }
       : yield* validatePolicyInput(args.policy);
+
+  const sharedRequested = args.workspace?.mode === "shared";
+  if ((args.ambientFiles?.length ?? 0) > 0 && !sharedRequested) {
+    return yield* failInvalid('ambientFiles requires workspace.mode "shared".');
+  }
+  const ambientFiles = yield* canonicalizeAmbientFiles(args.ambientFiles ?? []);
+  let sharedWorkspace: AuthorizedWorkspace | null = null;
+  if (args.workspace?.mode === "shared") {
+    const auth = yield* authorizeWorkspaceResult(args.rootThreadId, args.workspace.path, null);
+    if (!auth.ok) return yield* failInvalid(`workspace_invalid: ${auth.detail}`);
+    sharedWorkspace = auth.workspace;
+  }
 
   const rawNodes = args.nodes ?? [];
   const seenNodeIds = new Set<string>();
@@ -1412,8 +1568,17 @@ export const initPlan = Effect.fn("OrchPlan.initPlan")(function* (args: PlanInit
     ...new Set(normalizedNodes.flatMap((n) => (n.attestedSha === null ? [] : [n.attestedSha]))),
   ];
   for (const sha of attestedShas) {
-    yield* verifyAttestedSha(args.rootThreadId, sha);
+    yield* verifyAttestedSha(args.rootThreadId, sha, sharedWorkspace?.path ?? null);
   }
+
+  const workspaceFields =
+    sharedWorkspace === null
+      ? {}
+      : {
+          workspacePath: sharedWorkspace.path,
+          workspaceCommonDir: sharedWorkspace.commonDir,
+          ambientFiles,
+        };
 
   const planId = yield* newPlanId;
   const runBody = store.transaction(
@@ -1464,6 +1629,7 @@ export const initPlan = Effect.fn("OrchPlan.initPlan")(function* (args: PlanInit
           nodes: normalizedNodes,
           edges,
           abandonReason: "plan replaced",
+          ...workspaceFields,
         });
         clearPlanThreadsForRoot(args.rootThreadId);
       } else {
@@ -1475,6 +1641,7 @@ export const initPlan = Effect.fn("OrchPlan.initPlan")(function* (args: PlanInit
           policy: normalizedPolicy,
           nodes: normalizedNodes,
           edges,
+          ...workspaceFields,
         });
       }
       for (const doneId of doneOrder) {
@@ -1682,7 +1849,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
     if (args.status !== "done" || prelim.node.status === "done") {
       return yield* failInvalid('attestedSha is only accepted together with status "done".');
     }
-    yield* verifyAttestedSha(args.rootThreadId, args.attestedSha);
+    yield* verifyAttestedSha(args.rootThreadId, args.attestedSha, prelim.plan.workspacePath);
   }
 
   const normalizedOwned =
@@ -1722,6 +1889,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
     readonly worktreePath: string | null;
     readonly baseCommitSha: string | null;
     readonly baseSource: PlanBaseSource | null;
+    readonly baseTree: string | null;
   } | null = null;
   let explicitBasePin: { readonly baseCommitSha: string; readonly launchAttemptId: string } | null =
     null;
@@ -1746,7 +1914,26 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
     if (shell === null || shell.deletedAt !== null) {
       return yield* failInvalid(`Thread ${args.threadId} is no longer live.`);
     }
-    if (effectiveOwnedFiles.length > 0) {
+    if (prelim.plan.workspacePath !== null && effectiveOwnedFiles.length > 0) {
+      if (args.baseRef !== undefined) {
+        return yield* failInvalid("baseRef is not used in shared-workspace plans.");
+      }
+      const workspace = yield* requireSharedWorkspace(args.rootThreadId, prelim.plan);
+      const checkout = yield* effectiveCheckoutOf(shell);
+      if (checkout !== workspace.path) {
+        return yield* failInvalid(
+          `workspace_invalid: ${linkOf(args.threadId)} works in ${checkout ?? "no checkout"}, not the plan workspace ${workspace.path}.`,
+        );
+      }
+      manualBindInfo = {
+        threadId: args.threadId,
+        taskId: member.taskId,
+        worktreePath: workspace.path,
+        baseCommitSha: yield* resolveHeadAt(workspace.path),
+        baseSource: "prepared",
+        baseTree: yield* takeBaseTree(workspace.path),
+      };
+    } else if (effectiveOwnedFiles.length > 0) {
       if (shell.worktreePath === null) {
         return yield* failInvalid("File-owning nodes require an isolated worktree checkout.");
       }
@@ -1779,6 +1966,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
         worktreePath: iso.realPath,
         baseCommitSha: resolved.baseCommitSha,
         baseSource: "manual",
+        baseTree: null,
       };
     } else {
       const worktreePath =
@@ -1789,6 +1977,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
         worktreePath,
         baseCommitSha: null,
         baseSource: null,
+        baseTree: null,
       };
     }
   } else if (args.baseRef !== undefined) {
@@ -2168,6 +2357,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
               worktreePath: manualBindInfo.worktreePath,
               baseCommitSha: manualBindInfo.baseCommitSha,
               baseSource: manualBindInfo.baseSource,
+              baseTree: manualBindInfo.baseTree,
             });
             if (claimed === null) {
               return yield* failStale("Node execution state changed during manual bind.", {
@@ -3023,7 +3213,7 @@ export const getPlanBrief = Effect.fn("OrchPlan.getPlanBrief")(function* (
   if (nodeRow === undefined) {
     return yield* failNotFound(`Node "${nodeId}" not found.`);
   }
-  const brief = renderBriefFromSnapshot(snap, nodeId);
+  const brief = renderBriefFromSnapshot(snap, nodeId, yield* readWorkspaceBranch(snap.plan));
   const view = buildPlanView(snap);
   const node = view.nodes.find((n) => n.nodeId === nodeId)!;
   return { planId: snap.plan.planId, planRevision: snap.plan.revision, brief, node };
@@ -3073,11 +3263,34 @@ export const getPlanDecisions = Effect.fn("OrchPlan.getPlanDecisions")(function*
   };
 });
 
-const renderBriefFromSnapshot = (snap: PlanSnapshot, nodeId: string): string =>
+const readWorkspaceBranch = Effect.fn("OrchPlan.readWorkspaceBranch")(function* (plan: PlanRow) {
+  if (plan.workspacePath === null) return null;
+  const vcsOpt = yield* Effect.serviceOption(VcsProcess.VcsProcess);
+  if (Option.isNone(vcsOpt)) return null;
+  const res = yield* runRawGit({
+    operation: "OrchPlan.readWorkspaceBranch",
+    cwd: plan.workspacePath,
+    args: ["--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD"],
+    maxOutputBytes: SMALL_GIT_OUTPUT_BYTES,
+  }).pipe(
+    Effect.provideService(VcsProcess.VcsProcess, vcsOpt.value),
+    Effect.orElseSucceed(() => null),
+  );
+  return res?.exitCode === 0 ? res.stdout.toString("utf8").trim() : null;
+});
+
+const renderBriefFromSnapshot = (
+  snap: PlanSnapshot,
+  nodeId: string,
+  workspaceBranch: string | null = null,
+): string =>
   renderPlanBrief({
     planId: snap.plan.planId,
     planTitle: snap.plan.title,
     nodeId,
+    ...(snap.plan.workspacePath === null
+      ? {}
+      : { workspace: { path: snap.plan.workspacePath, branch: workspaceBranch } }),
     nodes: snap.nodes.map((n) => ({
       nodeId: n.nodeId,
       title: n.title,
@@ -3159,6 +3372,384 @@ export interface VerifyPlanLaneArgs {
   readonly policyWorkerOptions?: PolicyScanOptions | undefined;
 }
 
+type SharedLateFailure = {
+  readonly code: "lane_active" | "checkout_changed" | "workspace_invalid";
+  readonly detail: string;
+  readonly dirty?: ReadonlyArray<string>;
+};
+
+const verifySharedPlanLane = Effect.fn("OrchPlan.verifySharedPlanLane")(function* (
+  args: VerifyPlanLaneArgs,
+  initial: { readonly plan: PlanRow; readonly node: PlanNodeRow },
+) {
+  const store = yield* OrchStore;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const vcsOpt = yield* Effect.serviceOption(VcsProcess.VcsProcess);
+  const fsOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
+  if (Option.isNone(vcsOpt) || Option.isNone(fsOpt)) {
+    return yield* failInvalid("git is unavailable here");
+  }
+  if (args.baseRef !== undefined) {
+    return yield* failInvalid("baseRef is not used in shared-workspace plans.");
+  }
+  const provideGit = <A, E>(
+    effect: Effect.Effect<A, E, VcsProcess.VcsProcess | FileSystem.FileSystem>,
+  ) =>
+    effect.pipe(
+      Effect.provideService(VcsProcess.VcsProcess, vcsOpt.value),
+      Effect.provideService(FileSystem.FileSystem, fsOpt.value),
+    );
+
+  const early = Effect.fn("OrchPlan.verifySharedPlanLane.early")(function* (
+    planId: string,
+    node: PlanNodeRow,
+    error: PlanVerifyResult["policyErrors"][number],
+  ) {
+    const snap = (yield* store.plans.getSnapshot(planId))!;
+    const view = buildPlanView(snap);
+    return {
+      planId,
+      planRevision: snap.plan.revision,
+      verify: { ...emptyVerifyResult(node, error), mode: "shared" as const },
+      node: view.nodes.find((n) => n.nodeId === node.nodeId)!,
+    };
+  });
+
+  let current = initial;
+  const expected = sharedWorkspaceOf(current.plan)!;
+  const auth = yield* authorizeWorkspaceResult(args.rootThreadId, expected.path, expected);
+  if (!auth.ok) {
+    return yield* early(current.plan.planId, current.node, {
+      code: "workspace_invalid",
+      detail: auth.detail,
+    });
+  }
+  const workspace = auth.workspace;
+
+  if (current.node.worktreePath === null) {
+    yield* pinPlanNodeWorktree({
+      rootThreadId: args.rootThreadId,
+      planId: current.plan.planId,
+      nodeId: current.node.nodeId,
+      launchAttemptId: current.node.launchAttemptId!,
+      threadId: current.node.threadId!,
+    });
+    const reread = yield* store.withPlanLock(
+      args.rootThreadId,
+      requireLiveRootAndPlan(store, args.rootThreadId, current.plan.planId).pipe(
+        Effect.flatMap(({ plan }) =>
+          store.plans
+            .getNode(plan.planId, current.node.nodeId)
+            .pipe(Effect.map((node) => ({ plan, node }))),
+        ),
+      ),
+    );
+    if (reread.node === null) return yield* failNotFound(`Node "${args.nodeId}" not found.`);
+    current = { plan: reread.plan, node: reread.node };
+  }
+  if (current.node.worktreePath !== workspace.path) {
+    return yield* early(current.plan.planId, current.node, {
+      code: "workspace_invalid",
+      detail: "The bound thread's checkout is not the plan workspace.",
+    });
+  }
+  const baseTree = current.node.baseTree;
+  if (baseTree === null || current.node.baseCommitSha === null || current.node.claimedAt === null) {
+    return yield* early(current.plan.planId, current.node, {
+      code: "baseline_lost",
+      detail: "The node has no recorded base tree; reset the node and relaunch.",
+    });
+  }
+
+  const S = {
+    planId: current.plan.planId,
+    nodeId: current.node.nodeId,
+    nodeRevision: current.node.revision,
+    launchAttemptId: current.node.launchAttemptId!,
+    baseCommitSha: current.node.baseCommitSha,
+    baseTree,
+    claimedAt: current.node.claimedAt,
+    policyRevision: current.plan.policyRevision,
+    policy: current.plan.policy,
+    ownedFiles: current.node.ownedFiles,
+    allowEmpty: current.node.allowEmpty,
+    threadId: current.node.threadId!,
+  };
+  const selfBound = S.threadId === args.rootThreadId;
+
+  const boundCheckout = Effect.fn("OrchPlan.verifySharedPlanLane.boundCheckout")(function* () {
+    const shell = yield* threads
+      .getThreadShell(ThreadId.make(S.threadId))
+      .pipe(Effect.orElseSucceed(() => null));
+    return yield* effectiveCheckoutOf(shell);
+  });
+  if ((yield* boundCheckout()) !== workspace.path) {
+    return yield* early(S.planId, current.node, {
+      code: "workspace_invalid",
+      detail: "The bound thread's checkout is not the plan workspace.",
+    });
+  }
+
+  const verifyTime = DateTime.formatIso(yield* DateTime.now);
+  const attempts = yield* store.plans.listOverlappingAttempts(S.planId, {
+    excludeNodeId: S.nodeId,
+    claimedAt: S.claimedAt,
+    verifyTime,
+  });
+  const planSnap = (yield* store.plans.getSnapshot(S.planId))!;
+  const outcome = yield* provideGit(
+    verifySharedWorkspace({
+      nodeId: S.nodeId,
+      launchAttemptId: S.launchAttemptId,
+      workspacePath: workspace.path,
+      baseTree: S.baseTree,
+      baseCommitSha: S.baseCommitSha,
+      baseSource: current.node.baseSource,
+      ownedFiles: S.ownedFiles,
+      ambientFiles: current.plan.ambientFiles,
+      foreignOwned: attempts.map((attempt) => attempt.ownedFiles),
+      idleOwned: planSnap.nodes
+        .filter((n) => n.nodeId !== S.nodeId && n.ownedFiles.length > 0)
+        .map((n) => n.ownedFiles),
+      allowEmpty: S.allowEmpty,
+      policy: S.policy,
+      ...(selfBound
+        ? {}
+        : {
+            checkChildState: () =>
+              isChildQuiescent(S.threadId).pipe(
+                Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+                Effect.map((state) => ({
+                  quiescent: state.quiescent,
+                  worktreePath: state.worktreePath,
+                  threadLink: linkOf(S.threadId),
+                })),
+              ),
+          }),
+      ...(args.hooks === undefined ? {} : { hooks: args.hooks }),
+      ...(args.policyWorkerOptions === undefined
+        ? {}
+        : { policyWorkerOptions: args.policyWorkerOptions }),
+    }),
+  );
+  const verifyResult = outcome.result;
+
+  const committed = yield* withSortedThreadLocks(
+    store,
+    [args.rootThreadId, S.threadId],
+    withChildCommandLock(
+      selfBound ? null : S.threadId,
+      Effect.gen(function* () {
+        let lateFailure: SharedLateFailure | null = null;
+        const verifiedTree = outcome.tree;
+        const verifiedCommit = outcome.commit;
+        if (verifyResult.ok && verifiedTree !== null && verifiedCommit !== null) {
+          if (!selfBound) {
+            const finalChild = yield* isChildQuiescent(S.threadId).pipe(
+              Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+            );
+            if (!finalChild.quiescent) {
+              lateFailure = {
+                code: "lane_active",
+                detail:
+                  finalChild.reason === "shell_unreadable"
+                    ? `Could not verify that ${linkOf(S.threadId)} has stopped before committing verification.`
+                    : `${linkOf(S.threadId)} is still running; cancel it before verifying.`,
+              };
+            }
+          }
+          if (lateFailure === null) {
+            const reauth = yield* authorizeWorkspaceResult(
+              args.rootThreadId,
+              expected.path,
+              expected,
+            );
+            if (!reauth.ok) {
+              lateFailure = { code: "workspace_invalid", detail: reauth.detail };
+            } else if ((yield* boundCheckout()) !== workspace.path) {
+              lateFailure = {
+                code: "workspace_invalid",
+                detail: "The bound thread's checkout is no longer the plan workspace.",
+              };
+            }
+          }
+          if (lateFailure === null) {
+            const fresh = yield* provideGit(
+              verifySharedFreshness(workspace.path, verifiedTree, S.ownedFiles),
+            );
+            if (!fresh.ok) {
+              lateFailure = {
+                code: "checkout_changed",
+                detail: fresh.detail,
+                ...(fresh.dirty === undefined ? {} : { dirty: fresh.dirty }),
+              };
+            }
+          }
+        }
+
+        const failedResult = (
+          snap: PlanSnapshot,
+          extra: PlanVerifyResult["policyErrors"][number],
+          dirty?: ReadonlyArray<string>,
+        ) => ({
+          planId: S.planId,
+          planRevision: snap.plan.revision,
+          changed: false,
+          verify: {
+            ...verifyResult,
+            ok: false,
+            stamped: false,
+            done: false,
+            ...(dirty === undefined
+              ? {}
+              : {
+                  dirty: dirty.slice(0, PLAN_LIMITS.maxVerifyListItems),
+                  dirtyCount: verifyResult.dirtyCount + dirty.length,
+                }),
+            policyErrors: [...verifyResult.policyErrors, extra],
+          } satisfies PlanVerifyResult,
+          node: buildPlanView(snap).nodes.find((n) => n.nodeId === S.nodeId)!,
+        });
+
+        return yield* store.withPlanLock(
+          args.rootThreadId,
+          store.transaction(
+            Effect.gen(function* () {
+              const mode = yield* store.getMode(args.rootThreadId);
+              if (mode === null || mode.deletedAt !== null) {
+                return yield* failStale("Orchestration root no longer exists.", {
+                  currentPlanId: null,
+                });
+              }
+              const active = yield* store.plans.getActive(args.rootThreadId);
+              if (active === null || active.planId !== S.planId) {
+                return yield* failStale("Plan changed during verification.", {
+                  currentPlanId: active?.planId ?? null,
+                });
+              }
+              const live = yield* store.plans.getNode(S.planId, S.nodeId);
+              if (live === null) {
+                return yield* failStale("Node was removed during verification.");
+              }
+              if (live.worktreePath !== workspace.path || live.baseTree !== S.baseTree) {
+                const snap = (yield* store.plans.getSnapshot(S.planId))!;
+                return failedResult(snap, {
+                  code: "checkout_changed",
+                  detail: "Node workspace or base tree changed during verification.",
+                });
+              }
+              if (
+                live.status !== "running" ||
+                live.launchAttemptId !== S.launchAttemptId ||
+                live.threadId !== S.threadId ||
+                live.revision !== S.nodeRevision ||
+                active.policyRevision !== S.policyRevision
+              ) {
+                return yield* failStale(
+                  "Node state or plan policy changed during verification; re-run plan_verify_lane.",
+                  { currentRevision: live.revision },
+                );
+              }
+
+              const verifiedTree = outcome.tree;
+              const verifiedCommit = outcome.commit;
+              if (verifyResult.ok && verifiedTree !== null && verifiedCommit !== null) {
+                if (lateFailure !== null) {
+                  const snap = (yield* store.plans.getSnapshot(S.planId))!;
+                  return failedResult(
+                    snap,
+                    { code: lateFailure.code, detail: lateFailure.detail },
+                    lateFailure.dirty,
+                  );
+                }
+                const existingStamps = yield* store.plans.listStamps(S.planId, S.nodeId);
+                const duplicate = existingStamps.some(
+                  (st) =>
+                    st.launchAttemptId === S.launchAttemptId &&
+                    st.verifiedHeadSha === verifiedTree &&
+                    st.policyRevision === S.policyRevision,
+                );
+                if (!duplicate && existingStamps.length >= PLAN_LIMITS.maxStampsPerNode) {
+                  return yield* failInvalid(
+                    `Node "${S.nodeId}" reached the maximum of ${PLAN_LIMITS.maxStampsPerNode} verification stamps.`,
+                  );
+                }
+                const { stamp } = yield* store.plans.appendStamp(S.planId, S.nodeId, {
+                  launchAttemptId: S.launchAttemptId,
+                  worktreePath: workspace.path,
+                  baseCommitSha: S.baseCommitSha,
+                  verifiedHeadSha: verifiedTree,
+                  diffHash: verifyResult.diffHash!,
+                  policyRevision: S.policyRevision,
+                  changedCount: verifyResult.changedCount,
+                  statsJson: encodeVerifyStats(verifyResult.stats),
+                  verifiedBy: args.callerId,
+                  evidenceKind: "tree",
+                  baseTree: S.baseTree,
+                  verifiedCommitSha: verifiedCommit,
+                });
+                const findings = yield* store.plans.listFindings(S.planId);
+                const openFindings = findings
+                  .filter(
+                    (f) =>
+                      f.nodeId === S.nodeId && (f.status === "open" || f.status === "assigned"),
+                  )
+                  .map((f) => f.findingId);
+                const wantDone = args.markDone === true;
+                const canMarkDone = wantDone && openFindings.length === 0;
+                yield* store.plans.attachStampToNode(
+                  S.planId,
+                  S.nodeId,
+                  stamp.stampId,
+                  verifiedTree,
+                  canMarkDone,
+                );
+                if (canMarkDone) planThreads.delete(S.threadId);
+                const updatedSnap = (yield* store.plans.getSnapshot(S.planId))!;
+                const view = buildPlanView(updatedSnap);
+                return {
+                  planId: S.planId,
+                  planRevision: updatedSnap.plan.revision,
+                  changed: true,
+                  verify: {
+                    ...verifyResult,
+                    stamped: true,
+                    done: canMarkDone,
+                    stampId: stamp.stampId,
+                    ...(wantDone && openFindings.length > 0
+                      ? { blockedBy: { findings: openFindings } }
+                      : {}),
+                  } satisfies PlanVerifyResult,
+                  node: view.nodes.find((n) => n.nodeId === S.nodeId)!,
+                };
+              }
+
+              yield* store.plans.attachStampToNode(S.planId, S.nodeId, null, null, false);
+              const updatedSnap = (yield* store.plans.getSnapshot(S.planId))!;
+              const view = buildPlanView(updatedSnap);
+              return {
+                planId: S.planId,
+                planRevision: updatedSnap.plan.revision,
+                changed: true,
+                verify: { ...verifyResult, stamped: false, done: false } satisfies PlanVerifyResult,
+                node: view.nodes.find((n) => n.nodeId === S.nodeId)!,
+              };
+            }),
+          ),
+        );
+      }),
+    ),
+  );
+
+  if (committed.changed) publishPlan(args.rootThreadId);
+  return {
+    planId: committed.planId,
+    planRevision: committed.planRevision,
+    verify: committed.verify,
+    node: committed.node,
+  };
+});
+
 export const verifyPlanLane = Effect.fn("OrchPlan.verifyPlanLane")(function* (
   args: VerifyPlanLaneArgs,
 ) {
@@ -3195,6 +3786,10 @@ export const verifyPlanLane = Effect.fn("OrchPlan.verifyPlanLane")(function* (
   }
   if (current.node.threadId === null || current.node.launchAttemptId === null) {
     return yield* failInvalid(`Node "${current.node.nodeId}" has no bound child thread yet.`);
+  }
+
+  if (current.plan.workspacePath !== null) {
+    return yield* verifySharedPlanLane(args, current);
   }
 
   if (current.node.worktreePath === null) {
@@ -3642,6 +4237,7 @@ export interface LaunchPlanNodeArgs<Res, E = never, R = never> {
     readonly subject: string;
     readonly reuse?: { readonly threadId: string; readonly round: number } | undefined;
     readonly note?: string | undefined;
+    readonly workspace?: { readonly worktreePath: string; readonly commonDir: string } | undefined;
   }) => Effect.Effect<
     {
       readonly childThreadId?: string | null | undefined;
@@ -3691,12 +4287,23 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
       `Only file-owning nodes or review nodes can be delegated via planNodeId (node "${prelim.node.nodeId}" is a fileless ${prelim.node.kind} node).`,
     );
   }
-  if (isFileOwning && args.isolation === "shared") {
+  const sharedPlan = prelim.plan.workspacePath !== null;
+  if (sharedPlan && args.isolation === "worktree") {
+    return yield* failInvalid(
+      'Shared-workspace plans run every node in the plan workspace; isolation "worktree" is not available.',
+    );
+  }
+  if (!sharedPlan && isFileOwning && args.isolation === "shared") {
     return yield* failInvalid('File-owning plan nodes require isolation: "worktree".');
   }
-  const effectiveIsolation: "shared" | "worktree" | undefined = isFileOwning
-    ? "worktree"
-    : args.isolation;
+  const effectiveIsolation: "shared" | "worktree" | undefined = sharedPlan
+    ? "shared"
+    : isFileOwning
+      ? "worktree"
+      : args.isolation;
+  const workspace = sharedPlan
+    ? yield* requireSharedWorkspace(args.rootThreadId, prelim.plan)
+    : null;
 
   const reviewing = prelim.node.kind === "review";
   const reuseIsolation = effectiveIsolation ?? "shared";
@@ -3712,6 +4319,7 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
         rootThreadId: args.rootThreadId,
         threadId: target,
         isolation: reuseIsolation,
+        workspace: workspace?.path,
       });
       if (mismatch !== null) {
         return yield* failInvalid(
@@ -3749,15 +4357,21 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
             ? planReviewSubject(prelim.plan.planId, prelim.node)
             : undefined,
         isolation: reuseIsolation,
+        workspace: workspace?.path,
         ...args.reviewer,
       });
     }
   }
+  const headOf =
+    workspace === null ? resolveRootHead(args.rootThreadId) : resolveHeadAt(workspace.path);
   const claimRootHead = isFileOwning
-    ? yield* resolveRootHead(args.rootThreadId)
+    ? yield* headOf
     : reviewing
-      ? yield* resolveRootHead(args.rootThreadId).pipe(Effect.orElseSucceed(() => null))
+      ? yield* headOf.pipe(Effect.orElseSucceed(() => null))
       : null;
+  const claimBaseTree =
+    workspace !== null && isFileOwning ? yield* takeBaseTree(workspace.path) : null;
+  const workspaceBranch = yield* readWorkspaceBranch(prelim.plan);
   const freshAttemptId = yield* newAttemptId;
 
   let activeClaim: {
@@ -3829,7 +4443,7 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
                     replayTarget === null
                       ? null
                       : { threadId: replayTarget, round: node.launchCount };
-                  const brief = renderBriefFromSnapshot(snap, node.nodeId);
+                  const brief = renderBriefFromSnapshot(snap, node.nodeId, workspaceBranch);
                   const combinedTask =
                     replayReuse === null
                       ? `${brief}\n\n${args.task}`
@@ -3960,12 +4574,19 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
                 clientRequestAlias: args.clientRequestId ?? null,
                 claimRootHead,
                 reuseThreadId,
+                ...(claimBaseTree === null
+                  ? {}
+                  : {
+                      baseCommitSha: claimRootHead,
+                      baseSource: "prepared" as const,
+                      baseTree: claimBaseTree,
+                    }),
               });
               if (claimed === null) {
                 return yield* failStale(`Node "${node.nodeId}" could not be claimed.`);
               }
               const claimedSnap = (yield* store.plans.getSnapshot(plan.planId))!;
-              const brief = renderBriefFromSnapshot(claimedSnap, node.nodeId);
+              const brief = renderBriefFromSnapshot(claimedSnap, node.nodeId, workspaceBranch);
               const combinedTask =
                 reuseThreadId === null
                   ? `${brief}\n\n${args.task}`
@@ -4031,6 +4652,9 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
           subject: claim.subject,
           ...(claim.reuse === null ? {} : { reuse: claim.reuse }),
           ...(claim.note === undefined ? {} : { note: claim.note }),
+          ...(workspace === null
+            ? {}
+            : { workspace: { worktreePath: workspace.path, commonDir: workspace.commonDir } }),
         }),
       );
       if (dispatched.childThreadId != null) {
@@ -4051,13 +4675,12 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
             const shell = yield* threads
               .getThreadShell(ThreadId.make(childThreadId))
               .pipe(Effect.orElseSucceed(() => null));
-            const rawWorktree = shell?.worktreePath ?? null;
-            const isolatedWorktree = yield* resolveIsolatedWorktree(
+            const { worktree: isolatedWorktree, shared: sharedBind } = yield* resolveBindWorktree(
               store,
               args.rootThreadId,
               claim.planId,
               claim.nodeId,
-              rawWorktree,
+              shell,
               claim.ownedFiles.length > 0,
             );
             const bound = yield* store.withPlanLock(
@@ -4093,6 +4716,7 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
                       return false;
                     }
                     const worktreeToBind =
+                      !sharedBind &&
                       isolatedWorktree !== null &&
                       node.ownedFiles.length > 0 &&
                       (yield* hasConflictingRunningWorktree(

@@ -13,10 +13,14 @@ import {
   parseDiffTreeRawZ,
   parseUnifiedBlobDiffAddedLines,
   resolveExplicitBaseRef,
+  snapshotTree,
   splitTextLines,
   validateSymlinkTarget,
   verifyCheckoutDiff,
+  verifySharedFreshness,
+  verifySharedWorkspace,
   type VerifyCheckoutDiffInput,
+  type VerifySharedWorkspaceInput,
 } from "./planVerify.ts";
 import { PlanVerifyResult, type Policy } from "./planWire.ts";
 
@@ -914,5 +918,351 @@ describe("planVerify git integration", () => {
           }
         }),
       ).pipe(Effect.provide(testLayer)),
+  );
+});
+
+const writeAt = (dir: string, relative: string, content: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const target = path.join(dir, relative);
+    yield* fs.makeDirectory(path.dirname(target), { recursive: true });
+    yield* fs.writeFileString(target, content);
+  });
+
+const takeBase = (dir: string) =>
+  Effect.gen(function* () {
+    const snap = yield* snapshotTree(dir);
+    if (!snap.ok) return yield* Effect.die(`snapshot failed: ${snap.detail}`);
+    return snap.tree;
+  });
+
+const makeSharedInput = (
+  dir: string,
+  baseTree: string,
+  overrides: Partial<VerifySharedWorkspaceInput> = {},
+): VerifySharedWorkspaceInput => ({
+  nodeId: "lane-1",
+  launchAttemptId: "la_attempt1",
+  workspacePath: dir,
+  baseTree,
+  baseCommitSha: null,
+  baseSource: "prepared",
+  ownedFiles: ["src/a/**"],
+  ambientFiles: [],
+  foreignOwned: [],
+  idleOwned: [],
+  allowEmpty: false,
+  policy: emptyPolicy,
+  ...overrides,
+});
+
+const codes = (errors: ReadonlyArray<{ readonly code: string }>) => errors.map((e) => e.code);
+
+describe("planVerify shared workspace", () => {
+  it.live("classifies concurrent disjoint lanes and shows foreign work to both", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { dir } = yield* makeTempRepo;
+        const base = yield* takeBase(dir);
+        yield* writeAt(dir, "src/a/one.ts", "export const one = 1;\n");
+        yield* writeAt(dir, "src/b/two.ts", "export const two = 2;\n");
+
+        const laneA = yield* verifySharedWorkspace(
+          makeSharedInput(dir, base, { foreignOwned: [["src/b/**"]] }),
+        );
+        expect(laneA.result.ok).toBe(true);
+        expect(laneA.result.mode).toBe("shared");
+        expect(laneA.result.changed).toEqual(["src/a/one.ts"]);
+        expect(laneA.result.foreign).toEqual(["src/b/two.ts"]);
+        expect(laneA.result.foreignCount).toBe(1);
+        expect(laneA.result.strays).toEqual([]);
+        expect(laneA.result.head).toBe(laneA.tree);
+        expect(laneA.commit).toMatch(/^[0-9a-f]{40}$/);
+        decodeVerifyResult(laneA.result);
+
+        const laneB = yield* verifySharedWorkspace(
+          makeSharedInput(dir, base, {
+            ownedFiles: ["src/b/**"],
+            foreignOwned: [["src/a/**"]],
+          }),
+        );
+        expect(laneB.result.ok).toBe(true);
+        expect(laneB.result.changed).toEqual(["src/b/two.ts"]);
+        expect(laneB.result.foreign).toEqual(["src/a/one.ts"]);
+        expect(laneB.result.diffHash).not.toBe(laneA.result.diffHash);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("keeps the own diff hash stable when a sibling edits or deletes its own files", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { dir } = yield* makeTempRepo;
+        yield* writeAt(dir, "src/b/two.ts", "export const two = 2;\n");
+        yield* gitExec(dir, ["add", "-A"]);
+        yield* gitExec(dir, ["commit", "-m", "sibling file"]);
+        const base = yield* takeBase(dir);
+        yield* writeAt(dir, "src/a/one.ts", "export const one = 1;\n");
+        const input = makeSharedInput(dir, base, { foreignOwned: [["src/b/**"]] });
+        const first = yield* verifySharedWorkspace(input);
+
+        yield* writeAt(dir, "src/b/two.ts", "export const two = 22;\n");
+        const edited = yield* verifySharedWorkspace(input);
+        expect(edited.result.diffHash).toBe(first.result.diffHash);
+        expect(edited.result.foreign).toEqual(["src/b/two.ts"]);
+
+        const fs = yield* FileSystem.FileSystem;
+        yield* fs.remove(`${dir}/src/b/two.ts`);
+        const removed = yield* verifySharedWorkspace(input);
+        expect(removed.result.diffHash).toBe(first.result.diffHash);
+        expect(removed.result.foreign).toEqual(["src/b/two.ts"]);
+        expect(removed.result.strays).toEqual([]);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("ignores pre-existing dirt and survives a barrier commit mid-lane", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { dir } = yield* makeTempRepo;
+        yield* writeAt(dir, "notes/dirty.md", "already dirty\n");
+        const base = yield* takeBase(dir);
+        yield* writeAt(dir, "src/a/one.ts", "export const one = 1;\n");
+        const before = yield* verifySharedWorkspace(makeSharedInput(dir, base));
+        expect(before.result.ok).toBe(true);
+        expect(before.result.changed).toEqual(["src/a/one.ts"]);
+        expect(before.result.strays).toEqual([]);
+
+        yield* gitExec(dir, ["add", "-A"]);
+        yield* gitExec(dir, ["commit", "-m", "barrier"]);
+        const after = yield* verifySharedWorkspace(makeSharedInput(dir, base));
+        expect(after.result.ok).toBe(true);
+        expect(after.result.diffHash).toBe(before.result.diffHash);
+        expect(after.tree).toBe(before.tree);
+        expect(after.commit).not.toBe(before.commit);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("reports strays, foreign_idle paths and counts ambient files", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { dir } = yield* makeTempRepo;
+        const base = yield* takeBase(dir);
+        yield* writeAt(dir, "src/a/one.ts", "export const one = 1;\n");
+        yield* writeAt(dir, "docs/note.md", "ambient\n");
+        yield* writeAt(dir, "other/stray.ts", "stray\n");
+        yield* writeAt(dir, "src/c/idle.ts", "idle\n");
+
+        const out = yield* verifySharedWorkspace(
+          makeSharedInput(dir, base, { ambientFiles: ["docs/**"], idleOwned: [["src/c/**"]] }),
+        );
+        expect(out.result.ok).toBe(false);
+        expect(out.result.ambientCount).toBe(1);
+        expect(out.result.strays).toEqual(["other/stray.ts", "src/c/idle.ts"]);
+        expect(codes(out.result.policyErrors)).toEqual(["foreign_idle"]);
+        expect(out.result.policyErrors[0]).toMatchObject({ path: "src/c/idle.ts", files: 1 });
+
+        const clean = yield* verifySharedWorkspace(
+          makeSharedInput(dir, base, { ambientFiles: ["docs/**", "other/**", "src/c/**"] }),
+        );
+        expect(clean.result.ok).toBe(true);
+        expect(clean.result.ambientCount).toBe(3);
+        expect(clean.result.changed).toEqual(["src/a/one.ts"]);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("rejects an escaping symlink even when it is an ambient file", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { dir } = yield* makeTempRepo;
+        const base = yield* takeBase(dir);
+        yield* writeAt(dir, "src/a/one.ts", "export const one = 1;\n");
+        yield* fs.symlink("../../etc/passwd", `${dir}/ambient-link`);
+
+        const out = yield* verifySharedWorkspace(
+          makeSharedInput(dir, base, { ambientFiles: ["ambient-link"] }),
+        );
+        expect(out.result.ok).toBe(false);
+        expect(codes(out.result.policyErrors)).toContain("symlink_escape");
+        expect(out.result.ambientCount).toBe(1);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("scans policy rules against uncommitted snapshot content", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { dir } = yield* makeTempRepo;
+        const base = yield* takeBase(dir);
+        yield* writeAt(dir, "src/a/one.ts", "const ok = 1;\nconst bad = FORBIDDEN_TOKEN;\n");
+        const policy: Policy = {
+          rules: [
+            {
+              id: "no-forbidden",
+              description: "Disallow FORBIDDEN_TOKEN on added lines",
+              pattern: "FORBIDDEN_TOKEN",
+              scope: "added_lines",
+            },
+          ],
+          builtins: [],
+        };
+        const out = yield* verifySharedWorkspace(makeSharedInput(dir, base, { policy }));
+        expect(out.result.ok).toBe(false);
+        expect(out.result.violations[0]).toMatchObject({
+          ruleId: "no-forbidden",
+          path: "src/a/one.ts",
+          line: 2,
+        });
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("handles empty diffs, allowEmpty, ignored files and a pruned base tree", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { dir } = yield* makeTempRepo;
+        yield* writeAt(dir, ".gitignore", "*.log\n");
+        yield* gitExec(dir, ["add", ".gitignore"]);
+        yield* gitExec(dir, ["commit", "-m", "ignore logs"]);
+        const base = yield* takeBase(dir);
+        yield* writeAt(dir, "src/a/build.log", "ignored\n");
+
+        const empty = yield* verifySharedWorkspace(makeSharedInput(dir, base));
+        expect(codes(empty.result.policyErrors)).toEqual(["empty_diff"]);
+        expect(empty.result.strays).toEqual([]);
+        expect(empty.result.changed).toEqual([]);
+
+        const allowed = yield* verifySharedWorkspace(
+          makeSharedInput(dir, base, { allowEmpty: true }),
+        );
+        expect(allowed.result.ok).toBe(true);
+
+        const lost = yield* verifySharedWorkspace(makeSharedInput(dir, "f".repeat(40)));
+        expect(codes(lost.result.policyErrors)).toEqual(["baseline_lost"]);
+        expect(lost.tree).toBeNull();
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("snapshots without touching the real index and refuses oversized untracked files", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { dir } = yield* makeTempRepo;
+        yield* writeAt(dir, "src/a/new.ts", "new\n");
+        const indexBefore = yield* gitExec(dir, ["ls-files", "--stage"]);
+        const snap = yield* snapshotTree(dir);
+        expect(snap.ok).toBe(true);
+        expect(yield* gitExec(dir, ["ls-files", "--stage"])).toBe(indexBefore);
+        expect(yield* gitExec(dir, ["status", "--porcelain"])).toContain("?? src/");
+        if (snap.ok) {
+          expect(yield* gitExec(dir, ["cat-file", "-t", snap.tree])).toBe("tree");
+        }
+
+        yield* fs.writeFile(`${dir}/big.bin`, new Uint8Array(10 * 1024 * 1024 + 1));
+        const big = yield* snapshotTree(dir);
+        expect(big).toMatchObject({ ok: false, code: "scan_incomplete", path: "big.bin" });
+        const verified = yield* verifySharedWorkspace(
+          makeSharedInput(dir, yield* gitExec(dir, ["rev-parse", "HEAD^{tree}"])),
+        );
+        expect(codes(verified.result.policyErrors)).toEqual(["scan_incomplete"]);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("detects own edits between the verified snapshot and the freshness re-snapshot", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { dir } = yield* makeTempRepo;
+        const base = yield* takeBase(dir);
+        yield* writeAt(dir, "src/a/one.ts", "export const one = 1;\n");
+        const verified = yield* verifySharedWorkspace(makeSharedInput(dir, base));
+        const tree = verified.tree!;
+
+        expect(yield* verifySharedFreshness(dir, tree, ["src/a/**"])).toEqual({ ok: true });
+
+        yield* writeAt(dir, "src/b/sibling.ts", "sibling\n");
+        expect(yield* verifySharedFreshness(dir, tree, ["src/a/**"])).toEqual({ ok: true });
+
+        yield* writeAt(dir, "src/a/one.ts", "export const one = 2;\n");
+        const stale = yield* verifySharedFreshness(dir, tree, ["src/a/**"]);
+        expect(stale).toMatchObject({ ok: false, dirty: ["src/a/one.ts"] });
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("honors the child state before and after the scan", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { dir } = yield* makeTempRepo;
+        const base = yield* takeBase(dir);
+        yield* writeAt(dir, "src/a/one.ts", "export const one = 1;\n");
+
+        const active = yield* verifySharedWorkspace(
+          makeSharedInput(dir, base, {
+            checkChildState: () => Effect.succeed({ quiescent: false, worktreePath: dir }),
+          }),
+        );
+        expect(codes(active.result.policyErrors)).toEqual(["lane_active"]);
+        expect(active.tree).toBeNull();
+
+        const moved = yield* verifySharedWorkspace(
+          makeSharedInput(dir, base, {
+            checkChildState: () => Effect.succeed({ quiescent: true, worktreePath: "/elsewhere" }),
+          }),
+        );
+        expect(codes(moved.result.policyErrors)).toEqual(["checkout_changed"]);
+
+        const ok = yield* verifySharedWorkspace(
+          makeSharedInput(dir, base, {
+            checkChildState: () => Effect.succeed({ quiescent: true, worktreePath: dir }),
+          }),
+        );
+        expect(ok.result.ok).toBe(true);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+  );
+
+  it.live("flags own dirty submodules and treats a moved gitlink as an own record", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const sub = (yield* makeTempRepo).dir;
+        const { dir } = yield* makeTempRepo;
+        yield* gitExec(dir, [
+          "-c",
+          "protocol.file.allow=always",
+          "submodule",
+          "add",
+          sub,
+          "mods/sub",
+        ]);
+        yield* gitExec(dir, ["commit", "-m", "add submodule"]);
+        const base = yield* takeBase(dir);
+
+        yield* fs.writeFileString(`${dir}/mods/sub/README.md`, "# dirty\n");
+        const dirty = yield* verifySharedWorkspace(
+          makeSharedInput(dir, base, { ownedFiles: ["mods/**"] }),
+        );
+        expect(codes(dirty.result.policyErrors)).toContain("submodule_dirty");
+
+        yield* gitExec(`${dir}/mods/sub`, ["commit", "-am", "advance"]);
+        const moved = yield* verifySharedWorkspace(
+          makeSharedInput(dir, base, { ownedFiles: ["mods/**"] }),
+        );
+        expect(moved.result.ok).toBe(true);
+        expect(moved.result.changed).toEqual(["mods/sub"]);
+
+        const foreign = yield* verifySharedWorkspace(
+          makeSharedInput(dir, base, { foreignOwned: [["mods/**"]], allowEmpty: true }),
+        );
+        expect(codes(foreign.result.policyErrors)).not.toContain("submodule_dirty");
+        expect(foreign.result.foreign).toEqual(["mods/sub"]);
+      }),
+    ).pipe(Effect.provide(testLayer)),
   );
 });
