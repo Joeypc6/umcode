@@ -22,6 +22,7 @@ import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
+import { CommandReceiptStoreV2 } from "../../orchestration-v2/CommandReceiptStore.ts";
 import { barrierOver, lowerBarrier } from "./admission.ts";
 import * as Bus from "./bus.ts";
 import { rememberCancelRunner } from "./cancel.ts";
@@ -43,6 +44,7 @@ const harness = (
   revoked: Deferred.Deferred<void>,
   fake: FakeWorld,
   routing: FakeRouting,
+  extra: Layer.Layer<never> = Layer.empty,
 ) => {
   const auth = Layer.mock(EnvironmentAuth.EnvironmentAuth)({
     authenticateHttpRequest: () =>
@@ -52,7 +54,7 @@ const harness = (
     awaitInvalidation: () => Deferred.await(revoked),
   } as never);
   return HttpRouter.serve(routesLayer, { disableListenLog: true, disableLogger: true }).pipe(
-    Layer.provide(Layer.mergeAll(fake.layer, auth, sessions, routing.layer())),
+    Layer.provide(Layer.mergeAll(fake.layer, auth, sessions, routing.layer(), extra)),
     Layer.build,
   );
 };
@@ -75,6 +77,7 @@ const run = <A, E>(
   ) => Effect.Effect<A, E, OrchStore>,
   scopes: ReadonlyArray<string> = [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
   routing: FakeRouting = new FakeRouting(),
+  extra: Layer.Layer<never> = Layer.empty,
 ) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -82,7 +85,7 @@ const run = <A, E>(
       resetLiveRolesForTests();
       const revoked = yield* Deferred.make<void>();
       const store = yield* Layer.build(layerWithRoots([ROOT]));
-      yield* harness(scopes, revoked, fake, routing).pipe(
+      yield* harness(scopes, revoked, fake, routing, extra).pipe(
         Effect.provide(Layer.succeedContext(store)),
       );
       return yield* body(yield* HttpClient.HttpClient, revoked).pipe(Effect.provideContext(store));
@@ -1792,26 +1795,45 @@ const interruptedRun = {
 it.live("resumes a stopped member with T3's manual continuation, once per request id", () => {
   const fake = world();
   fake.records.set("thread-kid", { runs: [interruptedRun] });
-  return run(fake, (client) =>
-    Effect.gen(function* () {
-      const store = yield* OrchStore;
-      yield* seedMember(store, "thread-kid", ROOT, ROOT, 1, "task-kid");
-      const resumed = yield* post(client, resumeUrl(ROOT, "thread-kid"), {
-        clientRequestId: "r-1",
-      });
-      expect(resumed).toMatchObject({ status: 200, body: { ok: true } });
-      expect(fake.dispatched).toEqual([
-        expect.objectContaining({
-          type: "message.dispatch",
-          threadId: "thread-kid",
-          commandId: "command:umcode-orch:resume:thread-kid:r-1",
-          creationSource: "web",
-          manualContinuationOfRunId: "run-1",
-          text: "Continue where you left off.",
-          dispatchMode: { type: "start_immediately" },
-        }),
-      ]);
-    }),
+  const receipts = Layer.mock(CommandReceiptStoreV2)({
+    getByCommandId: (commandId) =>
+      Effect.succeed(
+        fake.receipts.has(commandId)
+          ? Option.some({ commandId, status: "accepted" } as never)
+          : Option.none(),
+      ),
+  });
+  return run(
+    fake,
+    (client) =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* seedMember(store, "thread-kid", ROOT, ROOT, 1, "task-kid");
+        const body = { clientRequestId: "r-1" };
+        const resumed = yield* post(client, resumeUrl(ROOT, "thread-kid"), body);
+        expect(resumed).toMatchObject({ status: 200, body: { ok: true } });
+        expect(fake.dispatched).toEqual([
+          {
+            type: "message.dispatch",
+            commandId: "command:umcode-orch:resume:msg:thread-kid:r-1",
+            createdBy: "user",
+            creationSource: "web",
+            threadId: "thread-kid",
+            messageId: "message:umcode-orch:resume:thread-kid:r-1",
+            manualContinuationOfRunId: "run-1",
+            text: "Continue where you left off.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          },
+        ]);
+        fake.receipts.add("command:umcode-orch:resume:msg:thread-kid:r-1");
+        const again = yield* post(client, resumeUrl(ROOT, "thread-kid"), body);
+        expect(again).toMatchObject({ status: 200, body: { ok: true } });
+        expect(fake.dispatched).toHaveLength(1);
+      }),
+    undefined,
+    undefined,
+    receipts,
   );
 });
 

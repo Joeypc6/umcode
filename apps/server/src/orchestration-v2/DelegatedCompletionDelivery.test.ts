@@ -53,6 +53,7 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
@@ -6782,5 +6783,362 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
         assert.equal(finished?.status, "completed");
         assert.notEqual(finished?.completionDelivery?.state, "disposed");
       }),
+  );
+});
+
+const settleAsyncWork = Effect.gen(function* () {
+  for (let attempt = 0; attempt < 400; attempt++) yield* Effect.yieldNow;
+});
+
+const keepStoppedParent = (
+  key: string,
+  input: {
+    readonly heldUserRun: boolean;
+    readonly settling: boolean;
+    readonly siblings?: number;
+  },
+) =>
+  Effect.gen(function* () {
+    const projects = yield* ProjectService.ProjectService;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make(`${key}-parent`);
+    const projectId = ProjectId.make(`${key}-project`);
+    yield* projects.create({
+      commandId: CommandId.make(`${key}-project`),
+      projectId,
+      title: key,
+      workspaceRoot: `/workspace/${key}`,
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      createdBy: "user",
+      creationSource: "web",
+      commandId: CommandId.make(`${key}-create`),
+      threadId,
+      projectId,
+      title: key,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+    });
+    const userMessage = (name: string, mode: "start_immediately" | "queue_after_active") =>
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`${key}-${name}`),
+        threadId,
+        messageId: MessageId.make(`message:${key}-${name}`),
+        text: name,
+        attachments: [],
+        dispatchMode: { type: mode },
+      });
+    yield* userMessage("coordinate", "start_immediately");
+    const origin = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+    for (let index = 0; index <= (input.siblings ?? 0); index++) {
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        createdBy: "agent",
+        creationSource: "mcp",
+        commandId: CommandId.make(`${key}-child-${index}`),
+        parentThreadId: threadId,
+        parentRunId: origin.id,
+        parentNodeId: origin.rootNodeId!,
+        task: `Keep working ${key} ${index}`,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        completionWake: "always",
+      });
+    }
+    if (input.heldUserRun) yield* userMessage("user-queued", "queue_after_active");
+    const stop = (name: string) =>
+      orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make(`${key}-${name}`),
+        threadId,
+        stopDelegatedTasks: false,
+        keepDelegatedCompletions: true,
+      });
+    yield* stop("stop");
+    const stopped = yield* orchestrator.getThreadProjection(threadId);
+    const children = stopped.subagents.filter((task) => task.prompt.startsWith("Keep working"));
+    if (input.settling) {
+      const interrupted = stopped.runs.find((run) => run.id === origin.id)!;
+      yield* sink.write({
+        events: [
+          {
+            ...runEvent({ threadId, runId: origin.id, ordinal: 1, status: "running", now }),
+            payload: { ...interrupted, status: "running", completedAt: null },
+          },
+        ],
+      });
+    }
+    const completeChild = (child: (typeof children)[number]) =>
+      Effect.gen(function* () {
+        const childRun = (yield* orchestrator.getThreadProjection(child.childThreadId!)).runs[0]!;
+        const afterSequence = yield* sink.latestSequence();
+        yield* sink.write({
+          events: [
+            {
+              ...runEvent({
+                threadId: child.childThreadId!,
+                runId: childRun.id,
+                ordinal: childRun.ordinal,
+                status: "completed",
+                now,
+              }),
+              payload: { ...childRun, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        yield* sink.stream({ afterSequence, eventType: "subagent.updated" }).pipe(
+          Stream.filter(
+            (stored) =>
+              stored.event.type === "subagent.updated" &&
+              stored.event.payload.id === child.id &&
+              stored.event.payload.status === "completed",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+      });
+    const view = Effect.gen(function* () {
+      yield* settleAsyncWork;
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      const delivery = projection.runs.find((run) => run.id === origin.id)?.delegatedCompletion
+        ?.delivery;
+      return {
+        projection,
+        delivery,
+        wake: projection.runs.find((run) => run.userMessageId === delivery?.messageId),
+        task: (id: NodeId) => projection.subagents.find((task) => task.id === id)!,
+      };
+    });
+    return {
+      orchestrator,
+      sink,
+      now,
+      threadId,
+      origin,
+      children,
+      stopped,
+      stop,
+      userMessage,
+      completeChild,
+      view,
+    };
+  });
+
+it.layer(layerContinuationWorkerTest)("keep-Stop completion wakes", (it) => {
+  it.effect.each([{ heldUserRun: false }, { heldUserRun: true }])(
+    "a child finishing under a settled root wakes it at once (held user run: $heldUserRun)",
+    ({ heldUserRun }) =>
+      Effect.gen(function* () {
+        const ctx = yield* keepStoppedParent(`keep-settled-${heldUserRun}`, {
+          heldUserRun,
+          settling: false,
+        });
+        assert.equal(
+          ctx.stopped.runs.find((run) => run.id === ctx.origin.id)?.status,
+          "interrupted",
+        );
+        assert.notEqual(
+          ctx.stopped.runs.find((run) => run.id === ctx.origin.id)?.delegatedCompletion
+            ?.disposition,
+          "stopped",
+        );
+        yield* ctx.completeChild(ctx.children[0]!);
+        const { wake, projection } = yield* ctx.view;
+        assert.equal(wake?.status, "starting");
+        assert.notEqual(wake?.queueHeld, true);
+        const user = projection.runs.find(
+          (run) =>
+            run.userMessageId === MessageId.make(`message:keep-settled-${heldUserRun}-user-queued`),
+        );
+        assert.equal(user?.status, heldUserRun ? "queued" : undefined);
+        assert.equal(user?.queueHeld, heldUserRun ? true : undefined);
+      }),
+  );
+
+  it.effect(
+    "a wake queued behind a settling stopped run is held with the queue and released by a user message",
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* keepStoppedParent("keep-settling-held", {
+          heldUserRun: true,
+          settling: true,
+        });
+        yield* ctx.completeChild(ctx.children[0]!);
+        const queued = yield* ctx.view;
+        assert.equal(queued.wake?.status, "queued");
+        assert.equal(queued.wake?.queueHeld, true);
+        yield* ctx.userMessage("release", "queue_after_active");
+        const released = yield* ctx.view;
+        assert.equal(released.wake?.status, "queued");
+        assert.notEqual(released.wake?.queueHeld, true);
+      }),
+  );
+
+  it.effect("a wake queued behind a settling stopped run starts when that run settles", () =>
+    Effect.gen(function* () {
+      const ctx = yield* keepStoppedParent("keep-settling-free", {
+        heldUserRun: false,
+        settling: true,
+      });
+      yield* ctx.completeChild(ctx.children[0]!);
+      const queued = yield* ctx.view;
+      assert.equal(queued.wake?.status, "queued");
+      assert.notEqual(queued.wake?.queueHeld, true);
+      const origin = queued.projection.runs.find((run) => run.id === ctx.origin.id)!;
+      yield* ctx.sink.write({
+        events: [
+          {
+            ...runEvent({
+              threadId: ctx.threadId,
+              runId: origin.id,
+              ordinal: 1,
+              status: "interrupted",
+              now: ctx.now,
+            }),
+            payload: { ...origin, status: "interrupted", completedAt: ctx.now },
+          },
+        ],
+      });
+      assert.equal((yield* ctx.view).wake?.status, "starting");
+    }),
+  );
+
+  it.effect(
+    "a keep-Stop that interrupts a running wake delivers its tasks and re-wakes the siblings",
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* keepStoppedParent("keep-running-wake", {
+          heldUserRun: false,
+          settling: false,
+          siblings: 1,
+        });
+        const [first, second] = ctx.children;
+        yield* ctx.completeChild(first!);
+        const running = yield* ctx.view;
+        assert.equal(running.wake?.status, "starting");
+        yield* ctx.completeChild(second!);
+        const pending = yield* ctx.view;
+        assert.equal(pending.task(second!.id).completionDelivery?.state, "pending");
+
+        yield* ctx.stop("stop-wake");
+        const after = yield* ctx.view;
+        assert.equal(
+          after.projection.runs.find((run) => run.id === running.wake!.id)?.status,
+          "interrupted",
+        );
+        assert.equal(after.task(first!.id).completionDelivery?.state, "delivered");
+        assert.notEqual(after.task(second!.id).completionDelivery?.state, "disposed");
+        assert.equal(after.delivery?.generation, running.delivery!.generation + 1);
+        assert.deepEqual(after.delivery?.taskIds, [second!.id]);
+        assert.equal(after.wake?.status, "starting");
+      }),
+  );
+});
+
+const resumedRunningParent = (key: string) =>
+  Effect.gen(function* () {
+    const ctx = yield* keepStoppedParent(key, { heldUserRun: false, settling: false });
+    yield* ctx.userMessage("resume", "start_immediately");
+    const projection = yield* ctx.orchestrator.getThreadProjection(ctx.threadId);
+    const resumed = projection.runs.at(-1)!;
+    const providerThread = projection.providerThreads.find(
+      (thread) => thread.id === resumed.providerThreadId,
+    )!;
+    yield* ctx.sink.write({
+      events: [
+        {
+          id: EventId.make(`event:${key}:session`),
+          type: "provider-thread.updated",
+          threadId: ctx.threadId,
+          driver,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: ctx.now,
+          payload: {
+            ...providerThread,
+            providerSessionId: ProviderSessionId.make(`session:${key}`),
+          },
+        },
+        {
+          id: EventId.make(`event:${key}:turn`),
+          type: "provider-turn.updated",
+          threadId: ctx.threadId,
+          occurredAt: ctx.now,
+          payload: {
+            id: ProviderTurnId.make(`provider-turn:${key}`),
+            providerThreadId: providerThread.id,
+            nodeId: resumed.rootNodeId!,
+            runAttemptId: resumed.activeAttemptId!,
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "running",
+            startedAt: ctx.now,
+            completedAt: null,
+          },
+        },
+        {
+          ...runEvent({
+            threadId: ctx.threadId,
+            runId: resumed.id,
+            ordinal: resumed.ordinal,
+            status: "running",
+            now: ctx.now,
+          }),
+          payload: { ...resumed, status: "running", startedAt: ctx.now },
+        },
+      ],
+    });
+    return { ...ctx, resumed };
+  });
+
+const layerSteerable = (steers: boolean) =>
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const spy = vi.spyOn(sessions, "get").mockReturnValue(
+        Effect.succeedSome({
+          providerSession: {
+            capabilities: {
+              ...CodexProviderCapabilitiesV2,
+              turns: { ...CodexProviderCapabilitiesV2.turns, supportsActiveSteering: steers },
+            },
+          },
+        } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime),
+      );
+      yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()));
+    }),
+  ).pipe(Layer.provideMerge(layerContinuationWorkerTest));
+
+it.layer(layerSteerable(true))("keep-Stop wakes for a resumed parent that steers", (it) => {
+  it.effect("an always wake steers the running resumed turn", () =>
+    Effect.gen(function* () {
+      const ctx = yield* resumedRunningParent("keep-steer");
+      yield* ctx.completeChild(ctx.children[0]!);
+      const { projection, delivery } = yield* ctx.view;
+      const message = projection.messages.find((row) => row.id === delivery?.messageId);
+      assert.isDefined(message);
+      assert.equal(message?.runId, ctx.resumed.id);
+      assert.isFalse(projection.runs.some((run) => run.userMessageId === delivery?.messageId));
+    }),
+  );
+});
+
+it.layer(layerSteerable(false))("keep-Stop wakes for a resumed parent that cannot steer", (it) => {
+  it.effect("an always wake queues behind the running resumed turn", () =>
+    Effect.gen(function* () {
+      const ctx = yield* resumedRunningParent("keep-no-steer");
+      yield* ctx.completeChild(ctx.children[0]!);
+      const { wake } = yield* ctx.view;
+      assert.equal(wake?.status, "queued");
+    }),
   );
 });

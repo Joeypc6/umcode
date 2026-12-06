@@ -741,43 +741,191 @@ it.effect(
 );
 
 it.effect.each([
-  { keep: true, delivery: undefined, disposition: undefined, effects: [] },
-  { keep: false, delivery: "disposed", disposition: "stopped", effects: ["delegated-tasks.stop"] },
-])(
-  "thread.stop keepDelegatedCompletions=$keep leaves or disposes the delegated results",
-  ({ keep, delivery, disposition, effects }) =>
+  {
+    name: "keep",
+    stop: { stopDelegatedTasks: false, keepDelegatedCompletions: true },
+    cohort: "open",
+    delivery: "pending",
+    idleTask: "running",
+    effects: [],
+  },
+  {
+    name: "plain",
+    stop: {},
+    cohort: "stopped",
+    delivery: "disposed",
+    idleTask: "cancelled",
+    effects: ["delegated-tasks.stop"],
+  },
+  {
+    name: "no-delegated-stop",
+    stop: { stopDelegatedTasks: false },
+    cohort: "stopped",
+    delivery: "disposed",
+    idleTask: "cancelled",
+    effects: [],
+  },
+] as const)(
+  "thread.stop ($name) leaves or disposes an open delegated-completion cohort",
+  ({ name, stop, cohort, delivery, idleTask, effects }) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
       const sql = yield* SqlClient.SqlClient;
-      const parentThreadId = ThreadId.make(`thread:stop-keep:${keep}`);
+      const parentThreadId = ThreadId.make(`thread:stop-keep:${name}`);
       yield* createWatchingThread(parentThreadId, 40);
       yield* send(parentThreadId, "parent", "start_immediately");
-      const childThreadId = yield* delegate(parentThreadId, `keep child ${keep}`);
-      const stopCommandId = CommandId.make(`stop-keep:${keep}`);
+      const runningChildId = yield* delegate(parentThreadId, `keep running child ${name}`);
+      const idleChildId = yield* delegate(parentThreadId, `keep idle child ${name}`);
+
+      const now = yield* DateTime.now;
+      const seeded = yield* orchestrator.getThreadProjection(parentThreadId);
+      const parentRun = seeded.runs[0]!;
+      const runningTask = seeded.subagents.find((task) => task.childThreadId === runningChildId)!;
+      const originalIdleTask = seeded.subagents.find((task) => task.childThreadId === idleChildId)!;
+      yield* projections.apply({
+        id: EventId.make(`event:stop-keep:${name}:cohort`),
+        type: "run.updated",
+        threadId: parentThreadId,
+        runId: parentRun.id,
+        occurredAt: now,
+        payload: {
+          ...parentRun,
+          delegatedCompletion: { disposition: "open", nextGeneration: 1, delivery: null },
+        },
+      });
+      const followupTaskId = NodeId.make(`node:stop-keep-followup:${name}`);
+      const taskEvent = (id: string, task: typeof runningTask) =>
+        ({
+          id: EventId.make(`event:stop-keep:${name}:${id}`),
+          type: "subagent.updated",
+          threadId: parentThreadId,
+          runId: task.runId!,
+          nodeId: task.id,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: task,
+        }) as const;
+      yield* projections.apply(
+        taskEvent("running", {
+          ...runningTask,
+          completionDelivery: { state: "pending", observedByRunId: null },
+        }),
+      );
+      yield* projections.apply(
+        taskEvent("original", {
+          ...originalIdleTask,
+          status: "completed",
+          result: "done",
+          completedAt: now,
+          completionDelivery: { state: "acknowledged", observedByRunId: null },
+        }),
+      );
+      yield* projections.apply(
+        taskEvent("followup", {
+          ...originalIdleTask,
+          id: followupTaskId,
+          status: "running",
+          result: null,
+          completedAt: null,
+          completionDelivery: { state: "pending", observedByRunId: null },
+        }),
+      );
+      const idleChildRun = (yield* orchestrator.getThreadProjection(idleChildId)).runs[0]!;
+      yield* projections.apply({
+        id: EventId.make(`event:stop-keep:${name}:idle-child-run`),
+        type: "run.updated",
+        threadId: idleChildId,
+        runId: idleChildRun.id,
+        occurredAt: now,
+        payload: {
+          ...idleChildRun,
+          status: "completed",
+          startedAt: now,
+          completedAt: now,
+          delegatedTaskId: undefined,
+        },
+      });
+
+      const stopCommandId = CommandId.make(`stop-keep:${name}`);
       yield* orchestrator.dispatch({
         type: "thread.stop",
         commandId: stopCommandId,
         threadId: parentThreadId,
-        ...(keep ? { stopDelegatedTasks: false, keepDelegatedCompletions: true } : {}),
+        ...stop,
       });
       const parent = yield* orchestrator.getThreadProjection(parentThreadId);
       assert.deepEqual(
         parent.runs.map((run) => run.status),
         ["interrupted"],
       );
-      assert.equal(parent.subagents[0]?.completionDelivery?.state, delivery);
-      assert.equal(parent.runs[0]?.delegatedCompletion?.disposition, disposition);
+      assert.equal(parent.runs[0]?.delegatedCompletion?.disposition, cohort);
+      assert.equal(
+        parent.subagents.find((task) => task.id === runningTask.id)?.completionDelivery?.state,
+        delivery,
+      );
+      assert.equal(
+        parent.subagents.find((task) => task.id === runningTask.id)?.status,
+        runningTask.status,
+      );
+      assert.equal(parent.subagents.find((task) => task.id === followupTaskId)?.status, idleTask);
       const rows = yield* sql<{ readonly effect_type: string }>`
         SELECT effect_type FROM orchestration_v2_effect_outbox
         WHERE command_id = ${stopCommandId} AND effect_type = 'delegated-tasks.stop'
       `;
       assert.deepEqual(
         rows.map((row) => row.effect_type),
-        effects,
+        [...effects],
       );
-      const child = yield* threadState(childThreadId);
-      assert.notInclude(child.runs, "interrupted");
+      assert.notInclude((yield* threadState(runningChildId)).runs, "interrupted");
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("queue.resume requireIdle refuses an active thread and replays once accepted", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:resume-require-idle");
+    yield* createWatchingThread(threadId, 41);
+    yield* send(threadId, "first", "start_immediately");
+    yield* send(threadId, "queued", "queue_after_active");
+    const now = yield* DateTime.now;
+    const [first, queued] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+    yield* projections.apply({
+      id: EventId.make("event:resume-require-idle:hold"),
+      type: "run.updated",
+      threadId,
+      runId: queued!.id,
+      occurredAt: now,
+      payload: { ...queued!, queueHeld: true },
+    });
+    const resume = (commandId: string) =>
+      orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make(commandId),
+        threadId,
+        requireIdle: true,
+      });
+
+    const refused = yield* Effect.exit(resume("resume-require-idle:busy"));
+    assert.isTrue(Exit.isFailure(refused));
+    assert.deepEqual((yield* threadState(threadId)).runs.slice(1), ["queued:held"]);
+
+    yield* projections.apply({
+      id: EventId.make("event:resume-require-idle:first-completed"),
+      type: "run.updated",
+      threadId,
+      runId: first!.id,
+      occurredAt: now,
+      payload: { ...first!, status: "completed", completedAt: now },
+    });
+    const accepted = yield* resume("resume-require-idle:idle");
+    assert.isUndefined(accepted.replayed);
+    assert.notInclude((yield* threadState(threadId)).runs, "queued:held");
+
+    const replayed = yield* resume("resume-require-idle:idle");
+    assert.isTrue(replayed.replayed);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("a repeated Stop that changes nothing still stops the delegated tasks", () =>

@@ -17182,6 +17182,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             });
           }
         }
+        if (
+          command.type === "queue.resume" &&
+          command.requireIdle === true &&
+          projection.runs.some(isActiveRun)
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Thread is already running.",
+          });
+        }
         const nextRun = selectedRun ?? queuedRunsInDeliveryOrder(projection)[0];
         const nextInstanceId =
           nextRun === undefined

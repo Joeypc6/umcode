@@ -104,10 +104,14 @@ export const stopAllUnderRoot = Effect.fn("OrchStopAll.stopAllUnderRoot")(functi
     const token = yield* newId;
     const outcome = yield* Effect.acquireUseRelease(
       Effect.sync(() => raiseBarrier([root], token)),
-      () => stopTree(services, root, clientRequestId),
+      () =>
+        Effect.gen(function* () {
+          const outcome = yield* stopTree(services, root, clientRequestId);
+          yield* store.setMeta(key, encodeRecord({ status: "completed", outcome }));
+          return outcome;
+        }),
       () => Effect.sync(() => lowerBarrier([root], token)),
     );
-    yield* store.setMeta(key, encodeRecord({ status: "completed", outcome }));
     return { replay: false, ...outcome } satisfies StopAllResult;
   });
   return yield* withStopAllLock(root, run);
@@ -212,7 +216,11 @@ const stopTree = Effect.fn("OrchStopAll.stopTree")(function* (
       reason: REASON,
     }),
   );
-  for (const workerThread of collected.workers.keys()) {
+  const workerThreads = new Set<string>([
+    ...collected.workers.keys(),
+    ...members.filter((member) => member.kind === "script_worker").map((member) => member.threadId),
+  ]);
+  for (const workerThread of workerThreads) {
     yield* attempt(
       threads.dispatch({
         type: "thread.stop",

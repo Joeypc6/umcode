@@ -51,10 +51,10 @@ export const resumeTreeMember = Effect.fn("OrchResume.resumeTreeMember")(functio
     }
   }
   const id = ThreadId.make(threadId);
-  const primaryId = CommandId.make(`command:umcode-orch:resume:${threadId}:${clientRequestId}`);
-  const queueId = CommandId.make(`${primaryId}:queue`);
+  const primaryId = CommandId.make(`command:umcode-orch:resume:msg:${threadId}:${clientRequestId}`);
+  const queueId = CommandId.make(`command:umcode-orch:resume:queue:${threadId}:${clientRequestId}`);
   const queueResume = (commandId: CommandId) =>
-    threads.dispatch({ type: "queue.resume", commandId, threadId: id });
+    threads.dispatch({ type: "queue.resume", commandId, threadId: id, requireIdle: true });
 
   if (receipts !== undefined) {
     const primary = yield* receipts.getByCommandId(primaryId);
