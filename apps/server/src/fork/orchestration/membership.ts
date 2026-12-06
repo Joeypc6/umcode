@@ -473,6 +473,8 @@ const CascadeAction = Schema.Union([
 const CascadePlan = Schema.Struct({
   effectiveCeiling: CascadeModes,
   actions: Schema.Array(CascadeAction),
+  /** Questions open in the subtree when the Stop was journaled; a bound cascade closes only these. */
+  questionIds: Schema.optional(Schema.Array(Schema.String)),
 });
 const CascadeIntent = Schema.Struct({
   ownerThreadId: Schema.String,
@@ -493,6 +495,14 @@ const encodeIntent = Schema.encodeEffect(Schema.fromJsonString(CascadeIntent));
 
 const cascadeKey = (intent: Pick<CascadeIntent, "childThreadId" | "taskId">) =>
   `${CASCADE_PREFIX}${intent.childThreadId}:${intent.taskId}`;
+
+const mergedQuestionIds = (
+  prior: ReadonlyArray<string> | undefined,
+  fresh: ReadonlyArray<string> | undefined,
+) =>
+  prior === undefined && fresh === undefined
+    ? {}
+    : { questionIds: [...new Set([...(prior ?? []), ...(fresh ?? [])])] };
 
 /** The one journal record of a task's cancel, whatever its state. */
 export const readCascade = Effect.fn("OrchMembership.readCascade")(function* (
@@ -534,6 +544,7 @@ export const recordCascadeIntent = Effect.fn("OrchMembership.recordCascade")(fun
             : {
                 effectiveCeiling: priorPlan.effectiveCeiling,
                 actions: mergePlanActions(priorPlan.actions, intent.plan.actions),
+                ...mergedQuestionIds(priorPlan.questionIds, intent.plan.questionIds),
               };
       const sweepPending = priorSweep || intent.sweepPending === true;
       const state = priorActive || intent.state !== "prepared" ? "active" : "prepared";
@@ -663,7 +674,13 @@ export const acknowledgeCascadeActions = Effect.fn("OrchMembership.acknowledgeCa
         ownerThreadId: current.ownerThreadId,
         childThreadId: current.childThreadId,
         taskId: current.taskId,
-        plan: { effectiveCeiling: current.plan.effectiveCeiling, actions: remaining },
+        plan: {
+          effectiveCeiling: current.plan.effectiveCeiling,
+          actions: remaining,
+          ...(current.plan.questionIds === undefined
+            ? {}
+            : { questionIds: current.plan.questionIds }),
+        },
         ...(sweepPending ? { sweepPending: true } : {}),
         ...(current.bound === true ? { bound: true } : {}),
         ...(current.state === "prepared" ? { state: "prepared" } : {}),

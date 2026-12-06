@@ -720,6 +720,47 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
       ),
     );
 
+  /** Ids of what cancelling these threads closes: their open questions and the questions whose answer note is still queued to them. */
+  const closableBy = (threadIds: ReadonlyArray<string>): StoreResult<ReadonlyArray<string>> =>
+    guard(
+      "Could not read the questions.",
+      Effect.gen(function* () {
+        if (threadIds.length === 0) return [];
+        const open = yield* sql<{
+          readonly question_id: string;
+        }>`SELECT question_id FROM fork_orch_questions
+          WHERE status = 'open' AND asker_thread_id IN (SELECT value FROM json_each(${ids(threadIds)}))`;
+        const noted = yield* sql<{
+          readonly subject_id: string;
+        }>`SELECT subject_id FROM fork_orch_outbox
+          WHERE kind = 'question_answer' AND state = 'pending'
+            AND thread_id IN (SELECT value FROM json_each(${ids(threadIds)}))`;
+        return [
+          ...new Set([
+            ...open.map((row) => row.question_id),
+            ...noted.map((row) => row.subject_id),
+          ]),
+        ].toSorted();
+      }),
+    );
+
+  /** Cancels exactly these questions and abandons their queued notes; any other question is left alone. */
+  const cancelByIds = (questionIds: ReadonlyArray<string>, reason: string): StoreResult<Closed> =>
+    guard(
+      "Could not cancel the questions.",
+      sql.withTransaction(
+        Effect.gen(function* () {
+          if (questionIds.length === 0) return { rows: [] };
+          const at = yield* now;
+          const rows = yield* sql<QuestionDb>`SELECT * FROM fork_orch_questions
+            WHERE status = 'open' AND question_id IN (SELECT value FROM json_each(${ids(questionIds)}))`;
+          const closed = yield* cancelRows(rows, reason, at);
+          yield* abandonOutbox(questionIds, at);
+          return { rows: closed };
+        }),
+      ),
+    );
+
   /** Inside the caller's transaction: a mode switch-off or a root deletion closes every open question of the root. */
   const cancelForRootRaw = Effect.fn("OrchQuestions.cancelForRoot")(function* (
     rootThreadId: string,
@@ -788,6 +829,8 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
     retarget,
     markUnanswerable,
     cancelAsked,
+    closableBy,
+    cancelByIds,
     cancelForRoot,
     cancelForRootRaw,
     openForRoot,

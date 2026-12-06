@@ -476,6 +476,26 @@ export const closeSubtree = Effect.fn("OrchQuestions.closeSubtree")(function* (
   return yield* withThreadLocks(store, sorted, closeAskedBy(sorted, reason, "all"));
 });
 
+/** What a cancel of `start`'s subtree would close right now, so a later close touches nothing asked afterwards. */
+export const snapshotQuestionIds = Effect.fn("OrchQuestions.snapshotIds")(function* (
+  start: string,
+  extra: Iterable<string>,
+) {
+  const store = yield* OrchStore;
+  return yield* store.questions.closableBy(yield* subtreeThreadIds(start, extra));
+});
+
+/** Closes exactly the snapshotted questions, queued notes included, and tells the parents whose hand-up was held. */
+export const closeQuestionIds = Effect.fn("OrchQuestions.closeIds")(function* (
+  questionIds: ReadonlyArray<string>,
+  reason: string,
+) {
+  const store = yield* OrchStore;
+  const closed = yield* store.questions.cancelByIds(questionIds, reason);
+  yield* bubbleForClosed(closed.rows);
+  return closed.rows;
+});
+
 /** A deleted thread no longer answers: each open question asked of it moves to the next live ancestor, or closes. */
 export const retargetQuestionsOf = Effect.fn("OrchQuestions.retargetQuestionsOf")(function* (
   threadId: string,

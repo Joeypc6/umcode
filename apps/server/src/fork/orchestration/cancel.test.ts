@@ -1916,3 +1916,55 @@ it.effect("discards a journaled Stop that never committed", () => {
     expect(yield* journalStates(store)).toEqual([]);
   }).pipe(Effect.provide(Layer.mergeAll(env(fake, true), workflowsSpy(stopped))));
 });
+
+it.effect(
+  "refuses a direct Stop, with no upstream call, when its journal cannot be written",
+  () => {
+    const fake = tree();
+    const { seen, run } = recorder();
+    return Effect.gen(function* () {
+      const real = yield* seed;
+      const failing = {
+        ...real,
+        setMeta: () => Effect.fail(new OrchStoreError({ message: "SQLITE_BUSY" })),
+      } as OrchStore["Service"];
+      const refused = yield* forkCancelTask(scopeOf("root"), cancelInput("task-lead"), run).pipe(
+        Effect.provideService(OrchStore, failing),
+        Effect.flip,
+      );
+      expect(refused.code).toBe("orchestration_error");
+      expect(seen).toHaveLength(0);
+      expect(barrierOver("lead")).toBeUndefined();
+      expect(yield* journalStates(real)).toEqual([]);
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect("closes only the snapshotted questions when a committed Stop is recovered", () => {
+  const fake = tree();
+  const stopped: Array<string> = [];
+  return Effect.gen(function* () {
+    const store = yield* seed;
+    yield* askFrom(store, "q-old", "lead", "root");
+    yield* recordCascadeIntent(store, {
+      ownerThreadId: "root",
+      childThreadId: "lead",
+      taskId: "task-lead",
+      state: "prepared",
+      bound: true,
+      plan: {
+        effectiveCeiling: { runtimeMode: "full-access", interactionMode: "default" },
+        actions: [],
+        questionIds: ["q-old"],
+      },
+    } as never);
+    yield* askFrom(store, "q-new", "lead", "root", false);
+    const task = fake.threads.get("root")!.tasks.find((entry) => entry.id === "task-lead")!;
+    task.status = "interrupted";
+    task.cancelledRunId = "run-1";
+    expect(yield* drainPendingCascades()).toBe(0);
+    expect(yield* store.questions.get("q-old")).toMatchObject({ status: "cancelled" });
+    expect(yield* store.questions.get("q-new")).toMatchObject({ status: "open" });
+    expect(yield* journalStates(store)).toEqual(["settled"]);
+  }).pipe(Effect.provide(Layer.mergeAll(env(fake, true), workflowsSpy(stopped))));
+});
