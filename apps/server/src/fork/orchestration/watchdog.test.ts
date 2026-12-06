@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 
+import { linkOf } from "./context.ts";
 import { computeHolds } from "./holds.ts";
 import { member, Phase3World, seedTodos } from "./phase3.testkit.ts";
 import { resetLiveRolesForTests, setProviders } from "./roles/cache.ts";
@@ -442,5 +443,123 @@ it.effect("needs_recheck reaches every list in a tree holding more than 2,000 op
       `Recheck "Watch PR #11": a PR watch on its thread did not survive the restart.`,
     );
     expect(yield* store.getMeta(`live_work:${last}`)).toBeNull();
+  }).pipe(provide(world));
+});
+
+const heldTask = {
+  taskId: "outliving:T",
+  nativeItemId: "T",
+  kind: "command",
+  awaited: true,
+  runId: `run:${CHILD}`,
+} as const;
+
+it.effect(
+  "a held Antigravity tool mutes the quiet flag, and without one the background is unknown",
+  () => {
+    const world = new Phase3World()
+      .idle(ROOT)
+      .working(CHILD, { providerInstanceId: "agy" as never });
+    return Effect.gen(function* () {
+      const row = yield* setup(world);
+      setProviders([fakeProvider({ instanceId: "agy", driver: "antigravity" as never })]);
+      const late = T0 + 90 * 60_000;
+      world.working(CHILD, {
+        providerInstanceId: "agy" as never,
+        pendingBackgroundTasks: [heldTask] as never,
+      });
+      expect(yield* evaluateQuiet(row, QUIET, late)).toBe(false);
+      expect(yield* quietFlags).toEqual([]);
+      world.working(CHILD, { providerInstanceId: "agy" as never, pendingBackgroundTasks: [] });
+      expect(yield* evaluateQuiet(row, QUIET, late)).toBe(true);
+      expect((yield* quietFlags)[0]?.detail).toMatchObject({ bgUnknown: true });
+      resetLiveRolesForTests();
+    }).pipe(provide(world));
+  },
+);
+
+const ownedTodo = (store: OrchStore["Service"]) =>
+  Effect.gen(function* () {
+    yield* upsertTodo(store, ROOT, { id: "owned", title: "Owned work" });
+    yield* store.todos.write({ ...(yield* store.todos.get(ROOT, "owned"))!, ownerThreadId: CHILD });
+  });
+
+const recheckMessages = (store: OrchStore["Service"]) =>
+  Effect.gen(function* () {
+    const flags = (yield* store.todos.openFlags([ROOT, CHILD])).filter(
+      (flag) => flag.kind === "needs_recheck",
+    );
+    return flags.map((flag) => flag.detail.message);
+  });
+
+it.effect("a snapshot written before outliving ids still matches a Claude task's own id", () => {
+  const world = new Phase3World()
+    .idle(ROOT)
+    .idle(CHILD, {
+      pendingBackgroundTasks: [
+        { kind: "command", taskId: "b1htjkjev", nativeItemId: "toolu-1" },
+      ] as never,
+    })
+    .task(ROOT, { id: "task-dog", childThreadId: CHILD, status: "running" });
+  return Effect.gen(function* () {
+    resetWatchdogForTests();
+    const store = yield* OrchStore;
+    yield* member(CHILD, ROOT, ROOT, { taskId: "task-dog" });
+    yield* ownedTodo(store);
+    yield* store.setMeta(
+      `live_work:${CHILD}`,
+      JSON.stringify({ run: false, tasks: ["b1htjkjev"], prs: [] }),
+    );
+    expect(yield* recheckScan("boot-claude")).toBe(0);
+    expect(yield* recheckMessages(store)).toEqual([]);
+  }).pipe(provide(world));
+});
+
+it.effect(
+  "an ACP snapshot of a held turn names the item, and each loss keeps its own reason",
+  () => {
+    const world = new Phase3World()
+      .idle(ROOT)
+      .working(CHILD, { pendingBackgroundTasks: [heldTask] as never })
+      .task(ROOT, { id: "task-dog", childThreadId: CHILD, status: "running" });
+    return Effect.gen(function* () {
+      resetWatchdogForTests();
+      const store = yield* OrchStore;
+      yield* member(CHILD, ROOT, ROOT, { taskId: "task-dog" });
+      yield* ownedTodo(store);
+      yield* refreshLiveWork([ROOT, CHILD]);
+      expect(JSON.parse((yield* store.getMeta(`live_work:${CHILD}`))!)).toEqual({
+        run: true,
+        tasks: ["T"],
+        prs: [],
+      });
+
+      resetWatchdogForTests();
+      world.idle(CHILD, { pendingBackgroundTasks: [{ kind: "command", taskId: "T" }] as never });
+      expect(yield* recheckScan("boot-handoff")).toBe(1);
+      expect(yield* recheckMessages(store)).toEqual([
+        `Recheck "Owned work": its owner ${linkOf(CHILD)} was running before the restart and is not running now.`,
+      ]);
+    }).pipe(provide(world));
+  },
+);
+
+it.effect("an ACP snapshot whose item is gone as well reports the lost background work", () => {
+  const world = new Phase3World()
+    .idle(ROOT)
+    .working(CHILD, { pendingBackgroundTasks: [heldTask] as never })
+    .task(ROOT, { id: "task-dog", childThreadId: CHILD, status: "running" });
+  return Effect.gen(function* () {
+    resetWatchdogForTests();
+    const store = yield* OrchStore;
+    yield* member(CHILD, ROOT, ROOT, { taskId: "task-dog" });
+    yield* ownedTodo(store);
+    yield* refreshLiveWork([ROOT, CHILD]);
+    resetWatchdogForTests();
+    world.idle(CHILD, { pendingBackgroundTasks: [] });
+    expect(yield* recheckScan("boot-gone")).toBe(1);
+    expect(yield* recheckMessages(store)).toEqual([
+      `Recheck "Owned work": background work on its owner ${linkOf(CHILD)} did not survive the restart.`,
+    ]);
   }).pipe(provide(world));
 });

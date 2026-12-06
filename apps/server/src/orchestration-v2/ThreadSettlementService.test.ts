@@ -7,7 +7,9 @@ import {
   GitManagerError,
   ProjectId,
   EventId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderThreadId,
   MessageId,
   RuntimeRequestId,
   RunId,
@@ -1209,6 +1211,122 @@ describe("ThreadSettlementServiceV2 worker", () => {
           expect(yield* Ref.get(fixture.summaryCalls)).toEqual([]);
         }).pipe(Effect.provide(fixture.layer));
       }).pipe(Effect.provide(projectionStoreSql)),
+  );
+
+  it.effect(
+    "never settles a thread while its live run holds an awaited tool, then settles once",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const mergedLink: NonNullable<SettlementShell["pullRequests"]>[number] = {
+          ...persistedLink("open", DateTime.makeUnsafe("2026-08-20T00:00:00.000Z")),
+          snapshot: {
+            state: "merged",
+            title: "Pull request",
+            headBranch: "feature",
+            baseBranch: "main",
+            isDraft: false,
+            updatedAt: NOW,
+            syncedAt: NOW,
+            mergedAt: NOW,
+          },
+        };
+        const runId = RunId.make("run:held-roster");
+        const held = makeThread("held-roster", {
+          pullRequests: [mergedLink],
+          activeRunId: runId,
+          status: "running",
+          activityRunStatus: "running",
+          pendingBackgroundTasks: ["A", "B"].map((toolCallId) => ({
+            taskId: `outliving:${toolCallId}`,
+            nativeItemId: toolCallId,
+            kind: "command" as const,
+            awaited: true as const,
+            runId,
+          })),
+        });
+        const cleared = { ...held, pendingBackgroundTasks: [] };
+        const finished = {
+          ...cleared,
+          activeRunId: null,
+          status: "idle" as const,
+          activityRunStatus: null,
+        };
+        const settled = yield* Deferred.make<void>();
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([held]),
+          onDispatch: () => Deferred.succeed(settled, undefined),
+        });
+        const providerThreadEvent = (name: string): OrchestrationV2DomainEvent => ({
+          type: "provider-thread.updated",
+          id: EventId.make(`provider-thread:held-roster:${name}`),
+          threadId: held.id,
+          driver: ProviderDriverKind.make("antigravity"),
+          providerInstanceId: held.providerInstanceId,
+          occurredAt: DateTime.makeUnsafe(NOW),
+          payload: {
+            id: ProviderThreadId.make("provider-thread:held-roster"),
+            driver: ProviderDriverKind.make("antigravity"),
+            providerInstanceId: held.providerInstanceId,
+            providerSessionId: null,
+            appThreadId: held.id,
+            ownerNodeId: null,
+            nativeThreadRef: null,
+            nativeConversationHeadRef: null,
+            status: "active",
+            firstRunOrdinal: 1,
+            lastRunOrdinal: null,
+            handoffIds: [],
+            forkedFrom: null,
+            pendingBackgroundTasks: [],
+            createdAt: DateTime.makeUnsafe(NOW),
+            updatedAt: DateTime.makeUnsafe(NOW),
+          },
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          yield* fixture.updateSettings({ sidebarAutoSettleAfterDays: 4 });
+          yield* service.drain;
+          assert.deepStrictEqual(yield* Ref.get(fixture.commands), []);
+
+          yield* Ref.set(fixture.snapshots, makeSnapshot([cleared]));
+          yield* fixture.publishEvent(providerThreadEvent("cleared"));
+          yield* service.drain;
+          assert.deepStrictEqual(yield* Ref.get(fixture.commands), []);
+
+          yield* Ref.set(fixture.snapshots, makeSnapshot([finished]));
+          yield* fixture.publishEvent({
+            type: "run.updated",
+            id: EventId.make("held-roster:completed"),
+            threadId: held.id,
+            occurredAt: DateTime.makeUnsafe(NOW),
+            payload: {
+              id: runId,
+              threadId: held.id,
+              ordinal: 1,
+              providerInstanceId: held.providerInstanceId,
+              modelSelection: held.modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make("message:held-roster"),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "completed",
+              requestedAt: DateTime.makeUnsafe(NOW),
+              startedAt: DateTime.makeUnsafe(NOW),
+              completedAt: DateTime.makeUnsafe(NOW),
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+          yield* Deferred.await(settled);
+          yield* service.drain;
+          assert.deepStrictEqual(
+            (yield* Ref.get(fixture.commands)).map((command) => command.threadId),
+            [held.id],
+          );
+        }).pipe(Effect.provide(fixture.layer));
+      }),
   );
 
   it.effect("settles a finished subagent whose pinned parent never settles", () =>

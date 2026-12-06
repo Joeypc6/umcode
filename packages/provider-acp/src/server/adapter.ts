@@ -5,6 +5,7 @@ import {
   type ModelSelection,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
+  type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2PlanArtifact,
   type OrchestrationV2PlanStep,
   type OrchestrationV2ProviderCapabilities,
@@ -43,6 +44,7 @@ import { parseGrepOutput } from "@t3tools/shared/grepOutput";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
+import { outlivingToolTaskId } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { looksLikeInterimNarration } from "@t3tools/shared/orchestrationV2Timeline";
 import { type SelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeRuntime";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
@@ -2048,6 +2050,8 @@ interface ActiveAcpTurn {
   finalizedStatus: "completed" | "interrupted" | "failed" | "cancelled" | null;
   promptSettled: boolean;
   promptSettledStatus: "completed" | "interrupted" | "failed" | "cancelled" | null;
+  /** Key of the held-tool roster last published for this turn; "" when none. */
+  heldRosterKey: string;
   workAccepted: boolean;
   /** Settles with the turn's latest prompt; a prompt-steer replaces a settled one. */
   promptWireSettled: Deferred.Deferred<void, never>;
@@ -5740,6 +5744,71 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* scheduleDeferredFinalize(context);
           });
 
+        // The caller holds runtimeCallbackPermit, which is not re-entrant.
+        const syncHeldToolRosterLocked = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
+          const outlives = flavor.toolOutlivesPrompt;
+          if (outlives === undefined) return;
+          if (
+            (yield* Ref.get(activeTurn)) !== context ||
+            context.finalized ||
+            context.interrupted
+          ) {
+            return;
+          }
+          const desired: Array<OrchestrationV2PendingBackgroundTask> = [];
+          if (context.promptSettled) {
+            for (const tool of context.tools.values()) {
+              if (toolStatus(tool.status) !== "running" || !outlives(tool)) continue;
+              const command = tool.kind === "execute" ? tool.command?.trim() : undefined;
+              const description = (tool.title ?? tool.command)?.trim();
+              desired.push({
+                taskId: outlivingToolTaskId(tool.toolCallId),
+                nativeItemId: tool.toolCallId,
+                kind: tool.kind === "execute" ? "command" : "background_task",
+                ...(command === undefined || command.length === 0 ? {} : { command }),
+                ...(description === undefined || description.length === 0 ? {} : { description }),
+                ...(context.unawaitedToolCallIds.has(tool.toolCallId)
+                  ? {}
+                  : { awaited: true as const }),
+                runId: context.input.runId,
+              });
+            }
+          }
+          const key = desired
+            .map((task) =>
+              [
+                task.taskId,
+                task.nativeItemId,
+                task.kind,
+                task.command ?? "",
+                task.description ?? "",
+                task.awaited === true ? "1" : "0",
+                task.runId,
+              ].join("\u0000"),
+            )
+            .join("\u0001");
+          if (key === context.heldRosterKey) return;
+          context.heldRosterKey = key;
+          const now = yield* DateTime.now;
+          const known =
+            (yield* Ref.get(providerThreadByNativeSessionId)).get(context.nativeThreadId) ??
+            context.input.providerThread;
+          const next: OrchestrationV2ProviderThread = {
+            ...known,
+            providerSessionId: input.providerSessionId,
+            pendingBackgroundTasks: desired,
+            updatedAt: now,
+          };
+          yield* Ref.update(providerThreadByNativeSessionId, (current) =>
+            new Map(current).set(context.nativeThreadId, next),
+          );
+          yield* emitProviderEvent({
+            type: "provider_thread.updated",
+            driver,
+            providerThread: next,
+          });
+        });
+
         reconcileOutlivingSubagents = Effect.fn("AcpAdapterV2.reconcileOutlivingSubagents")(
           function* (
             context: ActiveAcpTurn,
@@ -6146,6 +6215,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               merged.status,
             )
           ) {
+            yield* syncHeldToolRosterLocked(context);
             yield* rearmDeferredFinalize(context);
             return;
           }
@@ -6428,6 +6498,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ...(output === undefined ? {} : { output }),
             };
             yield* emitProviderEvent({ type: "turn_item.updated", driver, turnItem });
+            yield* syncHeldToolRosterLocked(context);
             yield* rearmDeferredFinalize(context);
             return;
           } else {
@@ -6457,6 +6528,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           ) {
             yield* reconcileOutlivingSubagents(context);
           }
+          yield* syncHeldToolRosterLocked(context);
           yield* rearmDeferredFinalize(context);
         });
 
@@ -10357,8 +10429,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             contextUsage: context.contextUsage,
             nativeMetadata: context.nativeMetadata,
             ...(goalEnded ? { goal: null } : {}),
+            ...(flavor.toolOutlivesPrompt === undefined ? {} : { pendingBackgroundTasks: [] }),
             updatedAt: now,
           };
+          context.heldRosterKey = "";
           yield* Ref.update(providerThreadByNativeSessionId, (current) =>
             new Map(current).set(context.nativeThreadId, updatedProviderThread),
           );
@@ -11114,6 +11188,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   if (deferredBackgroundWork || pendingReply) {
                     yield* closeTextStreams(context);
                     yield* schedulePostSettleHoldExpiry(context);
+                    yield* syncHeldToolRosterLocked(context);
                     if (pendingReply) {
                       context.replyOpen = true;
                       yield* scheduleDeferredFinalize(context);
@@ -11381,6 +11456,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               finalizedStatus: null,
               promptSettled: false,
               promptSettledStatus: null,
+              heldRosterKey: "",
               workAccepted: false,
               promptWireSettled,
               promptDispatched,
@@ -11441,6 +11517,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 : turnInput.providerThread.goal == null
                   ? {}
                   : { goal: null }),
+              ...(flavor.toolOutlivesPrompt === undefined ? {} : { pendingBackgroundTasks: [] }),
               updatedAt: startedAt,
             };
             yield* Ref.update(providerThreadByNativeSessionId, (current) =>
@@ -11539,7 +11616,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               context.promptSettled = true;
               context.promptSettledStatus = "completed";
               // The replayed reply ended before the prompt counted as settled.
-              yield* runtimeCallbackPermit.withPermit(reconcileOutlivingSubagents(context));
+              yield* runtimeCallbackPermit.withPermit(
+                reconcileOutlivingSubagents(context).pipe(
+                  Effect.andThen(syncHeldToolRosterLocked(context)),
+                ),
+              );
               if (drainedWakeCount === 0) {
                 if (continuationWasRequested && defersFinalizeForBackgroundWork) {
                   if (hasDeferredBackgroundWork(context)) {
@@ -11727,6 +11808,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   context.foregroundIdle = yield* Deferred.make<void>();
                   context.promptSettled = false;
                   context.promptSettledStatus = null;
+                  yield* syncHeldToolRosterLocked(context);
                   context.backgroundFinalizeGeneration += 1;
                   context.promptSentAt = yield* Clock.currentTimeMillis;
                   const previousPromptSettled = yield* Deferred.isDone(context.promptWireSettled);
@@ -12257,18 +12339,28 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   );
                   if (awaited) {
                     if (runningOutliving.length === 0) return { matched: [] };
-                    for (const tool of runningOutliving) {
-                      context.unawaitedToolCallIds.delete(tool.toolCallId);
-                    }
+                    yield* runtimeCallbackPermit.withPermit(
+                      Effect.gen(function* () {
+                        for (const tool of runningOutliving) {
+                          context.unawaitedToolCallIds.delete(tool.toolCallId);
+                        }
+                        yield* syncHeldToolRosterLocked(context);
+                      }),
+                    );
                     return { matched: [...new Set(taskIds)] };
                   }
                   const held = runningOutliving.filter(
                     (tool) => !context.unawaitedToolCallIds.has(tool.toolCallId),
                   );
                   if (held.length === 0) return { matched: [] };
-                  for (const tool of held) {
-                    context.unawaitedToolCallIds.add(tool.toolCallId);
-                  }
+                  yield* runtimeCallbackPermit.withPermit(
+                    Effect.gen(function* () {
+                      for (const tool of held) {
+                        context.unawaitedToolCallIds.add(tool.toolCallId);
+                      }
+                      yield* syncHeldToolRosterLocked(context);
+                    }),
+                  );
                   yield* rearmDeferredFinalize(context);
                   return { matched: [...new Set(taskIds)] };
                 }),

@@ -7,6 +7,7 @@ import {
   ChatFileAttachment,
   EnvironmentId,
   MessageId,
+  type OrchestrationV2PendingBackgroundTask,
   NodeId,
   ProjectId,
   ProviderInstanceId,
@@ -5539,6 +5540,424 @@ describe("AntigravityAdapterV2 failed edits", () => {
       assert.equal(item?.type, "file_change");
       assert.equal(item?.status, "failed");
       assert.equal(item?.type === "file_change" ? item.diffStr : undefined, error);
+    }).pipe(Effect.provide(layerSession)),
+  );
+});
+
+describe("AntigravityAdapterV2 held tool roster", () => {
+  type HeldEvent = ProviderAdapter.ProviderAdapterV2Event;
+  const rosters = (events: ReadonlyArray<HeldEvent>) =>
+    events.flatMap((event) =>
+      event.type === "provider_thread.updated"
+        ? [event.providerThread.pendingBackgroundTasks ?? []]
+        : [],
+    );
+  const isListed = (event: HeldEvent) =>
+    event.type === "provider_thread.updated" &&
+    (event.providerThread.pendingBackgroundTasks ?? []).length > 0;
+  const isRosterUpdate = (event: HeldEvent) => event.type === "provider_thread.updated";
+  const runId = RunId.make("run-antigravity-wake-1");
+  const heldCommand: OrchestrationV2PendingBackgroundTask = {
+    taskId: "outliving:call_fetch",
+    nativeItemId: "call_fetch",
+    kind: "command",
+    command: "node fetch_throughput.mjs",
+    description: "Ran command",
+    awaited: true,
+    runId,
+  };
+  const heldCommandCall = {
+    toolCallId: "call_fetch",
+    kind: "execute",
+    title: "node fetch_throughput.mjs",
+    rawInput: { CommandLine: "node fetch_throughput.mjs", WaitMsBeforeAsync: 10000 },
+  } as const;
+  const sentinel = (id: string) =>
+    ({
+      sessionUpdate: "tool_call",
+      toolCallId: id,
+      kind: "read",
+      title: "Read notes",
+      status: "completed",
+    }) as const;
+  const sentinelSeen = (id: string) => (event: HeldEvent) =>
+    event.type === "turn_item.updated" && event.turnItem.nativeItemRef?.nativeId === id;
+  const openHeld = Effect.fn("openHeld")(function* () {
+    const opened = yield* openSessionWithRunningCommand(
+      { WaitMsBeforeAsync: 10000 },
+      undefined,
+      undefined,
+      {},
+    );
+    yield* opened.startTurn(1, false);
+    const prompt = yield* opened.throughPromptSettled;
+    yield* Queue.take(opened.promptSettledWithBackgroundWork);
+    const providerTurnId = prompt.flatMap((event) =>
+      event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+    )[0]!;
+    return { ...opened, providerTurnId };
+  });
+
+  it.effect("lists nothing while the prompt is still open", () =>
+    Effect.gen(function* () {
+      const opened = yield* openSessionWithRunningCommand(
+        { WaitMsBeforeAsync: 10000 },
+        undefined,
+        { agentVersion: "1.5.11", holdsFirstPrompt: true },
+        {},
+      );
+      yield* opened.startTurn(1, false);
+      const events = yield* opened.until(sentinelSeen("call_fetch"));
+      yield* opened.send(sentinel("call_open"));
+      events.push(...(yield* opened.until(sentinelSeen("call_open"))));
+      assert.isFalse(rosters(events).some((roster) => roster.length > 0));
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("publishes a held tool once the prompt settles, with no later tool update", () =>
+    Effect.gen(function* () {
+      const opened = yield* openHeld();
+      const events = yield* opened.until(isListed);
+      assert.deepEqual(
+        rosters(events).filter((roster) => roster.length > 0),
+        [[heldCommand]],
+      );
+      yield* opened.send(sentinel("call_after"));
+      const later = yield* opened.until(sentinelSeen("call_after"));
+      assert.lengthOf(rosters(later), 0);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("republishes when the command changes and ignores a repeated update", () =>
+    Effect.gen(function* () {
+      const opened = yield* openHeld();
+      yield* opened.until(isListed);
+      const rewritten = {
+        sessionUpdate: "tool_call_update",
+        ...opened.command,
+        rawInput: { CommandLine: "node fetch_throughput.mjs --full", WaitMsBeforeAsync: 10000 },
+        status: "in_progress",
+      } as const;
+      yield* opened.send(rewritten);
+      const changed = yield* opened.until(isListed);
+      assert.equal(rosters(changed).at(-1)?.[0]?.command, "node fetch_throughput.mjs --full");
+      yield* opened.send(rewritten);
+      yield* opened.send(sentinel("call_repeat"));
+      const repeated = yield* opened.until(sentinelSeen("call_repeat"));
+      assert.lengthOf(rosters(repeated), 0);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("clears on steer without deadlocking and republishes when the steer settles", () =>
+    Effect.gen(function* () {
+      const opened = yield* openSessionWithRunningCommand(
+        { WaitMsBeforeAsync: 10000 },
+        undefined,
+        { agentVersion: "1.5.11", holdsFirstPrompt: false },
+        {},
+      );
+      const { session, providerThread, startTurn, throughPromptSettled, until } = opened;
+      yield* startTurn(1, false);
+      const prompt = yield* throughPromptSettled;
+      yield* Queue.take(opened.promptSettledWithBackgroundWork);
+      yield* until(isListed);
+      const providerTurnId = prompt.flatMap((event) =>
+        event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+      )[0]!;
+      yield* session.steerTurn({
+        threadId: ThreadId.make("thread-antigravity-wake"),
+        runId,
+        providerThread,
+        providerTurnId,
+        message: {
+          messageId: MessageId.make("message-antigravity-steer"),
+          text: "Keep going",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+      });
+      const steered = yield* until(isRosterUpdate);
+      assert.deepEqual(rosters(steered), [[]]);
+      yield* opened.releaseSteer;
+      yield* Queue.take(opened.promptSettledWithBackgroundWork);
+      const settled = yield* until(isListed);
+      assert.deepEqual(rosters(settled), [[heldCommand]]);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("drops awaited when the agent releases the command and restores it on re-await", () =>
+    Effect.gen(function* () {
+      const opened = yield* openHeld();
+      yield* opened.until(isListed);
+      const taskIds = ["mock-session-1/task-2"];
+      const { session, providerThread } = opened;
+      yield* session.awaitBackgroundTasks!({ providerThread, taskIds, awaited: false });
+      const released = yield* opened.until(isListed);
+      const { awaited: _awaited, ...unawaited } = heldCommand;
+      assert.deepEqual(rosters(released), [[unawaited]]);
+      yield* session.awaitBackgroundTasks!({ providerThread, taskIds, awaited: true });
+      const awaitedAgain = yield* opened.until(isListed);
+      assert.deepEqual(rosters(awaitedAgain), [[heldCommand]]);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("finalizes a released command's turn and clears the roster", () =>
+    Effect.gen(function* () {
+      const opened = yield* openHeld();
+      yield* opened.until(isListed);
+      yield* opened.session.awaitBackgroundTasks!({
+        providerThread: opened.providerThread,
+        taskIds: ["mock-session-1/task-2"],
+        awaited: false,
+      });
+      yield* TestClock.adjust("5 seconds");
+      const events = yield* opened.until((event) => event.type === "turn.terminal");
+      assert.deepEqual(rosters(events).at(-1), []);
+      const terminal = events.at(-1);
+      assert.equal(terminal?.type === "turn.terminal" && terminal.status, "completed");
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("clears the roster when Stop interrupts a held turn", () =>
+    Effect.gen(function* () {
+      const opened = yield* openHeld();
+      yield* opened.until(isListed);
+      yield* opened.session.interruptTurn({
+        providerThread: opened.providerThread,
+        providerTurnId: opened.providerTurnId,
+      });
+      const events = yield* opened.until((event) => event.type === "turn.terminal");
+      const terminal = events.at(-1);
+      assert.equal(terminal?.type === "turn.terminal" && terminal.status, "interrupted");
+      assert.deepEqual(rosters(events).at(-1), []);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("clears the roster and finalizes when the held command completes", () =>
+    Effect.gen(function* () {
+      const opened = yield* openHeld();
+      yield* opened.until(isListed);
+      yield* opened.send({
+        sessionUpdate: "tool_call_update",
+        ...opened.command,
+        status: "completed",
+        rawOutput: { output: "Command exited with code 0.", exit_code: 0 },
+      });
+      yield* opened.send(opened.usage);
+      yield* TestClock.adjust("3 seconds");
+      const events = yield* opened.until((event) => event.type === "turn.terminal");
+      assert.deepEqual(
+        rosters(events).filter((roster) => roster.length > 0),
+        [],
+      );
+      assert.deepEqual(rosters(events).at(-1), []);
+      const terminal = events.at(-1);
+      assert.equal(terminal?.type === "turn.terminal" && terminal.status, "completed");
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("never lists a daemon command", () =>
+    Effect.gen(function* () {
+      const opened = yield* openSessionWithRunningCommand(
+        { IsDaemon: true, WaitMsBeforeAsync: 500 },
+        undefined,
+        undefined,
+        {},
+      );
+      yield* opened.startTurn(1, false);
+      const events = yield* opened.throughTerminal;
+      assert.isFalse(rosters(events).some((roster) => roster.length > 0));
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("hands a command whose hold expired back with an empty roster", () =>
+    Effect.gen(function* () {
+      const opened = yield* openHeld();
+      yield* opened.until(isListed);
+      yield* TestClock.adjust("20 minutes");
+      yield* TestClock.adjust("11 minutes");
+      const events = yield* opened.until((event) => event.type === "turn.terminal");
+      const terminal = events.at(-1);
+      assert.equal(terminal?.type === "turn.terminal" && terminal.status, "completed");
+      assert.deepEqual(rosters(events).at(-1), []);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("keeps the successor's roster when a late update names the finished turn's tool", () =>
+    Effect.gen(function* () {
+      const opened = yield* openHeld();
+      yield* opened.until(isListed);
+      yield* opened.send({
+        sessionUpdate: "tool_call_update",
+        ...opened.command,
+        status: "completed",
+        rawOutput: { output: "Command exited with code 0.", exit_code: 0 },
+      });
+      yield* opened.send(opened.usage);
+      yield* TestClock.adjust("3 seconds");
+      const first = yield* opened.until((event) => event.type === "turn.terminal");
+      assert.deepEqual(rosters(first).at(-1), []);
+
+      yield* opened.startTurn(2, false);
+      yield* opened.send({
+        sessionUpdate: "tool_call",
+        toolCallId: "call_second",
+        kind: "execute",
+        title: "node second.mjs",
+        status: "in_progress",
+        rawInput: { CommandLine: "node second.mjs", WaitMsBeforeAsync: 10000 },
+      });
+      yield* opened.until(sentinelSeen("call_second"));
+      yield* opened.releaseSteer;
+      yield* Queue.take(opened.promptSettledWithBackgroundWork);
+      const second = yield* opened.until(isListed);
+      const secondRoster = rosters(second).at(-1);
+      assert.deepEqual(
+        secondRoster?.map((task) => task.taskId),
+        ["outliving:call_second"],
+      );
+
+      yield* opened.send({
+        sessionUpdate: "tool_call_update",
+        ...opened.command,
+        status: "completed",
+        rawOutput: { output: "late", exit_code: 0 },
+      });
+      yield* opened.send({ sessionUpdate: "usage_update", used: 12345, size: 1048576 });
+      yield* opened.send(sentinel("call_after_late"));
+      const after = yield* opened.until(sentinelSeen("call_after_late"));
+      const republished = rosters(after);
+      assert.isTrue(republished.every((roster) => roster.length === 1));
+      assert.deepEqual(
+        republished.flat().map((task) => task.taskId),
+        republished.map(() => "outliving:call_second"),
+      );
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("does not deadlock when release and re-await race a tool update", () =>
+    Effect.gen(function* () {
+      const opened = yield* openHeld();
+      yield* opened.until(isListed);
+      const taskIds = ["mock-session-1/task-2"];
+      const { session, providerThread } = opened;
+      const release = yield* session.awaitBackgroundTasks!({
+        providerThread,
+        taskIds,
+        awaited: false,
+      }).pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* opened.send({
+        sessionUpdate: "tool_call_update",
+        ...opened.command,
+        rawInput: { CommandLine: "node fetch_throughput.mjs --full", WaitMsBeforeAsync: 10000 },
+        status: "in_progress",
+      });
+      yield* Fiber.join(release);
+      const reawait = yield* session.awaitBackgroundTasks!({
+        providerThread,
+        taskIds,
+        awaited: true,
+      }).pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Fiber.join(reawait);
+      yield* opened.send(sentinel("call_race_done"));
+      const events = yield* opened.until(sentinelSeen("call_race_done"));
+      const last = rosters(events).at(-1)?.[0];
+      assert.equal(last?.awaited, true);
+      assert.equal(last?.command, "node fetch_throughput.mjs --full");
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("publishes a replayed held tool inside the replay settle", () =>
+    Effect.gen(function* () {
+      const opened = yield* openSessionWithRunningCommand(
+        { IsDaemon: true, WaitMsBeforeAsync: 500 },
+        undefined,
+        undefined,
+        {},
+      );
+      yield* opened.startTurn(1, false);
+      yield* opened.throughTerminal;
+      yield* opened.send({
+        sessionUpdate: "tool_call_update",
+        ...opened.command,
+        status: "completed",
+        rawOutput: { output: "Command exited with code 0.", exit_code: 0 },
+      });
+      assert.lengthOf(opened.offers, 1, "the finished daemon must wake the thread");
+      yield* opened.send({
+        sessionUpdate: "tool_call",
+        toolCallId: "call_wake",
+        kind: "execute",
+        title: "node wake.mjs",
+        status: "in_progress",
+        rawInput: { CommandLine: "node wake.mjs", WaitMsBeforeAsync: 10000 },
+      });
+      yield* opened.offers[0]!.dispatchIfCurrent!(Effect.void);
+      yield* opened.startTurn(2, true);
+      const events = yield* opened.until(isListed);
+      assert.deepEqual(
+        rosters(events)
+          .at(-1)
+          ?.map((task) => task.taskId),
+        ["outliving:call_wake"],
+      );
+      assert.equal(rosters(events).at(-1)?.[0]?.runId, RunId.make("run-antigravity-wake-2"));
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("keeps a command and a schedule listed past the command hold bound", () =>
+    Effect.gen(function* () {
+      const schedule = {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_schedule",
+        kind: "other",
+        title: "Run schedule",
+        status: "in_progress",
+        rawInput: { DurationSeconds: 7200, Prompt: "Continue the task" },
+      } as const;
+      const opened = yield* openSessionWithRunningCommand(
+        { WaitMsBeforeAsync: 10000 },
+        undefined,
+        undefined,
+        {
+          initialToolCalls: [
+            { sessionUpdate: "tool_call", ...heldCommandCall, status: "in_progress" },
+            schedule,
+          ],
+        },
+      );
+      yield* opened.startTurn(1, false);
+      yield* opened.throughPromptSettled;
+      yield* Queue.take(opened.promptSettledWithBackgroundWork);
+      const listed = yield* opened.until(isListed);
+      assert.deepEqual(
+        rosters(listed)
+          .at(-1)
+          ?.map((task) => task.taskId),
+        ["outliving:call_fetch", "outliving:call_schedule"],
+      );
+      yield* TestClock.adjust("31 minutes");
+      yield* opened.send(sentinel("call_quiet_check"));
+      const held = yield* opened.until(sentinelSeen("call_quiet_check"));
+      assert.isFalse(held.some((event) => event.type === "turn.terminal"));
+      assert.lengthOf(rosters(held), 0);
+
+      yield* opened.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_schedule",
+        status: "completed",
+      });
+      const afterSchedule = yield* opened.until(isListed);
+      assert.deepEqual(
+        rosters(afterSchedule)
+          .at(-1)
+          ?.map((task) => task.taskId),
+        ["outliving:call_fetch"],
+      );
+      yield* TestClock.adjust("31 minutes");
+      const events = yield* opened.until((event) => event.type === "turn.terminal");
+      assert.deepEqual(rosters(events).at(-1), []);
     }).pipe(Effect.provide(layerSession)),
   );
 });

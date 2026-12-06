@@ -63,6 +63,7 @@ import * as ProviderTurnStartServiceTestkit from "./ProviderTurnStartService.tes
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { outlivingToolTaskId } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { PROVIDER_STOP_REASON_SIGNAL } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderContinuationService from "./ProviderContinuationService.ts";
 
@@ -7482,3 +7483,246 @@ it.layer(layerContinuationWorkerTest)(
     );
   },
 );
+
+it.layer(layerTest)("held outliving tools on a delegated child", (it) => {
+  const startHeldFollowup = (name: string) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const parentThreadId = ThreadId.make(`thread:${name}-parent`);
+      const projectId = ProjectId.make(`project:${name}`);
+      const parentRunId = RunId.make(`run:${name}-parent`);
+      const rootNodeId = NodeId.make(`node:${name}-parent`);
+      yield* seedParentWithTerminalTask({
+        threadId: parentThreadId,
+        projectId,
+        runId: parentRunId,
+        rootNodeId,
+        taskId: NodeId.make(`node:${name}-seed`),
+        deliveryState: "acknowledged",
+        now,
+      });
+      const child = yield* seedRestartCancelledChild({
+        parentThreadId,
+        projectId,
+        parentRunId,
+        rootNodeId,
+        name: `${name}-child`,
+        completionWake: "always",
+        continuationPending: false,
+        runStatus: "completed",
+        now,
+      });
+      yield* orchestrator.recoverDelegatedTasks;
+      const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+      const childProviderThread = {
+        ...parent.providerThreads[0]!,
+        id: ProviderThreadId.make(`provider-thread:${name}-child`),
+        appThreadId: child.childThreadId,
+      };
+      const send = (step: string, text: string) =>
+        Effect.gen(function* () {
+          const messageId = MessageId.make(`message:${name}-${step}`);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make(`command:${name}-${step}`),
+            threadId: child.childThreadId,
+            senderThreadId: parentThreadId,
+            messageId,
+            text,
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+          });
+          return (yield* orchestrator.getThreadProjection(child.childThreadId)).runs.find(
+            (run) => run.userMessageId === messageId,
+          )!;
+        });
+      const followupRun = yield* send("followup", "Start two checks in the background.");
+      const followupTaskId = followupRun.delegatedTaskId!;
+      const roster = (step: string, runId: RunId, toolCallIds: ReadonlyArray<string>) => ({
+        id: EventId.make(`event:${name}-roster-${step}`),
+        type: "provider-thread.updated" as const,
+        threadId: child.childThreadId,
+        runId,
+        driver,
+        providerInstanceId: modelSelection.instanceId,
+        occurredAt: now,
+        payload: {
+          ...childProviderThread,
+          pendingBackgroundTasks: toolCallIds.map((toolCallId) => ({
+            taskId: outlivingToolTaskId(toolCallId),
+            nativeItemId: toolCallId,
+            kind: "command" as const,
+            awaited: true as const,
+            runId,
+          })),
+        },
+      });
+      const answerAndEnd = (
+        step: string,
+        run: OrchestrationV2Run,
+        text: string,
+        status: "completed" | "interrupted" = "completed",
+      ) => [
+        {
+          id: EventId.make(`event:${name}-answer-${step}`),
+          type: "message.updated" as const,
+          threadId: child.childThreadId,
+          runId: run.id,
+          occurredAt: now,
+          payload: {
+            id: MessageId.make(`message:${name}-answer-${step}`),
+            threadId: child.childThreadId,
+            runId: run.id,
+            nodeId: null,
+            role: "assistant" as const,
+            text,
+            attachments: [],
+            streaming: false,
+            createdBy: "agent" as const,
+            creationSource: "server" as const,
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+        {
+          id: EventId.make(`event:${name}-ended-${step}`),
+          type: "run.updated" as const,
+          threadId: child.childThreadId,
+          runId: run.id,
+          occurredAt: now,
+          payload: { ...run, status, startedAt: now, completedAt: now },
+        },
+      ];
+      const write = (step: string, events: Parameters<typeof eventSink.write>[0]["events"]) =>
+        eventSink
+          .write({ commandId: reconcileCommandId(`${name}-${step}`), events })
+          .pipe(Effect.andThen(orchestrator.recoverDelegatedTasks));
+      const readFollowup = Effect.gen(function* () {
+        return (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
+          (task) => task.id === followupTaskId,
+        )!;
+      });
+      const deliveredResults = Effect.gen(function* () {
+        const projection = yield* orchestrator.getThreadProjection(parentThreadId);
+        return projection.contextTransfers.filter(
+          (transfer) =>
+            transfer.type === "subagent_result" && transfer.sourcePoint.runId === followupRun.id,
+        ).length;
+      });
+      const running = { ...followupRun, status: "running" as const, startedAt: now };
+      return {
+        orchestrator,
+        now,
+        parentThreadId,
+        child,
+        followupRun: running,
+        followupTaskId,
+        roster,
+        answerAndEnd,
+        write,
+        readFollowup,
+        deliveredResults,
+        startRunning: write("running", [
+          {
+            id: EventId.make(`event:${name}-running`),
+            type: "run.updated",
+            threadId: child.childThreadId,
+            runId: followupRun.id,
+            occurredAt: now,
+            payload: running,
+          },
+        ]),
+      };
+    });
+
+  it.effect("keeps the child task running while one of two held tools ends", () =>
+    Effect.gen(function* () {
+      const held = yield* startHeldFollowup("held-partial");
+      yield* held.startRunning;
+      yield* held.write("both", [held.roster("both", held.followupRun.id, ["A", "B"])]);
+      yield* held.write("one", [held.roster("one", held.followupRun.id, ["B"])]);
+      const task = yield* held.readFollowup;
+      assert.equal(task.status, "running");
+      assert.isNull(task.result);
+      assert.equal(yield* held.deliveredResults, 0);
+    }),
+  );
+
+  it.effect("delivers once when the last held tool ends and the turn finalizes", () =>
+    Effect.gen(function* () {
+      const held = yield* startHeldFollowup("held-full");
+      yield* held.startRunning;
+      yield* held.write("both", [held.roster("both", held.followupRun.id, ["A", "B"])]);
+      yield* held.write("one", [held.roster("one", held.followupRun.id, ["B"])]);
+      yield* held.write("final", [
+        held.roster("none", held.followupRun.id, []),
+        ...held.answerAndEnd("final", held.followupRun, "FINAL HELD-OK"),
+      ]);
+      const task = yield* held.readFollowup;
+      assert.equal(task.status, "completed");
+      assert.equal(task.result, "FINAL HELD-OK");
+      assert.equal(task.completionDelivery?.state, "claimed");
+      assert.equal(yield* held.deliveredResults, 1);
+
+      yield* held.write("again", [held.roster("none-again", held.followupRun.id, [])]);
+      yield* held.orchestrator.recoverDelegatedTasks;
+      assert.equal(yield* held.deliveredResults, 1);
+      assert.equal((yield* held.readFollowup).completionDelivery?.state, "claimed");
+    }),
+  );
+
+  it.effect("routes a wake during the hold to the follow-up whose run owns the held tools", () =>
+    Effect.gen(function* () {
+      const held = yield* startHeldFollowup("held-wake");
+      yield* held.write("held", [
+        held.roster("both", held.followupRun.id, ["A", "B"]),
+        ...held.answerAndEnd("interim", held.followupRun, "INTERIM"),
+      ]);
+      assert.equal((yield* held.readFollowup).status, "running");
+
+      const wakeMessageId = MessageId.make("message:held-wake-wake");
+      yield* held.orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "agent",
+        creationSource: "server",
+        commandId: CommandId.make("command:held-wake-wake"),
+        threadId: held.child.childThreadId,
+        messageId: wakeMessageId,
+        text: "Background activity updated",
+        notification: {
+          source: { kind: "command" },
+          outcome: "completed",
+          summary: 'Command "sleep 120" finished',
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+      });
+      const wakeRun = (yield* held.orchestrator.getThreadProjection(
+        held.child.childThreadId,
+      )).runs.find((run) => run.userMessageId === wakeMessageId)!;
+      assert.equal(wakeRun.delegatedTaskId, held.followupTaskId);
+    }),
+  );
+
+  it.effect("settles one terminal update when Stop interrupts a held child", () =>
+    Effect.gen(function* () {
+      const held = yield* startHeldFollowup("held-interrupt");
+      yield* held.startRunning;
+      yield* held.write("both", [held.roster("both", held.followupRun.id, ["A", "B"])]);
+      yield* held.write("stop", [
+        held.roster("none", held.followupRun.id, []),
+        ...held.answerAndEnd("stop", held.followupRun, "Stopped.", "interrupted"),
+      ]);
+      const task = yield* held.readFollowup;
+      assert.equal(task.status, "interrupted");
+      assert.equal(yield* held.deliveredResults, 1);
+
+      yield* held.write("again", [held.roster("none-again", held.followupRun.id, [])]);
+      assert.equal(yield* held.deliveredResults, 1);
+    }),
+  );
+});

@@ -4,7 +4,10 @@ import {
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItemStatus,
 } from "@t3tools/contracts";
-import { isPullRequestWatchTask } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  backgroundWorkIdentity,
+  isPullRequestWatchTask,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -192,7 +195,7 @@ const liveWorkOf = (shell: OrchestrationV2ThreadShell | null): LiveWork | null =
     run: shell.activeRunId !== null,
     tasks: (shell.pendingBackgroundTasks ?? [])
       .filter((task) => BACKGROUND_KINDS.has(task.kind))
-      .map((task) => task.taskId)
+      .map(backgroundWorkIdentity)
       .sort(),
     prs: (shell.pullRequests ?? [])
       .filter((pr) => pr.watch !== undefined)

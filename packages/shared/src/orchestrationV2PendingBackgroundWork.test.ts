@@ -2,9 +2,11 @@ import { describe, expect, it } from "vite-plus/test";
 import { ProviderInstanceId, ProviderThreadId } from "@t3tools/contracts";
 import {
   backgroundWorkHoldsCompletion,
+  backgroundWorkIdentity,
   backgroundWorkParksThread,
   derivePendingBackgroundWork,
   monitorHoldsWakeCompletion,
+  outlivingToolTaskId,
 } from "./orchestrationV2PendingBackgroundWork.ts";
 
 describe("backgroundWorkHoldsCompletion", () => {
@@ -770,5 +772,77 @@ describe("derivePendingBackgroundWork kinds", () => {
         }).map((task) => task.taskId),
       );
     });
+  });
+});
+
+describe("backgroundWorkIdentity", () => {
+  it("strips only the outliving prefix", () => {
+    expect(backgroundWorkIdentity({ taskId: outlivingToolTaskId("call-1") })).toBe("call-1");
+    expect(backgroundWorkIdentity({ taskId: "call-1" })).toBe("call-1");
+    expect(backgroundWorkIdentity({ taskId: "mock-session-1/task-2" })).toBe(
+      "mock-session-1/task-2",
+    );
+  });
+
+  it("keeps a Claude task's own id even though its native item id differs", () => {
+    const task = { taskId: "b1htjkjev", nativeItemId: "toolu-1" };
+    expect(backgroundWorkIdentity(task)).toBe("b1htjkjev");
+  });
+});
+
+describe("derivePendingBackgroundWork outliving tools", () => {
+  const priorItem = {
+    id: "item-held" as never,
+    runId: "run-1" as never,
+    type: "command_execution" as const,
+    status: "running" as const,
+    title: "sleep 120",
+    nativeItemRef: { nativeId: "T" },
+    input: "sleep 120",
+  };
+  const latestRun = { id: "run-2" as never, ordinal: 2, status: "completed" as const };
+
+  it("lists one entry when an outliving roster task and its prior-run item coexist", () => {
+    const tasks = derivePendingBackgroundWork({
+      latestRun,
+      providerThreads: [
+        {
+          id: "pt-1" as never,
+          pendingBackgroundTasks: [
+            {
+              taskId: outlivingToolTaskId("T"),
+              nativeItemId: "T",
+              kind: "command",
+              description: "sleep 120",
+              awaited: true,
+            },
+          ],
+        },
+      ],
+      turnItems: [priorItem],
+    });
+    expect(tasks).toEqual([
+      {
+        taskId: "outliving:T",
+        nativeItemId: "T",
+        kind: "command",
+        description: "sleep 120",
+        awaited: true,
+      },
+    ]);
+  });
+
+  it("lists both when a non-outliving roster task only shares the item's native id", () => {
+    const tasks = derivePendingBackgroundWork({
+      latestRun,
+      providerThreads: [
+        {
+          id: "pt-1" as never,
+          pendingBackgroundTasks: [{ taskId: "b1", nativeItemId: "T", kind: "command" }],
+        },
+      ],
+      turnItems: [priorItem],
+    });
+    expect(tasks.map((task) => task.taskId)).toEqual(["b1", "T"]);
   });
 });

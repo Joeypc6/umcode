@@ -37,6 +37,16 @@ const LIVE_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>(["queued", ...AC
 
 export type PendingBackgroundWorkTask = OrchestrationV2PendingBackgroundTask;
 
+const OUTLIVING_TOOL_TASK_PREFIX = "outliving:";
+
+export const outlivingToolTaskId = (toolCallId: string) =>
+  `${OUTLIVING_TOOL_TASK_PREFIX}${toolCallId}`;
+
+export const backgroundWorkIdentity = (task: { readonly taskId: string }) =>
+  task.taskId.startsWith(OUTLIVING_TOOL_TASK_PREFIX)
+    ? task.taskId.slice(OUTLIVING_TOOL_TASK_PREFIX.length)
+    : task.taskId;
+
 export function turnItemUpdateCanEndBackgroundWork(
   item: Pick<OrchestrationV2TurnItem, "type" | "status">,
 ): boolean {
@@ -288,6 +298,7 @@ export function derivePendingBackgroundWork(input: {
   );
 
   const byTaskId = new Map<string, PendingBackgroundWorkTask>();
+  const outlivingIdentities = new Set<string>();
 
   const providerThreads =
     input.activeProviderThreadId === undefined || input.activeProviderThreadId === null
@@ -302,6 +313,9 @@ export function derivePendingBackgroundWork(input: {
         foregroundNativeIds.has(task.taskId)
       ) {
         continue;
+      }
+      if (task.taskId.startsWith(OUTLIVING_TOOL_TASK_PREFIX)) {
+        outlivingIdentities.add(backgroundWorkIdentity(task));
       }
       const { description: rawDescription, ...named } = task;
       const description = rawDescription?.trim();
@@ -318,7 +332,7 @@ export function derivePendingBackgroundWork(input: {
   for (const item of pendingBackgroundTurnItems(input)) {
     if (item.runId != null && liveRunIds.has(String(item.runId))) continue;
     const taskId = nativeTaskIdFromTurnItem(item);
-    if (byTaskId.has(taskId)) {
+    if (byTaskId.has(taskId) || outlivingIdentities.has(taskId)) {
       continue;
     }
 

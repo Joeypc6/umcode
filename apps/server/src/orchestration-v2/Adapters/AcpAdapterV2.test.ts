@@ -10144,6 +10144,114 @@ describe("AcpAdapterV2", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("publishes a held outliving tool as pending background work until Stop clears it", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const selfInvocation = yield* resolveSelfInvocation();
+      const mockAgentPath = yield* bundledMockAgentPath;
+      const instanceId = ProviderInstanceId.make("acp-test");
+      const promptSettled = yield* Deferred.make<void>();
+      type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+      let notify: Parameters<RuntimeService["handleSessionUpdate"]>[0] = () => Effect.void;
+      const adapter = yield* makeAcpAdapterV2({
+        testHooks: {
+          afterPromptSettledWithBackgroundWork: () =>
+            Deferred.succeed(promptSettled, undefined).pipe(Effect.asVoid),
+        },
+        instanceId,
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          deferFinalizeForBackgroundWork: true,
+          toolOutlivesPrompt: (tool) => tool.toolCallId === "held-1",
+          makeRuntime: makeMockRuntime({
+            childProcessSpawner,
+            mockAgentPath,
+            wrapRuntime: (runtime) => ({
+              ...runtime,
+              handleSessionUpdate: (handler) =>
+                Effect.sync(() => {
+                  notify = handler;
+                }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+              prompt: () =>
+                notify({
+                  sessionId: "mock-session-1",
+                  update: {
+                    sessionUpdate: "tool_call",
+                    toolCallId: "held-1",
+                    kind: "other",
+                    title: "Hold open",
+                    status: "in_progress",
+                  },
+                }).pipe(Effect.as({ stopReason: "end_turn" as const })),
+            }),
+          }),
+        },
+        selfInvocation,
+      });
+      const threadId = ThreadId.make("thread-acp-held-roster");
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-acp-held-roster"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      yield* runtime.events.pipe(
+        Stream.runForEach((event) => Queue.offer(events, event)),
+        Effect.forkScoped,
+      );
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const now = yield* DateTime.now;
+      yield* runtime.startTurn(
+        makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now }),
+      );
+      yield* Deferred.await(promptSettled);
+
+      const providerTurnId = idAllocator.derive.providerTurn({
+        driver: ACP_TEST_DRIVER,
+        nativeTurnId: acpScopedNativeId(instanceId, "mock-session-1:turn:1"),
+      });
+      yield* runtime.interruptTurn({ providerThread, providerTurnId });
+      const rosters: Array<ReadonlyArray<unknown>> = [];
+      let terminal: string | null = null;
+      while (terminal === null) {
+        const event = yield* Queue.take(events);
+        if (event.type === "provider_thread.updated") {
+          rosters.push(event.providerThread.pendingBackgroundTasks ?? []);
+        }
+        if (event.type === "turn.terminal") terminal = event.status;
+      }
+      assert.equal(terminal, "interrupted");
+      const listed = rosters.filter((roster) => roster.length > 0);
+      assert.deepEqual(listed, [
+        [
+          {
+            taskId: "outliving:held-1",
+            nativeItemId: "held-1",
+            kind: "background_task",
+            description: "Hold open",
+            awaited: true,
+            runId: makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now })
+              .runId,
+          },
+        ],
+      ]);
+      assert.deepEqual(rosters.at(-1), []);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect(
     "projects a child terminal in the completed-root finalization window exactly once",
     () =>
