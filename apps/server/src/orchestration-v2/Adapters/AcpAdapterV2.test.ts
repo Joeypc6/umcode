@@ -13409,6 +13409,141 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.live("ignores the prompt usage of a response a steer already superseded", () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("acp-test-superseded-usage");
+      const threadId = ThreadId.make("thread-acp-superseded-usage");
+      const prompts: Array<string> = [];
+      const gates: Array<{
+        readonly started: Deferred.Deferred<void>;
+        readonly gate: Deferred.Deferred<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
+      }> = [];
+      const queueGate = () =>
+        Effect.gen(function* () {
+          const entry = {
+            started: yield* Deferred.make<void>(),
+            gate: yield* Deferred.make<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>(),
+          };
+          gates.push(entry);
+          return entry;
+        });
+      const answer = (inputTokens: number): EffectAcpSchema.PromptResponse => ({
+        stopReason: "end_turn",
+        usage: { inputTokens, outputTokens: 10, totalTokens: inputTokens + 10 },
+      });
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          steersWithPrompt: () => true,
+          reportsPerTurnPromptUsage: true,
+          detectsCompactionFromPromptUsage: true,
+          makeRuntime: makeMockRuntime({
+            childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+            mockAgentPath: yield* bundledMockAgentPath,
+            wrapRuntime: (runtime) => ({
+              ...runtime,
+              prompt: (payload, promptOptions) =>
+                Effect.gen(function* () {
+                  prompts.push(
+                    payload.prompt
+                      .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                      .join("\n"),
+                  );
+                  if (promptOptions?.dispatched) {
+                    yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                  }
+                  const next = gates.shift();
+                  if (next === undefined) return { stopReason: "end_turn" as const };
+                  yield* Deferred.succeed(next.started, undefined);
+                  return yield* Deferred.await(next.gate);
+                }),
+            }),
+          }),
+        },
+      });
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-acp-superseded-usage"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const sessionId = providerThread.nativeThreadRef?.nativeId;
+      if (sessionId == null) return assert.fail("expected native session id");
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const now = yield* DateTime.now;
+      const start = (ordinal: number) =>
+        runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal,
+            messageText: `Turn ${ordinal}`,
+          }),
+        );
+      const terminal = runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+
+      const first = yield* queueGate();
+      yield* start(1);
+      yield* Deferred.await(first.started);
+      assert.include(prompts.at(-1) ?? "", "T3 Code interaction mode");
+      yield* Deferred.succeed(first.gate, answer(80_000));
+      yield* terminal;
+
+      const original = yield* queueGate();
+      yield* start(2);
+      yield* Deferred.await(original.started);
+      const steer = yield* queueGate();
+      yield* runtime.steerTurn({
+        threadId,
+        runId: RunId.make(`run:${threadId}:2`),
+        providerThread,
+        providerTurnId: idAllocator.derive.providerTurn({
+          driver: ACP_TEST_DRIVER,
+          nativeTurnId: acpScopedNativeId(instanceId, `${sessionId}:turn:2`),
+        }),
+        message: {
+          createdBy: "user",
+          creationSource: "web",
+          messageId: MessageId.make("steer-superseded-usage"),
+          text: "Steer",
+          attachments: [],
+        },
+      });
+      yield* Deferred.await(steer.started);
+      // The superseded prompt answers late with a tiny prompt; it says nothing about the session.
+      yield* Deferred.succeed(original.gate, answer(15_000));
+      yield* Deferred.succeed(steer.gate, answer(90_000));
+      yield* terminal;
+
+      const third = yield* queueGate();
+      yield* start(3);
+      yield* Deferred.await(third.started);
+      assert.equal(prompts.at(-1), "Turn 3");
+      yield* Deferred.succeed(third.gate, answer(95_000));
+      yield* terminal;
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.live(
     "delivers changed appContext on steersWithPrompt and preserves undelivered notes on slash or failed steer",
     () =>

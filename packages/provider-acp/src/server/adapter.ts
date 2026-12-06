@@ -10967,7 +10967,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     result.stopReason !== "refusal" &&
                     result.stopReason !== "error"
                   ) {
-                    if (flavor.detectsCompactionFromPromptUsage === true) {
+                    if (flavor.detectsCompactionFromPromptUsage === true && !superseded()) {
                       yield* detectCompactionFromPromptUsage(context.nativeThreadId, result.usage);
                     }
                     const promptParts = settle.promptParts;

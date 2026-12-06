@@ -8,6 +8,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import { assert } from "vite-plus/test";
 
 import {
@@ -95,6 +96,33 @@ it.layer(NodeServices.layer)("Antigravity no-subagents hook", (it) => {
       yield* fs.writeFileString(hooksPath, "[1, 2");
       yield* installAntigravityNoSubagentsHook(profile);
       assert.equal(NodeFS.readFileSync(hooksPath, "utf8"), "[1, 2");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("leaves hooks.json untouched when it cannot be read for any reason but NotFound", () =>
+    Effect.gen(function* () {
+      const { profile, hooksPath } = yield* makeProfile();
+      const fs = yield* FileSystem.FileSystem;
+      const userHooks = JSON.stringify({ mine: { Stop: [] } });
+      yield* fs.makeDirectory(`${profile}/config`, { recursive: true });
+      yield* fs.writeFileString(hooksPath, userHooks);
+      yield* installAntigravityNoSubagentsHook(profile).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          readFileString: (file, encoding) =>
+            file === hooksPath
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "readFileString",
+                    pathOrDescriptor: file,
+                  }),
+                )
+              : fs.readFileString(file, encoding),
+        }),
+      );
+      assert.equal(NodeFS.readFileSync(hooksPath, "utf8"), userHooks);
     }).pipe(Effect.scoped),
   );
 

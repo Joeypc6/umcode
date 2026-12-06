@@ -8324,6 +8324,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       );
       assert.include(lastOffered(), "[Umcode] Context was compacted");
       const offeredAfterCompaction = harness.offeredMessages.length;
+      // Claude reads the refresh, so its notes count as delivered.
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "command_lifecycle",
+          command_uuid: harness.offeredMessages.at(-1)!.uuid!,
+          state: "started",
+          uuid: "00000000-0000-4000-8000-000000038287",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+      );
       yield* finishTurn(4);
       // The mid-turn re-attach already put it back in history, so the next turn does not resend it.
       assert.notInclude(yield* runTurn(5, "Created Jira issue PROJ-43"), "PROJ-43");
@@ -8390,6 +8400,121 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ),
       ),
     ),
+  );
+
+  const compactionRefreshHarness = Effect.fnUntraced(function* () {
+    const harness = yield* makeWakeHarnessWithOptions({
+      close: (sdkMessages) => Queue.shutdown(sdkMessages),
+      freshQueueOnReopen: true,
+    });
+    const note = "Created Jira issue PROJ-50";
+    const contentOf = (message: SDKUserMessage | undefined) => {
+      const content = message?.message.content;
+      return typeof content === "string"
+        ? content
+        : (content ?? []).map((block) => (block.type === "text" ? block.text : "")).join("\n");
+    };
+    const runTurn = Effect.fnUntraced(function* (ordinal: number) {
+      yield* harness.runtime.startTurn({
+        ...makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make(`compaction-refresh-${ordinal}`),
+          providerTurnOrdinal: ordinal,
+          text: "What did the app report?",
+          attachments: [],
+        }),
+        appContext: [{ key: "mcp_app_item-1", text: note }],
+      });
+      return contentOf(harness.offeredMessages.at(-1));
+    });
+    const compact = (n: number) =>
+      harness.offerAndWait(
+        claudeSdkFrame({
+          type: "system",
+          subtype: "compact_boundary",
+          compact_metadata: { trigger: "auto", pre_tokens: 1500, post_tokens: 400 },
+          uuid: `00000000-0000-4000-8000-00000003830${n}`,
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+      );
+    const finishTurn = Effect.fnUntraced(function* (ordinal: number) {
+      yield* harness.offerAndWait(
+        makeResultFrame({ uuid: `compaction-refresh-result-${ordinal}`, result: "Done." }),
+      );
+      yield* Queue.take(harness.terminalReceipts);
+    });
+    return { harness, note, contentOf, runTurn, compact, finishTurn };
+  });
+  const compactionRefreshLayer = Layer.mergeAll(
+    IdAllocator.layer,
+    McpProviderSessions.layer,
+    NodeServices.layer,
+    NodeCrypto.layer,
+  );
+
+  it.effect(
+    "keeps a mid-turn compaction refresh's notes undelivered when Claude never reads it",
+    () =>
+      Effect.gen(function* () {
+        const { harness, note, contentOf, runTurn, compact, finishTurn } =
+          yield* compactionRefreshHarness();
+        assert.include(yield* runTurn(0), note);
+        yield* compact(1);
+        assert.include(contentOf(harness.offeredMessages.at(-1)), note);
+        const offered = harness.offeredMessages.length;
+        // The turn ends before Claude consumed the queued refresh.
+        yield* finishTurn(0);
+        assert.include(yield* runTurn(1), note);
+        assert.equal(harness.offeredMessages.length, offered + 1);
+      }).pipe(Effect.provide(compactionRefreshLayer)),
+  );
+
+  it.effect("keeps a mid-turn compaction refresh's notes undelivered when Claude discards it", () =>
+    Effect.gen(function* () {
+      const { harness, note, runTurn, compact, finishTurn } = yield* compactionRefreshHarness();
+      yield* runTurn(0);
+      yield* compact(2);
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "command_lifecycle",
+          command_uuid: harness.offeredMessages.at(-1)!.uuid!,
+          state: "discarded",
+          uuid: "00000000-0000-4000-8000-000000038310",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+      );
+      yield* finishTurn(0);
+      assert.include(yield* runTurn(1), note);
+    }).pipe(Effect.provide(compactionRefreshLayer)),
+  );
+
+  it.effect("does not resurrect a note a steer removed when compaction follows", () =>
+    Effect.gen(function* () {
+      const { harness, runTurn, compact } = yield* compactionRefreshHarness();
+      yield* runTurn(0);
+      yield* harness.runtime.steerTurn({
+        threadId: harness.threadId,
+        runId: RunId.make("run-compaction-refresh-0"),
+        providerThread: harness.providerThread,
+        providerTurnId: (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+          driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+          nativeTurnId: "turn:compaction-refresh-0",
+        }),
+        message: {
+          createdBy: "user",
+          creationSource: "web",
+          messageId: MessageId.make("steer-compaction-refresh-0"),
+          text: "The app dropped that note.",
+          attachments: [],
+        },
+        appContext: [],
+      });
+      const offered = harness.offeredMessages.length;
+      yield* compact(3);
+      assert.equal(harness.offeredMessages.length, offered);
+    }).pipe(Effect.provide(compactionRefreshLayer)),
   );
 
   // regression: #42982 a server restart resent every stored note to a session that already had it

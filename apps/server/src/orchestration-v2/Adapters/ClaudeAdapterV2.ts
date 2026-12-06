@@ -5875,6 +5875,14 @@ interface ActiveClaudeTurnContext {
   appContextOffered?: ReadonlyMap<string, string> | undefined;
   // The MCP app notes current for this turn; compaction mid-turn attaches them again.
   currentAppContext: ClaudeAppContext;
+  // The compaction refresh steer in flight; its notes count as delivered only once Claude accepts it.
+  pendingCompactionRefresh:
+    | {
+        readonly uuid: string;
+        readonly offered: ReadonlyMap<string, string>;
+        readonly pdfReservation: Effect.Success<ReturnType<typeof reserveClaudePdfBudget>>;
+      }
+    | undefined;
   promptStarted: boolean;
   nativeWakeStarted: boolean;
   gatedFramesBeforeEcho: number;
@@ -10395,6 +10403,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           context.heldResult = undefined;
         };
 
+        // Claude dropped or never read the refresh, so the next turn sends the notes again.
+        const discardCompactionRefresh = Effect.fnUntraced(function* (
+          context: ActiveClaudeTurnContext,
+        ) {
+          const refresh = context.pendingCompactionRefresh;
+          if (refresh === undefined) return;
+          context.pendingCompactionRefresh = undefined;
+          if (refresh.pdfReservation.delivered && !refresh.pdfReservation.refunded) {
+            refresh.pdfReservation.refund();
+            yield* persistAttachmentBudget(context.nativeThreadId);
+          }
+        });
+
         const markSteersAccepted = Effect.fnUntraced(function* (
           context: ActiveClaudeTurnContext,
           message: SDKMessage,
@@ -10408,6 +10429,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               : lifecycle.state === "started"
                 ? [lifecycle.uuid]
                 : [];
+          const refresh = context.pendingCompactionRefresh;
+          if (refresh !== undefined) {
+            if (accepted.includes(refresh.uuid)) {
+              context.pendingCompactionRefresh = undefined;
+              context.appContextOffered = refresh.offered;
+            } else if (
+              lifecycle !== null &&
+              lifecycle.uuid === refresh.uuid &&
+              (lifecycle.state === "cancelled" ||
+                lifecycle.state === "discarded" ||
+                lifecycle.state === "refused")
+            ) {
+              yield* discardCompactionRefresh(context);
+            }
+          }
           for (const uuid of accepted) {
             const steer = context.pendingSteers.get(uuid);
             if (steer === undefined) continue;
@@ -10487,12 +10523,24 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               if (offerCommitted) return;
               offerCommitted = true;
               pdfReservation.commit();
-              context.appContextOffered = claudeAppContextDigests(appContext);
             };
             context.steerUuids.add(uuid);
+            context.pendingCompactionRefresh = {
+              uuid,
+              offered: claudeAppContextDigests(appContext),
+              pdfReservation,
+            };
             yield* Effect.uninterruptibleMask((restore) =>
               restore(liveQuery.query.offer(message, commitOffer)).pipe(
                 Effect.tap(() => Effect.sync(commitOffer)),
+              ),
+            ).pipe(
+              Effect.onError(() =>
+                Effect.sync(() => {
+                  if (context.pendingCompactionRefresh?.uuid === uuid) {
+                    context.pendingCompactionRefresh = undefined;
+                  }
+                }),
               ),
             );
           },
@@ -10529,6 +10577,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           } else {
             yield* cutOffStreamedText(input.context);
           }
+          yield* discardCompactionRefresh(input.context);
           if (input.status === "completed" && input.context.appContextOffered !== undefined) {
             deliveredAppContext.set(input.context.nativeThreadId, input.context.appContextOffered);
           }
@@ -13600,7 +13649,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
           if (
             context !== null &&
-            context.pendingSteers.size > 0 &&
+            (context.pendingSteers.size > 0 || context.pendingCompactionRefresh !== undefined) &&
             liveQuery?.query === input.query
           ) {
             yield* markSteersAccepted(context, message);
@@ -15139,6 +15188,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               pendingSteers: new Map(),
               steerUuids: new Set(),
               currentAppContext: appContext,
+              pendingCompactionRefresh: undefined,
               heldResult: undefined,
               executedModel: undefined,
             };
@@ -15634,6 +15684,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             );
             // Notes this turn's prompt or an earlier steer already carried are not sent again.
             const appContext = turnInput.appContext ?? [];
+            // The app's current notes, even when this steer adds none, so a removed note stays removed.
+            if (turnInput.appContext !== undefined) currentTurn.currentAppContext = appContext;
             const seenAppContext =
               currentTurn.appContextOffered ?? deliveredAppContext.get(existing.nativeThreadId);
             const userMessage = withClaudeAppContext(
@@ -15652,7 +15704,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               pdfReservation.commit();
               if (appContextOffered !== undefined) {
                 currentTurn.appContextOffered = appContextOffered;
-                currentTurn.currentAppContext = appContext;
               }
             };
             yield* backgroundForegroundSubagents(existing, backgroundDeadline);

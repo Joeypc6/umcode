@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 export const ANTIGRAVITY_NO_SUBAGENTS_HOOK = "umcode-no-subagents";
@@ -45,9 +46,23 @@ export const installAntigravityNoSubagentsHook = Effect.fn("installAntigravityNo
     }
     yield* fs.chmod(scriptPath, 0o755);
 
-    const existingText = yield* fs
-      .readFileString(hooksPath)
-      .pipe(Effect.orElseSucceed((): string | undefined => undefined));
+    // Only a missing file is a fresh install; any other failure must not cost the user's hooks.
+    const read = yield* fs.readFileString(hooksPath).pipe(
+      Effect.asSome,
+      Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(Option.none<string>())),
+      Effect.result,
+    );
+    if (Result.isFailure(read)) {
+      yield* Effect.logWarning(
+        "Antigravity hooks.json could not be read; subagent block skipped.",
+        {
+          hooksPath,
+          error: read.failure,
+        },
+      );
+      return;
+    }
+    const existingText = Option.getOrUndefined(read.success);
     const existing =
       existingText === undefined || existingText.trim() === ""
         ? Option.some<Record<string, unknown>>({})
