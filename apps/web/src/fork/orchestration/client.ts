@@ -357,9 +357,11 @@ export const mergeOps = (current: OpsResponse, partial: OpsPartialResponse): Ops
   const flags = partial.flags ?? current.flags;
   const achat = partial.achat === undefined ? current.achat : partial.achat;
   const plan = partial.plan === undefined ? current.plan : partial.plan;
+  const promotion = partial.promotion ?? current.promotion;
   return {
     version: current.version,
     mode: partial.mode ?? current.mode,
+    ...(promotion === undefined ? {} : { promotion }),
     summary: partial.summary ?? current.summary,
     tree: partial.tree ?? current.tree,
     ...(roles === undefined ? {} : { roles }),

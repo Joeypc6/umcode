@@ -22,12 +22,14 @@ import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
+import { barrierOver, lowerBarrier } from "./admission.ts";
 import * as Bus from "./bus.ts";
 import { rememberCancelRunner } from "./cancel.ts";
 import { putMember, setEnvironmentId } from "./membershipCache.ts";
 import { addPlanDecision, initPlan, resetPlanRuntimeForTests } from "./plan.ts";
 import { seedTodos } from "./phase3.testkit.ts";
 import { routesLayer } from "./http.ts";
+import { promotionBarrierToken, resetPromotionForTests } from "./promotion.ts";
 import { OrchStore } from "./store.ts";
 import { resetLiveRolesForTests } from "./roles/cache.ts";
 import { resetRolesSnapshotForTests } from "./roles/store.ts";
@@ -206,6 +208,38 @@ it.live(
     );
   },
 );
+
+it.live("starts one promotion on switch-on, never on an edit or a stale double click", () => {
+  const fake = world();
+  return run(fake, (client) =>
+    Effect.gen(function* () {
+      resetPromotionForTests();
+      const store = yield* OrchStore;
+      const put = (body: unknown) =>
+        client.put("/api/fork/orchestration/threads/thread-plain/mode", { body: json(body) });
+      const on = yield* put({ enabled: true, expectedRevision: 0 });
+      expect(on.status).toBe(200);
+      const onBody = (yield* on.json) as any;
+      expect(onBody.promotion).toMatchObject({ state: "stopping" });
+      expect(onBody.mode).toMatchObject({ revision: 1 });
+      expect(barrierOver("thread-plain")).toBe("thread-plain");
+      const doubleClick = yield* put({ enabled: true, expectedRevision: 0 });
+      expect(doubleClick.status).toBe(409);
+      expect(yield* doubleClick.json).toMatchObject({ error: "stale", currentRevision: 1 });
+      const edit = yield* put({ enabled: true, expectedRevision: 1, maxDepth: 2 });
+      expect(edit.status).toBe(200);
+      expect(((yield* edit.json) as any).promotion).toBeUndefined();
+      expect((yield* store.getPromotion("thread-plain"))?.modeRevision).toBe(1);
+      const ops = yield* client.get(
+        "/api/fork/orchestration/threads/thread-plain/ops?sections=mode",
+      );
+      expect(((yield* ops.json) as any).promotion).toMatchObject({ state: "stopping" });
+      const older = yield* client.get(`/api/fork/orchestration/threads/${ROOT}/ops?sections=mode`);
+      expect(((yield* older.json) as any).promotion).toBeUndefined();
+      lowerBarrier(["thread-plain"], promotionBarrierToken("thread-plain"));
+    }),
+  );
+});
 
 it.live("needs the operate scope to write and the read scope to read", () => {
   const fake = world();

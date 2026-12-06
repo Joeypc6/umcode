@@ -125,7 +125,10 @@ const exceeds = (modes: Modes, ceiling: Modes): "runtime" | "interaction" | null
       : null;
 
 /** Live reads only: every descendant of `start`, through subagents, linked records, scripts and their live workers. */
-const collect = Effect.fn("OrchCancel.collect")(function* (services: Services, start: string) {
+export const collect = Effect.fn("OrchCancel.collect")(function* (
+  services: Services,
+  start: string,
+) {
   const { threads, jobs } = services;
   const found: Collected = {
     threads: new Map(),

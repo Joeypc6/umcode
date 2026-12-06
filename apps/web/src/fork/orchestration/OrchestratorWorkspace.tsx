@@ -550,6 +550,17 @@ export function OrchestratorWorkspace({
               </span>
             )}
 
+            {ops?.promotion?.state === "stopping" ? (
+              <span
+                role="status"
+                data-umcode-orch-promotion="stopping"
+                className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-secondary/25 px-2 py-0.5 text-2xs text-muted-foreground"
+              >
+                <span aria-hidden className="size-1.5 rounded-full bg-warning" />
+                Stopping agents…
+              </span>
+            ) : null}
+
             {attentionCount > 0 ? (
               <Button
                 size="xs"

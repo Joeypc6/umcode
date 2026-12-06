@@ -10,6 +10,7 @@ import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { backoffMs, deliver, drain, enqueueAncestorCancel, pruneAChat } from "./outbox.ts";
 import { addPlanDecision, initPlan, resetPlanRuntimeForTests } from "./plan.ts";
 import { planRoutes } from "./planHttp.ts";
@@ -201,6 +202,33 @@ it.effect("re-checks the binding only once it holds the root's thread lock", () 
     expect(fake.sent).toEqual([]);
     expect((yield* store.getOutbox("cmd-a"))?.state).toBe("abandoned");
   }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("delivers a mode_enabled note to its root as a queued message", () => {
+  const fake = new FakeWorld();
+  fake.add("owner");
+  const modes: Array<string | undefined> = [];
+  const capture = Layer.mock(ThreadManagementService.ThreadManagementService)({
+    getThreadShell: (id) => Effect.succeed(fake.shellOf(id)),
+    sendToThread: (input) => {
+      modes.push(input.mode);
+      return Effect.succeed({ delivery: "started" } as never);
+    },
+  });
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const row = yield* store.enqueueOutbox({
+      commandId: "command:umcode-orch:mode-enabled:owner:1",
+      messageId: "message:umcode-orch:mode-enabled:owner:1",
+      threadId: "owner",
+      kind: "mode_enabled",
+      dedupeKey: "mode_enabled:owner:1",
+      text: "stopped",
+      createdBy: "agent",
+    });
+    expect(yield* deliver(row)).toMatchObject({ state: "sent", delivery: "started" });
+    expect(modes).toEqual(["queue"]);
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), capture)));
 });
 
 it.effect("prunes seen a-chat ids after 7 days and sent ids after 14", () => {

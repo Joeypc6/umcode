@@ -54,6 +54,7 @@ import {
   CooldownView,
   FlagView,
   HoldsView,
+  ModeResponse,
   OpsPartialResponse,
   OpsResponse,
   RoleConfigView,
@@ -952,6 +953,32 @@ describe("mergeOps with roles and burn", () => {
     expect("burn" in next).toBe(false);
     const bare = mergeOps({ ...current, roles: undefined } as never, { version: 1 });
     expect("roles" in bare).toBe(false);
+  });
+});
+
+describe("promotion in ops", () => {
+  const base = { version: 1, mode: MODE, summary: { active: 0, activeScripts: 0 }, tree: [NODE] };
+  const stopping = { state: "stopping", updatedAt: "2026-12-06T10:00:00.000Z" };
+
+  it("decodes a server that predates promotion and one that reports it", () => {
+    expect(decodeOps(base).promotion).toBeUndefined();
+    expect(decodeOps({ ...base, promotion: stopping }).promotion).toEqual(stopping);
+    expect(decodeOpsPartial({ version: 1, promotion: stopping }).promotion).toEqual(stopping);
+    expect(() => decodeOps({ ...base, promotion: { ...stopping, state: "nope" } })).toThrow();
+    const mode = Schema.decodeUnknownSync(ModeResponse);
+    expect(mode({ version: 1, mode: MODE }).promotion).toBeUndefined();
+    expect(mode({ version: 1, mode: MODE, promotion: stopping }).promotion).toEqual(stopping);
+  });
+
+  it("holds the promotion across partials that omit it and replaces it when named", () => {
+    const held = mergeOps(decodeOps(base), decodeOpsPartial({ version: 1, promotion: stopping }));
+    expect(held.promotion).toEqual(stopping);
+    expect(mergeOps(held, { version: 1, tree: [] }).promotion).toBe(held.promotion);
+    const notified = { ...stopping, state: "notified" };
+    expect(mergeOps(held, decodeOpsPartial({ version: 1, promotion: notified })).promotion).toEqual(
+      notified,
+    );
+    expect("promotion" in mergeOps(decodeOps(base), { version: 1 })).toBe(false);
   });
 });
 

@@ -144,6 +144,110 @@ it.effect("rejects a stale mode revision and keeps the first write", () =>
   ),
 );
 
+it.effect("creates one promotion row only when a write switches the mode on", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const first = yield* store.putModeWithPromotion(
+        "root",
+        { enabled: true, source: "owner" },
+        0,
+      );
+      expect(first.promotion).toMatchObject({
+        rootThreadId: "root",
+        modeRevision: 1,
+        state: "stopping",
+        snapshotJson: null,
+        noteText: null,
+        stopCommandId: "umcode-promote:root:1",
+      });
+      const tuned = yield* store.putModeWithPromotion(
+        "root",
+        { enabled: true, maxDepth: 2, source: "owner" },
+        1,
+      );
+      expect(tuned.promotion).toBeNull();
+      expect(tuned.mode.revision).toBe(2);
+      const stale = yield* store
+        .putModeWithPromotion("root", { enabled: true, source: "owner" }, 1)
+        .pipe(Effect.flip);
+      expect(stale).toBeInstanceOf(OrchStale);
+      expect((yield* store.getPromotion("root"))?.modeRevision).toBe(1);
+      yield* store.putMode("root", { enabled: false, source: "owner" }, 2);
+      const again = yield* store.putModeWithPromotion(
+        "root",
+        { enabled: true, source: "owner" },
+        3,
+      );
+      expect(again.promotion).toBeNull();
+      expect((yield* store.getPromotion("root"))?.modeRevision).toBe(1);
+      const plain = yield* store.putModeWithPromotion(
+        "plain",
+        { enabled: false, source: "owner" },
+        0,
+      );
+      expect(plain.promotion).toBeNull();
+      expect(yield* store.getPromotion("plain")).toBeNull();
+    }),
+  ),
+);
+
+it.effect("moves a promotion through its states and writes the snapshot once", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      for (const root of ["a", "b", "c", "d"]) {
+        yield* store.putModeWithPromotion(root, { enabled: true, source: "owner" }, 0);
+      }
+      expect((yield* store.listStoppingPromotions()).map((row) => row.rootThreadId)).toEqual([
+        "a",
+        "b",
+        "c",
+        "d",
+      ]);
+      expect(yield* store.savePromotionSnapshot("a", '{"first":true}')).toBe(true);
+      expect(yield* store.savePromotionSnapshot("a", '{"second":true}')).toBe(false);
+      expect((yield* store.getPromotion("a"))?.snapshotJson).toBe('{"first":true}');
+      expect(yield* store.markPromotionPendingPassive("b", "note")).toBe(true);
+      expect(yield* store.markPromotionPendingPassive("b", "again")).toBe(false);
+      expect((yield* store.listPendingPassivePromotions()).map((row) => row.noteText)).toEqual([
+        "note",
+      ]);
+      expect(yield* store.markPromotionDelivered("a")).toBe(false);
+      expect(yield* store.markPromotionDelivered("b")).toBe(true);
+      expect((yield* store.getPromotion("b"))?.state).toBe("delivered");
+      const note: OutboxInput = {
+        commandId: "cmd-promo",
+        messageId: "msg-promo",
+        threadId: "c",
+        kind: "mode_enabled",
+        dedupeKey: "mode_enabled:c:1",
+        text: "stopped",
+        createdBy: "agent",
+      };
+      expect((yield* store.notifyPromotion("c", note))?.kind).toBe("mode_enabled");
+      expect((yield* store.getPromotion("c"))?.state).toBe("notified");
+      expect(yield* store.notifyPromotion("c", { ...note, commandId: "cmd-other" })).toBeNull();
+      expect(yield* store.getOutbox("cmd-other")).toBeNull();
+      expect(yield* store.markPromotionAbandoned("d")).toBe(true);
+      expect(yield* store.savePromotionSnapshot("d", "{}")).toBe(false);
+      expect(yield* store.markPromotionPendingPassive("d", "late")).toBe(false);
+      expect((yield* store.listStoppingPromotions()).map((row) => row.rootThreadId)).toEqual(["a"]);
+    }),
+  ),
+);
+
+it.effect("abandons a waiting promotion when its root is deleted", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putModeWithPromotion("gone", { enabled: true, source: "owner" }, 0);
+      yield* store.deleteRoot("gone", "2026-12-06T00:00:00.000Z");
+      expect((yield* store.getPromotion("gone"))?.state).toBe("abandoned");
+    }),
+  ),
+);
+
 it.effect("keeps role and reservation when a scan upserts a member again", () =>
   inMemory(
     Effect.gen(function* () {

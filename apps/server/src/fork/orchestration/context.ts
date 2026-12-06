@@ -31,6 +31,19 @@ export const installStatusHook = (hook: StatusHook | undefined): void => {
   statusHook = hook;
 };
 
+const passiveNotes = new Map<string, ContextNote>();
+
+/** The promotion daemon keeps this in step with the store; `forkOrchestrationNotes` only reads memory. */
+export const setPassivePromotionNote = (
+  rootThreadId: string,
+  note: ContextNote | undefined,
+): void => {
+  if (note === undefined) passiveNotes.delete(rootThreadId);
+  else passiveNotes.set(rootThreadId, note);
+};
+
+export const resetPassivePromotionNotes = (): void => passiveNotes.clear();
+
 export const linkOf = (threadId: string): string => {
   const environment = environmentIdOf();
   return environment === undefined
@@ -97,6 +110,8 @@ export const forkOrchestrationNotes = Effect.fn("OrchContext.notes")(function* (
     if (roles !== undefined && memberCanDelegate(membership)) {
       notes.push(rolesNoteOf(roles, mode.enabledAt));
     }
+    const promotion = membership.kind === "root" ? passiveNotes.get(threadId) : undefined;
+    if (promotion !== undefined) notes.push(promotion);
     const status = statusHook === undefined ? null : yield* statusHook(threadId);
     if (status !== null) notes.push(status);
     return notes as ReadonlyArray<ContextNote>;

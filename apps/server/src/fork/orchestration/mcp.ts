@@ -19,6 +19,7 @@ import { requireMember } from "./gate.ts";
 import { membershipLayer } from "./membership.ts";
 import { outboxLayer } from "./outbox.ts";
 import { PlanToolkit, planHandlersLayer } from "./planTool.ts";
+import { promotionLayer } from "./promotion.ts";
 import { QuestionToolkit, questionHandlersLayer } from "./questionTool.ts";
 import { OrchRolesToolkit, rolesHandlersLayer } from "./roles/mcp.ts";
 import { OrchStore, storeLayer } from "./store.ts";
@@ -110,6 +111,7 @@ export const daemonsLayer = Layer.mergeAll(
   bubbleLayer,
   watchdogLayer,
   statusLayer,
+  promotionLayer,
 );
 
 const cancelRunnerLayer = Layer.effectDiscard(

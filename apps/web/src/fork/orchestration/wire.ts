@@ -555,9 +555,26 @@ export const UndeliveredUnpark = Schema.Struct({
 });
 export type UndeliveredUnpark = typeof UndeliveredUnpark.Type;
 
+export const PromotionState = Schema.Literals([
+  "stopping",
+  "notified",
+  "pending_passive",
+  "delivered",
+  "abandoned",
+]);
+export type PromotionState = typeof PromotionState.Type;
+
+/** Absent on a server that predates promotion, and for a root that never had one. */
+export const PromotionView = Schema.Struct({
+  state: PromotionState,
+  updatedAt: Schema.String,
+});
+export type PromotionView = typeof PromotionView.Type;
+
 export const OpsResponse = Schema.Struct({
   version: Schema.Literal(ORCHESTRATION_API_VERSION),
   mode: Mode,
+  promotion: Schema.optionalKey(PromotionView),
   summary: Summary,
   tree: Schema.Array(TreeNode),
   roles: Schema.optionalKey(RootRoles),
@@ -574,6 +591,7 @@ export type OpsResponse = typeof OpsResponse.Type;
 export const OpsPartialResponse = Schema.Struct({
   version: Schema.Literal(ORCHESTRATION_API_VERSION),
   mode: Schema.optionalKey(Mode),
+  promotion: Schema.optionalKey(PromotionView),
   summary: Schema.optionalKey(Summary),
   tree: Schema.optionalKey(Schema.Array(TreeNode)),
   roles: Schema.optionalKey(RootRoles),
@@ -692,6 +710,7 @@ export type ModeRequest = typeof ModeRequest.Type;
 export const ModeResponse = Schema.Struct({
   version: Schema.Literal(ORCHESTRATION_API_VERSION),
   mode: Mode,
+  promotion: Schema.optionalKey(PromotionView),
 });
 export type ModeResponse = typeof ModeResponse.Type;
 

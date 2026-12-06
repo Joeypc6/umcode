@@ -1,7 +1,11 @@
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
-import { forkOrchestrationNotes } from "./context.ts";
+import {
+  forkOrchestrationNotes,
+  resetPassivePromotionNotes,
+  setPassivePromotionNote,
+} from "./context.ts";
 import {
   briefLine,
   BRIEF_LINE_BUDGET,
@@ -10,6 +14,11 @@ import {
   NOTE_KEY,
   NOTE_MAX_BYTES,
   PHASE_TOOLS,
+  PROMOTION_NOTE_KEY,
+  PROMOTION_PASSIVE_MAX_BYTES,
+  PROMOTION_STOPPED_MAX_BYTES,
+  promotionPassiveNote,
+  promotionStoppedNote,
   ROLES_NOTE_KEY,
   ROLES_NOTE_MAX_BYTES,
   rolesNote,
@@ -295,3 +304,64 @@ it.effect("sends the roles note only to members that can delegate", () =>
     expect(yield* keys("plain")).toEqual([NOTE_KEY, ROLES_NOTE_KEY]);
   }),
 );
+
+it.effect("serves a passive promotion note to the root only, until it is cleared", () =>
+  Effect.gen(function* () {
+    resetForTests();
+    resetLiveRolesForTests();
+    resetPassivePromotionNotes();
+    putRoot("root", mode);
+    putMember("kid", {
+      rootThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      parentThreadId: "root",
+      roleSlug: null,
+    });
+    const note = { key: PROMOTION_NOTE_KEY, text: "switched on", updatedAt: mode.enabledAt };
+    expect((yield* forkOrchestrationNotes("root")).map((entry) => entry.key)).toEqual([NOTE_KEY]);
+    setPassivePromotionNote("root", note);
+    expect((yield* forkOrchestrationNotes("root")).map((entry) => entry.key)).toEqual([
+      NOTE_KEY,
+      PROMOTION_NOTE_KEY,
+    ]);
+    expect((yield* forkOrchestrationNotes("kid")).map((entry) => entry.key)).toEqual([NOTE_KEY]);
+    setPassivePromotionNote("root", undefined);
+    expect((yield* forkOrchestrationNotes("root")).map((entry) => entry.key)).toEqual([NOTE_KEY]);
+  }),
+);
+
+it("keeps the promotion notes inside their byte caps and says what was cut", () => {
+  const bytes = (text: string) => new TextEncoder().encode(text).length;
+  const idle = Array.from({ length: 40 }, (_, index) => ({
+    link: `thread-${index}`,
+    title: "t".repeat(80),
+  }));
+  const passive = promotionPassiveNote({ at: "2026-12-06T00:00:00.000Z", idle });
+  expect(bytes(passive)).toBeLessThanOrEqual(PROMOTION_PASSIVE_MAX_BYTES);
+  expect(passive).toMatch(/- \+\d+ more$/);
+  expect(promotionPassiveNote({ at: "T", idle: [] })).toBe(
+    "Orchestration Mode was switched on at T; nothing was running.",
+  );
+  const stopped = promotionStoppedNote({
+    rootStopped: false,
+    agents: Array.from({ length: 200 }, (_, index) => ({
+      link: `[thread ${index}](t3-thread://environment/${index})`,
+      title: "x".repeat(200),
+      roleSlug: "reviewer",
+      depth: 2,
+      taskId: `task-${index}`,
+    })),
+    natives: [],
+    scripts: [],
+    stillStopping: ["thread-1"],
+    settleSeconds: 120,
+  });
+  expect(bytes(stopped)).toBeLessThanOrEqual(PROMOTION_STOPPED_MAX_BYTES);
+  expect(stopped.split("\n")[0]).toBe(
+    "[Umcode] Orchestration Mode is on. I stopped the 200 agents running under this thread:",
+  );
+  expect(stopped).toContain("- still stopping after 120 s: thread-1");
+  expect(stopped).toMatch(/- \+\d+ more\n- still stopping/);
+  expect(stopped.endsWith("and task_cancel leftovers.")).toBe(true);
+});

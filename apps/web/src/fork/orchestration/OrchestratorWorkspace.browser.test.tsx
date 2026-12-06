@@ -155,6 +155,7 @@ interface Stub {
   cancelReply: { status: number; body: object };
   cancelHold: Promise<void> | undefined;
   legacyMode: boolean;
+  promotion: { state: string; updatedAt: string } | undefined;
   pushModes: (event: object) => void;
 }
 
@@ -218,6 +219,7 @@ function installStub(rootId: string): Stub & Disposable {
     cancelReply: { status: 200, body: { version: 1, ok: true } },
     cancelHold: undefined,
     legacyMode: false,
+    promotion: undefined,
     pushModes: (event) =>
       modesController?.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`)),
   };
@@ -262,6 +264,7 @@ function installStub(rootId: string): Stub & Disposable {
       return json(200, {
         version: 1,
         mode: active.legacyMode ? withoutDelegation(modeFor(threadId)) : modeFor(threadId),
+        ...(active.promotion === undefined ? {} : { promotion: active.promotion }),
         summary: { active: 1, activeScripts: 0 },
         tree: active.tree,
         roles: {
@@ -692,6 +695,36 @@ describe("OrchestratorWorkspace", () => {
       .poll(() => document.querySelector(`[data-umcode-tree-node="${rootId}-lead-1"]`))
       .not.toBeNull();
     expect(document.querySelector("[data-umcode-tree-empty]")).toBeNull();
+  });
+
+  it("shows a quiet Stopping agents badge only while the promotion is stopping", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    stub.promotion = { state: "stopping", updatedAt: "2026-12-06T10:00:00.000Z" };
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    await expect.element(page.getByText("Stopping agents…")).toBeVisible();
+    expect(
+      document.querySelector('[data-umcode-orch-promotion="stopping"]')?.getAttribute("role"),
+    ).toBe("status");
+  });
+
+  it("shows no promotion badge for a settled promotion or a server without one", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    {
+      await using _screen = await render(workspace(rootId));
+      await expect.poll(() => document.querySelector("[data-umcode-agent-tree]")).not.toBeNull();
+      expect(document.querySelector("[data-umcode-orch-promotion]")).toBeNull();
+    }
+    stub.promotion = { state: "notified", updatedAt: "2026-12-06T10:00:00.000Z" };
+    await using _again = await render(workspace(rootId));
+    await expect.poll(() => document.querySelector("[data-umcode-agent-tree]")).not.toBeNull();
+    expect(document.querySelector("[data-umcode-orch-promotion]")).toBeNull();
   });
 
   it("shows No delegated agents yet beside the Coordinator when the tree has no members", async () => {

@@ -40,9 +40,11 @@ import { computeHolds } from "./holds.ts";
 import { daemonsLayer } from "./mcp.ts";
 import { deliver } from "./outbox.ts";
 import { detailOf, viewOf } from "./questions.ts";
+import { raiseBarrier } from "./admission.ts";
 import { applyMode, bootScan, resolveMembership, shellFacts } from "./membership.ts";
 import { cachedMembership, isTopLevel } from "./membershipCache.ts";
 import { planRoutesLayer } from "./planHttp.ts";
+import { kickPromotion, promotionBarrierToken } from "./promotion.ts";
 import { clearCooldown, cooldownView, ownerCooldown, putCooldown } from "./roles/cooldowns.ts";
 import { providerSnapshot } from "./roles/cache.ts";
 import { ALL_ROLES, roleGuidelinesPreview } from "./roles/guidelines.ts";
@@ -64,6 +66,7 @@ import {
   storeLayer,
   type ModeRow,
   type OutboxRow,
+  type PromotionRow,
 } from "./store.ts";
 import type { FlagRow, TodoRow } from "./todoStore.ts";
 import { ownerTodoAction, publishTodoChange, recheckSet, todoView } from "./todos.ts";
@@ -98,6 +101,7 @@ import {
   type OpsPartialResponse,
   type OpsResponse,
   type OrchErrorResponse,
+  type PromotionView,
   type QuestionDetailResponse,
   QUESTION_OPEN_PER_ROOT,
   type RoleConfigView,
@@ -260,6 +264,11 @@ const toModeView = (mode: ModeRow): ModeView => ({
   quietAfterMs: mode.quietAfterMs,
   source: mode.source,
   revision: mode.revision,
+});
+
+const toPromotionView = (row: PromotionRow): PromotionView => ({
+  state: row.state,
+  updatedAt: row.updatedAt,
 });
 
 const summaryOf = Effect.fn("orchestration.http.summary")(function* (rootThreadId: string) {
@@ -472,8 +481,8 @@ const modeRoute = (services: Services) =>
             ),
           );
         }
-        const mode = yield* store
-          .putMode(
+        const { mode, promotion } = yield* store
+          .putModeWithPromotion(
             threadId,
             {
               enabled: body.enabled,
@@ -500,6 +509,7 @@ const modeRoute = (services: Services) =>
               OrchStoreError: () => Effect.fail(fail(500, "internal", "Could not save the mode.")),
             }),
           );
+        if (promotion !== null) raiseBarrier([threadId], promotionBarrierToken(threadId));
         const evicted = applyMode(mode);
         if (mode.enabled) {
           yield* bootScan("boot", [threadId]).pipe(
@@ -511,7 +521,12 @@ const modeRoute = (services: Services) =>
         Bus.publish({ type: "mode", threadId, enabled: mode.enabled });
         if (evicted.length > 0)
           Bus.publish({ type: "members", rootThreadId: threadId, threadIds: evicted });
-        return ok({ version: ORCH_API_VERSION, mode: toModeView(mode) });
+        if (promotion !== null) kickPromotion(threadId);
+        return ok({
+          version: ORCH_API_VERSION,
+          mode: toModeView(mode),
+          ...(promotion === null ? {} : { promotion: toPromotionView(promotion) }),
+        });
       }),
     ),
   );
@@ -717,9 +732,15 @@ const opsRoute = (services: Services) =>
               .openForRoot(membership.rootThreadId, QUESTION_OPEN_PER_ROOT)
               .pipe(Effect.mapError(internal("Could not read the questions.")))).map(viewOf)
           : undefined;
+        const promotion = wants("mode")
+          ? yield* store
+              .getPromotion(membership.rootThreadId)
+              .pipe(Effect.mapError(internal("Could not read the promotion.")))
+          : null;
         return ok({
           version: ORCH_API_VERSION,
           ...(wants("mode") ? { mode: toModeView(mode) } : {}),
+          ...(promotion === null ? {} : { promotion: toPromotionView(promotion) }),
           ...(summary === undefined ? {} : { summary }),
           ...(tree === undefined ? {} : { tree: tree.nodes }),
           ...(roles === undefined ? {} : { roles }),

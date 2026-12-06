@@ -241,6 +241,24 @@ export interface OutboxInput {
   readonly bindingRevision?: number | null | undefined;
 }
 
+export type PromotionState =
+  | "stopping"
+  | "notified"
+  | "pending_passive"
+  | "delivered"
+  | "abandoned";
+
+export interface PromotionRow {
+  readonly rootThreadId: string;
+  readonly modeRevision: number;
+  readonly state: PromotionState;
+  readonly snapshotJson: string | null;
+  readonly noteText: string | null;
+  readonly stopCommandId: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
 export interface AChatBindingRow {
   readonly rootThreadId: string;
   readonly identity: string;
@@ -405,6 +423,34 @@ export class OrchStore extends Context.Service<
       patch: ModePatch,
       expectedRevision: number | null,
     ) => Effect.Effect<ModeRow, OrchStoreError | OrchStale>;
+    /** `putMode`, plus one promotion row in the same transaction when this write switches the mode on; `promotion` is that new row. */
+    readonly putModeWithPromotion: (
+      threadId: string,
+      patch: ModePatch,
+      expectedRevision: number | null,
+    ) => Effect.Effect<
+      { readonly mode: ModeRow; readonly promotion: PromotionRow | null },
+      OrchStoreError | OrchStale
+    >;
+    readonly getPromotion: (rootThreadId: string) => StoreResult<PromotionRow | null>;
+    readonly listStoppingPromotions: () => StoreResult<ReadonlyArray<PromotionRow>>;
+    readonly listPendingPassivePromotions: () => StoreResult<ReadonlyArray<PromotionRow>>;
+    /** Write-once: false when a snapshot is already stored, so a replay never recomputes it. */
+    readonly savePromotionSnapshot: (
+      rootThreadId: string,
+      snapshotJson: string,
+    ) => StoreResult<boolean>;
+    readonly markPromotionPendingPassive: (
+      rootThreadId: string,
+      noteText: string,
+    ) => StoreResult<boolean>;
+    readonly markPromotionDelivered: (rootThreadId: string) => StoreResult<boolean>;
+    readonly markPromotionAbandoned: (rootThreadId: string) => StoreResult<boolean>;
+    /** Records the `mode_enabled` outbox note and the `notified` state together. */
+    readonly notifyPromotion: (
+      rootThreadId: string,
+      note: OutboxInput,
+    ) => StoreResult<OutboxRow | null>;
     readonly deleteRoot: (threadId: string, at: string) => StoreResult<boolean>;
     readonly upsertMember: (input: MemberUpsert) => StoreResult<MemberRow>;
     readonly getMember: (threadId: string) => StoreResult<MemberRow | null>;
@@ -977,6 +1023,31 @@ const toOutbox = (row: OutboxDb): OutboxRow => ({
   bindingRevision: row.binding_revision ?? null,
 });
 
+interface PromotionDb {
+  readonly root_thread_id: string;
+  readonly mode_revision: number;
+  readonly state: PromotionState;
+  readonly snapshot_json: string | null;
+  readonly note_text: string | null;
+  readonly stop_command_id: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+const toPromotion = (row: PromotionDb): PromotionRow => ({
+  rootThreadId: row.root_thread_id,
+  modeRevision: row.mode_revision,
+  state: row.state,
+  snapshotJson: row.snapshot_json,
+  noteText: row.note_text,
+  stopCommandId: row.stop_command_id,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+export const promotionStopCommandId = (rootThreadId: string, modeRevision: number): string =>
+  `umcode-promote:${rootThreadId}:${modeRevision}`;
+
 interface AChatBindingDb {
   readonly root_thread_id: string;
   readonly identity: string;
@@ -1383,44 +1454,37 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     );
   });
 
-  const putMode: OrchStore["Service"]["putMode"] = (threadId, patch, expectedRevision) =>
-    withLock(
-      `thread\u0000${threadId}`,
-      guard(
-        "Could not write the mode.",
-        sql.withTransaction(
-          Effect.gen(function* () {
-            const current = yield* readMode(threadId);
-            const currentRevision = current?.revision ?? 0;
-            if (expectedRevision !== null && expectedRevision !== currentRevision) {
-              return yield* new OrchStale({ currentRevision });
-            }
-            const at = yield* now;
-            const next: ModeRow = {
-              threadId,
-              enabled: patch.enabled,
-              maxDepth: patch.maxDepth ?? current?.maxDepth ?? MAX_DEPTH_DEFAULT,
-              maxActive: patch.maxActive ?? current?.maxActive ?? MAX_ACTIVE_DEFAULT,
-              scriptsForLeads: patch.scriptsForLeads ?? current?.scriptsForLeads ?? true,
-              unassignedCanDelegate:
-                patch.unassignedCanDelegate ?? current?.unassignedCanDelegate ?? false,
-              quietAfterMs: patch.quietAfterMs ?? current?.quietAfterMs ?? QUIET_AFTER_DEFAULT_MS,
-              source: patch.source,
-              revision: currentRevision + 1,
-              enabledAt: patch.enabled
-                ? current?.enabled
-                  ? current.enabledAt
-                  : at
-                : (current?.enabledAt ?? null),
-              disabledAt: patch.enabled
-                ? null
-                : current?.enabled === false
-                  ? current.disabledAt
-                  : at,
-              deletedAt: current?.deletedAt ?? null,
-              updatedAt: at,
-            };
-            yield* sql`INSERT INTO fork_orch_modes (
+  const writeMode = Effect.fn("OrchStore.writeMode")(function* (
+    threadId: string,
+    patch: ModePatch,
+    expectedRevision: number | null,
+  ) {
+    const current = yield* readMode(threadId);
+    const currentRevision = current?.revision ?? 0;
+    if (expectedRevision !== null && expectedRevision !== currentRevision) {
+      return yield* new OrchStale({ currentRevision });
+    }
+    const at = yield* now;
+    const next: ModeRow = {
+      threadId,
+      enabled: patch.enabled,
+      maxDepth: patch.maxDepth ?? current?.maxDepth ?? MAX_DEPTH_DEFAULT,
+      maxActive: patch.maxActive ?? current?.maxActive ?? MAX_ACTIVE_DEFAULT,
+      scriptsForLeads: patch.scriptsForLeads ?? current?.scriptsForLeads ?? true,
+      unassignedCanDelegate: patch.unassignedCanDelegate ?? current?.unassignedCanDelegate ?? false,
+      quietAfterMs: patch.quietAfterMs ?? current?.quietAfterMs ?? QUIET_AFTER_DEFAULT_MS,
+      source: patch.source,
+      revision: currentRevision + 1,
+      enabledAt: patch.enabled
+        ? current?.enabled
+          ? current.enabledAt
+          : at
+        : (current?.enabledAt ?? null),
+      disabledAt: patch.enabled ? null : current?.enabled === false ? current.disabledAt : at,
+      deletedAt: current?.deletedAt ?? null,
+      updatedAt: at,
+    };
+    yield* sql`INSERT INTO fork_orch_modes (
                 thread_id, enabled, max_depth, max_active, scripts_for_leads, unassigned_can_delegate,
                 quiet_after_ms, source, revision, enabled_at, disabled_at, deleted_at, updated_at
               ) VALUES (
@@ -1435,14 +1499,153 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
                 quiet_after_ms = excluded.quiet_after_ms, source = excluded.source,
                 revision = excluded.revision, enabled_at = excluded.enabled_at,
                 disabled_at = excluded.disabled_at, updated_at = excluded.updated_at`;
-            yield* bump(threadId);
-            if (current?.enabled === true && !next.enabled) {
-              yield* revokeOnSwitchOff(threadId, at);
-              yield* questions.cancelForRootRaw(threadId, "mode disabled", at);
-            }
-            return next;
+    yield* bump(threadId);
+    if (current?.enabled === true && !next.enabled) {
+      yield* revokeOnSwitchOff(threadId, at);
+      yield* questions.cancelForRootRaw(threadId, "mode disabled", at);
+    }
+    return next;
+  });
+
+  const putMode: OrchStore["Service"]["putMode"] = (threadId, patch, expectedRevision) =>
+    withLock(
+      `thread\u0000${threadId}`,
+      guard(
+        "Could not write the mode.",
+        sql.withTransaction(writeMode(threadId, patch, expectedRevision)),
+      ),
+    );
+
+  const readPromotion = (rootThreadId: string) =>
+    sql<PromotionDb>`SELECT * FROM fork_orch_promotions WHERE root_thread_id = ${rootThreadId}`.pipe(
+      Effect.map((rows) => (rows[0] === undefined ? null : toPromotion(rows[0]))),
+    );
+
+  const putModeWithPromotion: OrchStore["Service"]["putModeWithPromotion"] = (
+    threadId,
+    patch,
+    expectedRevision,
+  ) =>
+    withLock(
+      `thread\u0000${threadId}`,
+      guard(
+        "Could not write the mode.",
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const current = yield* readMode(threadId);
+            const mode = yield* writeMode(threadId, patch, expectedRevision);
+            const switchesOn =
+              mode.enabled && (current === null || !current.enabled || current.deletedAt !== null);
+            if (!switchesOn) return { mode, promotion: null };
+            const at = mode.updatedAt;
+            const inserted = yield* sql<PromotionDb>`INSERT INTO fork_orch_promotions (
+                root_thread_id, mode_revision, state, snapshot_json, note_text, stop_command_id,
+                created_at, updated_at
+              ) VALUES (
+                ${threadId}, ${mode.revision}, 'stopping', NULL, NULL,
+                ${promotionStopCommandId(threadId, mode.revision)}, ${at}, ${at}
+              ) ON CONFLICT (root_thread_id) DO NOTHING RETURNING *`;
+            return {
+              mode,
+              promotion: inserted[0] === undefined ? null : toPromotion(inserted[0]),
+            };
           }),
         ),
+      ),
+    );
+
+  const getPromotion: OrchStore["Service"]["getPromotion"] = (rootThreadId) =>
+    query("Could not read the promotion.", readPromotion(rootThreadId));
+
+  const promotionsIn = (state: PromotionState) =>
+    query(
+      "Could not list promotions.",
+      sql<PromotionDb>`SELECT * FROM fork_orch_promotions WHERE state = ${state} ORDER BY created_at, root_thread_id`.pipe(
+        Effect.map((rows) => rows.map(toPromotion)),
+      ),
+    );
+
+  const listStoppingPromotions: OrchStore["Service"]["listStoppingPromotions"] = () =>
+    promotionsIn("stopping");
+
+  const listPendingPassivePromotions: OrchStore["Service"]["listPendingPassivePromotions"] = () =>
+    promotionsIn("pending_passive");
+
+  const savePromotionSnapshot: OrchStore["Service"]["savePromotionSnapshot"] = (
+    rootThreadId,
+    snapshotJson,
+  ) =>
+    query(
+      "Could not save the promotion snapshot.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const rows = yield* sql<{
+          readonly root_thread_id: string;
+        }>`UPDATE fork_orch_promotions SET snapshot_json = ${snapshotJson}, updated_at = ${at}
+          WHERE root_thread_id = ${rootThreadId} AND state = 'stopping' AND snapshot_json IS NULL
+          RETURNING root_thread_id`;
+        return rows.length > 0;
+      }),
+    );
+
+  const markPromotionPendingPassive: OrchStore["Service"]["markPromotionPendingPassive"] = (
+    rootThreadId,
+    noteText,
+  ) =>
+    query(
+      "Could not update the promotion.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const rows = yield* sql<{
+          readonly root_thread_id: string;
+        }>`UPDATE fork_orch_promotions SET state = 'pending_passive', note_text = ${noteText}, updated_at = ${at}
+          WHERE root_thread_id = ${rootThreadId} AND state = 'stopping'
+          RETURNING root_thread_id`;
+        return rows.length > 0;
+      }),
+    );
+
+  const markPromotionDelivered: OrchStore["Service"]["markPromotionDelivered"] = (rootThreadId) =>
+    query(
+      "Could not update the promotion.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const rows = yield* sql<{
+          readonly root_thread_id: string;
+        }>`UPDATE fork_orch_promotions SET state = 'delivered', updated_at = ${at}
+          WHERE root_thread_id = ${rootThreadId} AND state = 'pending_passive'
+          RETURNING root_thread_id`;
+        return rows.length > 0;
+      }),
+    );
+
+  const markPromotionAbandoned: OrchStore["Service"]["markPromotionAbandoned"] = (rootThreadId) =>
+    query(
+      "Could not update the promotion.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        const rows = yield* sql<{
+          readonly root_thread_id: string;
+        }>`UPDATE fork_orch_promotions SET state = 'abandoned', updated_at = ${at}
+          WHERE root_thread_id = ${rootThreadId} AND state IN ('stopping', 'pending_passive', 'notified')
+          RETURNING root_thread_id`;
+        return rows.length > 0;
+      }),
+    );
+
+  const notifyPromotion: OrchStore["Service"]["notifyPromotion"] = (rootThreadId, note) =>
+    guard(
+      "Could not record the promotion note.",
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const at = yield* now;
+          const moved = yield* sql<{
+            readonly root_thread_id: string;
+          }>`UPDATE fork_orch_promotions SET state = 'notified', updated_at = ${at}
+            WHERE root_thread_id = ${rootThreadId} AND state = 'stopping'
+            RETURNING root_thread_id`;
+          return moved.length === 0 ? null : yield* insertOutbox(note, at);
+        }),
       ),
     );
 
@@ -1459,6 +1662,8 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
         yield* sql`DELETE FROM fork_orch_request_routes WHERE root_thread_id = ${threadId}`;
         yield* abandonAChat(threadId, ACHAT_BINDING_CHANGED, at);
         yield* questions.cancelForRootRaw(threadId, "root deleted", at);
+        yield* sql`UPDATE fork_orch_promotions SET state = 'abandoned', updated_at = ${at}
+          WHERE root_thread_id = ${threadId} AND state IN ('stopping', 'pending_passive')`;
         const [modeDeleted] = yield* sql<{
           readonly n: number;
         }>`SELECT count(*) AS n FROM fork_orch_modes WHERE thread_id = ${threadId} AND deleted_at IS NOT NULL`;
@@ -2537,6 +2742,15 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     getMode,
     listModes,
     putMode,
+    putModeWithPromotion,
+    getPromotion,
+    listStoppingPromotions,
+    listPendingPassivePromotions,
+    savePromotionSnapshot,
+    markPromotionPendingPassive,
+    markPromotionDelivered,
+    markPromotionAbandoned,
+    notifyPromotion,
     deleteRoot,
     upsertMember,
     getMember,

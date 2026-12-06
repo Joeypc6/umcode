@@ -4,6 +4,9 @@ export const ROLES_NOTE_MAX_BYTES = 1200;
 export const STATUS_NOTE_KEY = "umcode_orchestration_status";
 export const STATUS_NOTE_MAX_BYTES = 1500;
 export const NOTE_MAX_BYTES = 4000;
+export const PROMOTION_NOTE_KEY = "umcode_orchestration_promotion";
+export const PROMOTION_PASSIVE_MAX_BYTES = 600;
+export const PROMOTION_STOPPED_MAX_BYTES = 4000;
 
 export const PHASE_TOOLS: ReadonlyArray<string> = [
   "delegate_task",
@@ -145,4 +148,107 @@ export const statusNote = (lines: ReadonlyArray<string>): string => {
     used += size;
   }
   return kept.join("\n");
+};
+
+const TITLE_MAX = 60;
+
+const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim().slice(0, TITLE_MAX);
+
+/** Whole lines kept in order until `max` bytes; the rest become one `+N more` line, and head and tail always stay. */
+const fitLines = (
+  head: ReadonlyArray<string>,
+  lines: ReadonlyArray<string>,
+  tail: ReadonlyArray<string>,
+  max: number,
+): string => {
+  const size = (parts: ReadonlyArray<string>) => encoder.encode(parts.join("\n")).length;
+  const kept: Array<string> = [];
+  for (const [index, line] of lines.entries()) {
+    const more = `- +${lines.length - index} more`;
+    const reserve = index === lines.length - 1 ? 0 : encoder.encode(`\n${more}`).length;
+    if (size([...head, ...kept, line, ...tail]) + reserve > max) {
+      kept.push(more);
+      break;
+    }
+    kept.push(line);
+  }
+  return [...head, ...kept, ...tail].join("\n");
+};
+
+export interface PromotionIdleChild {
+  readonly link: string;
+  readonly title: string;
+}
+
+/** The note an idle promotion rides along on the owner's next prompt; at most 600 bytes. */
+export const promotionPassiveNote = (input: {
+  readonly at: string;
+  readonly idle: ReadonlyArray<PromotionIdleChild>;
+}): string =>
+  fitLines(
+    [
+      `Orchestration Mode was switched on at ${input.at}; nothing was running.${
+        input.idle.length === 0 ? "" : " Idle children you can resume with t3_thread_send:"
+      }`,
+    ],
+    input.idle.map((child) => `- ${child.link} "${oneLine(child.title).slice(0, 40)}"`),
+    [],
+    PROMOTION_PASSIVE_MAX_BYTES,
+  );
+
+export interface PromotionStoppedAgent {
+  readonly link: string;
+  readonly title: string;
+  readonly roleSlug: string | null;
+  readonly depth: number;
+  readonly taskId: string | null;
+}
+
+export interface PromotionStoppedNative {
+  readonly title: string;
+  readonly driver: string;
+  readonly isWorkflow: boolean;
+}
+
+export interface PromotionStoppedScript {
+  readonly runId: string;
+}
+
+/** The one note after an active promotion: what was stopped, what still winds down, how to take over; at most 4,000 bytes. */
+export const promotionStoppedNote = (input: {
+  readonly rootStopped: boolean;
+  readonly agents: ReadonlyArray<PromotionStoppedAgent>;
+  readonly natives: ReadonlyArray<PromotionStoppedNative>;
+  readonly scripts: ReadonlyArray<PromotionStoppedScript>;
+  readonly stillStopping: ReadonlyArray<string>;
+  readonly settleSeconds: number;
+}): string => {
+  const count = input.agents.length + input.natives.length + input.scripts.length;
+  const head = [
+    `[Umcode] Orchestration Mode is on. I stopped ${
+      input.rootStopped ? "this thread and " : ""
+    }the ${count} agents running under ${input.rootStopped ? "it" : "this thread"}:`,
+  ];
+  const lines = [
+    ...input.agents.map(
+      (agent) =>
+        `- ${agent.link} "${oneLine(agent.title)}" (role ${agent.roleSlug ?? "none"}, depth ${agent.depth}${
+          agent.taskId === null ? "" : `, taskId ${agent.taskId}`
+        }); resume with t3_thread_send on it`,
+    ),
+    ...input.natives.map(
+      (native) =>
+        `- (native ${native.driver}${native.isWorkflow ? " Workflow" : ""}) "${oneLine(native.title)}": can't be resumed; re-delegate with t3_orch_delegate`,
+    ),
+    ...input.scripts.map(
+      (script) => `- (script) run ${script.runId}: stopped; start it again with t3_workflow_script`,
+    ),
+  ];
+  const tail = [
+    ...(input.stillStopping.length === 0
+      ? []
+      : [`- still stopping after ${input.settleSeconds} s: ${input.stillStopping.join(", ")}`]),
+    "You coordinate now. Resume what is worth keeping (t3_thread_send), re-shape the rest (t3_todos, t3_orch_plan, t3_orch_delegate), and task_cancel leftovers.",
+  ];
+  return fitLines(head, lines, tail, PROMOTION_STOPPED_MAX_BYTES);
 };

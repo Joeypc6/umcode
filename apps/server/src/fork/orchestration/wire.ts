@@ -340,9 +340,25 @@ export const SetModeRequest = Schema.Struct({
 });
 export type SetModeRequest = typeof SetModeRequest.Type;
 
+export const PromotionState = Schema.Literals([
+  "stopping",
+  "notified",
+  "pending_passive",
+  "delivered",
+  "abandoned",
+]);
+export type PromotionState = typeof PromotionState.Type;
+
+export const PromotionView = Schema.Struct({
+  state: PromotionState,
+  updatedAt: Schema.String,
+});
+export type PromotionView = typeof PromotionView.Type;
+
 export const ModeResponse = Schema.Struct({
   version: Schema.Literal(ORCH_API_VERSION),
   mode: ModeView,
+  promotion: Schema.optionalKey(PromotionView),
 });
 export type ModeResponse = typeof ModeResponse.Type;
 
@@ -774,6 +790,7 @@ export type TreeNode = typeof TreeNode.Type;
 export const OpsResponse = Schema.Struct({
   version: Schema.Literal(ORCH_API_VERSION),
   mode: ModeView,
+  promotion: Schema.optionalKey(PromotionView),
   summary: Summary,
   tree: Schema.Array(TreeNode),
   roles: Schema.optionalKey(RootRoles),
@@ -791,6 +808,7 @@ export type OpsResponse = typeof OpsResponse.Type;
 export const OpsPartialResponse = Schema.Struct({
   version: Schema.Literal(ORCH_API_VERSION),
   mode: Schema.optionalKey(ModeView),
+  promotion: Schema.optionalKey(PromotionView),
   summary: Schema.optionalKey(Summary),
   tree: Schema.optionalKey(Schema.Array(TreeNode)),
   roles: Schema.optionalKey(RootRoles),
