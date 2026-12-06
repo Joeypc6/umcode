@@ -189,6 +189,7 @@ export interface ReservationInput {
   readonly roleSource?: string | null | undefined;
   readonly routeJson?: string | null | undefined;
   readonly reviewSubject?: string | null | undefined;
+  readonly childThreadId?: string | undefined;
 }
 
 /** One origin request's dispatch owner: the attempt it is on and whether that attempt's start was refused. */
@@ -445,6 +446,8 @@ export class OrchStore extends Context.Service<
       kind: ReservationKind,
       requestKey: string,
     ) => StoreResult<ReservationRow | null>;
+    /** The assigned role of a delegation launched for this exact child, kept after release unless refused. */
+    readonly reservedRoleForChild: (childThreadId: string) => StoreResult<ReservationRow | null>;
     readonly bindReservation: (
       id: string,
       fields: {
@@ -1657,7 +1660,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
           const at = yield* now;
           if (existing !== undefined) {
             yield* sql`UPDATE fork_orch_reservations SET state = 'reserved', release_reason = NULL,
-                task_id = NULL, child_thread_id = NULL, child_run_id = NULL,
+                task_id = NULL, child_thread_id = ${input.childThreadId ?? null}, child_run_id = NULL,
                 lease_until = ${input.leaseUntil ?? null}, created_at = ${at}, updated_at = ${at}
               WHERE id = ${existing.id} AND state = 'released'`;
             return { row: (yield* readReservation(existing.id))!, created: true } as const;
@@ -1665,13 +1668,13 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
           yield* sql`INSERT INTO fork_orch_reservations (
               id, root_thread_id, parent_thread_id, kind, request_key, request_namespace,
               client_request_id, environment_id, state, lease_until, role_slug, role_source,
-              route_json, review_subject, created_at, updated_at
+              route_json, review_subject, child_thread_id, created_at, updated_at
             ) VALUES (
               ${input.id}, ${input.rootThreadId}, ${input.parentThreadId}, ${input.kind},
               ${input.requestKey}, ${input.requestNamespace ?? null}, ${input.clientRequestId ?? null},
               ${input.environmentId ?? null}, 'reserved', ${input.leaseUntil ?? null},
               ${input.roleSlug ?? null}, ${input.roleSource ?? null}, ${input.routeJson ?? null},
-              ${input.reviewSubject ?? null}, ${at}, ${at}
+              ${input.reviewSubject ?? null}, ${input.childThreadId ?? null}, ${at}, ${at}
             )`;
           return { row: (yield* readReservation(input.id))!, created: true } as const;
         }),
@@ -1686,6 +1689,17 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
       "Could not read the reservation.",
       sql<ReservationDb>`SELECT * FROM fork_orch_reservations
         WHERE kind = ${kind} AND request_key = ${requestKey}`.pipe(
+        Effect.map((rows) => (rows[0] === undefined ? null : toReservation(rows[0]))),
+      ),
+    );
+
+  const reservedRoleForChild: OrchStore["Service"]["reservedRoleForChild"] = (childThreadId) =>
+    query(
+      "Could not read the reservation.",
+      sql<ReservationDb>`SELECT * FROM fork_orch_reservations
+        WHERE child_thread_id = ${childThreadId} AND role_slug IS NOT NULL
+          AND (release_reason IS NULL OR release_reason <> 'refused')
+        ORDER BY updated_at DESC LIMIT 1`.pipe(
         Effect.map((rows) => (rows[0] === undefined ? null : toReservation(rows[0]))),
       ),
     );
@@ -2516,6 +2530,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     reserve,
     getReservation,
     reservationByKey,
+    reservedRoleForChild,
     bindReservation,
     releaseReservation,
     abandonReservation,

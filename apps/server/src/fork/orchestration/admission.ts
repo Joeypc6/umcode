@@ -121,6 +121,7 @@ export interface SlotRequest {
   readonly roleSource?: string | null | undefined;
   readonly routeJson?: string | null | undefined;
   readonly reviewSubject?: string | null | undefined;
+  readonly childThreadId?: string | undefined;
 }
 
 export const newId = Effect.sync(() => SecureRandom.uuidV4Unsafe());

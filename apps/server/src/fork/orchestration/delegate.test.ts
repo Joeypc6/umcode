@@ -15,7 +15,7 @@ import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import { lowerBarrier, raiseBarrier, sweep } from "./admission.ts";
 import { delegateRouted, forkDelegate } from "./delegate.ts";
 import { hasRoleGuidelines, MEMBER_TASK_LIMIT } from "./instructions.ts";
-import { applyMode, refreshCache } from "./membership.ts";
+import { applyMode, refreshCache, resolveMembership } from "./membership.ts";
 import { adoptChain, membershipOf, putMember } from "./membershipCache.ts";
 import { agentPolicyOf } from "./agentPolicy.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
@@ -828,3 +828,90 @@ it.effect(
     }).pipe(Effect.provide(env(fake)));
   },
 );
+
+const allowRoleless = Effect.gen(function* () {
+  const store = yield* OrchStore;
+  const mode = yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+  applyMode(
+    yield* store.putMode(
+      "root",
+      { enabled: true, unassignedCanDelegate: true, source: "owner" },
+      mode.revision,
+    ),
+  );
+});
+
+it.effect("keeps a committed child's role from its reservation when the member write fails", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    yield* allowRoleless;
+    const store = yield* OrchStore;
+    const childId = childOf("member-write-fails");
+    const broken = {
+      ...store,
+      upsertMember: () => Effect.fail(new OrchStoreError({ message: "disk gone" })),
+    } as typeof store;
+    yield* forkDelegate(
+      scopeOf("root"),
+      input({ role: "implementation", clientRequestId: "member-write-fails" as never }),
+      () =>
+        Effect.sync(() => {
+          fake.child("root", childId, "task-1");
+          return resultOf("task-1", childId);
+        }),
+    ).pipe(Effect.provideService(OrchStore, broken));
+    expect(yield* store.getMember(childId)).toBeNull();
+    yield* resolveMembership(childId);
+    expect(membershipOf(childId)?.roleSlug).toBe("implementer");
+    expect(agentPolicyOf(childId)?.kind).toBe("worker");
+    expect((yield* store.getMember(childId))?.roleSlug).toBe("implementer");
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect(
+  "keeps a child's role from its reservation when the launch fails after its receipt",
+  () => {
+    const fake = world();
+    return Effect.gen(function* () {
+      yield* allowRoleless;
+      const store = yield* OrchStore;
+      const childId = childOf("late-failure");
+      yield* forkDelegate(
+        scopeOf("root"),
+        input({ role: "implementation", clientRequestId: "late-failure" as never }),
+        () =>
+          Effect.sync(() => {
+            fake.receipts.add("command:mcp:ns:delegate-task:late-failure");
+            fake.child("root", childId, "task-1");
+          }).pipe(Effect.andThen(Effect.fail(new Error("late") as never))),
+      ).pipe(Effect.ignore);
+      expect((yield* store.reservedRoleForChild(childId))?.roleSlug).toBe("implementer");
+      yield* store.upsertMember({
+        threadId: childId,
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        source: "follower",
+      });
+      yield* refreshCache();
+      expect(membershipOf(childId)?.roleSlug).toBe("implementer");
+      expect(agentPolicyOf(childId)?.kind).toBe("worker");
+      expect((yield* store.getMember(childId))?.roleSlug).toBe("implementer");
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect("forgets the durable role of a delegation the server refused", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const childId = childOf("refused-start");
+    yield* forkDelegate(
+      scopeOf("root"),
+      input({ role: "implementation", clientRequestId: "refused-start" as never }),
+      () => Effect.fail(new OrchestratorMcpFailure({ code: "invalid_request", message: "no" })),
+    ).pipe(Effect.ignore);
+    expect(yield* store.reservedRoleForChild(childId)).toBeNull();
+  }).pipe(Effect.provide(env(fake)));
+});

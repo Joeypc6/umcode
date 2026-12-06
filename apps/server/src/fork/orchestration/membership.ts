@@ -160,6 +160,23 @@ const toMemberUpsert = (
     : {}),
 });
 
+/** A member stored without a role keeps the role its delegation was reserved for. */
+const adoptReservedRole = Effect.fn("OrchMembership.adoptReservedRole")(function* (
+  threadId: string,
+) {
+  const store = yield* OrchStore;
+  const reservation = yield* store.reservedRoleForChild(threadId);
+  if (reservation === null || reservation.roleSlug === null) return null;
+  yield* store.setMemberIdentity(threadId, {
+    roleSlug: reservation.roleSlug,
+    roleSource: (reservation.roleSource as never) ?? null,
+    routeJson: reservation.routeJson,
+    reservationId: reservation.id,
+    reviewSubject: reservation.reviewSubject,
+  });
+  return reservation.roleSlug;
+});
+
 /** Loads enabled roots and their live member rows into the synchronous cache. */
 export const refreshCache = Effect.fn("OrchMembership.refreshCache")(function* () {
   const store = yield* OrchStore;
@@ -168,6 +185,12 @@ export const refreshCache = Effect.fn("OrchMembership.refreshCache")(function* (
     (mode) => mode.enabled && mode.deletedAt === null,
   );
   const members = yield* store.liveMembersOfEnabledRoots();
+  const roles = new Map<string, string>();
+  for (const row of members) {
+    if (row.kind !== "subagent" || row.roleSlug !== null) continue;
+    const reserved = yield* adoptReservedRole(row.threadId);
+    if (reserved !== null) roles.set(row.threadId, reserved);
+  }
   const workers: Array<readonly [string, WorkerOrigin]> = [];
   for (const row of members) {
     if (row.kind === "script_worker" && row.childRunId !== null && row.scriptRunId !== null) {
@@ -193,7 +216,7 @@ export const refreshCache = Effect.fn("OrchMembership.refreshCache")(function* (
             depth: row.depth,
             kind: row.kind,
             parentThreadId: row.parentThreadId,
-            roleSlug: row.roleSlug,
+            roleSlug: row.roleSlug ?? roles.get(row.threadId) ?? null,
           },
         ] as const,
     ),
@@ -335,7 +358,10 @@ export const resolveMembership = Effect.fn("OrchMembership.resolve")(function* (
       for (const upsert of upserts) {
         yield* store.upsertMember(toMemberUpsert(upsert, "fallback"));
         const stored = yield* store.getMember(upsert.threadId);
-        setMemberRole(upsert.threadId, stored?.roleSlug ?? null);
+        const role =
+          stored?.roleSlug ??
+          (upsert.kind === "subagent" ? yield* adoptReservedRole(upsert.threadId) : null);
+        setMemberRole(upsert.threadId, role);
       }
       const found = membershipOf(threadId);
       const row = yield* store.getMember(threadId);
@@ -403,6 +429,11 @@ const upsertChild = Effect.fn("OrchMembership.upsertChild")(function* (input: {
       input.source,
     ),
   );
+  const roleSlug =
+    input.kind === "subagent"
+      ? ((yield* store.getMember(input.threadId))?.roleSlug ??
+        (yield* adoptReservedRole(input.threadId)))
+      : null;
   input.defer(
     Effect.sync(() => {
       putMember(input.threadId, {
@@ -410,7 +441,7 @@ const upsertChild = Effect.fn("OrchMembership.upsertChild")(function* (input: {
         depth,
         kind: input.kind,
         parentThreadId: input.parentThreadId,
-        roleSlug: null,
+        roleSlug,
       });
       if (input.childRunId !== null && input.origin !== null) {
         registerWorkerRow(input.childRunId, input.origin);

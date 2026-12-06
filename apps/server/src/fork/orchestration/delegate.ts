@@ -466,6 +466,9 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
           return { _tag: "Done", delegated: { result: yield* launch, route: shown } } as const;
         }
       }
+      const childThreadId = remote
+        ? null
+        : derive.delegatedTaskThread({ commandId: CommandId.make(requestKey) });
       const slot = yield* services(
         reserveSlot({
           rootThreadId: root,
@@ -481,6 +484,7 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
           roleSource,
           routeJson,
           reviewSubject: review === null ? null : review.subject,
+          ...(childThreadId === null ? {} : { childThreadId }),
         }),
       ).pipe(storeError);
       if (slot._tag === "Terminal") {
@@ -522,9 +526,6 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
           `${linkOf(blocked)} is being cancelled; this delegation was not started.`,
         );
       }
-      const childThreadId = remote
-        ? null
-        : derive.delegatedTaskThread({ commandId: CommandId.make(requestKey) });
       const exit = yield* Effect.acquireUseRelease(
         Effect.sync(() => {
           if (childThreadId !== null) bindPendingRole(childThreadId, roleSlug);
