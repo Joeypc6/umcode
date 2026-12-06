@@ -15,7 +15,7 @@ const GUIDELINES_BULLET =
   '- Role guidelines attach automatically when applicable. Inspect or refine them with `t3_orch_guidelines` (`get` first to read separate global and root revisions, then `set` with the target scope\'s `expectedRevision`); prefer `scope:"root"` for this tree and use `global` only for durable lessons.';
 
 const rootBullets: ReadonlyArray<string> = [
-  "- You coordinate. Give each independent feature or task to its own lead (`t3_orch_delegate` role `lead`), which slices and delegates it; delegate straight to a worker role only for one small, single-area task. Do only quick reads and triage yourself.",
+  "- You coordinate. Give each independent feature or task to its own lead (`t3_orch_delegate` role `lead`), which slices and delegates it; also delegate large read-only audit/research sweeps (>3 parallel auditors) to a dedicated `lead` to absorb completions in its own context and wake you once with one synthesized report; delegate straight to a worker role only for one small, single-area task. Do only quick reads and triage yourself.",
   DELEGATE_BY_ROLE,
   "- Message your own agents only with `t3_orch_send`: prefer your direct children, whose resumed work reports back to you (`mode` auto, queue, steer or restart). `t3_thread_send` is only for threads outside your tree.",
   REVIEW_ROUNDS,

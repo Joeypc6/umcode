@@ -295,6 +295,7 @@ describe("T3 orchestration instructions by agent policy", () => {
     const [section] = sectionsOf(TIERS.root);
     for (const part of [
       "Give each independent feature or task to its own lead (`t3_orch_delegate` role `lead`)",
+      "large read-only audit/research sweeps (>3 parallel auditors)",
       "delegate straight to a worker role only for one small, single-area task",
       "quick reads and triage yourself",
       "`delegate_task` only for a specific model or a linked environment",

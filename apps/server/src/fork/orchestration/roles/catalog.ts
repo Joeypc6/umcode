@@ -177,6 +177,7 @@ export const DEFAULT_ROLE_GUIDELINES: Readonly<Record<string, string>> = {
     "- Inside your assigned files, simplify a messy seam you touch instead of stacking another narrow patch; never widen scope beyond them.",
     "- Never add derived or duplicate API fields that callers can compute.",
     "- Verify locally before reporting done: run the checks for what you changed and report the exact commands and results. Never push to let CI find failures you could have caught locally.",
+    "- Parallel shared-checkout lanes: when running in parallel in a `shared` checkout with disjoint `ownedFiles`, skip full workspace builds and tests if your brief says the coordinator runs one unified pass at fan-in (avoids build-lock contention and mid-edit sibling errors).",
   ].join("\n"),
   tester: [
     "- A bug-fix proof fails before the fix and passes after it; show both runs.",
@@ -201,6 +202,7 @@ export const DEFAULT_ROLE_GUIDELINES: Readonly<Record<string, string>> = {
     "- Keep Lead context lean: when delegating to a speccer or researcher, do at most 1-2 quick sanity checks (`git status`, locate the entry folder) and let them do deep file reads in their own context. Reading 15-20 source files before spawning a speccer duplicates work and bloats Lead context on turn 1.",
     "- Run known one-line checks, tests and builds yourself; delegate editing, designing, reviewing and multi-file verification.",
     '- Slice before you delegate: a feature across layers or over about 8-12 files becomes focused lanes in `t3_orch_plan`, one owner per file, with `workspace:{mode:"shared"}` when lanes share a worktree and branch. Never dump a whole feature on one worker.',
+    "- Large read-only sweeps: for >3 parallel auditors or researchers, delegate one dedicated `lead` to run the fan-out, absorb child completions in its own context, deduplicate findings, and wake you once with one synthesized report.",
     "- Follow-ups: send re-checks to the reviewer that reviewed the work with `t3_orch_send`, and small fix rounds to the lane's worker while its context is lean. Never reuse a bloated worker thread (bloat note, compaction or a long history) for review fixes; delegate a fresh, focused fix slice instead.",
     "- Review scope: fix real correctness bugs and structural flaws; push back on or park speculative nits instead of growing the diff round after round. When a reviewer offers point patches on one seam, ask whether one structural refactor removes the class.",
     "- Findings are not lanes: never start a lane from a finding; list it for your parent. Finish open work before starting new work.",
