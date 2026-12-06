@@ -119,11 +119,25 @@ export const replaceCache = (
 
 /** Roles of local delegations launching now, by the child thread id its command derives. */
 const pendingRoles = new Map<string, string>();
+/** Roles of children whose delegation is stored, for a first lookup before the member row exists. */
+let reservedRoles: ReadonlyMap<string, string> = new Map();
+
+export const replaceReservedRoles = (next: ReadonlyMap<string, string>): void => {
+  reservedRoles = next;
+};
+
+export const clearReservedRole = (threadId: string): void => {
+  if (!reservedRoles.has(threadId)) return;
+  const next = new Map(reservedRoles);
+  next.delete(threadId);
+  reservedRoles = next;
+};
 
 /** Lets the child's first lookup see its role before the follower or the delegate binds it. */
 export const bindPendingRole = (threadId: string, roleSlug: string | null): void => {
   if (roleSlug === null) return;
   pendingRoles.set(threadId, roleSlug);
+  reservedRoles = new Map(reservedRoles).set(threadId, roleSlug);
   const known = members.get(threadId);
   if (known !== undefined && known.kind !== "root") {
     members.set(threadId, { ...known, roleSlug });
@@ -135,10 +149,9 @@ export const clearPendingRole = (threadId: string): void => {
 };
 
 const withPendingRole = (threadId: string, membership: Membership): Membership => {
-  const pending = pendingRoles.get(threadId);
-  return membership.kind === "subagent" && membership.roleSlug === null && pending !== undefined
-    ? { ...membership, roleSlug: pending }
-    : membership;
+  if (membership.kind !== "subagent" || membership.roleSlug !== null) return membership;
+  const role = pendingRoles.get(threadId) ?? reservedRoles.get(threadId);
+  return role === undefined ? membership : { ...membership, roleSlug: role };
 };
 
 export const putMember = (threadId: string, membership: Membership): void => {
@@ -541,5 +554,6 @@ export const resetForTests = (): void => {
   admittedWorkers.clear();
   workerRows.clear();
   pendingRoles.clear();
+  reservedRoles = new Map();
   pendingUpserts.length = 0;
 };

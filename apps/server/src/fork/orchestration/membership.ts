@@ -68,6 +68,7 @@ import {
   registerWorkerRow,
   replaceBoundRoots,
   replaceCache,
+  replaceReservedRoles,
   setEnvironmentId,
   type Membership,
   type ThreadFacts,
@@ -185,6 +186,7 @@ export const refreshCache = Effect.fn("OrchMembership.refreshCache")(function* (
     (mode) => mode.enabled && mode.deletedAt === null,
   );
   const members = yield* store.liveMembersOfEnabledRoots();
+  replaceReservedRoles(yield* store.reservedChildRoles());
   const roles = new Map<string, string>();
   for (const row of members) {
     if (row.kind !== "subagent" || row.roleSlug !== null) continue;

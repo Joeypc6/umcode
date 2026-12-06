@@ -16,7 +16,7 @@ import { lowerBarrier, raiseBarrier, sweep } from "./admission.ts";
 import { delegateRouted, forkDelegate } from "./delegate.ts";
 import { hasRoleGuidelines, MEMBER_TASK_LIMIT } from "./instructions.ts";
 import { applyMode, refreshCache, resolveMembership } from "./membership.ts";
-import { adoptChain, membershipOf, putMember } from "./membershipCache.ts";
+import { adoptChain, membershipOf, putMember, resetForTests } from "./membershipCache.ts";
 import { agentPolicyOf } from "./agentPolicy.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
 import { layerMemory, OrchStore, OrchStoreError } from "./store.ts";
@@ -817,6 +817,12 @@ it.effect(
       expect(refused.message).toContain("disk gone");
       expect(launched).toHaveLength(0);
       const childId = childOf("never-launched");
+      const held = yield* store.reservationByKey(
+        "local_delegate",
+        "command:mcp:ns:delegate-task:never-launched",
+      );
+      yield* store.releaseReservation(held!.id, "refused");
+      yield* refreshCache();
       putMember(childId, {
         rootThreadId: "root",
         depth: 1,
@@ -913,5 +919,76 @@ it.effect("forgets the durable role of a delegation the server refused", () => {
       () => Effect.fail(new OrchestratorMcpFailure({ code: "invalid_request", message: "no" })),
     ).pipe(Effect.ignore);
     expect(yield* store.reservedRoleForChild(childId)).toBeNull();
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("gives the synchronous first lookup the durable role when no member row exists", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    yield* allowRoleless;
+    const store = yield* OrchStore;
+    const childId = childOf("restart-lookup");
+    const broken = {
+      ...store,
+      upsertMember: () => Effect.fail(new OrchStoreError({ message: "disk gone" })),
+    } as typeof store;
+    yield* forkDelegate(
+      scopeOf("root"),
+      input({ role: "implementation", clientRequestId: "restart-lookup" as never }),
+      () => Effect.sync(() => resultOf("task-1", childId)),
+    ).pipe(Effect.provideService(OrchStore, broken));
+    expect(yield* store.getMember(childId)).toBeNull();
+    resetForTests();
+    yield* refreshCache();
+    const turn = adoptChain(
+      [
+        {
+          id: childId,
+          parent: "root",
+          kind: "subagent",
+          taskId: null,
+          childRunId: null,
+          origin: null,
+        },
+      ],
+      { rootThreadId: "root", depth: 0, kind: "root", parentThreadId: null, roleSlug: null },
+    );
+    expect(turn).toHaveLength(1);
+    expect(membershipOf(childId)?.roleSlug).toBe("implementer");
+    expect(agentPolicyOf(childId)?.kind).toBe("worker");
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("gives a retried request key the new role, not the refused attempt's", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    yield* allowRoleless;
+    const store = yield* OrchStore;
+    const key = "command:mcp:ns:delegate-task:retry-role";
+    const childId = childOf("retry-role");
+    const retry = (roleSlug: string, launch: Parameters<typeof forkDelegate>[2]) =>
+      forkDelegate(scopeOf("root"), input({ clientRequestId: "retry-role" as never }), launch, {
+        roleSlug,
+      });
+    yield* retry("lead", () =>
+      Effect.fail(new OrchestratorMcpFailure({ code: "invalid_request", message: "no" })),
+    ).pipe(Effect.ignore);
+    expect((yield* store.reservationByKey("local_delegate", key))?.state).toBe("released");
+    expect(yield* store.reservedRoleForChild(childId)).toBeNull();
+    yield* retry("implementer", () =>
+      Effect.sync(() => {
+        fake.child("root", childId, "task-1");
+        return resultOf("task-1", childId);
+      }),
+    );
+    expect(yield* store.reservationByKey("local_delegate", key)).toMatchObject({
+      roleSlug: "implementer",
+      childThreadId: childId,
+    });
+    resetForTests();
+    yield* refreshCache();
+    yield* resolveMembership(childId);
+    expect(membershipOf(childId)?.roleSlug).toBe("implementer");
+    expect(agentPolicyOf(childId)?.kind).toBe("worker");
   }).pipe(Effect.provide(env(fake)));
 });

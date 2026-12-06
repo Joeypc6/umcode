@@ -47,6 +47,7 @@ import {
   bindPendingRole,
   cachedMembership,
   clearPendingRole,
+  clearReservedRole,
   putMember,
   rootModeOf,
 } from "./membershipCache.ts";
@@ -178,12 +179,14 @@ const afterRun = Effect.fn("OrchDelegate.afterRun")(function* (input: {
         parentThreadId: input.parentThreadId,
         roleSlug: input.roleSlug,
       });
+      clearReservedRole(childThreadId);
     }
     return;
   }
   const receipt = yield* threads.hasReceipt(CommandId.make(input.commandId));
   if (receipt) return;
   if (input.remote) return;
+  clearReservedRole(derive.delegatedTaskThread({ commandId: CommandId.make(input.commandId) }));
   const failure = Exit.isFailure(exit) ? Exit.findErrorOption(exit) : Option.none();
   const code = Option.isSome(failure) ? failure.value.code : undefined;
   if (input.owned !== undefined && Option.isSome(failure) && FAILOVER_CODES.has(code!)) {

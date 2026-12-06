@@ -448,6 +448,8 @@ export class OrchStore extends Context.Service<
     ) => StoreResult<ReservationRow | null>;
     /** The assigned role of a delegation launched for this exact child, kept after release unless refused. */
     readonly reservedRoleForChild: (childThreadId: string) => StoreResult<ReservationRow | null>;
+    /** Every child with a durable assigned role, for the synchronous first lookup after a restart. */
+    readonly reservedChildRoles: () => StoreResult<ReadonlyMap<string, string>>;
     readonly bindReservation: (
       id: string,
       fields: {
@@ -1661,6 +1663,8 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
           if (existing !== undefined) {
             yield* sql`UPDATE fork_orch_reservations SET state = 'reserved', release_reason = NULL,
                 task_id = NULL, child_thread_id = ${input.childThreadId ?? null}, child_run_id = NULL,
+                role_slug = ${input.roleSlug ?? null}, role_source = ${input.roleSource ?? null},
+                route_json = ${input.routeJson ?? null},
                 lease_until = ${input.leaseUntil ?? null}, created_at = ${at}, updated_at = ${at}
               WHERE id = ${existing.id} AND state = 'released'`;
             return { row: (yield* readReservation(existing.id))!, created: true } as const;
@@ -1701,6 +1705,23 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
           AND (release_reason IS NULL OR release_reason <> 'refused')
         ORDER BY updated_at DESC LIMIT 1`.pipe(
         Effect.map((rows) => (rows[0] === undefined ? null : toReservation(rows[0]))),
+      ),
+    );
+
+  const reservedChildRoles: OrchStore["Service"]["reservedChildRoles"] = () =>
+    query(
+      "Could not read the reservations.",
+      sql<{ readonly child_thread_id: string; readonly role_slug: string }>`
+        SELECT child_thread_id, role_slug FROM fork_orch_reservations
+        WHERE child_thread_id IS NOT NULL AND role_slug IS NOT NULL
+          AND (release_reason IS NULL OR release_reason <> 'refused')
+        ORDER BY updated_at`.pipe(
+        Effect.map(
+          (rows) =>
+            new Map(
+              rows.map((row) => [row.child_thread_id, row.role_slug] as const),
+            ) as ReadonlyMap<string, string>,
+        ),
       ),
     );
 
@@ -2531,6 +2552,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
     getReservation,
     reservationByKey,
     reservedRoleForChild,
+    reservedChildRoles,
     bindReservation,
     releaseReservation,
     abandonReservation,
