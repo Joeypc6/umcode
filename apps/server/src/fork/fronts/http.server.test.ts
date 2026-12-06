@@ -166,6 +166,8 @@ it.live("answers the credentialed JSON preflight only for the app origin", () =>
       expect(allowed.headers.get("access-control-allow-origin")).toBe(APP_ORIGIN);
       expect(allowed.headers.get("access-control-allow-credentials")).toBe("true");
       expect(allowed.headers.get("access-control-allow-methods")).toContain("POST");
+      expect(allowed.headers.get("access-control-allow-methods")).toContain("PUT");
+      expect(allowed.headers.get("access-control-allow-methods")).toContain("DELETE");
       expect(allowed.headers.get("access-control-allow-headers")?.toLowerCase()).toContain(
         "content-type",
       );
