@@ -1,6 +1,20 @@
 import { expect, it } from "vite-plus/test";
 
-import { compactionBlocksSteering, composerRunsDraftLocally } from "./composerDispatch.ts";
+import {
+  alternateComposerDispatchAction,
+  compactionBlocksSteering,
+  composerRunsDraftLocally,
+  resolveComposerDispatchMode,
+} from "./composerDispatch.ts";
+
+it("queues a running-turn follow-up by default and steers on the alternate", () => {
+  const running = { running: true, alternateModifier: false };
+  expect(resolveComposerDispatchMode(running)).toBe("queue");
+  expect(resolveComposerDispatchMode({ ...running, alternateModifier: true })).toBe("steer");
+  expect(resolveComposerDispatchMode({ ...running, activeTurnDefault: "steer" })).toBe("steer");
+  expect(resolveComposerDispatchMode({ running: false, alternateModifier: false })).toBe("auto");
+  expect(alternateComposerDispatchAction()).toBe("steer");
+});
 
 it("blocks steering for explicit compaction, and for automatic compaction unless the provider takes steers then", () => {
   const during = (
