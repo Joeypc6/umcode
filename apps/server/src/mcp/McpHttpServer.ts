@@ -1715,6 +1715,7 @@ const isMcpInternalError = Schema.is(McpSchema.InternalError);
  */
 const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* () {
   const server = yield* McpServer.McpServer;
+  const policyOf = yield* AgentPolicy.resolver;
   const annotations = Context.make(
     McpSchema.EnabledWhen,
     McpInvocationContext.hiddenFromOutsideClients,
@@ -1751,6 +1752,7 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
             }),
           );
         }
+        const callerThreadId = invocation.thread.threadId;
         const record =
           typeof payload === "object" && payload !== null && !Array.isArray(payload)
             ? (payload as Record<string, unknown>)
@@ -1804,9 +1806,11 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
                 McpSchema.InternalError | McpSchema.InvalidParams
               > => {
                 if (isMcpInvalidParams(error)) {
+                  const policy = policyOf(callerThreadId);
                   const entry = server.tools.find(
                     (candidate) =>
                       candidate.tool.name === name &&
+                      AgentPolicy.AgentToolPolicy.allows(name, policy) &&
                       isToolRegistrationEnabled(candidate.annotations, client.initializePayload),
                   );
                   if (entry !== undefined) {
@@ -1879,7 +1883,7 @@ const layerAgentToolPolicy = McpServer.visibility(
 /** Outside layerTools: the clients its budget measures never list `tool_search` or `tool_call`. */
 export const layerToolSearch = Layer.mergeAll(
   toolkitRegistration(ToolSearchToolkit, ToolSearchHandlers.layer),
-  Layer.effectDiscard(registerToolCall()),
+  Layer.effectDiscard(registerToolCall()).pipe(Layer.provide(ForkAgentPolicy.layer)),
   layerDeferredListing,
   layerAgentToolPolicy,
 ).pipe(Layer.provide(layerToolExposure));

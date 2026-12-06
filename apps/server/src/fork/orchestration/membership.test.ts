@@ -24,6 +24,7 @@ import {
   WorkflowsStoreError,
 } from "../workflows/store.ts";
 import { reserveSlot } from "./admission.ts";
+import { agentPolicyOf, effectiveCanDelegate } from "./agentPolicy.ts";
 import { awaitCancelRunner, rememberCancelRunner } from "./cancel.ts";
 import * as Bus from "./bus.ts";
 import {
@@ -53,6 +54,7 @@ import {
   walkToRoot,
   type ThreadFacts,
 } from "./membershipCache.ts";
+import { resetRolesSnapshotForTests, roleRow } from "./roles/store.ts";
 import { FakeWorld, layerWithRoots, withProjection } from "./testkit.ts";
 import { layerFile, OrchStore, OrchStoreError } from "./store.ts";
 
@@ -2096,5 +2098,95 @@ it.effect("a deleted asker's questions close and a deleted target's move up", ()
       status: "open",
       targetThreadId: "root",
     });
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+const reserveRole = (requestKey: string, roleSlug: string | null) =>
+  reserveSlot({
+    rootThreadId: "root",
+    parentThreadId: "root",
+    kind: "local_delegate",
+    requestKey,
+    requestNamespace: "ns",
+    clientRequestId: requestKey,
+    roleSlug,
+    roleSource: roleSlug === null ? null : "delegate_role",
+    routeJson: null,
+    reviewSubject: null,
+  });
+
+const allowRoleless = Effect.gen(function* () {
+  const store = yield* OrchStore;
+  const mode = yield* store.getMode("root");
+  applyMode(
+    yield* store.putMode(
+      "root",
+      { enabled: true, unassignedCanDelegate: true, source: "owner" },
+      mode!.revision,
+    ),
+  );
+});
+
+it.effect(
+  "resolves a child reserved as a worker role as a worker before its reservation binds",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.child("root", "kid", "task-kid");
+    world.child("root", "other", "task-other");
+    return Effect.gen(function* () {
+      yield* allowRoleless;
+      yield* reserveRole("command:implementer", "implementer");
+      yield* resolveMembership("kid");
+      expect(membershipOf("kid")?.roleSlug).toBe("implementer");
+      expect(agentPolicyOf("kid")?.kind).toBe("worker");
+      expect(effectiveCanDelegate("kid")).toBe(false);
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+  },
+);
+
+it.effect(
+  "stays restrictive while several delegations are in flight, and role-less without one",
+  () => {
+    const world = new FakeWorld();
+    world.add("root");
+    world.child("root", "kid", "task-kid");
+    world.child("root", "free", "task-free");
+    return Effect.gen(function* () {
+      yield* allowRoleless;
+      yield* resolveMembership("free");
+      expect(agentPolicyOf("free")?.kind).toBe("lead");
+      yield* reserveRole("command:lead", "lead");
+      yield* reserveRole("command:implementer", "implementer");
+      yield* resolveMembership("kid");
+      expect(membershipOf("kid")?.roleSlug).toBe("implementer");
+      expect(effectiveCanDelegate("kid")).toBe(false);
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+  },
+);
+
+it.effect("reads persisted roles when the cache loads, before any background refresh", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  world.child("root", "boss", "task-boss");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.upsertMember({
+      threadId: "boss",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      roleSlug: "lead",
+      roleSource: "orch_delegate",
+      source: "delegate",
+    });
+    const lead = (yield* store.listRoles()).find((role) => role.slug === "lead")!;
+    yield* store.putRole({ ...lead, canDelegate: false }, lead.revision);
+    resetRolesSnapshotForTests();
+    expect(roleRow("lead")?.canDelegate).toBe(true);
+    yield* refreshCache();
+    expect(agentPolicyOf("boss")?.kind).toBe("worker");
+    expect(effectiveCanDelegate("boss")).toBe(false);
   }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
 });

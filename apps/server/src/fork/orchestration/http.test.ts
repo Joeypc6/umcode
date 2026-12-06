@@ -1552,7 +1552,7 @@ const seedMember = (
       taskId,
       source: "delegate",
     });
-    putMember(threadId, { rootThreadId, depth, kind: "subagent", parentThreadId });
+    putMember(threadId, { rootThreadId, depth, kind: "subagent", parentThreadId, roleSlug: null });
   });
 
 const agentCancel = (threadId: string, taskId: string) =>

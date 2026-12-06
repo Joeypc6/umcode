@@ -1685,12 +1685,23 @@ it.live("scopes MCP tools to the caller's role through list, call, proxy and sea
           arguments: { task: "Go deeper" },
         });
         expect(JSON.stringify(viaProxy)).toContain("not found");
+        const badProxy = yield* proxy.call("tool_call", {
+          name: "delegate_task",
+          arguments: { task: 42 },
+        });
+        expect(JSON.stringify(badProxy)).toContain("not found");
+        expect(JSON.stringify(badProxy)).not.toContain("inputSchema");
         const found = yield* (yield* mcpSession(httpClient, token, "deferred")).call(
           "tool_search",
           { query: "delegate task" },
         );
         expect(JSON.stringify(found.result.structuredContent.tools)).not.toContain("delegate_task");
       }
+      const midBad = yield* (yield* mcpSession(httpClient, "mid", "deferred-proxy")).call(
+        "tool_call",
+        { name: "delegate_task", arguments: { task: 42 } },
+      );
+      expect(JSON.stringify(midBad)).toContain("Expected inputSchema");
       const leadFound = yield* (yield* mcpSession(httpClient, "mid", "deferred")).call(
         "tool_search",
         { query: "delegate task" },

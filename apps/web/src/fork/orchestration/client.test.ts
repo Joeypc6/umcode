@@ -846,6 +846,16 @@ const BURN = {
   scripts: { tokens: 0, unknown: false, threads: 0 },
 };
 
+const decodeOpsSync = Schema.decodeUnknownSync(OpsResponse as never) as (value: unknown) => {
+  readonly mode: { readonly unassignedCanDelegate: boolean };
+};
+const decodeRoleSync = Schema.decodeUnknownSync(RoleConfigView as never) as (value: unknown) => {
+  readonly canDelegate: boolean;
+};
+const decodeRootRolesSync = Schema.decodeUnknownSync(RootRoles as never) as (value: unknown) => {
+  readonly roles: ReadonlyArray<{ readonly canDelegate: boolean }>;
+};
+
 describe("phase 2 wire schemas", () => {
   const decodes = <S extends Schema.Top>(schema: S, value: unknown) =>
     Schema.decodeUnknownOption(schema as never)(value)._tag === "Some";
@@ -871,6 +881,23 @@ describe("phase 2 wire schemas", () => {
     expect(decodes(RoleConfigView, { ...ROLE_CONFIG, guidelines: { bytes: 0, sources: [] } })).toBe(
       false,
     );
+  });
+
+  it("decodes a pre-delegation server's mode and roles with the old behaviour as defaults", () => {
+    const { unassignedCanDelegate: _unassigned, ...oldMode } = MODE;
+    const { canDelegate: _canDelegate, ...oldRole } = ROLE_CONFIG;
+    const base = { version: 1, summary: { active: 0, activeScripts: 0 }, tree: [NODE] };
+    expect(decodeOpsSync({ ...base, mode: oldMode }).mode.unassignedCanDelegate).toBe(false);
+    expect(decodeRoleSync(oldRole).canDelegate).toBe(false);
+    expect(decodeRoleSync({ ...oldRole, slug: "lead" }).canDelegate).toBe(true);
+    expect(decodeRoleSync({ ...oldRole, slug: "lead", canDelegate: false }).canDelegate).toBe(
+      false,
+    );
+    const roots = decodeRootRolesSync({
+      ...ROOT_ROLES,
+      roles: [oldRole, { ...oldRole, slug: "lead" }],
+    });
+    expect(roots.roles.map((role) => role.canDelegate)).toEqual([false, true]);
   });
 
   it("refuses values outside the closed sets", () => {

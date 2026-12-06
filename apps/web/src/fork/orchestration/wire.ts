@@ -1,5 +1,7 @@
 import { ThreadId } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { DecisionPrerequisite, PlanConflictReason, PlanNodeId, PlanView } from "./planWire";
 import { ROLE_GLYPH_KEYS, ROLE_TINT_KEYS } from "./roles/catalog";
@@ -58,7 +60,7 @@ export const ModeSettings = Schema.Struct({
   maxActive: Schema.Int,
   quietAfterMs: Schema.Int,
   scriptsForLeads: Schema.Boolean,
-  unassignedCanDelegate: Schema.Boolean,
+  unassignedCanDelegate: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 });
 export type ModeSettings = typeof ModeSettings.Type;
 
@@ -383,7 +385,7 @@ export type RoleGuidelinesSaveResponse = typeof RoleGuidelinesSaveResponse.Type;
 export const SharedGuideline = Schema.Struct({ bytes: Schema.Int, revision: Schema.Int });
 export type SharedGuideline = typeof SharedGuideline.Type;
 
-export const RoleConfigView = Schema.Struct({
+const RoleConfigViewStrict = Schema.Struct({
   slug: Schema.String,
   label: Schema.String,
   kind: Schema.Literals(["core", "preset", "custom"]),
@@ -403,6 +405,20 @@ export const RoleConfigView = Schema.Struct({
   revision: Schema.Int,
   guidelines: Schema.optionalKey(RoleGuidelinesState),
 });
+
+/** Servers before the delegation setting omit it; only the lead role delegated then. */
+export const RoleConfigView = Schema.Struct({
+  ...RoleConfigViewStrict.fields,
+  canDelegate: Schema.optionalKey(Schema.Boolean),
+}).pipe(
+  Schema.decodeTo(
+    RoleConfigViewStrict,
+    SchemaTransformation.transform({
+      decode: (role) => ({ ...role, canDelegate: role.canDelegate ?? role.slug === "lead" }),
+      encode: (role) => role,
+    }),
+  ),
+);
 export type RoleConfigView = typeof RoleConfigView.Type;
 
 const COOLDOWN_REASONS = ["usage_limit", "rate_limit", "capacity", "owner"] as const;

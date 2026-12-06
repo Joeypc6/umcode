@@ -3694,9 +3694,10 @@ it("words the question wake by the parent's agent policy", () => {
   assert.equal(DelegatedTaskQuestionReactor.questionWakeClause(null), upstream);
   assert.equal(DelegatedTaskQuestionReactor.questionWakeClause(policyOf("root")), upstream);
   for (const kind of ["lead", "worker"] as const) {
+    assert.notInclude(DelegatedTaskQuestionReactor.questionWakeClause(policyOf(kind)), "escalate");
     assert.equal(
       DelegatedTaskQuestionReactor.questionWakeClause(policyOf(kind)),
-      "otherwise escalate with t3_orch_question escalate; never ask the user directly",
+      "otherwise ask your own parent with t3_orch_question ask_parent, then answer it when the reply arrives; never ask the user directly",
     );
   }
 });
@@ -3780,7 +3781,7 @@ it.effect.each(["root", "lead", "worker"] as const)(
         wake?.text,
         kind === "root"
           ? "otherwise ask the user, then answer it."
-          : "otherwise escalate with t3_orch_question escalate; never ask the user directly.",
+          : "otherwise ask your own parent with t3_orch_question ask_parent, then answer it when the reply arrives; never ask the user directly.",
       );
     }).pipe(
       Effect.provide(
