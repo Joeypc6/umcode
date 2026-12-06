@@ -95,6 +95,14 @@ const handle = Effect.fn("orchestration.question")(function* (input: QuestionToo
 const handleAskParent = Effect.fn("orchestration.askParent")(function* (input: AskParentInput) {
   const scope = yield* McpInvocationContext.McpInvocationContext;
   const member = yield* requireMember(scope, "t3_orch_ask_parent");
+  const store = yield* OrchStore;
+  const live = yield* liveDelegation(store, member.membership);
+  if (live === null) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: refusalText("t3_orch_ask_parent"),
+    });
+  }
   return yield* askParent(
     {
       threadId: member.thread.threadId,

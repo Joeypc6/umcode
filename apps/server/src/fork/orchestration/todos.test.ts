@@ -573,6 +573,26 @@ it.effect("refuses a front-carrying upsert with requireEnabledTree once the mode
   ),
 );
 
+it.effect(
+  "refuses the MCP upsert action with front when the mode goes off after requireMember",
+  () =>
+    run(freshWorld(), (call) =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const { flipping, state } = modeOffAfterFirstRead(store);
+        const exit = yield* call({
+          action: "upsert",
+          id: "ask-upsert",
+          title: "Ask",
+          front: OWNER_FRONT,
+        }).pipe(Effect.provideService(OrchStore, flipping), Effect.exit);
+        expect(state.reads).toBeGreaterThan(1);
+        expect(JSON.stringify(exit)).toContain(MODE_OFF);
+        expect(yield* store.todos.get(ROOT, "ask-upsert")).toBeNull();
+      }),
+    ),
+);
+
 it.effect("refuses the MCP front action when the mode goes off after requireMember", () =>
   run(freshWorld(), (call) =>
     Effect.gen(function* () {

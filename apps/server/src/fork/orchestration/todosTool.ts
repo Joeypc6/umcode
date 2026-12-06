@@ -98,13 +98,19 @@ const write = Effect.fn("orchestration.todos.write")(function* (
   switch (input.action) {
     case "upsert": {
       const id = input.id ?? (input.title === undefined ? undefined : slugFromTitle(input.title));
-      return yield* upsertTodo(store, callerId, {
-        id: yield* needs(id, "upsert needs id or title."),
-        title: input.title,
-        doneCondition: input.doneCondition,
-        ref: input.ref,
-        checklist: input.checklist,
-      });
+      return yield* upsertTodo(
+        store,
+        callerId,
+        {
+          id: yield* needs(id, "upsert needs id or title."),
+          title: input.title,
+          doneCondition: input.doneCondition,
+          ref: input.ref,
+          checklist: input.checklist,
+          ...(input.front !== undefined && input.front !== null ? { front: input.front } : {}),
+        },
+        { requireEnabledTree: true },
+      );
     }
     case "status":
       return yield* setStatus(

@@ -260,8 +260,7 @@ const makeHandlers = (guard: SendGuardCheck) =>
         return yield* forwarding.links(scope);
       }),
     ),
-    // A link lets every agent here reach the other environment, so it is an
-    // environment setting: full access, and never for linked work.
+    // A link exposes the peer to every local agent, so it requires full access and rejects linked work.
     t3_environment_link: McpToolAccess.writesEnvironment((input) =>
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;

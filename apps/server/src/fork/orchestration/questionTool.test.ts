@@ -268,3 +268,33 @@ it.effect(
     }).pipe(provide(fake));
   },
 );
+
+it.effect(
+  "t3_orch_ask_parent refuses a deeper caller when the mode turns off after requireMember",
+  () => {
+    const fake = world();
+    return Effect.gen(function* () {
+      yield* setup;
+      const store = yield* OrchStore;
+      let reads = 0;
+      const flipping = {
+        ...store,
+        getMode: (rootThreadId: string) =>
+          Effect.gen(function* () {
+            reads++;
+            const row = yield* store.getMode(rootThreadId);
+            return reads === 1 ? row : row === null ? null : { ...row, enabled: false };
+          }),
+      };
+      const refused = yield* invoke(
+        WORKER,
+        { question: "Still active?", blocking: false },
+        "t3_orch_ask_parent",
+      ).pipe(Effect.provideService(OrchStore, flipping));
+      expect(reads).toBeGreaterThan(1);
+      expect(refused.isFailure).toBe(true);
+      expect(JSON.stringify(refused.result)).toContain("t3_orch_ask_parent works only");
+      expect(yield* store.questions.openFor(LEAD)).toEqual([]);
+    }).pipe(provide(fake));
+  },
+);

@@ -26,6 +26,7 @@ import {
   type Waiter,
 } from "./questionWaiters.ts";
 import { OrchStore } from "./store.ts";
+import { refusalText } from "./visibility.ts";
 import {
   QUESTION_INLINE_WAIT_MS,
   QUESTION_OPEN_PER_ASKER,
@@ -205,6 +206,8 @@ export const askParent = Effect.fn("OrchQuestions.askParent")(function* (
   const text = input.question;
   if (text === undefined) return yield* refuse("t3_orch_ask_parent needs question.");
   const member = yield* memberOf(caller);
+  const mode = yield* store.getMode(member.rootThreadId);
+  if (mode?.enabled !== true) return yield* refuse(refusalText("t3_orch_ask_parent"));
   const target = yield* targetOf(member);
   if (target === null) {
     return {
@@ -338,6 +341,8 @@ export const escalateQuestion = Effect.fn("OrchQuestions.escalate")(function* (
   }
   if (input.questionId === undefined) return yield* refuse("escalate needs questionId.");
   const member = yield* memberOf(caller);
+  const mode = yield* store.getMode(member.rootThreadId);
+  if (mode?.enabled !== true) return yield* refuse(refusalText("t3_orch_question"));
   const target = yield* targetOf(member);
   if (target === null) {
     return yield* refuse("Nobody above you can take this question; answer it yourself.");
