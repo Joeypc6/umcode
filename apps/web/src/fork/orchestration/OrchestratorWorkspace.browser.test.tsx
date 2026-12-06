@@ -15,6 +15,7 @@ import { makeThreadFixture } from "~/test-fixtures";
 import type { ThreadRouteTarget } from "~/threadRoutes";
 import { requestDiffHandoff } from "./deckState";
 import { OrchestratorWorkspace } from "./OrchestratorWorkspace";
+import { emptyPlanView, type PlanView } from "./planWire";
 import { ForkThreadChrome } from "./ThreadChrome";
 
 const ENVIRONMENT = "environment-workspace" as EnvironmentId;
@@ -156,7 +157,9 @@ interface Stub {
   cancelHold: Promise<void> | undefined;
   legacyMode: boolean;
   promotion: { state: string; updatedAt: string } | undefined;
+  plan: PlanView | undefined;
   pushModes: (event: object) => void;
+  pushPlanChanged: () => void;
 }
 
 const json = (status: number, body: unknown) =>
@@ -169,6 +172,7 @@ let installed = false;
 let wrapper: typeof fetch = originalFetch;
 const encoder = new TextEncoder();
 let modesController: ReadableStreamDefaultController<Uint8Array> | undefined;
+let opsControllers: Array<ReadableStreamDefaultController<Uint8Array>> = [];
 let sequence = 0;
 
 function installStub(rootId: string): Stub & Disposable {
@@ -220,9 +224,23 @@ function installStub(rootId: string): Stub & Disposable {
     cancelHold: undefined,
     legacyMode: false,
     promotion: undefined,
+    plan: undefined,
     pushModes: (event) =>
       modesController?.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`)),
+    pushPlanChanged: () => {
+      const frame = encoder.encode(
+        `data: ${JSON.stringify({ type: "changed", sections: ["plan"] })}\n\n`,
+      );
+      for (const controller of opsControllers) {
+        try {
+          controller.enqueue(frame);
+        } catch {
+          // Closed controller from an unmounted subscription.
+        }
+      }
+    },
   };
+  opsControllers = [];
   current = stub;
   state.primary = ENVIRONMENT;
   state.operate = true;
@@ -279,6 +297,7 @@ function installStub(rootId: string): Stub & Disposable {
         flags: [],
         achat: null,
         questions: active.questions,
+        ...(active.plan === undefined ? {} : { plan: active.plan }),
       });
     }
     const questionMatch = new RegExp(`^${API}/threads/([^/]+)/questions/([^/]+)$`).exec(
@@ -312,6 +331,7 @@ function installStub(rootId: string): Stub & Disposable {
     if (new RegExp(`^${API}/threads/[^/]+/ops/events$`).test(url.pathname)) {
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
+          opsControllers.push(controller);
           controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "ready" })}\n\n`));
         },
       });
@@ -489,6 +509,97 @@ describe("OrchestratorWorkspace", () => {
 
     await userEvent.click(page.getByRole("button", { name: "Active 1" }));
     await expect.poll(() => card("worker-1")).toBeNull();
+  });
+
+  it("keeps the active plan's completed agents green until a new plan folds them away", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    const id = (name: string) => `${rootId}-${name}`;
+    const done = (name: string, parent: string, startedAt: string) =>
+      treeNode(id(name), parent, 1, { title: name, status: "completed", startedAt });
+    stub.tree = [
+      treeNode(rootId, null, 0, { title: "Workspace Root" }),
+      treeNode(id("live"), rootId, 1, { title: "live", startedAt: "2026-01-01T00:40:00.000Z" }),
+      done("old-done", rootId, "2026-01-01T00:01:00.000Z"),
+      done("plan-lead", rootId, "2026-01-01T00:02:00.000Z"),
+      { ...done("plan-child", id("plan-lead"), "2026-01-01T00:03:00.000Z"), depth: 2 },
+      done("late-done", rootId, "2026-01-01T00:20:00.000Z"),
+    ];
+    const planOf = (planId: string, createdAt: string, threadId: string | null): PlanView => ({
+      ...emptyPlanView(),
+      plan: {
+        planId,
+        rootThreadId: rootId,
+        title: planId,
+        state: "active",
+        policy: { rules: [], builtins: [] },
+        policyRevision: 1,
+        revision: 1,
+        createdBy: "root",
+        createdAt,
+        updatedAt: createdAt,
+      },
+      nodes: [
+        {
+          nodeId: "lane-a",
+          title: "Lane A",
+          kind: "lane",
+          status: "done",
+          allowEmpty: false,
+          ownedFiles: [],
+          produces: [],
+          consumes: [],
+          launchAttemptId: null,
+          launchCount: 1,
+          threadId,
+          taskId: null,
+          threadEnded: true,
+          worktreeBound: false,
+          baseCommitSha: null,
+          baseSource: null,
+          verifiedHeadSha: null,
+          stamp: null,
+          artifactPath: null,
+          notes: null,
+          notesTruncated: false,
+          sortKey: 1,
+          revision: 1,
+          createdAt,
+          updatedAt: createdAt,
+          startedAt: null,
+          finishedAt: null,
+        },
+      ],
+    });
+    stub.plan = planOf("plan_old", "2026-01-01T00:10:00.000Z", id("plan-lead"));
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    const card = (name: string) => document.querySelector(`[data-umcode-tree-node="${id(name)}"]`);
+    const pill = () =>
+      document.querySelector(`[data-umcode-tree-history="${rootId}"]`)?.textContent ?? null;
+    await expect.poll(() => card("late-done")).not.toBeNull();
+    expect(card("plan-lead")).not.toBeNull();
+    expect(card("plan-child")).not.toBeNull();
+    expect(card("old-done")).toBeNull();
+    expect(pill()).toBe("+1 done");
+    for (const name of ["plan-lead", "plan-child", "late-done"]) {
+      expect(card(name)?.getAttribute("data-status")).toBe("completed");
+      expect(card(name)?.querySelector("[data-umcode-tree-status]")?.textContent).toBe("Done");
+      expect(card(name)?.className).toContain("border-success");
+    }
+
+    stub.plan = planOf("plan_new", "2026-01-01T00:30:00.000Z", id("live"));
+    stub.pushPlanChanged();
+    await expect.poll(() => card("late-done")).toBeNull();
+    expect(card("plan-lead")).toBeNull();
+    expect(card("plan-child")).toBeNull();
+    expect(card("live")).not.toBeNull();
+    expect(pill()).toBe("+4 done");
+
+    await userEvent.click(page.getByRole("button", { name: "All (5)" }));
+    await expect.poll(() => card("plan-child")).not.toBeNull();
   });
 
   it("searches under a collapsed ancestor without losing the saved collapse", async () => {

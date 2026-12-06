@@ -1,10 +1,14 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { threadKey } from "@t3tools/client-runtime/state/entities";
 import {
   AuthOrchestrationOperateScope,
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as Option from "effect/Option";
+import { AsyncResult } from "effect/reactivity";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -38,11 +42,12 @@ import {
   layoutAgentTree,
   type PositionedAgentNode,
 } from "./agentTreeLayout";
-import { cancelAgentNow } from "./clientAtoms";
+import { cancelAgentNow, planOpsAtomFamily } from "./clientAtoms";
 import { formatRelativeTime, isActiveTreeNode, needsAttentionTreeNode } from "./deckState";
 import { QuestionsFromChildrenChip, WaitingOnParentMark } from "./QuestionMarks";
 import { ROLE_TINT_COLOR, RoleGlyph } from "./roles/RoleGlyph";
 import {
+  activePlanScope,
   type AgentTreeFilter,
   type AgentViewNode,
   buildForest,
@@ -139,7 +144,11 @@ export function AgentTreeTab({
   };
 
   const searching = query.trim().length > 0;
-  const view = viewAgentTree(buildForest(tree), root.threadId, { filter, query, expanded });
+  const planState = Option.getOrUndefined(
+    AsyncResult.value(useAtomValue(planOpsAtomFamily(threadKey(root)))),
+  );
+  const plan = activePlanScope(planState?._tag === "Ok" ? planState.data : null);
+  const view = viewAgentTree(buildForest(tree), root.threadId, { filter, query, expanded, plan });
   const layout = layoutAgentTree(view.root, searching ? new Set() : collapsed);
   const liveRoot = view.root;
   const lonelyRoot = liveRoot !== null && liveRoot.children.length === 0;
@@ -356,6 +365,7 @@ export function AgentTreeTab({
                 {layout.edges.map((edge) => {
                   const child = placedByKey.get(edge.to)?.view;
                   const live = child?.kind === "thread" && isActiveTreeNode(child.node);
+                  const done = child?.kind === "thread" && child.node.status === "completed";
                   return (
                     <path
                       key={edge.id}
@@ -363,7 +373,13 @@ export function AgentTreeTab({
                       fill="none"
                       strokeWidth={live ? 2 : 1.5}
                       strokeLinecap="round"
-                      stroke={live ? "var(--umcode-orch-accent)" : "var(--border)"}
+                      stroke={
+                        live
+                          ? "var(--umcode-orch-accent)"
+                          : done
+                            ? "var(--success)"
+                            : "var(--border)"
+                      }
                       data-umcode-tree-edge={edge.id}
                     />
                   );
@@ -572,9 +588,11 @@ function AgentNodeCard({
   const paneRef = scopeThreadRef(root.environmentId, node.threadId as ThreadId);
   const accent = isRoot
     ? "var(--umcode-orch-accent)"
-    : node.role === null
-      ? "var(--border)"
-      : ROLE_TINT_COLOR[node.role.tint];
+    : node.status === "completed"
+      ? "var(--success)"
+      : node.role === null
+        ? "var(--border)"
+        : ROLE_TINT_COLOR[node.role.tint];
   const active = isActiveTreeNode(node);
   const rel = formatRelativeTime(active ? node.startedAt : (node.endedAt ?? node.startedAt));
   const canStop = !isRoot && active && node.taskId !== null;
@@ -589,6 +607,7 @@ function AgentNodeCard({
       className={cn(
         "absolute flex cursor-pointer flex-col overflow-hidden rounded-lg border bg-card text-card-foreground shadow-xs/5 transition-colors hover:bg-accent/30",
         active ? "border-border" : "border-border/60",
+        node.status === "completed" && "border-success/50",
         needsAttentionTreeNode(node) && "border-warning/60",
       )}
       style={style}

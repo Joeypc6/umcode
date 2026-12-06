@@ -2,6 +2,7 @@ import type { ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  activePlanScope,
   type AgentViewNode,
   buildForest,
   viewAgentTree,
@@ -179,6 +180,7 @@ describe("viewAgentTree", () => {
       filter: "active" | "failed" | "all";
       query: string;
       expanded: Set<string>;
+      plan: ReturnType<typeof activePlanScope>;
     }> = {},
   ) =>
     viewAgentTree(buildForest(nodes), "root", {
@@ -289,5 +291,82 @@ describe("viewAgentTree", () => {
 
   it("returns no root when the root is absent from the tree", () => {
     expect(view([node("lead", "root", 1)]).root).toBeNull();
+  });
+
+  describe("active plan", () => {
+    const planned = (
+      threadIds: ReadonlyArray<string | null>,
+      createdAt: string,
+      state = "active",
+    ) =>
+      activePlanScope({
+        plan: { state, createdAt },
+        nodes: threadIds.map((threadId) => ({ threadId })),
+      });
+    const nodes = [
+      node("root", null, 0),
+      node("live", "root", 1, { startedAt: "2026-01-01T00:00:50.000Z" }),
+      node("old", "root", 1, { status: "completed", startedAt: "2026-01-01T00:00:01.000Z" }),
+      node("bound", "root", 1, { status: "completed", startedAt: "2026-01-01T00:00:02.000Z" }),
+      node("bound-child", "bound", 2, {
+        status: "completed",
+        startedAt: "2026-01-01T00:00:03.000Z",
+      }),
+      node("bound-failed", "bound", 2, {
+        status: "failed",
+        startedAt: "2026-01-01T00:00:03.500Z",
+      }),
+      node("late", "root", 1, { status: "completed", startedAt: "2026-01-01T00:00:20.000Z" }),
+      node("late-cancelled", "root", 1, {
+        status: "cancelled",
+        startedAt: "2026-01-01T00:00:21.000Z",
+      }),
+    ];
+    const withPlan = (
+      plan: ReturnType<typeof activePlanScope>,
+      over: Parameters<typeof view>[1] = {},
+    ) => view(nodes, { plan, ...over });
+
+    it("keeps the old behavior without a plan", () => {
+      expect(keys(withPlan(null).root)).toEqual(["root", "live"]);
+      expect(withPlan(null).root?.hidden).toBe(6);
+    });
+
+    it("ignores an archived plan and one without a creation time", () => {
+      expect(planned(["bound"], "2026-01-01T00:00:10.000Z", "archived")).toBeNull();
+      expect(planned(["bound"], "not a date")).toBeNull();
+      expect(activePlanScope({ plan: null, nodes: [] })).toBeNull();
+      expect(activePlanScope(null)).toBeNull();
+    });
+
+    it("keeps completed agents bound to a plan node, under one, or started since the plan", () => {
+      const result = withPlan(planned(["bound", null], "2026-01-01T00:00:10.000Z"));
+      expect(keys(result.root)).toEqual(["root", "bound", "bound-child", "late", "live"]);
+      expect(result.root?.hidden).toBe(2);
+      expect(result.root?.children.find((child) => child.key === "bound")?.hidden).toBe(1);
+    });
+
+    it("folds the previous plan's agents away once a newer plan replaces it", () => {
+      const next = withPlan(planned(["live"], "2026-01-01T00:00:40.000Z"));
+      expect(keys(next.root)).toEqual(["root", "live"]);
+      expect(next.root?.hidden).toBe(6);
+    });
+
+    it("leaves Failed, All and search as they were", () => {
+      const plan = planned(["bound"], "2026-01-01T00:00:10.000Z");
+      expect(keys(withPlan(plan, { filter: "failed" }).root)).toEqual([
+        "root",
+        "bound",
+        "bound-failed",
+      ]);
+      expect(keys(withPlan(plan, { filter: "all" }).root)).toHaveLength(8);
+      expect(keys(withPlan(plan, { query: "old" }).root)).toEqual(["root", "old"]);
+    });
+
+    it("pulls in the ancestors of a kept agent and counts only what stays hidden", () => {
+      const result = withPlan(planned(["bound-child"], "2026-01-01T00:01:00.000Z"));
+      expect(keys(result.root)).toEqual(["root", "bound", "bound-child", "live"]);
+      expect(result.root?.hidden).toBe(3);
+    });
   });
 });

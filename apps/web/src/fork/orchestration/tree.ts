@@ -152,11 +152,36 @@ export interface AgentTreeView {
   readonly totals: AgentTreeTotals;
 }
 
+/** The threads bound to the active plan's nodes, and when that plan began. */
+export interface ActivePlanScope {
+  readonly threadIds: ReadonlySet<string>;
+  readonly createdAt: number;
+}
+
 export interface AgentTreeViewOptions {
   readonly filter: AgentTreeFilter;
   readonly query: string;
   readonly expanded: ReadonlySet<string>;
+  readonly plan?: ActivePlanScope | null;
 }
+
+/** Null without an active plan, so an archived or absent plan leaves the Active filter as it was. */
+export function activePlanScope(
+  view: {
+    readonly plan: { readonly state: string; readonly createdAt: string } | null;
+    readonly nodes: ReadonlyArray<{ readonly threadId: string | null }>;
+  } | null,
+): ActivePlanScope | null {
+  if (view === null || view.plan === null || view.plan.state !== "active") return null;
+  const createdAt = Date.parse(view.plan.createdAt);
+  if (Number.isNaN(createdAt)) return null;
+  const threadIds = new Set<string>();
+  for (const { threadId } of view.nodes) if (threadId !== null) threadIds.add(threadId);
+  return { threadIds, createdAt };
+}
+
+const startedSince = (node: TreeNode, instant: number) =>
+  node.startedAt !== null && Date.parse(node.startedAt) >= instant;
 
 const entryKey = (entry: ForestNode) => (entry.kind === "thread" ? entry.node.threadId : entry.key);
 
@@ -184,7 +209,7 @@ function matchesQuery(node: TreeNode, needle: string): boolean {
   );
 }
 
-/** Active keeps live work, open questions and flags; a query searches every agent; kept nodes pull in their ancestors. */
+/** Active keeps live work, open questions, flags and the active plan's completed agents; a query searches every agent; kept nodes pull in their ancestors. */
 export function viewAgentTree(
   forest: ReadonlyArray<ForestNode>,
   rootThreadId: string,
@@ -201,12 +226,20 @@ export function viewAgentTree(
   ];
   const needle = options.query.trim().toLowerCase();
   const searching = needle.length > 0;
-  const keeps = (node: TreeNode) =>
+  const plan = options.plan ?? null;
+  const planDone = (node: TreeNode, underPlan: boolean) =>
+    plan !== null &&
+    node.status === "completed" &&
+    (underPlan || plan.threadIds.has(node.threadId) || startedSince(node, plan.createdAt));
+  const keeps = (node: TreeNode, underPlan: boolean) =>
     searching
       ? matchesQuery(node, needle)
       : options.filter === "all" ||
         (options.filter === "active"
-          ? isActiveTreeNode(node) || needsAttention(node) || node.flags.length > 0
+          ? isActiveTreeNode(node) ||
+            needsAttention(node) ||
+            node.flags.length > 0 ||
+            planDone(node, underPlan)
           : isFailedNode(node));
 
   const totals = { all: 0, active: 0, failed: 0 };
@@ -222,20 +255,22 @@ export function viewAgentTree(
   };
   tally(top);
 
-  const prune = (entry: ForestNode, forced: boolean): AgentViewNode | null => {
+  const prune = (entry: ForestNode, forced: boolean, inPlan: boolean): AgentViewNode | null => {
     const key = entryKey(entry);
     const forceChildren =
       !searching && (options.expanded.has(key) || (entry.kind === "script" && forced));
+    const underPlan =
+      inPlan || (entry.kind === "thread" && (plan?.threadIds.has(entry.node.threadId) ?? false));
     const views: Array<AgentViewNode> = [];
     let hidden = 0;
     for (const child of entry.children) {
-      const view = prune(child, forceChildren);
+      const view = prune(child, forceChildren, underPlan);
       if (view === null)
         hidden +=
           child.kind === "thread" ? 1 + countThreads(child.children) : countThreads(child.children);
       else views.push(view);
     }
-    const own = entry.kind === "thread" && (forced || keeps(entry.node));
+    const own = entry.kind === "thread" && (forced || keeps(entry.node, inPlan));
     if (!own && views.length === 0) return null;
     return entry.kind === "thread"
       ? {
@@ -260,7 +295,7 @@ export function viewAgentTree(
   let hidden = 0;
   const rootForced = !searching && options.expanded.has(rootThreadId);
   for (const entry of top) {
-    const view = prune(entry, rootForced);
+    const view = prune(entry, rootForced, false);
     if (view === null)
       hidden +=
         entry.kind === "thread" ? 1 + countThreads(entry.children) : countThreads(entry.children);
