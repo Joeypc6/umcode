@@ -1,9 +1,33 @@
 import { NODE_HEIGHT, NODE_WIDTH } from "../workflows/flow";
-import type { PlanNodeId, PlanNodeView, PlanView } from "./planWire";
+import type { PlanNodeId, PlanNodeKind, PlanNodeStatus, PlanNodeView, PlanView } from "./planWire";
 
 export const PLAN_NODE_WIDTH = NODE_WIDTH;
 export const PLAN_NODE_HEIGHT = NODE_HEIGHT;
 export const PLAN_DAG_HORIZONTAL_MIN_WIDTH = 480;
+
+export interface PlanNodeTone {
+  readonly card: string;
+  readonly accent: string;
+}
+
+/** Status tones for DAG cards; same tokens as the list-view badges. */
+export function planNodeTone(status: PlanNodeStatus, kind: PlanNodeKind): PlanNodeTone {
+  if (kind === "decision" && status === "pending") {
+    return { card: "fill-warning/10 stroke-warning/50", accent: "fill-warning" };
+  }
+  switch (status) {
+    case "done":
+      return { card: "fill-success/10 stroke-success/50", accent: "fill-success" };
+    case "running":
+      return { card: "fill-info/10 stroke-info/50", accent: "fill-info" };
+    case "failed":
+      return { card: "fill-destructive/10 stroke-destructive/50", accent: "fill-destructive" };
+    case "blocked":
+      return { card: "fill-warning/10 stroke-warning/50", accent: "fill-warning" };
+    case "pending":
+      return { card: "fill-muted/50 stroke-border", accent: "fill-muted-foreground/50" };
+  }
+}
 
 const RANK_GAP = 56;
 const CROSS_GAP = 20;

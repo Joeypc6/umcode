@@ -5,6 +5,7 @@ import {
   PLAN_NODE_WIDTH,
   buildPlanTree,
   layoutPlanDag,
+  planNodeTone,
   visibleTreeRows,
   type PlanDagLayout,
   type PlanTreeNode,
@@ -462,5 +463,20 @@ describe("visibleTreeRows", () => {
     const rows = visibleTreeRows(tree, new Set(["e", "c->d"]));
     expect(rows).toHaveLength(6);
     expect(rows.every((row) => !row.isCollapsed)).toBe(true);
+  });
+});
+
+describe("planNodeTone", () => {
+  it("colors cards by status", () => {
+    expect(planNodeTone("done", "lane").card).toContain("fill-success/10");
+    expect(planNodeTone("running", "build").card).toContain("stroke-info/50");
+    expect(planNodeTone("pending", "lane").accent).toContain("muted-foreground");
+    expect(planNodeTone("failed", "lane").accent).toBe("fill-destructive");
+    expect(planNodeTone("blocked", "lane").accent).toBe("fill-warning");
+  });
+
+  it("marks pending decisions amber", () => {
+    expect(planNodeTone("pending", "decision").accent).toBe("fill-warning");
+    expect(planNodeTone("done", "decision").accent).toBe("fill-success");
   });
 });
