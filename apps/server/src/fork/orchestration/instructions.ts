@@ -18,6 +18,7 @@ export const PHASE_TOOLS: ReadonlyArray<string> = [
   "t3_todos",
   "t3_orch_tree",
   "t3_orch_plan",
+  "t3_orch_guidelines",
   "t3_thread_read",
   "t3_orch_send",
   "t3_orch_ask_parent",

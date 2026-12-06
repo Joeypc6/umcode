@@ -225,6 +225,23 @@ describe("T3 orchestration instructions by agent policy", () => {
     for (const section of sectionsOf(TIERS.root)) assert.isAtMost(bytes(section), 3200);
   });
 
+  it("offers t3_orch_guidelines to the root and to delegating leads, never to workers", () => {
+    for (const [name, tier] of Object.entries(TIERS)) {
+      const delegates = tier.kind !== "worker";
+      assert.equal(textOf(tier).includes("t3_orch_guidelines"), delegates, name);
+    }
+    // A lead at the depth cap runs under the worker policy and cannot delegate.
+    assert.notInclude(textOf(policyFor("worker", 3)), "t3_orch_guidelines");
+    for (const section of t3CodeOrchestrationSections()) {
+      assert.notInclude(section, "t3_orch_guidelines");
+    }
+    for (const tier of [TIERS.root, TIERS.lead1, TIERS.leadN]) {
+      const [section] = sectionsOf(tier);
+      assert.include(section, "`get` first to read separate global and root revisions");
+      assert.include(section, 'prefer `scope:"root"` for this tree');
+    }
+  });
+
   it("never tells a tree member to wait, or to use the retired ask_parent form", () => {
     for (const tier of Object.values(TIERS)) {
       for (const text of [textOf(tier), proxyOf(tier)]) {

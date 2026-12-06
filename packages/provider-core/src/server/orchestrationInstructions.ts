@@ -11,6 +11,9 @@ const REVIEW_ROUNDS =
 const RESULTS_ARRIVE =
   "- Results arrive as notes that wake you, so end your turn while delegates run: never wait or poll (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras and start no replacement.";
 
+const GUIDELINES_BULLET =
+  '- Role guidelines attach automatically when applicable. Inspect or refine them with `t3_orch_guidelines` (`get` first to read separate global and root revisions, then `set` with the target scope\'s `expectedRevision`); prefer `scope:"root"` for this tree and use `global` only for durable lessons.';
+
 const rootBullets: ReadonlyArray<string> = [
   "- You coordinate. Give each independent feature or task to its own lead (`t3_orch_delegate` role `lead`), which slices and delegates it; delegate straight to a worker role only for one small, single-area task. Do only quick reads and triage yourself.",
   DELEGATE_BY_ROLE,
@@ -18,6 +21,7 @@ const rootBullets: ReadonlyArray<string> = [
   REVIEW_ROUNDS,
   RESULTS_ARRIVE,
   "- Track work with `t3_todos` and `t3_orch_plan`. Answer each child's question promptly with `t3_orch_question answer` from decisions already made.",
+  GUIDELINES_BULLET,
   "- Ask the owner only for a decision only the owner can make (chat, `decision_add`, `needs_owner`), then answer the child.",
 ];
 
@@ -28,6 +32,7 @@ const leadBullets = (policy: AgentPolicy): ReadonlyArray<string> => [
   "- Message your own agents only with `t3_orch_send`, preferably your direct children (`mode` auto, queue, steer or restart).",
   REVIEW_ROUNDS,
   RESULTS_ARRIVE,
+  GUIDELINES_BULLET,
   "- Answer each child's question promptly with `t3_orch_question answer` from your brief and decisions already made; pass up what you can't answer with `t3_orch_question escalate`.",
   policy.canAskUser
     ? "- Ask root with `t3_orch_ask_parent` before the owner; ask the owner (chat, `decision_add`, `needs_owner`) only for a decision only the owner can make."

@@ -6,6 +6,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
@@ -17,6 +18,7 @@ import * as ThreadManagementService from "../../../orchestration-v2/ThreadManage
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ServerSettingsService from "../../../serverSettings.ts";
+import { delegationRefusal, liveDelegation } from "../agentPolicy.ts";
 import { delegateRouted } from "../delegate.ts";
 import { requireMember } from "../gate.ts";
 import { MEMBER_TASK_LIMIT } from "../instructions.ts";
@@ -29,19 +31,29 @@ import {
   SUBJECT_MAX,
   type ReviewOptions,
 } from "../reviewContinuity.ts";
-import { OrchStore } from "../store.ts";
-import { orchestrationMembersOnly } from "../visibility.ts";
+import { OrchStale, OrchStore, type RoleGuidelineRow } from "../store.ts";
+import { orchestrationMembersOnly, refusalText } from "../visibility.ts";
 import {
   EXCLUDE_MODELS_LIMIT,
+  GuidelineLayer,
   GuidelinesDelivery,
+  GuidelineStatus,
   GuidelinesSummary,
   RoleRoute,
   SkipReason,
   UPSTREAM_ROLES,
   type RoleOption,
 } from "../wire.ts";
-import { computeRootRoles } from "./live.ts";
-import { loadRoles, ROLE_SLUG_PATTERN } from "./store.ts";
+import { defaultRoleGuideline } from "./catalog.ts";
+import { roleGuidelinesPreview } from "./guidelines.ts";
+import { computeRootRoles, rootLaunchOf } from "./live.ts";
+import {
+  loadRoles,
+  RoleInvalid,
+  RoleNotFound,
+  ROLE_SLUG_PATTERN,
+  saveRoleGuideline,
+} from "./store.ts";
 
 const RouteTargetView = Schema.Struct({
   providerInstanceId: Schema.String,
@@ -160,6 +172,106 @@ const OrchDelegateResult = Schema.Struct({
 });
 type OrchDelegateOut = typeof OrchDelegateResult.Type;
 
+const GuidelineSlug = Schema.String.check(Schema.isPattern(/^(\*|[a-z][a-z0-9-]{1,39})$/)).annotate(
+  {
+    description:
+      "`*` (all roles) or a role slug from t3_orch_roles. Required for `get`, `set`, and `reset_default`; ignored by `list`.",
+  },
+);
+
+const GUIDELINE_ACTIONS = ["list", "get", "set", "reset_default"] as const;
+
+const OrchGuidelinesInput = Schema.Struct({
+  action: Schema.Literals(GUIDELINE_ACTIONS).annotate({
+    description:
+      '`list`: summary metadata for all live roles (no bodies). `get`: stored global/root texts, built-in default text, and local effective preview for `slug`. `set`: write `text` (or `""` to clear) at `scope` (`root` or `global`) with `expectedRevision`. `reset_default`: restore global built-in default for `slug` with `expectedRevision`.',
+  }),
+  slug: Schema.optional(GuidelineSlug),
+  scope: Schema.optional(
+    Schema.Literals(["global", "root"]).annotate({
+      description:
+        "Required for `set`: `root` (this tree only; preferred) or `global` (all future trees; requires full-access default-mode caller, not fenced-link). For `reset_default`, omit or pass `global` (`root` is refused). Ignored by `list` and `get`.",
+    }),
+  ),
+  text: Schema.optional(
+    Schema.String.check(Schema.isMaxLength(4096)).annotate({
+      description:
+        'Required for `set` (UTF-8 <= 4,096 bytes, no NUL; pass `""` to clear). Ignored by `list`, `get`, and `reset_default`.',
+    }),
+  ),
+  expectedRevision: Schema.optional(
+    Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)).annotate({
+      description:
+        "Required for `set` and `reset_default`: the current revision of the target scope from `list` or `get` (0 if never set). Ignored by `list` and `get`.",
+    }),
+  ),
+});
+type OrchGuidelinesInput = typeof OrchGuidelinesInput.Type;
+
+const StoredGuidelineMeta = Schema.Struct({
+  bytes: Schema.Int,
+  revision: Schema.Int,
+  cleared: Schema.Boolean,
+});
+
+const StoredGuidelineDetail = Schema.Struct({
+  ...StoredGuidelineMeta.fields,
+  text: Schema.String,
+});
+
+const GuidelineListEntry = Schema.Struct({
+  slug: Schema.String,
+  global: StoredGuidelineMeta,
+  root: StoredGuidelineMeta,
+  builtInDefault: Schema.NullOr(
+    Schema.Struct({ bytes: Schema.Int, matchesGlobal: Schema.Boolean }),
+  ),
+});
+
+const GuidelineDetailEntry = Schema.Struct({
+  slug: Schema.String,
+  global: StoredGuidelineDetail,
+  root: StoredGuidelineDetail,
+  builtInDefault: Schema.NullOr(
+    Schema.Struct({ bytes: Schema.Int, matchesGlobal: Schema.Boolean, text: Schema.String }),
+  ),
+});
+
+const GuidelinesPreviewView = Schema.Struct({
+  role: Schema.String,
+  rendered: Schema.String,
+  bytes: Schema.Int,
+  budget: Schema.Int,
+  sections: Schema.Array(
+    Schema.Struct({
+      layer: GuidelineLayer,
+      applies: Schema.String,
+      inherited: Schema.Boolean,
+      path: Schema.NullOr(Schema.String),
+      status: GuidelineStatus,
+      bytes: Schema.Int,
+      revision: Schema.Int,
+    }),
+  ),
+});
+
+const GuidelineWriteOutcome = Schema.Struct({
+  scope: Schema.Literals(["global", "root"]),
+  slug: Schema.String,
+  bytes: Schema.Int,
+  revision: Schema.Int,
+});
+
+const OrchGuidelinesResult = Schema.Struct({
+  action: Schema.Literals(GUIDELINE_ACTIONS),
+  rootThreadId: ThreadId,
+  entries: Schema.optionalKey(Schema.Array(GuidelineListEntry)),
+  entry: Schema.optionalKey(GuidelineDetailEntry),
+  written: Schema.optionalKey(GuidelineWriteOutcome),
+  preview: Schema.optionalKey(GuidelinesPreviewView),
+});
+type OrchGuidelinesResult = typeof OrchGuidelinesResult.Type;
+
 const routingDependencies = [
   McpInvocationContext.McpInvocationContext,
   ThreadManagementService.ThreadManagementService,
@@ -198,14 +310,54 @@ const OrchDelegateTool = Tool.make("t3_orch_delegate", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, orchestrationMembersOnly);
 
-export const OrchRolesToolkit = Toolkit.make(OrchRolesTool, OrchDelegateTool);
+const OrchGuidelinesTool = Tool.make("t3_orch_guidelines", {
+  description:
+    'Inspect or edit standing role guidelines that attach automatically to delegated children. `list` returns metadata, revisions, and default-match flags for all live roles (no bodies). `get` returns stored global/root texts, built-in default text, and a preview for a local delegation from this tree\'s root checkout (for `*`, only wildcard layers). `set` writes `text` (`""` clears) at `scope` `root` (this tree; preferred) or `global` (all future trees; full-access default-mode only). `reset_default` restores a built-in global default. `set` and `reset_default` require `expectedRevision` for the target scope from `list`/`get`.',
+  parameters: OrchGuidelinesInput,
+  success: OrchGuidelinesResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    OrchStore,
+    ProjectService.ProjectService,
+  ],
+})
+  .annotate(Tool.Title, "Read or edit role guidelines")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.Idempotent, false)
+  .annotate(McpSchema.EnabledWhen, orchestrationMembersOnly);
+
+export const OrchRolesToolkit = Toolkit.make(OrchRolesTool, OrchDelegateTool, OrchGuidelinesTool);
 
 const isFailure = Schema.is(OrchestratorMcpFailure);
 
-const asFailure = (error: PlanError | OrchestratorMcpFailure | { readonly message: string }) => {
+const asFailure = (
+  error:
+    | PlanError
+    | OrchestratorMcpFailure
+    | OrchStale
+    | RoleInvalid
+    | RoleNotFound
+    | { readonly message: string },
+) => {
   if (isFailure(error)) return error;
   if ("_tag" in error) {
     switch (error._tag) {
+      case "OrchStale":
+        return new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `stale: current revision ${error.currentRevision}; call get and reapply your edit.`,
+        });
+      case "RoleInvalid":
+        return new OrchestratorMcpFailure({ code: "invalid_request", message: error.message });
+      case "RoleNotFound":
+        return new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `Unknown role ${error.slug}.`,
+        });
       case "PlanStale":
         return new OrchestratorMcpFailure({
           code: "invalid_request",
@@ -465,7 +617,202 @@ const handleDelegate = Effect.fn("orchestration.delegateByRole")(function* (
   return formatDelegated(delegated);
 }, Effect.mapError(asFailure));
 
+const encoder = new TextEncoder();
+const byteLength = (text: string): number => encoder.encode(text).length;
+
+const invalidRequest = (message: string) =>
+  new OrchestratorMcpFailure({ code: "invalid_request", message });
+
+const guidelineMeta = (row: RoleGuidelineRow | undefined) => {
+  const bytes = row === undefined ? 0 : byteLength(row.text);
+  const revision = row?.revision ?? 0;
+  return { bytes, revision, cleared: revision > 0 && bytes === 0 };
+};
+
+const guidelineRow = (
+  rows: ReadonlyArray<RoleGuidelineRow>,
+  layer: "global" | "root",
+  slug: string,
+) => rows.find((row) => row.layer === layer && row.slug === slug);
+
+const guidelineDetail = (rows: ReadonlyArray<RoleGuidelineRow>, slug: string) => {
+  const global = guidelineRow(rows, "global", slug);
+  const root = guidelineRow(rows, "root", slug);
+  const defaultText = defaultRoleGuideline(slug);
+  return {
+    slug,
+    global: { ...guidelineMeta(global), text: global?.text ?? "" },
+    root: { ...guidelineMeta(root), text: root?.text ?? "" },
+    builtInDefault:
+      defaultText === null
+        ? null
+        : {
+            bytes: byteLength(defaultText),
+            matchesGlobal: global?.text === defaultText,
+            text: defaultText,
+          },
+  } satisfies typeof GuidelineDetailEntry.Type;
+};
+
+const guidelineListEntry = (rows: ReadonlyArray<RoleGuidelineRow>, slug: string) => {
+  const { global, root, builtInDefault } = guidelineDetail(rows, slug);
+  const { text: _globalText, ...globalMeta } = global;
+  const { text: _rootText, ...rootMeta } = root;
+  return {
+    slug,
+    global: globalMeta,
+    root: rootMeta,
+    builtInDefault:
+      builtInDefault === null
+        ? null
+        : { bytes: builtInDefault.bytes, matchesGlobal: builtInDefault.matchesGlobal },
+  } satisfies typeof GuidelineListEntry.Type;
+};
+
+const handleGuidelines = Effect.fn("orchestration.guidelines")(function* (
+  input: OrchGuidelinesInput,
+) {
+  const scope = yield* McpInvocationContext.McpInvocationContext;
+  const caller = yield* requireMember(scope, "t3_orch_guidelines");
+  const store = yield* OrchStore;
+  const live = yield* liveDelegation(store, caller.membership);
+  if (live === null) return yield* invalidRequest(refusalText("t3_orch_guidelines"));
+  if (!live.canDelegate) return yield* invalidRequest(delegationRefusal(caller.membership));
+  const root = caller.membership.rootThreadId;
+  const rootThreadId = ThreadId.make(root);
+  const roles = yield* loadRoles();
+  if (input.action === "list") {
+    const rows = yield* store.listRoleGuidelines(root);
+    return {
+      action: "list",
+      rootThreadId,
+      entries: ["*", ...roles.map((role) => role.slug)].map((slug) =>
+        guidelineListEntry(rows, slug),
+      ),
+    } satisfies OrchGuidelinesResult;
+  }
+  const { slug } = input;
+  if (slug === undefined) {
+    return yield* invalidRequest(`slug is required for ${input.action}.`);
+  }
+  const role = roles.find((candidate) => candidate.slug === slug);
+  if (slug !== "*" && role === undefined) {
+    return yield* invalidRequest(
+      `Unknown role ${slug}. Roles: ${["*", ...roles.map((candidate) => candidate.slug)].join(", ")}.`,
+    );
+  }
+  const reread = store.listRoleGuidelines(root).pipe(
+    Effect.tapError((error) =>
+      Effect.logWarning("Could not reread role guidelines after a write.", { error }),
+    ),
+    Effect.option,
+    Effect.map(Option.map((rows) => guidelineDetail(rows, slug))),
+  );
+  if (input.action === "get") {
+    const rows = yield* store.listRoleGuidelines(root);
+    const launch = yield* rootLaunchOf(root).pipe(Effect.orElseSucceed(() => null));
+    const preview = yield* roleGuidelinesPreview({
+      root,
+      cwd: launch?.cwd ?? null,
+      role: { slug, base: slug === "*" ? null : (role?.inheritsFrom ?? null) },
+    }).pipe(
+      Effect.map((rendered): typeof GuidelinesPreviewView.Type => ({
+        role: rendered.slug,
+        rendered: rendered.rendered,
+        bytes: rendered.bytes,
+        budget: rendered.budget,
+        sections: rendered.sections.map(
+          ({ layer, applies, inherited, path, status, bytes, revision }) => ({
+            layer,
+            applies,
+            inherited,
+            path,
+            status,
+            bytes,
+            revision,
+          }),
+        ),
+      })),
+      Effect.tapError((error) =>
+        Effect.logWarning("Could not preview role guidelines.", { error }),
+      ),
+      Effect.option,
+    );
+    return {
+      action: "get",
+      rootThreadId,
+      entry: guidelineDetail(rows, slug),
+      ...(Option.isSome(preview) ? { preview: preview.value } : {}),
+    } satisfies OrchGuidelinesResult;
+  }
+  if (input.action === "set") {
+    if (
+      input.scope === undefined ||
+      input.text === undefined ||
+      input.expectedRevision === undefined
+    ) {
+      return yield* invalidRequest(
+        'set requires scope, text (use "" to clear), and expectedRevision from list or get.',
+      );
+    }
+    const written = yield* saveRoleGuideline(input.scope === "global" ? null : root, slug, {
+      text: input.text,
+      expectedRevision: input.expectedRevision,
+    });
+    const entry = yield* reread;
+    return {
+      action: "set",
+      rootThreadId,
+      written: { scope: input.scope, slug, bytes: written.bytes, revision: written.revision },
+      ...(Option.isSome(entry) ? { entry: entry.value } : {}),
+    } satisfies OrchGuidelinesResult;
+  }
+  if (input.scope === "root") {
+    return yield* invalidRequest(
+      'reset_default restores the global default; to clear this tree\'s override call set with scope "root" and text "".',
+    );
+  }
+  if (input.expectedRevision === undefined) {
+    return yield* invalidRequest(
+      "reset_default requires expectedRevision (the global revision from list or get).",
+    );
+  }
+  const defaultText = defaultRoleGuideline(slug);
+  if (defaultText === null) {
+    return yield* invalidRequest(
+      `Role ${slug} has no built-in default (*, implementer, tester, speccer, reviewer, lead, researcher).`,
+    );
+  }
+  const written = yield* saveRoleGuideline(null, slug, {
+    text: defaultText,
+    expectedRevision: input.expectedRevision,
+  });
+  const entry = yield* reread;
+  return {
+    action: "reset_default",
+    rootThreadId,
+    written: { scope: "global", slug, bytes: written.bytes, revision: written.revision },
+    ...(Option.isSome(entry) ? { entry: entry.value } : {}),
+  } satisfies OrchGuidelinesResult;
+}, Effect.mapError(asFailure));
+
+const isGuidelinesRead = (input: OrchGuidelinesInput): boolean =>
+  input.action === "list" || input.action === "get";
+
+const isGlobalGuidelinesWrite = (input: OrchGuidelinesInput): boolean =>
+  (input.action === "set" && input.scope === "global") ||
+  (input.action === "reset_default" && input.scope !== "root");
+
 export const rolesHandlersLayer = McpToolAccess.toLayer(OrchRolesToolkit, {
   t3_orch_roles: McpToolAccess.readsAsCaller(handleRoles),
   t3_orch_delegate: McpToolAccess.actsAsCaller(handleDelegate),
+  t3_orch_guidelines: McpToolAccess.either(
+    isGuidelinesRead,
+    McpToolAccess.readsAsCaller(handleGuidelines),
+    McpToolAccess.either(
+      isGlobalGuidelinesWrite,
+      McpToolAccess.writesEnvironment((input: OrchGuidelinesInput) => handleGuidelines(input)),
+      McpToolAccess.actsAsCaller(handleGuidelines),
+    ),
+  ),
 });

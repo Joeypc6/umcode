@@ -64,6 +64,7 @@ const EXPECTED: Readonly<Record<string, readonly [boolean, boolean, boolean, boo
   t3_pending_request: [true, true, true, false],
   t3_orch_question: [true, true, true, false],
   t3_orch_send: [true, true, true, false],
+  t3_orch_guidelines: [true, true, true, false],
   t3_orch_ask_parent: [false, true, true, true],
   t3_todos: [true, true, true, true],
   t3_thread_read: [true, true, true, true],

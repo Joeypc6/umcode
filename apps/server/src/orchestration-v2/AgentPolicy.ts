@@ -50,7 +50,8 @@ export const TOOL_TIERS: Readonly<Record<string, Tier>> = Object.fromEntries([
   ...tiers(
     "delegators",
     `t3_orch_delegate t3_orch_roles delegate_task orchestrator_capabilities t3_orch_plan task_cancel
-    task_status t3_workflow_stop t3_orch_tree t3_pending_request t3_orch_send t3_orch_question`,
+    task_status t3_workflow_stop t3_orch_tree t3_pending_request t3_orch_send t3_orch_question
+    t3_orch_guidelines`,
   ),
   ...tiers("belowRoot", "t3_orch_ask_parent"),
   ...tiers("askUser", "request_secret"),
