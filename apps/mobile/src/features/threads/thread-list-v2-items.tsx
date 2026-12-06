@@ -27,6 +27,11 @@ import {
 } from "@t3tools/client-runtime/state/models";
 import { type EnvironmentId, type EnvironmentMachineKind } from "@t3tools/contracts";
 import { toServerClock } from "@t3tools/client-runtime/clock";
+import {
+  presentBackgroundWorkBadge,
+  type BackgroundWorkBadge,
+  type BackgroundWorkKind,
+} from "@t3tools/client-runtime/state/thread-execution";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 import { canSnooze, type SnoozePreset } from "@t3tools/client-runtime/state/thread-settled";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
@@ -1588,7 +1593,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           earlier: providerStack.slice(0, -1),
         }
       : null,
-    subagents: thread.pendingBackgroundTasks.filter((task) => task.kind === "subagent").length,
+    backgroundWork: presentBackgroundWorkBadge(thread.pendingBackgroundTasks, m),
     timeLabel,
     metrics,
     tone: {
@@ -1915,8 +1920,8 @@ export interface ThreadRowItemContent {
     /** Providers the thread was handed off from, oldest first. */
     readonly earlier?: ReadonlyArray<ThreadListProvider>;
   } | null;
-  /** Subagents the thread is running. */
-  readonly subagents: number;
+  /** The background work the thread is running, or null when it runs none. */
+  readonly backgroundWork: BackgroundWorkBadge | null;
   readonly timeLabel: string;
   readonly metrics: ThreadRowMetrics;
   readonly tone: {
@@ -2093,10 +2098,18 @@ export function threadRowItemNode(
         </View>
       ) : null;
     case "subagents":
-      return content.subagents > 0 ? (
-        <View className="flex-row items-center gap-1">
-          <SymbolView name="person.2" size={12} tintColorClassName={tone.icon} />
-          <Text className={cn("font-mono text-xs", tone.text)}>{content.subagents}</Text>
+      return content.backgroundWork !== null ? (
+        <View
+          accessible
+          accessibilityLabel={content.backgroundWork.label}
+          className="flex-row items-center gap-1"
+        >
+          <SymbolView
+            name={BACKGROUND_WORK_SYMBOL[content.backgroundWork.kind]}
+            size={12}
+            tintColorClassName={tone.icon}
+          />
+          <Text className={cn("font-mono text-xs", tone.text)}>{content.backgroundWork.count}</Text>
         </View>
       ) : null;
     case "time":
@@ -2109,6 +2122,13 @@ export function threadRowItemNode(
       return null;
   }
 }
+
+const BACKGROUND_WORK_SYMBOL = {
+  subagent: "person.2",
+  monitor: "clock",
+  command: "terminal",
+  background_task: "terminal",
+} as const satisfies Record<BackgroundWorkKind, AppSymbolName>;
 
 const isTextItem = (token: SidebarRowToken) =>
   token.id === "title" ||

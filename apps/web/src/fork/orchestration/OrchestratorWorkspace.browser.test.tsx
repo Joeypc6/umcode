@@ -184,6 +184,7 @@ interface Stub {
   plan: PlanView | undefined;
   pushModes: (event: object) => void;
   pushPlanChanged: () => void;
+  pushTreeChanged: () => void;
 }
 
 const json = (status: number, body: unknown) =>
@@ -198,6 +199,19 @@ const encoder = new TextEncoder();
 let modesController: ReadableStreamDefaultController<Uint8Array> | undefined;
 let opsControllers: Array<ReadableStreamDefaultController<Uint8Array>> = [];
 let sequence = 0;
+
+function pushChanged(section: "plan" | "tree") {
+  const frame = encoder.encode(
+    `data: ${JSON.stringify({ type: "changed", sections: [section] })}\n\n`,
+  );
+  for (const controller of opsControllers) {
+    try {
+      controller.enqueue(frame);
+    } catch {
+      // Closed controller from an unmounted subscription.
+    }
+  }
+}
 
 function installStub(rootId: string): Stub & Disposable {
   const stub: Stub = {
@@ -268,18 +282,8 @@ function installStub(rootId: string): Stub & Disposable {
     plan: undefined,
     pushModes: (event) =>
       modesController?.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`)),
-    pushPlanChanged: () => {
-      const frame = encoder.encode(
-        `data: ${JSON.stringify({ type: "changed", sections: ["plan"] })}\n\n`,
-      );
-      for (const controller of opsControllers) {
-        try {
-          controller.enqueue(frame);
-        } catch {
-          // Closed controller from an unmounted subscription.
-        }
-      }
-    },
+    pushPlanChanged: () => pushChanged("plan"),
+    pushTreeChanged: () => pushChanged("tree"),
   };
   opsControllers = [];
   current = stub;
@@ -796,6 +800,54 @@ describe("OrchestratorWorkspace", () => {
     await expect
       .poll(() => document.querySelector(`[data-umcode-agent-pane="${rootId}-lead-1"]`))
       .not.toBeNull();
+  });
+
+  it("shows still-running background work on a Done card and its pane until it ends", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    const lead = `${rootId}-lead-1`;
+    const withBackground = (count: number) => [
+      treeNode(rootId, null, 0, {
+        title: "Workspace Root",
+        status: "idle",
+        activeBackground: count,
+      }),
+      treeNode(lead, rootId, 1, {
+        title: "Lead One",
+        status: "completed",
+        taskId: "task-lead-1",
+        activeBackground: count,
+      }),
+    ];
+    stub.tree = withBackground(2);
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    const badge = (threadId: string) =>
+      document.querySelector(`[data-umcode-tree-node="${threadId}"] [data-umcode-tree-background]`);
+    await expect.poll(() => badge(lead)).not.toBeNull();
+    expect(badge(lead)?.textContent).toBe("2 bg");
+    expect(badge(rootId)?.textContent).toBe("2 bg");
+    expect(
+      document.querySelector(`[data-umcode-tree-node="${lead}"] [data-umcode-tree-status]`)
+        ?.textContent,
+    ).toBe("Done");
+    expect(page.getByRole("button", { name: "Stop Lead One" }).elements()).toHaveLength(0);
+
+    await userEvent.click(page.getByRole("button", { name: "Lead One", exact: true }));
+    await expect
+      .poll(() =>
+        document.querySelector(`[data-umcode-agent-pane="${lead}"] [data-umcode-pane-background]`),
+      )
+      .not.toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Back to Tree" }));
+    await expect.poll(() => badge(lead)).not.toBeNull();
+
+    stub.tree = withBackground(0);
+    stub.pushTreeChanged();
+    await expect.poll(() => badge(lead)).toBeNull();
+    expect(badge(rootId)).toBeNull();
   });
 
   it("stops an agent through the cancel route and keeps Stop usable after a failure", async () => {

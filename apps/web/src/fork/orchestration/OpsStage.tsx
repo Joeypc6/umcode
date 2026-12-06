@@ -365,6 +365,7 @@ function AgentPaneCard({
   const paneRef = scopeThreadRef(root.environmentId, pane.threadId as ThreadId);
   const accent = pane.role === null ? "var(--border)" : ROLE_TINT_COLOR[pane.role.tint];
   const attention = needsAttentionTreeNode(pane);
+  const backgroundLabel = `${pane.activeBackground} background ${pane.activeBackground === 1 ? "task" : "tasks"} still running`;
   const titleOf = (threadId: string) =>
     tree.find((node) => node.threadId === threadId)?.title ?? "Agent";
 
@@ -384,6 +385,19 @@ function AgentPaneCard({
         <span className="hidden shrink-0 @[280px]:inline">
           <QuestionsFromChildrenChip node={pane} tree={tree} onFocusAsker={onFocusAsker} />
         </span>
+        {pane.activeBackground > 0 ? (
+          <span className="hidden shrink-0 @[260px]:inline">
+            <SharedTooltipTrigger
+              render={<span tabIndex={0} aria-label={backgroundLabel} className="inline-flex" />}
+              side="bottom"
+              label={backgroundLabel}
+            >
+              <Badge size="sm" variant="info" data-umcode-pane-background>
+                {pane.activeBackground} bg
+              </Badge>
+            </SharedTooltipTrigger>
+          </span>
+        ) : null}
         {pane.role === null ? null : (
           <span className="hidden shrink-0 @[320px]:inline">
             <Badge size="sm" variant="outline">

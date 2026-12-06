@@ -2565,7 +2565,7 @@
   "cf8ae88059c0f90f": "Pull request",
   "aa9d6b9fc5e5238a": "Tickets associés",
   "f6ee86dff72ea9ff": "Fournisseur",
-  "bbb06b41a032f146": "Sous-agents en cours",
+  "46b8051a211a980b": "Travail en arrière-plan en cours",
   "62d0b7045746d0a3": "Heure et statut",
   "064952735a6b1186": "Espace",
   "df4fdf30955a7955": "Compactage avant l’expiration du cache…",
@@ -21082,16 +21082,6 @@
     ]
   ],
   "5d951bbad16901a1": "Épinglés",
-  "c44f94c59e5d5430": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [0, " sous-agent en cours"],
-        "other": [0, " sous-agents en cours"]
-      }
-    ]
-  ],
   "4eee0e126aaba815": "Ignorer la notification Réveillé",
   "2e39e8c8279662d7": "Réveiller le fil maintenant",
   "a8f30f631e2b010e": "En attente de synchronisation avec son environnement",

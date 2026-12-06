@@ -247,9 +247,7 @@ export function OrchestratorWorkspace({
   const [stoppingAll, setStoppingAll] = useState(false);
   const stopAllVisible =
     ops !== undefined &&
-    (ops.tree.some((n) => isActiveTreeNode(n) || n.activeBackground > 0) ||
-      ops.summary.activeScripts > 0 ||
-      ops.summary.active > 0);
+    (ops.tree.some(isActiveTreeNode) || ops.summary.activeScripts > 0 || ops.summary.active > 0);
   const stopAll = async () => {
     setStoppingAll(true);
     const result = await stopAllNow({

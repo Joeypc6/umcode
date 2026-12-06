@@ -31,6 +31,7 @@ import {
   backgroundWorkHoldsCompletion,
   backgroundWorkParksThread,
   derivePendingBackgroundWork,
+  isPullRequestWatchTask,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
   DEFAULT_VARIANT_CHOICE_ID,
@@ -649,7 +650,7 @@ export function threadRuntimeHasInterruptibleRun(
   );
 }
 
-type BackgroundWorkKind = OrchestrationV2PendingBackgroundTask["kind"];
+export type BackgroundWorkKind = OrchestrationV2PendingBackgroundTask["kind"];
 
 const BACKGROUND_WORK_KINDS: Record<
   BackgroundWorkKind,
@@ -850,6 +851,26 @@ export function presentPendingBackgroundWork(
     items,
     waiting,
   };
+}
+
+export interface BackgroundWorkBadge {
+  readonly count: number;
+  readonly kind: BackgroundWorkKind;
+  readonly label: string;
+}
+
+export function presentBackgroundWorkBadge(
+  tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
+  resolve: M = mFallback,
+): BackgroundWorkBadge | null {
+  const presentation = presentPendingBackgroundWork(
+    tasks.filter((task) => !isPullRequestWatchTask(task)),
+    resolve,
+  );
+  const [first] = presentation?.items ?? [];
+  return presentation === null || first === undefined
+    ? null
+    : { count: presentation.items.length, kind: first.kind, label: presentation.title };
 }
 
 function backgroundWorkSingleTitle(kind: BackgroundWorkKind, waiting: boolean, resolve: M): string {

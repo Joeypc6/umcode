@@ -27,6 +27,7 @@ import {
   formatWorkingDurationLabel,
   resolveThreadProviderStack,
 } from "@t3tools/client-runtime/state/models";
+import { presentBackgroundWorkBadge } from "@t3tools/client-runtime/state/thread-execution";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import {
@@ -73,7 +74,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import { msg, T, useGT, useMessages, Var, plural, part, n } from "gt-react";
+import { msg, T, useGT, useMessages, Var, plural, part } from "gt-react";
 
 import type { MessageResolver } from "../../i18n/messages";
 
@@ -1460,33 +1461,30 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     />
   );
   const activityTime = <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />;
-  const runningSubagents = thread.pendingBackgroundTasks.filter(
-    (task) => task.kind === "subagent",
-  ).length;
-  const subagentsLabel = gt`${plural(
-    { count: runningSubagents },
-    {
-      one: part`${n} subagent running`,
-      other: part`${n} subagents running`,
-    },
-  )}`;
-  const subagentsBadge =
-    runningSubagents > 0 ? (
+  const backgroundWork = presentBackgroundWorkBadge(thread.pendingBackgroundTasks, messages);
+  const BackgroundWorkIcon =
+    backgroundWork?.kind === "subagent"
+      ? BotIcon
+      : backgroundWork?.kind === "monitor"
+        ? ClockIcon
+        : TerminalIcon;
+  const backgroundWorkBadge =
+    backgroundWork === null ? null : (
       <SharedTooltipTrigger
         render={
           <span
             role="img"
-            aria-label={subagentsLabel}
+            aria-label={backgroundWork.label}
             className="inline-flex shrink-0 items-center gap-1 text-secondary-label text-xs"
           />
         }
         side="top"
-        label={subagentsLabel}
+        label={backgroundWork.label}
       >
-        <BotIcon aria-hidden className="size-3.5 shrink-0 text-icon-muted" />
-        {runningSubagents}
+        <BackgroundWorkIcon aria-hidden className="size-3.5 shrink-0 text-icon-muted" />
+        {backgroundWork.count}
       </SharedTooltipTrigger>
-    ) : null;
+    );
   // The status takes the time's place, wherever the layout puts the time.
   const statusNode = pendingSync ? (
     <PendingSyncLabel />
@@ -1587,7 +1585,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       case "terminals":
         return runningTerminalIds.length > 0 ? terminalStatusIcon : null;
       case "subagents":
-        return subagentsBadge;
+        return backgroundWorkBadge;
       case "pullRequest":
         return prBadge;
       case "issues":

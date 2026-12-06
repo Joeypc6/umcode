@@ -3190,7 +3190,7 @@
   "cf8ae88059c0f90f": "Pull request",
   "aa9d6b9fc5e5238a": "Powiązane zgłoszenia",
   "f6ee86dff72ea9ff": "Dostawca",
-  "bbb06b41a032f146": "Działające podagenty",
+  "46b8051a211a980b": "Działające zadania w tle",
   "62d0b7045746d0a3": "Czas i status",
   "064952735a6b1186": "Odstęp",
   "df4fdf30955a7955": "Kompaktowanie przed wygaśnięciem cache…",
@@ -22511,18 +22511,6 @@
     ]
   ],
   "5d951bbad16901a1": "Przypięty",
-  "c44f94c59e5d5430": [
-    [
-      "count",
-      "plural",
-      {
-        "few": [0, " podagenty działają"],
-        "many": [0, " podagentów działa"],
-        "one": [0, " podagent działa"],
-        "other": [0, " podagenta działa"]
-      }
-    ]
-  ],
   "4eee0e126aaba815": "Ukryj powiadomienie o obudzeniu",
   "2e39e8c8279662d7": "Obudź wątek teraz",
   "a8f30f631e2b010e": "Oczekiwanie na synchronizację ze swoim środowiskiem",

@@ -18,7 +18,7 @@ export const SIDEBAR_ROW_ITEMS = [
     id: "agents",
     label: msg({ context: "the AI provider running a thread, shown as its logo" })`Provider`,
   },
-  { id: "subagents", label: msg("Running subagents") },
+  { id: "subagents", label: msg("Running background work") },
   // A thread's status, such as Working or Done, shows in the time's place.
   {
     id: "time",
@@ -75,7 +75,7 @@ type DefaultStoredLayout = Readonly<Record<SidebarRowLine, ReadonlyArray<string>
 
 // Stored as "id" or "id:form". Spacers may repeat; every other item appears once.
 // The card as it looked before rows could be arranged, so nobody's sidebar changes until they edit
-// it. Running subagents is new; it only shows while a thread runs some.
+// it. Running background work is new; it only shows while a thread runs some.
 const DEFAULT_STORED_LAYOUT: DefaultStoredLayout = {
   top: ["projectIcon", "projectName", "spacer", "time"],
   middle: ["title"],

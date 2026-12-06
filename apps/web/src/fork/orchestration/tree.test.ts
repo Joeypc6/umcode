@@ -215,6 +215,19 @@ describe("viewAgentTree", () => {
     expect(result.totals.stopped).toBe(2);
   });
 
+  it("keeps a done agent under Active only while its background work runs", () => {
+    const withBackground = (count: number) =>
+      history.map((entry) =>
+        entry.threadId === "lead-done" ? { ...entry, activeBackground: count } : entry,
+      );
+    const running = view(withBackground(2));
+    expect(keys(running.root)).toEqual(["root", "lead-live", "lead-done"]);
+    expect(running.totals.active).toBe(2);
+    const ended = view(withBackground(0));
+    expect(keys(ended.root)).not.toContain("lead-done");
+    expect(ended.totals.active).toBe(1);
+  });
+
   it("keeps the whole ancestor chain of a live agent under done parents", () => {
     const nodes = history.map((entry) =>
       entry.threadId === "mid-done" ? { ...entry, status: "working" as const } : entry,

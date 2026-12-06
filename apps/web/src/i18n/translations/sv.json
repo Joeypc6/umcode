@@ -2557,7 +2557,7 @@
   "cf8ae88059c0f90f": "Pull request",
   "aa9d6b9fc5e5238a": "Länkade ärenden",
   "f6ee86dff72ea9ff": "Leverantör",
-  "bbb06b41a032f146": "Körande subagenter",
+  "46b8051a211a980b": "Pågående bakgrundsarbete",
   "62d0b7045746d0a3": "Tid och status",
   "064952735a6b1186": "Mellanrum",
   "df4fdf30955a7955": "Komprimerar innan cachen går ut…",
@@ -20873,16 +20873,6 @@
     ]
   ],
   "5d951bbad16901a1": "Fäst",
-  "c44f94c59e5d5430": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [0, " subagent körs"],
-        "other": [0, " subagenter körs"]
-      }
-    ]
-  ],
   "4eee0e126aaba815": "Stäng aviseringen Väckt",
   "2e39e8c8279662d7": "Väck tråden nu",
   "a8f30f631e2b010e": "Väntar på synkronisering med sin miljö",

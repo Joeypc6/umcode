@@ -9,6 +9,8 @@ import {
   type DeckPrefs,
   DEFAULT_DECK_PREFS,
   formatRelativeTime,
+  isActiveTreeNode,
+  isWorkingTreeNode,
   pinLatest,
   readDeckPrefs,
   requestDiffHandoff,
@@ -47,6 +49,27 @@ const node = (id: string, over: Partial<TreeNode> = {}): TreeNode => ({
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe("isWorkingTreeNode and isActiveTreeNode", () => {
+  it.each([
+    ["starting", 0, true, true],
+    ["working", 0, true, true],
+    ["waiting", 0, true, true],
+    ["input", 0, true, true],
+    ["completed", 0, false, false],
+    ["completed", 2, false, true],
+    ["failed", 0, false, false],
+    ["failed", 1, false, true],
+    ["interrupted", 1, false, true],
+    ["cancelled", 0, false, false],
+    ["idle", 0, false, false],
+    ["idle", 3, false, true],
+  ] as const)("%s with %i background tasks", (status, activeBackground, working, active) => {
+    const entry = node("n", { status, activeBackground });
+    expect(isWorkingTreeNode(entry)).toBe(working);
+    expect(isActiveTreeNode(entry)).toBe(active);
+  });
 });
 
 describe("splitterBounds", () => {

@@ -16,6 +16,7 @@ import {
   type SidebarRowLayout,
   type SidebarRowToken,
 } from "@t3tools/client-runtime/thread-row-layout";
+import { presentBackgroundWorkBadge } from "@t3tools/client-runtime/state/thread-execution";
 import { EnvironmentId, ProviderDriverKind } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { useGT, useMessages } from "gt-react-native";
@@ -97,7 +98,13 @@ function useSampleContent() {
       iconUrl: null,
       nameLabel: null,
     },
-    subagents: 2,
+    backgroundWork: presentBackgroundWorkBadge(
+      [
+        { taskId: "sample-1", kind: "subagent" },
+        { taskId: "sample-2", kind: "subagent" },
+      ],
+      m,
+    ),
     timeLabel: relativeTime(new Date(SAMPLE_NOW - 3 * HOUR).toISOString(), SAMPLE_NOW, m),
     metrics,
     tone: {
@@ -116,7 +123,7 @@ function useSampleContent() {
     pr: null,
     environmentLabel: null,
     agents: null,
-    subagents: 0,
+    backgroundWork: null,
     timeLabel: relativeTime(new Date(SAMPLE_NOW - 48 * HOUR).toISOString(), SAMPLE_NOW, m),
   };
   const done: ThreadRowItemContent = {
@@ -124,7 +131,7 @@ function useSampleContent() {
     title: gt({ context: "sample thread title" })`Fix the flaky deploy check`,
     issues: undefined,
     pr: null,
-    subagents: 0,
+    backgroundWork: null,
     timeLabel: relativeTime(new Date(SAMPLE_NOW - 26 * HOUR).toISOString(), SAMPLE_NOW, m),
   };
   const statusOf = (

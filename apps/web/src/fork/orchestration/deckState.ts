@@ -80,14 +80,14 @@ export function writeDeckPrefs(rootThreadId: string, prefs: DeckPrefs): void {
   }
 }
 
-export function isActiveTreeNode(node: TreeNode): boolean {
-  return (
-    node.status === "starting" ||
-    node.status === "working" ||
-    node.status === "waiting" ||
-    node.status === "input"
-  );
-}
+export const isWorkingTreeNode = (node: TreeNode): boolean =>
+  node.status === "starting" ||
+  node.status === "working" ||
+  node.status === "waiting" ||
+  node.status === "input";
+
+export const isActiveTreeNode = (node: TreeNode): boolean =>
+  isWorkingTreeNode(node) || node.activeBackground > 0;
 
 export const isStoppedTreeNode = (node: TreeNode): boolean =>
   node.status === "cancelled" || node.status === "interrupted";

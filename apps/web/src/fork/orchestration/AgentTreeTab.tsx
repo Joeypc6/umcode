@@ -42,6 +42,7 @@ import {
   formatRelativeTime,
   isActiveTreeNode,
   isStoppedTreeNode,
+  isWorkingTreeNode,
   needsAttentionTreeNode,
 } from "./deckState";
 import { flagLabel } from "./holds";
@@ -640,10 +641,11 @@ function AgentNodeCard({
         ? "var(--border)"
         : ROLE_TINT_COLOR[node.role.tint];
   const active = isActiveTreeNode(node);
-  const rel = formatRelativeTime(active ? node.startedAt : (node.endedAt ?? node.startedAt));
+  const working = isWorkingTreeNode(node);
+  const rel = formatRelativeTime(working ? node.startedAt : (node.endedAt ?? node.startedAt));
   const stoppable =
-    node.kind !== "script_worker" &&
-    (isRoot ? active || node.activeBackground > 0 : active && node.taskId !== null);
+    node.kind !== "script_worker" && (isRoot ? active : working && node.taskId !== null);
+  const backgroundLabel = `${node.activeBackground} background ${node.activeBackground === 1 ? "task" : "tasks"} still running`;
   const resumable = node.kind !== "script_worker" && !stoppable && isStoppedTreeNode(node);
   const stopBusy = stopping.has(node.threadId);
   const resumeBusy = resuming.has(node.threadId);
@@ -698,7 +700,7 @@ function AgentNodeCard({
           <span>· {formatTokens(node.tokens)}</span>
           {rel === null ? null : (
             <span className="ml-auto shrink-0">
-              {active ? rel : rel === "now" ? "just now" : `${rel} ago`}
+              {working ? rel : rel === "now" ? "just now" : `${rel} ago`}
             </span>
           )}
         </div>
@@ -730,6 +732,23 @@ function AgentNodeCard({
             >
               <Badge size="sm" variant="warning" data-umcode-tree-flags>
                 {flagCount} {flagCount === 1 ? "flag" : "flags"}
+              </Badge>
+            </SharedTooltipTrigger>
+          ) : null}
+          {node.activeBackground > 0 ? (
+            <SharedTooltipTrigger
+              render={
+                <span
+                  tabIndex={0}
+                  aria-label={backgroundLabel}
+                  className="inline-flex shrink-0 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                />
+              }
+              side="bottom"
+              label={backgroundLabel}
+            >
+              <Badge size="sm" variant="info" data-umcode-tree-background>
+                {node.activeBackground} bg
               </Badge>
             </SharedTooltipTrigger>
           ) : null}

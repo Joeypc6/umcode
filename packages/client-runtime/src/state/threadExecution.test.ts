@@ -39,6 +39,7 @@ import {
   formatProviderSubagentStatus,
   formatSubagentEffort,
   isBackgroundWorkStopPending,
+  presentBackgroundWorkBadge,
   presentPendingBackgroundWork,
   presentProviderGoal,
   presentRunStop,
@@ -1048,6 +1049,41 @@ describe("presentPendingBackgroundWork", () => {
       },
     ]);
     expect(presentation?.items[0]?.label).toBe("mv a.ts b.ts\ncat > b.ts <<'EOF'\nexport {};\nEOF");
+  });
+});
+
+describe("presentBackgroundWorkBadge", () => {
+  it("is null without work", () => {
+    expect(presentBackgroundWorkBadge([])).toBeNull();
+  });
+
+  it("badges a command by its script", () => {
+    expect(
+      presentBackgroundWorkBadge([{ taskId: "c1", kind: "command", description: "npm test" }]),
+    ).toEqual({ count: 1, kind: "command", label: "Running · npm test" });
+  });
+
+  it("says Waiting for an awaited task", () => {
+    expect(
+      presentBackgroundWorkBadge([
+        { taskId: "c1", kind: "command", description: "npm test", awaited: true },
+      ]),
+    ).toEqual({ count: 1, kind: "command", label: "Waiting · npm test" });
+  });
+
+  it("leads with the subagent, counts every kind and waits on it", () => {
+    expect(
+      presentBackgroundWorkBadge([
+        { taskId: "c1", kind: "command", description: "npm test" },
+        { taskId: "s1", kind: "subagent" },
+      ]),
+    ).toEqual({ count: 2, kind: "subagent", label: "Waiting on 1 subagent and 1 command" });
+  });
+
+  it("ignores a pull request watch", () => {
+    expect(
+      presentBackgroundWorkBadge([{ taskId: "pull-request-watch:1", kind: "monitor" }]),
+    ).toBeNull();
   });
 });
 

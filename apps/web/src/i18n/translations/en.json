@@ -2520,7 +2520,7 @@
   "cf8ae88059c0f90f": "Pull request",
   "aa9d6b9fc5e5238a": "Linked issues",
   "f6ee86dff72ea9ff": "Provider",
-  "bbb06b41a032f146": "Running subagents",
+  "46b8051a211a980b": "Running background work",
   "62d0b7045746d0a3": "Time and status",
   "064952735a6b1186": "Spacer",
   "df4fdf30955a7955": "Compacting before the cache expires…",
@@ -20703,16 +20703,6 @@
     ]
   ],
   "5d951bbad16901a1": "Pinned",
-  "c44f94c59e5d5430": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [0, " subagent running"],
-        "other": [0, " subagents running"]
-      }
-    ]
-  ],
   "4eee0e126aaba815": "Dismiss Woke notification",
   "2e39e8c8279662d7": "Wake thread now",
   "a8f30f631e2b010e": "Waiting to sync with its environment",
