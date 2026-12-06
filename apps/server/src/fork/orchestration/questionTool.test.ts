@@ -45,8 +45,20 @@ const setup = Effect.gen(function* () {
   resetWaitersForTests();
   yield* member(LEAD, ROOT, ROOT, { depth: 1, taskId: "task-lead" });
   yield* member(WORKER, LEAD, ROOT, { depth: 2, taskId: "task-worker" });
-  putMember(LEAD, { rootThreadId: ROOT, depth: 1, kind: "subagent", parentThreadId: ROOT });
-  putMember(WORKER, { rootThreadId: ROOT, depth: 2, kind: "subagent", parentThreadId: LEAD });
+  putMember(LEAD, {
+    rootThreadId: ROOT,
+    depth: 1,
+    kind: "subagent",
+    parentThreadId: ROOT,
+    roleSlug: null,
+  });
+  putMember(WORKER, {
+    rootThreadId: ROOT,
+    depth: 2,
+    kind: "subagent",
+    parentThreadId: LEAD,
+    roleSlug: null,
+  });
 });
 
 const world = () =>

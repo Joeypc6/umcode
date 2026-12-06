@@ -183,6 +183,8 @@ it.effect(
         parentThreadId: "root",
         depth: 1,
         kind: "subagent",
+        roleSlug: "lead",
+        roleSource: "orch_delegate",
         source: "delegate",
       });
       putMember("lead", {
@@ -190,6 +192,7 @@ it.effect(
         depth: 1,
         kind: "subagent",
         parentThreadId: "root",
+        roleSlug: "lead",
       });
       const parentWaits = yield* Deferred.make<void>();
       const parent = yield* forkDelegate(scopeOf("root"), input({ mode: "wait" }), () =>
@@ -588,5 +591,77 @@ it.effect("delegates without guidelines when the guideline read fails", () => {
     expect(delegated.result.taskId).toBe("task-1");
     expect(delegated.guidelines).toBeNull();
     expect(seen[0]!.task.startsWith("Do the thing")).toBe(true);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+const asMember = (threadId: string, roleSlug: string | null) =>
+  putMember(threadId, {
+    rootThreadId: "root",
+    depth: 1,
+    kind: "subagent",
+    parentThreadId: "root",
+    roleSlug,
+  });
+
+it.effect(
+  "refuses a worker role, a role-less member and a workflow worker, reserving nothing",
+  () => {
+    const fake = world();
+    for (const id of ["worker", "plain"]) fake.child("root", id, `task-${id}`);
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      asMember("worker", "implementer");
+      asMember("plain", null);
+      const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+      const refusal = (threadId: string) =>
+        delegateRouted(scopeOf(threadId), input(), runWith(seen)).pipe(
+          Effect.flip,
+          Effect.map((error) => error.message),
+        );
+      expect(yield* refusal("worker")).toContain("Your role (implementer) does not delegate");
+      expect(yield* refusal("plain")).toContain("You have no role");
+      expect(seen).toHaveLength(0);
+      expect(yield* store.liveReservations("root")).toHaveLength(0);
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "lets a role-less member delegate once the root allows it, and says so in the brief",
+  () => {
+    const fake = world();
+    fake.child("root", "plain", "task-plain");
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      asMember("plain", null);
+      const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+      const mode = yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      applyMode(mode);
+      const refused = yield* delegateRouted(scopeOf("plain"), input(), runWith(seen)).pipe(
+        Effect.flip,
+      );
+      expect(refused.message).toContain("You have no role");
+      const on = yield* store.putMode(
+        "root",
+        { enabled: true, unassignedCanDelegate: true, source: "owner" },
+        mode.revision,
+      );
+      applyMode(on);
+      yield* delegateRouted(scopeOf("plain"), input(), runWith(seen));
+      expect(seen[0]!.task).toContain(
+        "[Umcode orchestration: you are depth 2 of 3. You may delegate",
+      );
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect("tells a delegated worker role and a role-less child that they may not delegate", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    yield* delegateRouted(scopeOf("root"), input({ role: "implementation" }), runWith(seen));
+    yield* delegateRouted(scopeOf("root"), input({ role: "general" }), runWith(seen));
+    expect(seen[0]!.task).toContain("You may not delegate sub-tasks");
+    expect(seen[1]!.task).toContain("You may not delegate sub-tasks");
   }).pipe(Effect.provide(env(fake)));
 });

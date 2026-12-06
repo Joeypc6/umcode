@@ -371,6 +371,7 @@ describe("channels and history", () => {
           rootThreadId: ROOT,
           depth: 1,
           kind: "subagent",
+          roleSlug: null,
           parentThreadId: ROOT,
         });
         const channels = yield* client.get(

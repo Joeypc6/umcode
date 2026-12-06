@@ -129,6 +129,7 @@ const role = (slug: string, label: string, over: Record<string, unknown> = {}) =
     rootRevision: 3,
     maxConcurrent: null,
     poolName: null,
+    canDelegate: false,
     sortKey: 0,
     revision: 7,
     guidelines: { bytes: 0, sources: [], revision: 0 },
@@ -282,6 +283,7 @@ const mode = (id: string) => ({
   maxActive: 24,
   quietAfterMs: 540_000,
   scriptsForLeads: true,
+  unassignedCanDelegate: false,
 });
 
 function install(over: Partial<Stub> = {}): Stub & Disposable {
@@ -903,6 +905,9 @@ describe("roles view", () => {
     );
     await userEvent.fill(form.getByLabelText("Max concurrent"), "3");
     await userEvent.fill(form.getByLabelText("Pool name"), "gpu");
+    await act(() =>
+      (form.getByRole("switch", { name: "Can delegate" }).element() as HTMLElement).click(),
+    );
     await expect.element(create).toBeEnabled();
     await act(() => (create.element() as HTMLElement).click());
     await expect.poll(() => lastCall(stub)?.path).toBe("/roles/docs-writer");
@@ -917,6 +922,7 @@ describe("roles view", () => {
         chain: [],
         maxConcurrent: 3,
         poolName: "gpu",
+        canDelegate: true,
         expectedRevision: 0,
       },
     });
@@ -936,6 +942,24 @@ describe("roles view", () => {
       maxConcurrent: 4,
       expectedRevision: 7,
     });
+    expect(lastCall(stub)?.body).not.toHaveProperty("poolName");
+    expect(lastCall(stub)?.body).not.toHaveProperty("canDelegate");
+  });
+
+  it("saves only canDelegate when the toggle changes", async () => {
+    const { stub, screen } = await openRoles();
+    using _s = stub;
+    await using _m = screen;
+    await clickButton("Limits for Reviewer");
+    const toggle = page.getByRole("switch", { name: "Can delegate, Reviewer" });
+    await act(() => (toggle.element() as HTMLElement).click());
+    await expect.poll(() => lastCall(stub)?.path).toBe("/roles/reviewer");
+    expect(lastCall(stub)?.body).toMatchObject({
+      chain: [entry("cursor")],
+      canDelegate: true,
+      expectedRevision: 7,
+    });
+    expect(lastCall(stub)?.body).not.toHaveProperty("maxConcurrent");
     expect(lastCall(stub)?.body).not.toHaveProperty("poolName");
   });
 

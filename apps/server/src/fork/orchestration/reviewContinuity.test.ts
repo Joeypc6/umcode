@@ -11,6 +11,8 @@ import * as Layer from "effect/Layer";
 
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import { delegateRouted, forkDelegate } from "./delegate.ts";
+import { makeAgentPolicy } from "@t3tools/provider-core/server/agentPolicy";
+import { t3CodeOrchestrationSections } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { memberNote, NOTE_MAX_BYTES, rootNote } from "./instructions.ts";
 import { putMember } from "./membershipCache.ts";
 import {
@@ -134,21 +136,30 @@ it("writes the re-check header with and without heads", () => {
   ).toBe("[Plan p1 node rv, re-check round 2]");
 });
 
-it("keeps the review-rounds line in both notes and under the byte budget", () => {
+it("keeps the review-rounds rule in the system instructions, not in the fork notes", () => {
+  const encoder = new TextEncoder();
   const widest = rootNote({
     maxDepth: 4,
     maxActive: 64,
     achatIdentity: `@${"n".repeat(200)}/${"x".repeat(200)}`,
   });
-  const encoder = new TextEncoder();
-  expect(widest).toContain("Review rounds:");
-  expect(widest).toContain("t3_thread_send");
-  expect(widest).toContain("freshReview");
   expect(encoder.encode(widest).length).toBeLessThan(NOTE_MAX_BYTES);
-  const lead = memberNote({ depth: 1, maxDepth: 3, rootLink: "[root](https://example.test/t/1)" });
-  expect(lead).toContain("Review rounds:");
-  expect(encoder.encode(lead).length).toBeLessThan(NOTE_MAX_BYTES);
-  expect(memberNote({ depth: 3, maxDepth: 3, rootLink: "root" })).not.toContain("Review rounds:");
+  expect(widest).not.toContain("Review rounds:");
+  expect(memberNote({ depth: 1, maxDepth: 3, rootLink: "root" })).not.toContain("Review rounds:");
+  for (const kind of ["root", "lead"] as const) {
+    const [section] = t3CodeOrchestrationSections({
+      agentPolicy: makeAgentPolicy({
+        kind,
+        depth: kind === "root" ? 0 : 1,
+        maxDepth: 3,
+        scriptsForLeads: true,
+        nativeTodos: false,
+      }),
+    });
+    expect(section).toContain("Review rounds:");
+    expect(section).toContain("t3_thread_send");
+    expect(section).toContain("freshReview");
+  }
 });
 
 it.effect(
@@ -496,7 +507,13 @@ it.effect("checks only the caller's own children, local subagents and review rol
       taskId: "task-lead",
       source: "delegate",
     });
-    putMember("lead", { rootThreadId: "root", depth: 1, kind: "subagent", parentThreadId: "root" });
+    putMember("lead", {
+      rootThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      parentThreadId: "root",
+      roleSlug: "lead",
+    });
     yield* spawn(fake, "rev-lead", "t-lead", {}, "lead");
     setTask(fake, "lead", "t-lead", "completed");
     const rootOwn = yield* attemptSpawn(fake, "rev-root", "t-root");

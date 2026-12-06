@@ -2,6 +2,7 @@ import * as Context from "effect/Context";
 import * as Fiber from "effect/Fiber";
 
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import { memberCanDelegate } from "./agentPolicy.ts";
 import { activeBindingOf, membershipOf, rootModeOf } from "./membershipCache.ts";
 
 const scopeNow = () => {
@@ -30,7 +31,9 @@ export const orchestrationScriptCallers = (): boolean => {
   if (scope.thread === undefined) return false;
   const membership = membershipOf(scope.thread.threadId);
   return (
-    membership !== undefined && canStartScripts(membership, rootModeOf(membership.rootThreadId))
+    membership !== undefined &&
+    memberCanDelegate(membership) &&
+    canStartScripts(membership, rootModeOf(membership.rootThreadId))
   );
 };
 

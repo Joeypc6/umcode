@@ -169,8 +169,20 @@ it.live("abandons a local reservation without a receipt after two minutes", () =
 
 it.effect("raises and lowers the cancel barrier by token, over a thread and its descendants", () =>
   Effect.sync(() => {
-    putMember("kid", { rootThreadId: "root", depth: 1, kind: "subagent", parentThreadId: "lead" });
-    putMember("lead", { rootThreadId: "root", depth: 1, kind: "subagent", parentThreadId: "root" });
+    putMember("kid", {
+      rootThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      parentThreadId: "lead",
+      roleSlug: null,
+    });
+    putMember("lead", {
+      rootThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      parentThreadId: "root",
+      roleSlug: null,
+    });
     raiseBarrier(["lead"], "one");
     expect(barrierOver("kid")).toBe("lead");
     expect(barrierOver("root")).toBeUndefined();
@@ -459,7 +471,13 @@ it.effect("reconciles a script attempt from its journal and its child run", () =
 it.effect("bridges a script job change to summary and tree events for the caller's root", () =>
   Effect.gen(function* () {
     yield* Layer.build(admissionLayer);
-    putMember("lead", { rootThreadId: "root", depth: 1, kind: "subagent", parentThreadId: "root" });
+    putMember("lead", {
+      rootThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      parentThreadId: "root",
+      roleSlug: null,
+    });
     const feed = yield* Bus.subscribe;
     publishJobChange("stranger");
     publishJobChange("lead");

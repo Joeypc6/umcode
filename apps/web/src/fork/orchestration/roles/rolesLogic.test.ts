@@ -91,6 +91,7 @@ describe("applyRoleEdit", () => {
     rootRevision: 4,
     maxConcurrent: null,
     poolName: null,
+    canDelegate: false,
     sortKey: 0,
     revision: 7,
     guidelines: { bytes: 0, sources: [], revision: 0 },
@@ -134,6 +135,21 @@ describe("applyRoleEdit", () => {
       request: { chain: [a, b, c], ...limits },
     });
     expect(applyRoleEdit(fresh, "root", { kind: "setLimits", limits }, true)).toBeNull();
+  });
+
+  it("sends only canDelegate when it is the one limit edited", () => {
+    const fresh = role({ chain: [a], revision: 9, maxConcurrent: 3, poolName: "pool-b" });
+    const write = applyRoleEdit(
+      fresh,
+      "global",
+      { kind: "setLimits", limits: { canDelegate: true } },
+      true,
+    );
+    expect(write).toEqual({
+      scope: "global",
+      revision: 9,
+      request: { chain: [a], canDelegate: true },
+    });
   });
 
   it("rebases a cap-only edit without the old pool name", () => {

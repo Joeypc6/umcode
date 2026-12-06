@@ -2,6 +2,7 @@ import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+export const WORKFLOW_SCRIPT_TOOL = "t3_workflow_script";
 export const HOST_SCRIPT = "umcode-script";
 export const HOST_AGENT = "umcode-agent";
 export const HOST_SCRIPT_VERSION = 1;

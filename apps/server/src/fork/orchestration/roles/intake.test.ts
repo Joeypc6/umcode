@@ -61,6 +61,7 @@ it.effect("cools a member's model on a limit error and ignores standard threads"
       rootThreadId: "root",
       depth: 1,
       kind: "subagent",
+      roleSlug: null,
       parentThreadId: "root",
     });
     yield* intakeTurnError("thread-kid", limit, NOW, (effect) => deferred.push(effect));

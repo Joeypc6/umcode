@@ -2,6 +2,7 @@ import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
+import { memberCanDelegate } from "./agentPolicy.ts";
 import { activeBindingOf, environmentIdOf, membershipOf, rootModeOf } from "./membershipCache.ts";
 import {
   memberNote,
@@ -93,7 +94,7 @@ export const forkOrchestrationNotes = Effect.fn("OrchContext.notes")(function* (
           });
     const notes: Array<ContextNote> = [{ key: NOTE_KEY, text, updatedAt: mode.enabledAt }];
     const roles = cachedRootRoles(membership.rootThreadId);
-    if (roles !== undefined && membership.depth < mode.maxDepth) {
+    if (roles !== undefined && memberCanDelegate(membership)) {
       notes.push(rolesNoteOf(roles, mode.enabledAt));
     }
     const status = statusHook === undefined ? null : yield* statusHook(threadId);

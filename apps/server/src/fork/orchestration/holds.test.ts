@@ -66,8 +66,20 @@ const provide = (phase3: Phase3World) =>
 const tree = Effect.gen(function* () {
   yield* member(LEAD, ROOT, ROOT, { taskId: "task-lead" });
   yield* member(LEAF, LEAD, ROOT, { taskId: "task-leaf" });
-  putMember(LEAD, { rootThreadId: ROOT, depth: 1, kind: "subagent", parentThreadId: ROOT });
-  putMember(LEAF, { rootThreadId: ROOT, depth: 2, kind: "subagent", parentThreadId: LEAD });
+  putMember(LEAD, {
+    rootThreadId: ROOT,
+    depth: 1,
+    kind: "subagent",
+    parentThreadId: ROOT,
+    roleSlug: null,
+  });
+  putMember(LEAF, {
+    rootThreadId: ROOT,
+    depth: 2,
+    kind: "subagent",
+    parentThreadId: LEAD,
+    roleSlug: null,
+  });
 });
 
 it.effect("holds list every running and waiting source of the tree", () => {

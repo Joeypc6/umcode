@@ -116,6 +116,7 @@ const MODE = {
   maxActive: 24,
   quietAfterMs: 540_000,
   scriptsForLeads: true,
+  unassignedCanDelegate: false,
 };
 
 const NODE = {
@@ -794,6 +795,7 @@ const ROLE_CONFIG = {
   rootRevision: 0,
   maxConcurrent: null,
   poolName: null,
+  canDelegate: false,
   sortKey: 0,
   revision: 3,
   guidelines: { bytes: 0, sources: [], revision: 0 },

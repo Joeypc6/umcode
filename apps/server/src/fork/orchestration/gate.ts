@@ -2,6 +2,7 @@ import { OrchestratorMcpFailure } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import { delegationRefusal, memberCanDelegate } from "./agentPolicy.ts";
 import { resolveMembership } from "./membership.ts";
 import { type Membership } from "./membershipCache.ts";
 import { OrchStore } from "./store.ts";
@@ -31,6 +32,9 @@ export const requireScriptCaller = Effect.fn("OrchGate.requireScriptCaller")(fun
   tool: string,
 ) {
   const caller = yield* requireMember(scope, tool);
+  if (!memberCanDelegate(caller.membership)) {
+    return yield* refuse(delegationRefusal(caller.membership));
+  }
   const store = yield* OrchStore;
   const mode = yield* store
     .getMode(caller.membership.rootThreadId)

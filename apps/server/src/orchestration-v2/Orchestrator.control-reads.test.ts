@@ -45,6 +45,7 @@ import {
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as AgentPolicy from "./AgentPolicy.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
@@ -53,6 +54,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { makeAgentPolicy } from "@t3tools/provider-core/server/agentPolicy";
 
 declare module "node:sqlite" {
   interface StatementSync {
@@ -1543,6 +1545,7 @@ it.effect("wakes the parent once when its delegated task asks a question", () =>
       (message) => message.notification !== undefined,
     );
     assert.include(wakes[0]?.text, "asked a question and is still working");
+    assert.include(wakes[0]?.text, "otherwise ask the user, then answer it.");
     assert.deepEqual(
       wakes.map((message) => message.notification),
       [
@@ -3675,4 +3678,118 @@ it.effect("a message waits for the worktree a launch is still preparing", () =>
     assert.equal(projection.thread.worktreePath, "/repo-worktrees/t3-send-before-bind");
     assert.lengthOf(projection.runs, 1);
   }).pipe(Effect.provide(Layer.mergeAll(layerTest, WorktreeSetupTracker.layer))),
+);
+
+const policyOf = (kind: "root" | "lead" | "worker") =>
+  makeAgentPolicy({
+    kind,
+    depth: kind === "root" ? 0 : 1,
+    maxDepth: 3,
+    scriptsForLeads: true,
+    nativeTodos: false,
+  });
+
+it("words the question wake by the parent's agent policy", () => {
+  const upstream = "otherwise ask the user, then answer it";
+  assert.equal(DelegatedTaskQuestionReactor.questionWakeClause(null), upstream);
+  assert.equal(DelegatedTaskQuestionReactor.questionWakeClause(policyOf("root")), upstream);
+  for (const kind of ["lead", "worker"] as const) {
+    assert.equal(
+      DelegatedTaskQuestionReactor.questionWakeClause(policyOf(kind)),
+      "otherwise escalate with t3_orch_question escalate; never ask the user directly",
+    );
+  }
+});
+
+it.effect.each(["root", "lead", "worker"] as const)(
+  "sends a %s parent the question wake for its policy",
+  (kind) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const reactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
+      const parentThreadId = ThreadId.make(`thread:policy-parent-${kind}`);
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create-policy-parent-${kind}`),
+        threadId: parentThreadId,
+        projectId: ProjectId.make("project:question"),
+        title: "Parent",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`start-policy-parent-${kind}`),
+        threadId: parentThreadId,
+        messageId: MessageId.make(`message:policy-parent-${kind}`),
+        text: "Delegate the research",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const parentRun = (yield* projections.getThreadProjection(parentThreadId)).runs[0]!;
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make(`delegate-policy-task-${kind}`),
+        parentThreadId,
+        parentRunId: parentRun.id,
+        parentNodeId: parentRun.rootNodeId!,
+        task: "Research the sources",
+        completionWake: "settled_only",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const task = (yield* projections.getThreadProjection(parentThreadId)).subagents[0]!;
+      const childRun = (yield* projections.getThreadRecords(task.childThreadId!, ["runs"]))
+        .runs[0]!;
+      const now = yield* DateTime.now;
+      const question = {
+        id: EventId.make(`event:policy-question-${kind}`),
+        type: "runtime-request.updated",
+        threadId: task.childThreadId!,
+        runId: childRun.id,
+        occurredAt: now,
+        payload: {
+          id: RuntimeRequestId.make(`request:policy-question-${kind}`),
+          nodeId: childRun.rootNodeId!,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt: now,
+          resolvedAt: null,
+        },
+      } satisfies OrchestrationV2DomainEvent;
+      yield* (yield* EventSink.EventSinkV2).write({ events: [question] });
+      yield* reactor.handle(question);
+      const wake = (yield* projections.getThreadProjection(parentThreadId)).messages.find(
+        (message) => message.notification !== undefined,
+      );
+      assert.include(
+        wake?.text,
+        kind === "root"
+          ? "otherwise ask the user, then answer it."
+          : "otherwise escalate with t3_orch_question escalate; never ask the user directly.",
+      );
+    }).pipe(
+      Effect.provide(
+        DelegatedTaskQuestionReactor.layer.pipe(
+          Layer.provide(
+            Layer.succeed(AgentPolicy.AgentPolicyService, { forThread: () => policyOf(kind) }),
+          ),
+          Layer.provideMerge(layerTest),
+        ),
+      ),
+    ),
 );

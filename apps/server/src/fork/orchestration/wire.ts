@@ -287,6 +287,7 @@ export const ModeView = Schema.Struct({
   maxDepth: Schema.Int,
   maxActive: Schema.Int,
   scriptsForLeads: Schema.Boolean,
+  unassignedCanDelegate: Schema.Boolean,
   quietAfterMs: Schema.Int,
   source: Schema.Literals(["owner", "migration"]),
   revision: Schema.Int,
@@ -335,6 +336,7 @@ export const SetModeRequest = Schema.Struct({
     Schema.Int.check(Schema.isBetween({ minimum: 300_000, maximum: 1_800_000 })),
   ),
   scriptsForLeads: Schema.optionalKey(Schema.Boolean),
+  unassignedCanDelegate: Schema.optionalKey(Schema.Boolean),
 });
 export type SetModeRequest = typeof SetModeRequest.Type;
 
@@ -527,6 +529,7 @@ export const RoleConfigView = Schema.Struct({
   rootRevision: Schema.Int,
   maxConcurrent: Schema.NullOr(Schema.Int),
   poolName: Schema.NullOr(Schema.String),
+  canDelegate: Schema.Boolean,
   sortKey: Schema.Number,
   revision: Schema.Int,
   guidelines: RoleGuidelinesState,
@@ -599,6 +602,7 @@ export const RoleSaveRequest = Schema.Struct({
   chain: Schema.Array(RoleChainEntry),
   maxConcurrent: Schema.optionalKey(Schema.NullOr(Schema.Int)),
   poolName: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  canDelegate: Schema.optionalKey(Schema.Boolean),
   expectedRevision: Schema.Int,
 });
 export type RoleSaveRequest = typeof RoleSaveRequest.Type;

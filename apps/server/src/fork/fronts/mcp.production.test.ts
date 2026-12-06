@@ -3,12 +3,9 @@ import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Stream from "effect/Stream";
 import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
@@ -52,7 +49,7 @@ const jsonLines = (text: string) =>
     .map((line) => JSON.parse(line.replace(/^data: /u, "")) as { id?: number });
 
 it.live(
-  "t3_fronts works through the production MCP layer and shares one store with the routes",
+  "keeps t3_fronts out of the MCP layer for every thread while the routes and orchestration store stay up",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -125,77 +122,23 @@ it.live(
           });
 
         const direct = yield* session("direct");
-        const listed = (yield* direct.tools).find((tool) => tool.name === "t3_fronts");
-        expect(listed?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false });
-
-        const upsert = {
-          action: "upsert",
-          title: "Spec 07",
-          state: "parked",
-          why: "Waits for the review",
-          unparkCondition: "Review done",
-        };
-        const firstEvent = yield* Deferred.make<void>();
-        const events = yield* httpClient.get("/api/fork/fronts/events?threadId=thread-direct").pipe(
-          Effect.flatMap((response) =>
-            response.stream.pipe(
-              Stream.decodeText,
-              Stream.splitLines,
-              Stream.filter((chunk) => chunk.startsWith("data: ")),
-              Stream.tap(() => Deferred.succeed(firstEvent, undefined)),
-              Stream.take(2),
-              Stream.runCollect,
-            ),
-          ),
-          Effect.forkChild({ startImmediately: true }),
+        expect((yield* direct.tools).map((tool) => tool.name)).not.toContain("t3_fronts");
+        expect(JSON.stringify(yield* direct.call("t3_fronts", { action: "list" }))).toContain(
+          "not found",
         );
-        yield* Deferred.await(firstEvent);
-        const written = yield* direct.call("t3_fronts", upsert);
-        expect(written.result.structuredContent.changed).toMatchObject({
-          id: "spec-07",
-          revision: 1,
-        });
-        const revisions = (yield* Fiber.join(events)).map(
-          (chunk) => JSON.parse(chunk.slice("data: ".length)).revision as number,
-        );
-        expect(revisions[1]).toBe(revisions[0]! + 1);
-        const route = yield* httpClient
-          .get("/api/fork/fronts?threadId=thread-direct")
-          .pipe(Effect.flatMap((response) => response.json));
-        expect(route).toMatchObject({ revision: revisions[1], items: [{ id: "spec-07" }] });
-        const listedResult = yield* direct.call("t3_fronts", { action: "list" });
-        expect(listedResult.result.structuredContent.open).toMatchObject({
-          runningDelegates: 1,
-          parked: 1,
-        });
 
         const deferring = yield* session("deferred", "deferred");
-        expect((yield* deferring.tools).map((tool) => tool.name)).not.toContain("t3_fronts");
         const found = yield* deferring.call("tool_search", { query: "parked needs owner fronts" });
-        expect(found.result.structuredContent.tools.map((tool: any) => tool.name)).toContain(
+        expect(found.result.structuredContent.tools.map((tool: any) => tool.name)).not.toContain(
           "t3_fronts",
         );
-        expect((yield* deferring.tools).map((tool) => tool.name)).toContain("t3_fronts");
-        expect(
-          (yield* deferring.call("t3_fronts", { action: "list" })).result.structuredContent.items,
-        ).toEqual([]);
 
         const proxying = yield* session("proxy", "deferred-proxy");
-        const proxied = yield* proxying.call("tool_search", { query: "parked needs owner fronts" });
-        expect(proxied.result.structuredContent.tools.map((tool: any) => tool.name)).toContain(
-          "t3_fronts",
-        );
         const viaProxy = yield* proxying.call("tool_call", {
           name: "t3_fronts",
           arguments: { action: "list" },
         });
-        expect(viaProxy.result.structuredContent.items).toEqual([]);
-        const badArgs = yield* proxying.call("tool_call", {
-          name: "t3_fronts",
-          arguments: { action: 123 },
-        });
-        expect(badArgs.result.isError).toBe(true);
-        expect(badArgs.result.content[0].text).toContain("Expected inputSchema:");
+        expect(JSON.stringify(viaProxy)).toContain("not found");
 
         const fileSystem = yield* FileSystem.FileSystem;
         expect(yield* fileSystem.exists(`${config.stateDir}/fork/fronts.sqlite`)).toBe(false);
@@ -208,8 +151,9 @@ it.live(
         for (const name of ["t3_fronts", "t3_orch_tree", "t3_workflow_script"]) {
           expect(outsiderTools).not.toContain(name);
         }
-        const refused = yield* outsider.call("t3_fronts", { action: "list" });
-        expect(JSON.stringify(refused)).toContain("not found");
+        expect(JSON.stringify(yield* outsider.call("t3_fronts", { action: "list" }))).toContain(
+          "not found",
+        );
         const tree = yield* direct.call("t3_orch_tree", {});
         expect(tree.result.structuredContent).toMatchObject({
           rootThreadId: "thread-direct",

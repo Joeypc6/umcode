@@ -96,7 +96,13 @@ const member = (
       taskId,
       source: "delegate",
     });
-    putMember(threadId, { rootThreadId: "root", depth, kind: "subagent", parentThreadId });
+    putMember(threadId, {
+      rootThreadId: "root",
+      depth,
+      kind: "subagent",
+      parentThreadId,
+      roleSlug: null,
+    });
   });
 
 const tree = () => {
@@ -292,6 +298,7 @@ it.effect("cascades into the subagents of a script worker", () => {
         rootThreadId: "root",
         depth: 4,
         kind: "script_worker",
+        roleSlug: null,
         parentThreadId: "leaf",
       });
       yield* forkCancelTask(scopeOf("root"), cancelInput("task-worker"), run);
@@ -338,6 +345,7 @@ const seedWorker = (stopped: Array<string>) =>
       rootThreadId: "root",
       depth: 4,
       kind: "script_worker",
+      roleSlug: null,
       parentThreadId: "leaf",
     });
     return stopped;

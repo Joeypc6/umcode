@@ -120,7 +120,9 @@ import * as HtmlHandlers from "./toolkits/html/handlers.ts";
 import { MessageToolkit } from "./toolkits/message/tools.ts";
 import * as MessageHandlers from "./toolkits/message/handlers.ts";
 import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
+import * as ForkAgentPolicy from "../fork/orchestration/agentPolicy.ts";
 import * as ForkMcp from "../fork/mcp.ts";
+import * as AgentPolicy from "../orchestration-v2/AgentPolicy.ts";
 import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { routineSpan } from "@t3tools/shared/observability";
@@ -1682,18 +1684,28 @@ const layerToolExposure = Layer.effect(
   McpToolExposure.McpToolExposure,
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
+    const policyOf = yield* AgentPolicy.resolver;
+    const currentPolicy = () => {
+      const context = Fiber.getCurrent()?.context;
+      const thread = context
+        ? Context.getOrUndefined(context, McpInvocationContext.McpInvocationContext)?.thread
+        : undefined;
+      return thread === undefined ? null : policyOf(thread.threadId);
+    };
     return McpToolExposure.make(
       () =>
         server.tools.map(({ tool, annotations }) => ({
           name: tool.name,
           description: tool.description ?? "",
           inputSchema: tool.inputSchema,
-          isEnabled: () => isToolRegistrationEnabled(annotations),
+          isEnabled: () =>
+            isToolRegistrationEnabled(annotations) &&
+            AgentPolicy.AgentToolPolicy.allows(tool.name, currentPolicy()),
         })),
       () => server.notifications["notifications/tools/list_changed"]({}),
     );
   }),
-);
+).pipe(Layer.provide(ForkAgentPolicy.layer));
 
 const isMcpInternalError = Schema.is(McpSchema.InternalError);
 
@@ -1847,11 +1859,29 @@ const layerDeferredListing = McpServer.visibility(
   { global: true },
 );
 
+/** Hides and refuses tools the thread's orchestration role may not use, in lists, calls and `tool_call`. */
+const layerAgentToolPolicy = McpServer.visibility(
+  Effect.gen(function* () {
+    const policyOf = yield* AgentPolicy.resolver;
+    return Effect.fnUntraced(function* ({ method, target }: McpServer.MiddlewareOptions) {
+      if (method !== "tools/list" && method !== "tools/call") return true;
+      const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+      const threadId = Option.getOrUndefined(scope)?.thread?.threadId;
+      return AgentPolicy.AgentToolPolicy.allows(
+        target,
+        threadId === undefined ? null : policyOf(threadId),
+      );
+    });
+  }),
+  { global: true },
+).pipe(Layer.provide(ForkAgentPolicy.layer));
+
 /** Outside layerTools: the clients its budget measures never list `tool_search` or `tool_call`. */
 export const layerToolSearch = Layer.mergeAll(
   toolkitRegistration(ToolSearchToolkit, ToolSearchHandlers.layer),
   Layer.effectDiscard(registerToolCall()),
   layerDeferredListing,
+  layerAgentToolPolicy,
 ).pipe(Layer.provide(layerToolExposure));
 
 /**

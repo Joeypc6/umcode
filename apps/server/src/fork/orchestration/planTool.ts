@@ -6,6 +6,7 @@ import { McpSchema, Tool, Toolkit } from "effect/ai";
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import { memberCanDelegate } from "./agentPolicy.ts";
 import { requireMember } from "./gate.ts";
 import {
   addPlanDecision,
@@ -383,7 +384,10 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
 
     case "decision_add": {
       const isRoot = callerKind === "root";
-      const isLead = callerKind === "subagent" && caller.membership.depth === 1;
+      const isLead =
+        callerKind === "subagent" &&
+        caller.membership.depth === 1 &&
+        memberCanDelegate(caller.membership);
       if (!isRoot && !isLead) {
         return yield* invalid(
           "Only the orchestration root and depth-1 leads add owner decisions. Ask your parent with t3_orch_question ask_parent; it escalates if the owner must decide.",

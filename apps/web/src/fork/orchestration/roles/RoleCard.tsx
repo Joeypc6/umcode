@@ -255,6 +255,21 @@ function LimitFields({
           onBlur={commit}
         />
       </label>
+      <label className="flex min-w-0 basis-full flex-col gap-0.5">
+        <span className="flex items-center gap-2">
+          <Switch
+            size="sm"
+            checked={role.canDelegate}
+            disabled={disabled}
+            aria-label={`Can delegate, ${role.label}`}
+            onCheckedChange={(canDelegate) => void onSave({ canDelegate })}
+          />
+          Can delegate
+        </span>
+        <span className="text-muted-foreground">
+          Roles that can delegate may start their own subagents; others do the work themselves.
+        </span>
+      </label>
     </div>
   );
 }
@@ -367,6 +382,11 @@ export function RoleCard(props: CardProps) {
             pool: {role.poolName}
           </Badge>
         )}
+        {role.canDelegate ? (
+          <Badge size="sm" variant="secondary">
+            delegates
+          </Badge>
+        ) : null}
         {role.kind !== "core" && scope === "global" && props.canEdit ? (
           <span className="inline-flex">
             <Button

@@ -124,6 +124,7 @@ const modeFor = (threadId: string) => ({
   maxActive: 24,
   quietAfterMs: 540_000,
   scriptsForLeads: true,
+  unassignedCanDelegate: false,
 });
 
 interface Stub {
@@ -1053,6 +1054,25 @@ describe("OrchestratorWorkspace", () => {
     await userEvent.click(page.getByRole("button", { name: "Save settings" }));
     await expect.element(page.getByText("Settings saved.")).toBeVisible();
     expect(stub.puts).toEqual([{ enabled: true, expectedRevision: 3, maxDepth: 2 }]);
+  });
+
+  it("sends unassignedCanDelegate only when its toggle changes", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    await userEvent.click(page.getByRole("button", { name: "Orchestrator settings" }));
+    const toggle = page.getByRole("switch", { name: "Role-less children can delegate" });
+    await expect.element(toggle).toBeVisible();
+    await expect.element(toggle).not.toBeChecked();
+    await userEvent.click(toggle);
+    await userEvent.click(page.getByRole("button", { name: "Save settings" }));
+    await expect.element(page.getByText("Settings saved.")).toBeVisible();
+    expect(stub.puts).toEqual([
+      { enabled: true, expectedRevision: 3, unassignedCanDelegate: true },
+    ]);
   });
 
   it("opens a Todos owner in the Tree stage instead of the right panel", async () => {

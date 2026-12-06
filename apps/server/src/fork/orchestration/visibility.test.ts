@@ -43,6 +43,7 @@ const mode = {
   maxDepth: 3,
   maxActive: 24,
   scriptsForLeads: true,
+  unassignedCanDelegate: false,
   quietAfterMs: 540_000,
 };
 
@@ -54,6 +55,7 @@ const seedCache = (over: Partial<typeof mode> = {}) => {
     maxDepth: over.maxDepth ?? 3,
     maxActive: 24,
     scriptsForLeads: over.scriptsForLeads ?? true,
+    unassignedCanDelegate: false,
     quietAfterMs: 540_000,
     source: "owner",
     revision: 1,
@@ -62,8 +64,27 @@ const seedCache = (over: Partial<typeof mode> = {}) => {
     deletedAt: null,
     updatedAt: "x",
   });
-  putMember("lead", { rootThreadId: "root", depth: 1, kind: "subagent", parentThreadId: "root" });
-  putMember("edge", { rootThreadId: "root", depth: 3, kind: "subagent", parentThreadId: "lead" });
+  putMember("lead", {
+    rootThreadId: "root",
+    depth: 1,
+    kind: "subagent",
+    parentThreadId: "root",
+    roleSlug: "lead",
+  });
+  putMember("edge", {
+    rootThreadId: "root",
+    depth: 3,
+    kind: "subagent",
+    parentThreadId: "lead",
+    roleSlug: "lead",
+  });
+  putMember("worker", {
+    rootThreadId: "root",
+    depth: 1,
+    kind: "subagent",
+    parentThreadId: "root",
+    roleSlug: "implementer",
+  });
 };
 
 it.effect("shows members-only tools to the root and its members, and to no one else", () =>
@@ -87,6 +108,7 @@ it.effect(
       expect(yield* seen("root")).toBe(true);
       expect(yield* seen("lead")).toBe(true);
       expect(yield* seen("edge")).toBe(false);
+      expect(yield* seen("worker")).toBe(false);
       expect(yield* seen("stranger")).toBe(false);
       seedCache({ scriptsForLeads: false });
       expect(yield* seen("root")).toBe(true);
@@ -170,9 +192,21 @@ it.effect("keeps scripts to the root and, when allowed, to leads above the depth
   return Effect.gen(function* () {
     const store = yield* OrchStore;
     yield* requireScriptCaller(scopeOf("root") as never, "t3_workflow_script");
+    const roleless = yield* requireScriptCaller(
+      scopeOf("lead") as never,
+      "t3_workflow_script",
+    ).pipe(Effect.flip);
+    expect(roleless.message).toContain("do not delegate");
+    applyMode(
+      yield* store.putMode(
+        "root",
+        { enabled: true, unassignedCanDelegate: true, source: "owner" },
+        1,
+      ),
+    );
     yield* requireScriptCaller(scopeOf("lead") as never, "t3_workflow_script");
     applyMode(
-      yield* store.putMode("root", { enabled: true, scriptsForLeads: false, source: "owner" }, 1),
+      yield* store.putMode("root", { enabled: true, scriptsForLeads: false, source: "owner" }, 2),
     );
     const refused = yield* requireScriptCaller(scopeOf("lead") as never, "t3_workflow_script").pipe(
       Effect.flip,

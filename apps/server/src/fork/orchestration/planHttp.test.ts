@@ -637,6 +637,7 @@ describe("planHttp owner routes", () => {
             rootThreadId: ROOT,
             depth: 1,
             kind: "subagent",
+            roleSlug: null,
             parentThreadId: ROOT,
           });
 

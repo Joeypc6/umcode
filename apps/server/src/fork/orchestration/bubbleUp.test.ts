@@ -421,7 +421,13 @@ it.effect("the status note still goes out when holds are the only outstanding wo
   const world = new Phase3World().idle(ROOT).working(CHILD);
   return Effect.gen(function* () {
     yield* member(CHILD, ROOT, ROOT, { taskId: "task-c" });
-    putMember(CHILD, { rootThreadId: ROOT, depth: 1, kind: "subagent", parentThreadId: ROOT });
+    putMember(CHILD, {
+      rootThreadId: ROOT,
+      depth: 1,
+      kind: "subagent",
+      parentThreadId: ROOT,
+      roleSlug: null,
+    });
     const note = yield* statusNoteFor(ROOT);
     expect(note?.text).toContain("Open todos here: 0");
     expect(note?.text).toContain("Tree holds: 1 running, 0 waiting.");

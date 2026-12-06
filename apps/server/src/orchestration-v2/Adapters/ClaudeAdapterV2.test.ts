@@ -838,6 +838,31 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
     assert.equal(keyFor("/repos/api"), keyFor("/repos/api"));
   });
 
+  it("reopens the live query when the thread's agent policy changes", () => {
+    const queryPolicy = ClaudeAdapterV2.claudeRuntimeQueryPolicyForRuntimePolicy(
+      ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        cwd: "/workspace",
+      }),
+    );
+    const overrides = ClaudeAdapterV2.claudeMcpQueryOverrides({
+      mcpSession: mcpSessionFor(ThreadId.make("thread-claude-agent-policy")),
+      readOnlySandbox: false,
+    });
+    const keyFor = (agentPolicyKey?: string | null) =>
+      ClaudeAdapterV2.claudeEffectiveQueryPolicyKey(
+        queryPolicy,
+        overrides,
+        undefined,
+        agentPolicyKey,
+      );
+    assert.equal(keyFor(), keyFor(null));
+    assert.notEqual(keyFor("lead:1/3:s1:t0:d0"), keyFor());
+    assert.notEqual(keyFor("lead:1/3:s1:t0:d0"), keyFor("worker:1/3:s0:t1:d0"));
+    assert.equal(keyFor("lead:1/3:s1:t0:d0"), keyFor("lead:1/3:s1:t0:d0"));
+  });
+
   it("adds the user's servers and skill switches next to t3-code, and reopens when they change", () => {
     const threadId = ThreadId.make("thread-claude-user-tools");
     const mcpSession: McpProviderSession.McpProviderSessionConfig = {

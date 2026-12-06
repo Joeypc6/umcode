@@ -61,6 +61,7 @@ const rootMode = {
   maxDepth: 3,
   maxActive: 24,
   scriptsForLeads: true,
+  unassignedCanDelegate: false,
   quietAfterMs: 540_000,
 };
 

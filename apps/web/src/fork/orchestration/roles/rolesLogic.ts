@@ -94,6 +94,7 @@ export function chainView(role: RoleConfigView, scope: ChainScope): ChainView {
 export interface RoleLimits {
   readonly maxConcurrent?: number | null;
   readonly poolName?: string | null;
+  readonly canDelegate?: boolean;
 }
 
 /** One user edit, kept as an operation so a stale save can re-apply it to fresher state. */

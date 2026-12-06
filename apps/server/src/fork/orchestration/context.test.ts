@@ -24,6 +24,7 @@ const mode = {
   maxDepth: 3,
   maxActive: 24,
   scriptsForLeads: true,
+  unassignedCanDelegate: false,
   quietAfterMs: 540_000,
 };
 
@@ -47,17 +48,27 @@ it("names only tools this phase ships, and stays under the size cap", () => {
   }
 });
 
-it("tells a member at the limit to do the work itself", () => {
-  expect(memberNote({ depth: 3, maxDepth: 3, rootLink: "root" })).toContain("do the work yourself");
-  expect(memberNote({ depth: 1, maxDepth: 3, rootLink: "root" })).toContain("may split your task");
+it("keeps the member note to dynamic state and the root note free of static rules", () => {
+  const member = memberNote({ depth: 2, maxDepth: 3, rootLink: "root" });
+  expect(member).toBe("You are depth 2 of 3 in an Umcode orchestration tree rooted at root.");
+  const root = rootNote({ maxDepth: 3, maxActive: 24 });
+  expect(root).toContain("depth 3");
+  expect(root).toContain("at most 24 agents");
+  for (const rule of ["Review rounds", "t3_orch_question", "t3_orch_delegate", "t3_todos"]) {
+    expect(root).not.toContain(rule);
+    expect(member).not.toContain(rule);
+  }
 });
 
 it("keeps the brief line within its budget and detects it", () => {
-  const line = briefLine({ childDepth: 3, maxDepth: 3 });
+  const line = briefLine({ childDepth: 3, maxDepth: 3, canDelegate: false });
   expect(line.length).toBeLessThanOrEqual(240);
   expect(line.length).toBeLessThan(BRIEF_LINE_BUDGET);
   expect(line).toContain("may not delegate");
-  expect(briefLine({ childDepth: 1, maxDepth: 3 })).toContain("may delegate");
+  expect(briefLine({ childDepth: 1, maxDepth: 3, canDelegate: true })).toContain("may delegate");
+  expect(briefLine({ childDepth: 1, maxDepth: 3, canDelegate: false })).toContain(
+    "may not delegate",
+  );
   expect(hasBriefLine(`work${line}`)).toBe(true);
   expect(hasBriefLine("work")).toBe(false);
 });
@@ -66,7 +77,13 @@ it.effect("adds one note for a root and a member, none for anyone else", () =>
   Effect.gen(function* () {
     resetForTests();
     putRoot("root", mode);
-    putMember("kid", { rootThreadId: "root", depth: 1, kind: "subagent", parentThreadId: "root" });
+    putMember("kid", {
+      rootThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      parentThreadId: "root",
+      roleSlug: null,
+    });
     const root = yield* forkOrchestrationNotes("root");
     expect(root).toEqual([{ key: NOTE_KEY, text: rootNote(mode), updatedAt: mode.enabledAt }]);
     const kid = yield* forkOrchestrationNotes("kid");
@@ -111,8 +128,20 @@ it.effect("adds a capped roles note below maxDepth whose text only follows the r
     resetForTests();
     resetLiveRolesForTests();
     putRoot("root", mode);
-    putMember("kid", { rootThreadId: "root", depth: 1, kind: "subagent", parentThreadId: "root" });
-    putMember("leaf", { rootThreadId: "root", depth: 3, kind: "subagent", parentThreadId: "kid" });
+    putMember("kid", {
+      rootThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      parentThreadId: "root",
+      roleSlug: "lead",
+    });
+    putMember("leaf", {
+      rootThreadId: "root",
+      depth: 3,
+      kind: "subagent",
+      parentThreadId: "kid",
+      roleSlug: null,
+    });
     cacheRootRoles("root", routedRoles(30));
     const [, roles] = yield* forkOrchestrationNotes("root");
     expect(roles!.key).toBe(ROLES_NOTE_KEY);
@@ -143,7 +172,13 @@ it.effect("tells only a bound root about t3_achat, as untrusted data", () =>
   Effect.gen(function* () {
     resetForTests();
     putRoot("root", mode);
-    putMember("kid", { rootThreadId: "root", depth: 1, kind: "subagent", parentThreadId: "root" });
+    putMember("kid", {
+      rootThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      parentThreadId: "root",
+      roleSlug: null,
+    });
     const [unbound] = yield* forkOrchestrationNotes("root");
     expect(unbound!.text).not.toContain("t3_achat");
     setBoundRoot("root", { identity: "@umcode/main", revision: 2 });
@@ -213,24 +248,15 @@ it.effect("lists only roles with guidelines bytes in the live roles note", () =>
 it("keeps the brief line within 240 characters at every depth and detects it", () => {
   for (let maxDepth = 1; maxDepth <= 9; maxDepth++) {
     for (let childDepth = 1; childDepth <= maxDepth; childDepth++) {
-      const line = briefLine({ childDepth, maxDepth });
+      const line = briefLine({ childDepth, maxDepth, canDelegate: childDepth < maxDepth });
       expect(line.length).toBeLessThanOrEqual(240);
       expect(hasBriefLine(`task${line}`)).toBe(true);
     }
   }
-  expect(briefLine({ childDepth: 1, maxDepth: 3 })).toContain("ask root with t3_orch_question");
-  expect(briefLine({ childDepth: 2, maxDepth: 3 })).toContain("never the user");
-});
-
-it("tells leads and deeper members how to route questions", () => {
-  const lead = memberNote({ depth: 1, maxDepth: 3, rootLink: "root" });
-  const deep = memberNote({ depth: 2, maxDepth: 3, rootLink: "root" });
-  expect(lead).toContain("ask_parent");
-  expect(lead).toContain("decision_add");
-  expect(deep).toContain("ask_parent");
-  expect(deep).toContain("Never ask the user directly");
-  expect(lead).not.toContain("Never ask the user directly");
-  expect(rootNote({ maxDepth: 3, maxActive: 24 })).toContain("t3_orch_question answer");
+  expect(briefLine({ childDepth: 1, maxDepth: 3, canDelegate: true })).toContain(
+    "ask root with t3_orch_question",
+  );
+  expect(briefLine({ childDepth: 2, maxDepth: 3, canDelegate: true })).toContain("never the user");
 });
 
 it("keeps every note under the byte cap for every depth", () => {
@@ -243,3 +269,29 @@ it("keeps every note under the byte cap for every depth", () => {
     expect(new TextEncoder().encode(text).length).toBeLessThan(NOTE_MAX_BYTES);
   }
 });
+
+it.effect("sends the roles note only to members that can delegate", () =>
+  Effect.gen(function* () {
+    resetForTests();
+    resetLiveRolesForTests();
+    putRoot("root", mode);
+    const member = (roleSlug: string | null) => ({
+      rootThreadId: "root",
+      depth: 1,
+      kind: "subagent" as const,
+      parentThreadId: "root",
+      roleSlug,
+    });
+    putMember("lead", member("lead"));
+    putMember("worker", member("implementer"));
+    putMember("plain", member(null));
+    cacheRootRoles("root", routedRoles(3));
+    const keys = (threadId: string) =>
+      forkOrchestrationNotes(threadId).pipe(Effect.map((notes) => notes.map((note) => note.key)));
+    expect(yield* keys("lead")).toEqual([NOTE_KEY, ROLES_NOTE_KEY]);
+    expect(yield* keys("worker")).toEqual([NOTE_KEY]);
+    expect(yield* keys("plain")).toEqual([NOTE_KEY]);
+    putRoot("root", { ...mode, unassignedCanDelegate: true });
+    expect(yield* keys("plain")).toEqual([NOTE_KEY, ROLES_NOTE_KEY]);
+  }),
+);

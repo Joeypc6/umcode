@@ -59,6 +59,7 @@ import {
   openFallback,
   putMember,
   putRoot,
+  setMemberRole,
   readLatestSequence,
   readRunThreadMap,
   readThreadFacts,
@@ -124,6 +125,7 @@ const toRootMode = (mode: ModeRow) => ({
   maxDepth: mode.maxDepth,
   maxActive: mode.maxActive,
   scriptsForLeads: mode.scriptsForLeads,
+  unassignedCanDelegate: mode.unassignedCanDelegate,
   quietAfterMs: mode.quietAfterMs,
 });
 
@@ -189,6 +191,7 @@ export const refreshCache = Effect.fn("OrchMembership.refreshCache")(function* (
             depth: row.depth,
             kind: row.kind,
             parentThreadId: row.parentThreadId,
+            roleSlug: row.roleSlug,
           },
         ] as const,
     ),
@@ -318,6 +321,7 @@ export const resolveMembership = Effect.fn("OrchMembership.resolve")(function* (
           depth: 0,
           kind: "root",
           parentThreadId: null,
+          roleSlug: null,
         } satisfies Membership;
       }
       const upserts = adoptChain(chain, {
@@ -325,8 +329,13 @@ export const resolveMembership = Effect.fn("OrchMembership.resolve")(function* (
         depth: 0,
         kind: "root",
         parentThreadId: null,
+        roleSlug: null,
       });
-      for (const upsert of upserts) yield* store.upsertMember(toMemberUpsert(upsert, "fallback"));
+      for (const upsert of upserts) {
+        yield* store.upsertMember(toMemberUpsert(upsert, "fallback"));
+        const stored = yield* store.getMember(upsert.threadId);
+        if (stored?.roleSlug != null) setMemberRole(upsert.threadId, stored.roleSlug);
+      }
       const found = membershipOf(threadId);
       const row = yield* store.getMember(threadId);
       return row?.deletedAt != null ? null : (found ?? null);
@@ -400,6 +409,7 @@ const upsertChild = Effect.fn("OrchMembership.upsertChild")(function* (input: {
         depth,
         kind: input.kind,
         parentThreadId: input.parentThreadId,
+        roleSlug: null,
       });
       if (input.childRunId !== null && input.origin !== null) {
         registerWorkerRow(input.childRunId, input.origin);
@@ -414,6 +424,7 @@ const bindReservationFor = Effect.fn("OrchMembership.bindReservation")(function*
   readonly taskId: string | null;
   readonly childThreadId: string | null;
   readonly remote: boolean;
+  readonly defer: (effect: Deferred) => void;
 }) {
   if (input.commandId === null) return;
   const store = yield* OrchStore;
@@ -435,6 +446,8 @@ const bindReservationFor = Effect.fn("OrchMembership.bindReservation")(function*
       reservationId: reservation.id,
       reviewSubject: reservation.reviewSubject,
     });
+    const childThreadId = input.childThreadId;
+    input.defer(Effect.sync(() => setMemberRole(childThreadId, reservation.roleSlug)));
   }
 });
 
@@ -954,6 +967,7 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         taskId,
         childThreadId: thread.id,
         remote: false,
+        defer,
       });
       publish({ type: "members", rootThreadId: parent.rootThreadId, threadIds: [thread.id] });
       publish({ type: "summary", rootThreadId: parent.rootThreadId });
@@ -1014,6 +1028,7 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         taskId: task.id,
         childThreadId: task.childThreadId,
         remote,
+        defer,
       });
     }
     if (!terminal && owner !== undefined && task.childThreadId !== null && !remote) {

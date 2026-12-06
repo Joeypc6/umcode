@@ -41,6 +41,7 @@ import {
   TASK_RESERVE_TEXT,
 } from "./instructions.ts";
 import { resolveMembership } from "./membership.ts";
+import { delegationRefusal, memberCanDelegate } from "./agentPolicy.ts";
 import { cachedMembership, putMember, rootModeOf } from "./membershipCache.ts";
 import {
   checkReviewLine,
@@ -168,6 +169,7 @@ const afterRun = Effect.fn("OrchDelegate.afterRun")(function* (input: {
         depth: input.depth,
         kind: "subagent",
         parentThreadId: input.parentThreadId,
+        roleSlug: input.roleSlug,
       });
     }
     return;
@@ -378,7 +380,16 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
     const task =
       at.maxDepth === undefined || hasBriefLine(input.task)
         ? body
-        : `${body}${briefLine({ childDepth, maxDepth: at.maxDepth })}`;
+        : `${body}${briefLine({
+            childDepth,
+            maxDepth: at.maxDepth,
+            canDelegate: memberCanDelegate({
+              rootThreadId: root,
+              kind: "subagent",
+              depth: childDepth,
+              roleSlug,
+            }),
+          })}`;
     const routed =
       at.recorded !== null ||
       (roleSlug !== null && !remote && !explicitTarget(input) && routing !== undefined);
@@ -680,6 +691,9 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
         return yield* refuse(
           `Orchestration depth limit ${mode.maxDepth} reached (you are depth ${membership.depth}); do this work yourself.`,
         );
+      }
+      if (!memberCanDelegate(membership)) {
+        return yield* refuse(delegationRefusal(membership));
       }
       if (input.task.length > MEMBER_TASK_LIMIT) {
         return yield* refuse(TASK_RESERVE_TEXT);

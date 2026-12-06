@@ -3,6 +3,7 @@ import { useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
+import { Switch } from "~/components/ui/switch";
 import { cn } from "~/lib/utils";
 import {
   BASE_ROLE_SLUGS,
@@ -48,6 +49,7 @@ export function AddRoleForm({
   const [base, setBase] = useState<BaseRoleSlug | "none">("none");
   const [cap, setCap] = useState("");
   const [pool, setPool] = useState("");
+  const [canDelegate, setCanDelegate] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const slugError = validateSlug(slug, existing);
@@ -70,6 +72,7 @@ export function AddRoleForm({
         chain: [],
         ...(parsedCap.value === null ? {} : { maxConcurrent: parsedCap.value }),
         ...(pool === "" ? {} : { poolName: pool }),
+        ...(canDelegate ? { canDelegate } : {}),
       },
     });
     setBusy(false);
@@ -194,6 +197,20 @@ export function AddRoleForm({
           />
         </label>
       </div>
+      <label className="flex flex-col gap-0.5">
+        <span className="flex items-center gap-2">
+          <Switch
+            size="sm"
+            checked={canDelegate}
+            aria-label="Can delegate"
+            onCheckedChange={setCanDelegate}
+          />
+          Can delegate
+        </span>
+        <span className="text-muted-foreground">
+          Roles that can delegate may start their own subagents; others do the work themselves.
+        </span>
+      </label>
       <div className="flex gap-2">
         <Button type="submit" size="compact" disabled={!valid || busy}>
           Create role

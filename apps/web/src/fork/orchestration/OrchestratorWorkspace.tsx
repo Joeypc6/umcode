@@ -1012,6 +1012,7 @@ function RuntimeLimitsForm({
   const [active, setActive] = useState(String(loaded.maxActive));
   const [quiet, setQuiet] = useState(String(minutesOf(loaded)));
   const [scripts, setScripts] = useState(loaded.scriptsForLeads);
+  const [unassigned, setUnassigned] = useState(loaded.unassignedCanDelegate);
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -1043,6 +1044,9 @@ function RuntimeLimitsForm({
       ...(activeChanged ? { maxActive: nextActive } : {}),
       ...(quietChanged ? { quietAfterMs: nextQuiet * 60_000 } : {}),
       ...(scripts === baseline.scriptsForLeads ? {} : { scriptsForLeads: scripts }),
+      ...(unassigned === baseline.unassignedCanDelegate
+        ? {}
+        : { unassignedCanDelegate: unassigned }),
     };
     if (Object.keys(changes).length === 0) {
       setMessage("No changes to save.");
@@ -1122,6 +1126,10 @@ function RuntimeLimitsForm({
       <label className="flex items-center justify-between gap-2 text-xs">
         <span>Allow scripts for leads</span>
         <Switch checked={scripts} disabled={!canOperate} onCheckedChange={setScripts} />
+      </label>
+      <label className="flex items-center justify-between gap-2 text-xs">
+        <span>Role-less children can delegate</span>
+        <Switch checked={unassigned} disabled={!canOperate} onCheckedChange={setUnassigned} />
       </label>
       {message === null ? null : <p className="text-xs text-muted-foreground">{message}</p>}
       <Button size="sm" disabled={busy || !canOperate} onClick={() => void submit()}>

@@ -76,6 +76,9 @@ const downgradeFileToV4 = (filename: string) => {
   try {
     db.exec("PRAGMA foreign_keys = OFF;");
     for (const statement of [
+      "ALTER TABLE fork_orch_roles DROP COLUMN can_delegate",
+      "ALTER TABLE fork_orch_modes DROP COLUMN unassigned_can_delegate",
+      "DROP TABLE fork_orch_promotions",
       "ALTER TABLE fork_orch_members DROP COLUMN review_subject",
       "ALTER TABLE fork_orch_reservations DROP COLUMN review_subject",
       "DROP TABLE fork_orch_role_guidelines",

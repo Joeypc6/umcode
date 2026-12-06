@@ -7,6 +7,7 @@ export interface Membership {
   readonly depth: number;
   readonly kind: MembershipKind;
   readonly parentThreadId: string | null;
+  readonly roleSlug: string | null;
 }
 
 export interface RootMode {
@@ -14,6 +15,7 @@ export interface RootMode {
   readonly maxDepth: number;
   readonly maxActive: number;
   readonly scriptsForLeads: boolean;
+  readonly unassignedCanDelegate: boolean;
   readonly quietAfterMs: number;
 }
 
@@ -102,7 +104,13 @@ export const replaceCache = (
   workerRows.clear();
   for (const [id, mode] of nextRoots) {
     roots.set(id, mode);
-    members.set(id, { rootThreadId: id, depth: 0, kind: "root", parentThreadId: null });
+    members.set(id, {
+      rootThreadId: id,
+      depth: 0,
+      kind: "root",
+      parentThreadId: null,
+      roleSlug: null,
+    });
   }
   for (const [id, membership] of nextMembers) members.set(id, membership);
   for (const [runId, origin] of nextWorkers) workerRows.set(runId, origin);
@@ -114,9 +122,20 @@ export const putMember = (threadId: string, membership: Membership): void => {
   negative.delete(threadId);
 };
 
+export const setMemberRole = (threadId: string, roleSlug: string | null): void => {
+  const known = members.get(threadId);
+  if (known !== undefined && known.kind !== "root") members.set(threadId, { ...known, roleSlug });
+};
+
 export const putRoot = (rootThreadId: string, mode: RootMode): void => {
   roots.set(rootThreadId, mode);
-  members.set(rootThreadId, { rootThreadId, depth: 0, kind: "root", parentThreadId: null });
+  members.set(rootThreadId, {
+    rootThreadId,
+    depth: 0,
+    kind: "root",
+    parentThreadId: null,
+    roleSlug: null,
+  });
   negative.clear();
 };
 
@@ -367,7 +386,13 @@ export const walkToRoot = (
       if (chain.length === 0) return undefined;
       return {
         chain,
-        base: { rootThreadId: current, depth: 0, kind: "root", parentThreadId: null },
+        base: {
+          rootThreadId: current,
+          depth: 0,
+          kind: "root",
+          parentThreadId: null,
+          roleSlug: null,
+        },
       };
     }
     if (found.workflowStep && found.runId !== null) {
@@ -415,6 +440,7 @@ export const adoptChain = (
       depth,
       kind: node.kind,
       parentThreadId: node.parent,
+      roleSlug: members.get(node.id)?.roleSlug ?? null,
     });
     upserts.push({
       threadId: node.id,

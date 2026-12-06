@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { QUESTION_MIGRATION } from "./questionStore.ts";
 import {
   KNOWN_VERSION,
   layerFile,
@@ -44,7 +45,7 @@ const tempFile = Effect.gen(function* () {
   return path.join(directory, "orchestration.sqlite");
 });
 
-it.effect("migrates a fresh file to version 8 and reopens it", () =>
+it.effect("migrates a fresh file to version 9 and reopens it", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
@@ -60,7 +61,7 @@ it.effect("migrates a fresh file to version 8 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(8);
+    expect(KNOWN_VERSION).toBe(9);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -71,7 +72,7 @@ it.effect("refuses a file from a newer build", () =>
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* sql.unsafe("CREATE TABLE x (a)");
-      yield* sql.unsafe("PRAGMA user_version = 9");
+      yield* sql.unsafe("PRAGMA user_version = 10");
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
     const outcome = yield* Effect.asVoid(OrchStore).pipe(
       Effect.provide(layerFile(filename)),
@@ -320,7 +321,7 @@ const achatNote = (key: string, over: Partial<OutboxInput> = {}): OutboxInput =>
   ...over,
 });
 
-it.effect("migrates a version 3 file to version 8 and keeps its notes", () =>
+it.effect("migrates a version 3 file to version 9 and keeps its notes", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
@@ -347,6 +348,9 @@ it.effect("migrates a version 3 file to version 8 and keeps its notes", () =>
           VALUES ('old', 'old-m', 'root', 'quiet', 'quiet:old', 'x', 'agent', 'pending', 'x', 'x', 'x')`,
         "DROP INDEX fork_orch_outbox_question_pending",
         "DROP TABLE fork_orch_questions",
+        "ALTER TABLE fork_orch_roles DROP COLUMN can_delegate",
+        "ALTER TABLE fork_orch_modes DROP COLUMN unassigned_can_delegate",
+        "DROP TABLE fork_orch_promotions",
         "PRAGMA user_version = 3",
       ]) {
         yield* sql.unsafe(statement);
@@ -364,7 +368,7 @@ it.effect("migrates a version 3 file to version 8 and keeps its notes", () =>
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(8);
+    expect(seen.version).toBe(9);
     expect(seen.old).toMatchObject({ kind: "quiet", bindingRevision: null });
     expect(seen.bindings).toEqual([]);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
@@ -742,6 +746,9 @@ it.effect("adds the role guidelines table at migration 6 and keeps an older file
         "DROP TABLE fork_orch_role_guidelines",
         "DROP INDEX fork_orch_outbox_question_pending",
         "DROP TABLE fork_orch_questions",
+        "ALTER TABLE fork_orch_roles DROP COLUMN can_delegate",
+        "ALTER TABLE fork_orch_modes DROP COLUMN unassigned_can_delegate",
+        "DROP TABLE fork_orch_promotions",
         "PRAGMA user_version = 5",
       ]) {
         yield* sql.unsafe(statement);
@@ -760,7 +767,7 @@ it.effect("adds the role guidelines table at migration 6 and keeps an older file
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(8);
+    expect(seen.version).toBe(9);
     expect(seen.mode).toMatchObject({ enabled: true });
     expect(seen.rows).toMatchObject([
       { layer: "global", slug: "*", text: "Be brief.", revision: 1 },
@@ -892,6 +899,9 @@ it.effect("adds the review columns at migration 7 and keeps an older file's data
         "ALTER TABLE fork_orch_reservations DROP COLUMN review_subject",
         "DROP INDEX fork_orch_outbox_question_pending",
         "DROP TABLE fork_orch_questions",
+        "ALTER TABLE fork_orch_roles DROP COLUMN can_delegate",
+        "ALTER TABLE fork_orch_modes DROP COLUMN unassigned_can_delegate",
+        "DROP TABLE fork_orch_promotions",
         "PRAGMA user_version = 6",
       ]) {
         yield* sql.unsafe(statement);
@@ -1036,4 +1046,128 @@ it.effect(
         "Failure",
       ]);
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("migrates a version 8 file to 9, keeping outbox rows and seeding who can delegate", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+    }).pipe(Effect.provide(layerFile(filename)));
+    const v8Outbox = QUESTION_MIGRATION.find((statement) =>
+      statement.includes("CREATE TABLE fork_orch_outbox_v8"),
+    )!.replace("fork_orch_outbox_v8", "fork_orch_outbox");
+    const insertRow = (kind: string, id: string) =>
+      `INSERT INTO fork_orch_outbox (command_id, message_id, thread_id, kind, dedupe_key, subject_id, from_revision, title, text, created_by, state, next_at, created_at, updated_at)
+        VALUES ('${id}', 'm-${id}', 'root', '${kind}', 'd-${id}', 's-${id}', 1, 't', 'body ${id}', 'agent', 'pending', 'x', 'x', 'x')`;
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      for (const statement of [
+        "ALTER TABLE fork_orch_roles DROP COLUMN can_delegate",
+        "ALTER TABLE fork_orch_modes DROP COLUMN unassigned_can_delegate",
+        "DROP TABLE fork_orch_promotions",
+        "DROP TABLE fork_orch_outbox",
+        v8Outbox,
+        insertRow("question_answer", "qa"),
+        insertRow("plan_decision", "pd"),
+        insertRow("unpark", "up"),
+        "PRAGMA user_version = 8",
+      ]) {
+        yield* sql.unsafe(statement);
+      }
+      const refused = yield* sql.unsafe(insertRow("mode_enabled", "me")).pipe(Effect.result);
+      expect(refused._tag).toBe("Failure");
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
+    const seen = yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const store = yield* OrchStore;
+      const [version] = yield* sql.unsafe<{ readonly user_version: number }>("PRAGMA user_version");
+      const accepted = yield* sql.unsafe(insertRow("mode_enabled", "me")).pipe(Effect.result);
+      const promotions = yield* sql.unsafe<{ readonly n: number }>(
+        "SELECT count(*) AS n FROM fork_orch_promotions",
+      );
+      const indexes = yield* sql.unsafe<{ readonly name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'fork_orch_outbox' AND name LIKE 'fork_orch_outbox_%'",
+      );
+      return {
+        version: version?.user_version,
+        accepted: accepted._tag,
+        promotions: promotions[0]?.n,
+        indexes: indexes.map((row) => row.name).sort(),
+        rows: [
+          yield* store.getOutbox("qa"),
+          yield* store.getOutbox("pd"),
+          yield* store.getOutbox("up"),
+        ],
+        roles: new Map((yield* store.listRoles()).map((role) => [role.slug, role.canDelegate])),
+        mode: yield* store.getMode("root"),
+      };
+    }).pipe(
+      Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
+    );
+    expect(seen.version).toBe(9);
+    expect(seen.accepted).toBe("Success");
+    expect(seen.promotions).toBe(0);
+    expect(seen.indexes).toEqual([
+      "fork_orch_outbox_achat_pending",
+      "fork_orch_outbox_pending",
+      "fork_orch_outbox_plan_pending",
+      "fork_orch_outbox_question_pending",
+      "fork_orch_outbox_unpark",
+    ]);
+    expect(seen.rows.map((row) => [row?.kind, row?.text])).toEqual([
+      ["question_answer", "body qa"],
+      ["plan_decision", "body pd"],
+      ["unpark", "body up"],
+    ]);
+    expect(seen.roles.get("lead")).toBe(true);
+    expect([...seen.roles].filter(([, canDelegate]) => canDelegate).map(([slug]) => slug)).toEqual([
+      "lead",
+    ]);
+    expect(seen.mode?.unassignedCanDelegate).toBe(false);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("round-trips who can delegate through roles and modes", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const write = {
+        slug: "scout",
+        label: "Scout",
+        kind: "custom" as const,
+        glyph: "bot",
+        tint: "slate",
+        inheritsFrom: null,
+        upstreamRole: "general",
+        chainJson: "[]",
+        maxConcurrent: null,
+        poolName: null,
+        canDelegate: true,
+      };
+      const created = yield* store.putRole(write, 0);
+      expect(created.canDelegate).toBe(true);
+      const cleared = yield* store.putRole({ ...write, canDelegate: false }, created.revision);
+      expect(cleared.canDelegate).toBe(false);
+      expect((yield* store.listRoles()).find((role) => role.slug === "scout")?.canDelegate).toBe(
+        false,
+      );
+      const first = yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+      expect(first.unassignedCanDelegate).toBe(false);
+      const on = yield* store.putMode(
+        "root",
+        { enabled: true, unassignedCanDelegate: true, source: "owner" },
+        first.revision,
+      );
+      expect(on.unassignedCanDelegate).toBe(true);
+      const kept = yield* store.putMode(
+        "root",
+        { enabled: true, maxDepth: 2, source: "owner" },
+        on.revision,
+      );
+      expect(kept.unassignedCanDelegate).toBe(true);
+      expect((yield* store.getMode("root"))?.unassignedCanDelegate).toBe(true);
+    }),
+  ),
 );

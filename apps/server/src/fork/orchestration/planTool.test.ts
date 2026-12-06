@@ -79,7 +79,13 @@ const setupTree = Effect.gen(function* () {
   const store = yield* OrchStore;
   const mode = yield* store.putMode(ROOT, { enabled: true, maxDepth: 2, source: "owner" }, 1);
   applyMode(mode);
-  yield* member(LEAD, ROOT, ROOT, { depth: 1, kind: "subagent", taskId: "task-lead" });
+  yield* member(LEAD, ROOT, ROOT, {
+    depth: 1,
+    kind: "subagent",
+    taskId: "task-lead",
+    roleSlug: "lead",
+    roleSource: "orch_delegate",
+  });
   yield* member(WORKER, LEAD, ROOT, { depth: 2, kind: "subagent", taskId: "task-worker" });
   yield* store.upsertMember({
     threadId: SCRIPT_WORKER,
@@ -93,13 +99,26 @@ const setupTree = Effect.gen(function* () {
     attempt: 0,
     source: "follower",
   });
-  putMember(LEAD, { rootThreadId: ROOT, depth: 1, kind: "subagent", parentThreadId: ROOT });
-  putMember(WORKER, { rootThreadId: ROOT, depth: 2, kind: "subagent", parentThreadId: LEAD });
+  putMember(LEAD, {
+    rootThreadId: ROOT,
+    depth: 1,
+    kind: "subagent",
+    parentThreadId: ROOT,
+    roleSlug: "lead",
+  });
+  putMember(WORKER, {
+    rootThreadId: ROOT,
+    depth: 2,
+    kind: "subagent",
+    parentThreadId: LEAD,
+    roleSlug: null,
+  });
   putMember(SCRIPT_WORKER, {
     rootThreadId: ROOT,
     depth: 1,
     kind: "script_worker",
     parentThreadId: ROOT,
+    roleSlug: null,
   });
 });
 

@@ -94,7 +94,7 @@ const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
     } as never),
 });
 
-const TOKENS = ["lead", "deep", "outsider"];
+const TOKENS = ["lead", "deep", "outsider", "mid", "worker", "plain"];
 
 const auth = Layer.mock(EnvironmentAuth.EnvironmentAuth)({
   authenticateHttpRequest: () =>
@@ -241,9 +241,9 @@ it.live(
         expect(JSON.stringify(outsiderProxy)).toContain("not found");
 
         const deep = yield* mcpSession(httpClient, "deep");
+        expect(yield* deep.tools).not.toContain("delegate_task");
         const refused = yield* deep.call("delegate_task", { task: "Go deeper" });
-        expect(refused.result.isError).toBe(true);
-        expect(JSON.stringify(refused)).toContain("depth limit 1");
+        expect(JSON.stringify(refused)).toContain("not found");
         yield* Effect.gen(function* () {
           const store = yield* OrchStore;
           expect(yield* store.activeCount("thread-lead")).toBe(1);
@@ -281,6 +281,7 @@ it.live(
           rootThreadId: "thread-lead",
           depth: 1,
           kind: "subagent",
+          roleSlug: null,
           parentThreadId: "thread-lead",
         });
         yield* HttpRouter.serve(Layer.mergeAll(McpHttpServer.layer, routeLayer), {
@@ -328,7 +329,7 @@ it.live(
         applyMode(switchedOn);
         const afterEager = yield* outsiderEager.tools;
         expect(afterEager).toContain("t3_orch_tree");
-        expect(afterEager).toContain("t3_fronts");
+        expect(afterEager).not.toContain("t3_fronts");
         expect(afterEager).toContain("t3_workflow_script");
         const afterDeferred = yield* outsiderDeferred.call("tool_search", {
           query: "orchestration tree",
@@ -357,7 +358,7 @@ it.live(
         const leadProxy = yield* mcpSession(httpClient, "lead", "deferred-proxy");
         expect(yield* leadSession.tools).toContain("t3_orch_tree");
         expect(yield* deepSession.tools).toContain("t3_orch_tree");
-        expect(yield* deepSession.tools).toContain("t3_fronts");
+        expect(yield* deepSession.tools).not.toContain("t3_fronts");
         expect(
           (yield* leadDeferred.call("tool_search", {
             query: "orchestration tree",
@@ -431,6 +432,7 @@ it.effect("hands the standing note to the provider through the real model contex
       rootThreadId: "thread-lead",
       depth: 1,
       kind: "subagent",
+      roleSlug: null,
       parentThreadId: "thread-lead",
     });
     yield* withModelContext((context) =>
@@ -672,7 +674,8 @@ it.live("rejects an issued guest share token at /mcp and with 401 on every fork 
 
       const lead = yield* mcpSession(httpClient, yield* issue("thread-lead"));
       const leadTools = yield* lead.tools;
-      for (const [tool, args] of GUEST_CALLS) {
+      expect(leadTools).not.toContain("t3_fronts");
+      for (const [tool, args] of GUEST_CALLS.filter(([tool]) => tool !== "t3_fronts")) {
         expect(leadTools, `the lead lists ${tool}`).toContain(tool);
         expect((yield* lead.call(tool, args)).error, `the lead calls ${tool}`).toBeUndefined();
       }
@@ -897,7 +900,7 @@ it.live(
         const worker = yield* mcpSession(httpClient, "sw");
         const listed = yield* worker.tools;
         expect(listed).toContain("t3_orch_tree");
-        expect(listed).toContain("t3_fronts");
+        expect(listed).not.toContain("t3_fronts");
         expect(cachedMembership("thread-sw")).toMatchObject({
           rootThreadId: "thread-lead",
           kind: "script_worker",
@@ -1272,7 +1275,7 @@ it.live(
         const leadProxy = yield* mcpSession(httpClient, leadMcpToken, "deferred-proxy");
 
         expect(yield* leadSession.tools).toContain("t3_orch_plan");
-        expect(yield* deepSession.tools).toContain("t3_orch_plan");
+        expect(yield* deepSession.tools).not.toContain("t3_orch_plan");
         expect(yield* outsiderSession.tools).not.toContain("t3_orch_plan");
 
         const searched = yield* leadDeferred.call("tool_search", { query: "orchestration plan" });
@@ -1289,13 +1292,7 @@ it.live(
         });
 
         const deepRead = yield* deepSession.call("t3_orch_plan", { action: "plan_tree" });
-        expect(deepRead.result.isError).not.toBe(true);
-        const deepInit = yield* deepSession.call("t3_orch_plan", {
-          action: "plan_init",
-          title: "Unauthorized",
-        });
-        expect(deepInit.result.isError).toBe(true);
-        expect(JSON.stringify(deepInit)).toContain("Only the orchestration root");
+        expect(JSON.stringify(deepRead)).toContain("not found");
 
         const outsiderCall = yield* outsiderSession.call("t3_orch_plan", { action: "plan_tree" });
         expect(outsiderCall.error !== undefined || outsiderCall.result?.isError === true).toBe(
@@ -1620,4 +1617,101 @@ it.live(
         expect(afterNode?.status).toBe("running");
       }).pipe(Effect.provide(environment)),
     ),
+);
+
+it.live("scopes MCP tools to the caller's role through list, call, proxy and search", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      resetForTests();
+      const roles = { "thread-mid": "lead", "thread-worker": "implementer", "thread-plain": null };
+      yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* store.putMode("thread-lead", { enabled: true, maxDepth: 3, source: "owner" }, null);
+        for (const [threadId, roleSlug] of Object.entries(roles)) {
+          yield* store.upsertMember({
+            threadId,
+            rootThreadId: "thread-lead",
+            parentThreadId: "thread-lead",
+            depth: 1,
+            kind: "subagent",
+            roleSlug,
+            roleSource: roleSlug === null ? null : "orch_delegate",
+            source: "delegate",
+          });
+        }
+      }).pipe(Effect.provide(orchStoreLayer));
+      yield* HttpRouter.serve(Layer.mergeAll(McpHttpServer.layer, routeLayer), {
+        disableListenLog: true,
+        disableLogger: true,
+      }).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            handlerServices,
+            MilestoneHub.layer,
+            threads,
+            auth,
+            Layer.succeed(SessionStore.SessionStore, {} as never),
+            sessions,
+            emptyReceipts,
+          ),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.build,
+      );
+      const httpClient = yield* HttpClient.HttpClient;
+      const DELEGATING = ["delegate_task", "t3_orch_plan", "t3_workflow_script"];
+
+      const root = yield* (yield* mcpSession(httpClient, "lead")).tools;
+      for (const tool of DELEGATING) expect(root, `root lists ${tool}`).toContain(tool);
+      expect(root).not.toContain("t3_thread_wait");
+      expect(root).not.toContain("t3_fronts");
+
+      const mid = yield* (yield* mcpSession(httpClient, "mid")).tools;
+      for (const tool of DELEGATING) expect(mid, `lead lists ${tool}`).toContain(tool);
+      expect(mid).not.toContain("t3_thread_wait");
+
+      for (const token of ["worker", "plain"]) {
+        const tools = yield* (yield* mcpSession(httpClient, token)).tools;
+        for (const tool of DELEGATING) expect(tools, `${token} lists ${tool}`).not.toContain(tool);
+        expect(tools).toContain("t3_orch_tree");
+        expect(tools).toContain("t3_thread_wait");
+        const direct = yield* (yield* mcpSession(httpClient, token)).call("delegate_task", {
+          task: "Go deeper",
+        });
+        expect(JSON.stringify(direct)).toContain("not found");
+        const proxy = yield* mcpSession(httpClient, token, "deferred-proxy");
+        const viaProxy = yield* proxy.call("tool_call", {
+          name: "delegate_task",
+          arguments: { task: "Go deeper" },
+        });
+        expect(JSON.stringify(viaProxy)).toContain("not found");
+        const found = yield* (yield* mcpSession(httpClient, token, "deferred")).call(
+          "tool_search",
+          { query: "delegate task" },
+        );
+        expect(JSON.stringify(found.result.structuredContent.tools)).not.toContain("delegate_task");
+      }
+      const leadFound = yield* (yield* mcpSession(httpClient, "mid", "deferred")).call(
+        "tool_search",
+        { query: "delegate task" },
+      );
+      expect(JSON.stringify(leadFound.result.structuredContent.tools)).toContain("delegate_task");
+
+      const on = yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const mode = yield* store.getMode("thread-lead");
+        return yield* store.putMode(
+          "thread-lead",
+          { enabled: true, unassignedCanDelegate: true, source: "owner" },
+          mode!.revision,
+        );
+      }).pipe(Effect.provide(orchStoreLayer));
+      applyMode(on);
+      const plain = yield* (yield* mcpSession(httpClient, "plain")).tools;
+      expect(plain).toContain("delegate_task");
+      expect(plain).not.toContain("t3_thread_wait");
+      const stillWorker = yield* (yield* mcpSession(httpClient, "worker")).tools;
+      expect(stillWorker).not.toContain("delegate_task");
+    }).pipe(Effect.provide(environment)),
+  ),
 );

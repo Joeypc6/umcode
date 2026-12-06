@@ -254,6 +254,7 @@ it.live("reads the ops tree for a root and for any member, and 404s outsiders", 
         rootThreadId: ROOT,
         depth: 1,
         kind: "subagent",
+        roleSlug: null,
         parentThreadId: ROOT,
       });
       const fromRoot = (yield* (yield* client.get(`/api/fork/orchestration/threads/${ROOT}/ops`))
@@ -335,6 +336,7 @@ it.live("streams ops changes for the root a member belongs to", () => {
         rootThreadId: ROOT,
         depth: 1,
         kind: "subagent",
+        roleSlug: null,
         parentThreadId: ROOT,
       });
       const first = yield* Deferred.make<void>();
@@ -766,7 +768,13 @@ it.live(
             taskId: `task-s${index + 1}`,
             source: "delegate",
           });
-          putMember(id, { rootThreadId: ROOT, depth: 1, kind: "subagent", parentThreadId: ROOT });
+          putMember(id, {
+            rootThreadId: ROOT,
+            depth: 1,
+            kind: "subagent",
+            parentThreadId: ROOT,
+            roleSlug: null,
+          });
           yield* seedTodos(id, 200);
         }
         yield* upsertTodo(store, ROOT, { id: "root-a", title: "Root A" });
@@ -1055,6 +1063,7 @@ it.live(
           rootThreadId: ROOT,
           depth: 1,
           kind: "subagent",
+          roleSlug: null,
           parentThreadId: ROOT,
         });
 
@@ -1482,6 +1491,7 @@ it.live(
           rootThreadId: ROOT,
           depth: 1,
           kind: "subagent",
+          roleSlug: null,
           parentThreadId: ROOT,
         });
         const long = "x".repeat(500);

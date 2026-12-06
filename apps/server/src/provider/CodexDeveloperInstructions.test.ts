@@ -1,6 +1,7 @@
 import * as NodeAssert from "node:assert/strict";
 
 import { T3_CODE_DEVICE_TOOL_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { makeAgentPolicy } from "@t3tools/provider-core/server/agentPolicy";
 import { describe, it } from "vite-plus/test";
 
 import {
@@ -44,26 +45,50 @@ describe("Codex runtime context", () => {
 });
 
 describe("Codex orchestration context", () => {
-  it("routes subagents native first, delegate_task for the rest", () => {
+  it("routes every subagent through T3 delegation by default", () => {
     const orchestration = Object.entries(buildCodexAdditionalContext({ model: "gpt-6.1-sol" }))
       .filter(([key]) => key.startsWith("t3_code_orchestration_"))
       .map(([, entry]) => entry.value)
       .join("\n");
 
-    NodeAssert.ok(orchestration.includes("use your native tool when the child uses your provider"));
-    NodeAssert.ok(orchestration.includes("`run_in_background:false`"));
-    NodeAssert.ok(orchestration.includes("A native type on another provider's model"));
-    NodeAssert.ok(
-      orchestration.includes("Background agent: `delegate_task`, never a background `Agent`."),
-    );
+    NodeAssert.ok(orchestration.includes("Use `delegate_task` for subagents"));
     NodeAssert.ok(
       orchestration.includes("Every new delegate review or re-check is a new `delegate_task`"),
     );
     NodeAssert.ok(orchestration.includes("never a `t3_thread_send`"));
+    NodeAssert.ok(!orchestration.includes("spawn_agent"));
     NodeAssert.ok(!orchestration.includes("inheritedOptions"));
     NodeAssert.ok(!orchestration.includes("Prefer native"));
     // The ACP terminal fallback is ACP-only; Codex agents never need it.
     NodeAssert.ok(!orchestration.includes("acp-mcp-call"));
+  });
+
+  it("adds the root, lead or worker contract when the thread has a policy", () => {
+    const policy = (kind: "root" | "lead" | "worker") =>
+      makeAgentPolicy({
+        kind,
+        depth: kind === "root" ? 0 : 1,
+        maxDepth: 3,
+        scriptsForLeads: true,
+        nativeTodos: kind === "worker",
+      });
+    const text = (kind: "root" | "lead" | "worker") => {
+      const entries = Object.entries(
+        buildCodexAdditionalContext(
+          { model: "gpt-6.1-sol" },
+          { browser: false, device: false, agentPolicy: policy(kind) },
+        ),
+      ).filter(([key]) => key.startsWith("t3_code_orchestration_"));
+      for (const [, entry] of entries) {
+        NodeAssert.ok(new TextEncoder().encode(entry.value).length <= 4000);
+      }
+      return entries.map(([, entry]) => entry.value).join("\n");
+    };
+
+    NodeAssert.ok(text("root").includes("t3_orch_delegate"));
+    NodeAssert.ok(text("lead").includes("t3_orch_delegate"));
+    NodeAssert.ok(!text("worker").includes("t3_orch_delegate"));
+    NodeAssert.ok(!text("worker").includes("spawn_agent"));
   });
 });
 

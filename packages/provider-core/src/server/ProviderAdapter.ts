@@ -1,4 +1,5 @@
 import type { OrchestrationV2HistoricalMessage } from "@t3tools/contracts";
+import type { AgentPolicy } from "./agentPolicy.ts";
 import {
   type AgentFeedbackMode,
   ChatAttachment,
@@ -612,6 +613,8 @@ export interface ProviderAdapterV2TurnInput {
     /** ISO time the note was last set, so a resent note reads as earlier state, not news. */
     readonly updatedAt?: string;
   }>;
+  /** Set for threads in an orchestration tree; null or absent keeps upstream behaviour. */
+  readonly agentPolicy?: AgentPolicy | null | undefined;
 }
 
 export type ProviderAdapterV2ResumeTurnInput = Omit<

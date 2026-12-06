@@ -217,6 +217,7 @@ function installStub(planView: PlanView = activePlan()): Stub & Disposable {
           maxActive: 16,
           quietAfterMs: 540_000,
           scriptsForLeads: true,
+          unassignedCanDelegate: false,
         },
         summary: { active: 0, activeScripts: 0 },
         tree: [],

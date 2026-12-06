@@ -1,21 +1,67 @@
 import type { ProviderInteractionMode } from "@t3tools/contracts";
+import type { AgentPolicy } from "./agentPolicy.ts";
 import type { McpToolExposureMode } from "./mcpSession.ts";
 
+const ROOT_BULLETS: ReadonlyArray<string> = [
+  "- You coordinate. Delegate implementation, code edits and heavy verification to subagents; do only quick reads and triage yourself.",
+  '- Delegate by role with `t3_orch_delegate` (slug from `t3_orch_roles` or the roles note). Use `delegate_task` only for a specific model or a linked environment: call `orchestrator_capabilities` once per thread first, and put settings in `target.options`. Provider or model unavailable: say so; never switch unasked. Native subagent and Workflow tools are off. Set `isolation:"worktree"` for a separate checkout; never make one in the shell or in `task`.',
+  "- Review rounds: send a re-check of the same work to the reviewer that reviewed it with `t3_thread_send` on its `childThreadId` (fixes, new head SHA, which finding each fix answers; ask it to verify each finding and review the new diff). Start a new reviewer only for a different `subject` or `freshReview` with a `reason`. Fix small review findings yourself; start no delegate for them.",
+  "- Results arrive as notes that wake you, so end your turn while delegates run: never wait or poll (`task_status`, `t3_thread_wait`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`, never `t3_thread_interrupt`. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras and start no replacement.",
+  "- Track work with `t3_todos` and `t3_orch_plan`. Answer each child's question promptly with `t3_orch_question answer` from decisions already made.",
+];
+
+const rootBullets = (policy: AgentPolicy): ReadonlyArray<string> =>
+  policy.kind === "root"
+    ? [
+        ...ROOT_BULLETS,
+        "- Ask the owner only for a decision only the owner can make (chat, `decision_add`, `needs_owner`), then answer the child.",
+      ]
+    : [
+        ROOT_BULLETS[0]!.replace(
+          "You coordinate.",
+          "You are a lead: you coordinate your part of the tree.",
+        ),
+        ...ROOT_BULLETS.slice(1),
+        "- Ask your parent (root at depth 1) with `t3_orch_question ask_parent` before the owner; ask the owner only for a decision only the owner can make. Answer your children's questions from your brief and root's decisions; escalate what you can't answer with `t3_orch_question escalate`. Never ask the user directly.",
+      ];
+
+const workerBullets = (policy: AgentPolicy): ReadonlyArray<string> => [
+  "- Do the work yourself. You cannot start subagents: native subagent tools, Workflow and `delegate_task` are unavailable to you.",
+  policy.deepMember
+    ? "- Questions go to your parent with `t3_orch_question ask_parent`; never ask the user directly. Don't re-decide what your brief, parent or root already settled."
+    : "- If blocked, ask root with `t3_orch_question ask_parent` before asking the user. Don't re-decide what your brief or root already settled.",
+  "- Track your steps with `t3_todos`; unfinished todos are handed to your parent.",
+];
+
+const policyBullets = (policy: AgentPolicy): ReadonlyArray<string> =>
+  policy.kind === "worker" ? workerBullets(policy) : rootBullets(policy);
+
+export interface T3OrchestrationOptions {
+  readonly nativeSubagents?: boolean | undefined;
+  readonly agentPolicy?: AgentPolicy | null | undefined;
+}
+
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
-export const t3CodeOrchestrationSections = (nativeSubagents = true): ReadonlyArray<string> => [
+export const t3CodeOrchestrationSections = (
+  options: T3OrchestrationOptions = {},
+): ReadonlyArray<string> => [
   `## T3 Code orchestration
 
 Ordinary coding tasks need no T3 tools.
 
-- ${
-    nativeSubagents
-      ? `Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude \`Agent\`, \`run_in_background:false\`; Codex \`spawn_agent\`, then wait). Use \`delegate_task\` for another provider's model, user-asked settings, a separate checkout (\`isolation:"worktree"\`), or \`delegate_task\` by name. A native type on another provider's model counts too. Background agent: \`delegate_task\`, never a background \`Agent\`.`
-      : `Use \`delegate_task\` for subagents, including when the child uses your provider and model. Set \`isolation:"worktree"\` for a separate checkout.`
-  } Workflow only when asked.
+${
+  options.agentPolicy
+    ? policyBullets(options.agentPolicy).join("\n")
+    : `- ${
+        options.nativeSubagents === true
+          ? `Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude \`Agent\`, \`run_in_background:false\`; Codex \`spawn_agent\`, then wait). Use \`delegate_task\` for another provider's model, user-asked settings, a separate checkout (\`isolation:"worktree"\`), or \`delegate_task\` by name. A native type on another provider's model counts too. Background agent: \`delegate_task\`, never a background \`Agent\`.`
+          : `Use \`delegate_task\` for subagents, including when the child uses your provider and model. Set \`isolation:"worktree"\` for a separate checkout.`
+      } Workflow only when asked.
 - Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in \`task\`.
 - Every new delegate review or re-check is a new \`delegate_task\` (brief, findings, objections), never a \`t3_thread_send\`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, \`task_cancel\` the extras. Start no replacement.
 - Follow a running delegate's \`next\`. Don't poll it (\`task_status\`, \`sleep\`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with \`task_cancel\`, never \`t3_thread_interrupt\` on a \`childThreadId\`.
-- As a subagent or child, do the work yourself. Start no subagents unless your task says to.`,
+- As a subagent or child, do the work yourself. Start no subagents unless your task says to.`
+}`,
   `- \`t3_thread_launch\` and \`create_threads\` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set \`workspaceStrategy\`. Honor a requested base. Otherwise independent work uses the default branch as \`remote/branch\` with \`startFromOrigin:true\`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No \`workspaceStrategy\`: project root, not your worktree.
 - Given a thread id, \`t3_thread_read\` it before you answer about it. Asked to settle a thread, this one too: \`t3_thread_organize\`.
 - Another machine: \`t3_environment_links\` lists linked ones. Pass its \`environmentId\` and that machine's \`threadId\` to T3 tools. Continuing this thread there: \`t3_thread_handoff\`, not a delegate.
@@ -30,10 +76,12 @@ Ordinary coding tasks need no T3 tools.
 - Never use \`preview_*\` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.`,
 ];
 
-export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = `
+export const t3CodeOrchestrationInstructions = (options: T3OrchestrationOptions = {}) => `
 
-${t3CodeOrchestrationSections().join("\n\n")}
+${t3CodeOrchestrationSections(options).join("\n\n")}
 `;
+
+export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = t3CodeOrchestrationInstructions();
 
 export const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `
 
@@ -81,6 +129,7 @@ export interface T3AcpInstructionState {
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
   readonly toolExposure?: McpToolExposureMode | undefined;
+  readonly agentPolicyKey?: string | null | undefined;
 }
 
 /** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
@@ -88,6 +137,7 @@ export function t3AcpPromptWithInstructions(input: {
   readonly prompt: string;
   readonly state: T3AcpInstructionState;
   readonly previousState?: T3AcpInstructionState;
+  readonly agentPolicy?: AgentPolicy | null | undefined;
 }): string {
   // Native slash commands must remain at the start of the prompt.
   if (input.prompt.trimStart().startsWith("/")) return input.prompt;
@@ -95,7 +145,8 @@ export function t3AcpPromptWithInstructions(input: {
     input.previousState?.interactionMode === input.state.interactionMode &&
     input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
-    input.previousState.toolExposure === input.state.toolExposure
+    input.previousState.toolExposure === input.state.toolExposure &&
+    (input.previousState.agentPolicyKey ?? null) === (input.state.agentPolicyKey ?? null)
   ) {
     return input.prompt;
   }
@@ -107,7 +158,7 @@ export function t3AcpPromptWithInstructions(input: {
       ? [
           T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
           ...(input.state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
-          T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
+          t3CodeOrchestrationInstructions({ agentPolicy: input.agentPolicy }).trim(),
           ...(input.state.toolExposure === "deferred-proxy"
             ? [T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS]
             : []),
@@ -118,10 +169,12 @@ export function t3AcpPromptWithInstructions(input: {
   return `<t3_code_instructions>\n${instructions.join("\n\n")}\n</t3_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
 }
 
-const orchestrationInstructions = (hasDeviceTools: boolean) =>
-  hasDeviceTools
-    ? `${T3_CODE_ORCHESTRATION_INSTRUCTIONS}\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS}\n`
+const orchestrationInstructions = (hasDeviceTools: boolean, agentPolicy?: AgentPolicy | null) => {
+  const text = agentPolicy
+    ? t3CodeOrchestrationInstructions({ agentPolicy })
     : T3_CODE_ORCHESTRATION_INSTRUCTIONS;
+  return hasDeviceTools ? `${text}\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS}\n` : text;
+};
 
 function prependT3OrchestrationInstructions(prompt: string, instructions: string): string {
   return `<t3_code_orchestration_instructions>${instructions.trim()}</t3_code_orchestration_instructions>\n\n<user_request>\n${prompt}\n</user_request>`;
@@ -137,11 +190,12 @@ export function t3OrchestrationPrompt(input: {
   /** Guidance for this provider's own tools, sent until `providerInstructionsDelivered`. */
   readonly providerInstructions?: string;
   readonly providerInstructionsDelivered?: boolean;
+  readonly agentPolicy?: AgentPolicy | null | undefined;
 }): string {
   if (!input.hasT3Mcp) return input.prompt;
   const instructions = [
     !input.orchestrationDelivered
-      ? orchestrationInstructions(input.hasDeviceTools)
+      ? orchestrationInstructions(input.hasDeviceTools, input.agentPolicy)
       : input.hasDeviceTools && !input.deviceInstructionsDelivered
         ? T3_CODE_DEVICE_TOOL_INSTRUCTIONS
         : undefined,
@@ -155,6 +209,7 @@ export function t3OrchestrationPrompt(input: {
 export function t3OrchestrationSystemPrompt(
   hasT3Mcp: boolean,
   hasDeviceTools: boolean,
+  agentPolicy?: AgentPolicy | null,
 ): string | undefined {
-  return hasT3Mcp ? orchestrationInstructions(hasDeviceTools) : undefined;
+  return hasT3Mcp ? orchestrationInstructions(hasDeviceTools, agentPolicy) : undefined;
 }

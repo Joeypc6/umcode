@@ -21,6 +21,7 @@ import {
   planOutboxPrefixRange,
   type PlanQueries,
 } from "./planStore.ts";
+import { DELEGATION_MIGRATION } from "./delegationMigration.ts";
 import { makeQuestionQueries, QUESTION_MIGRATION, type QuestionQueries } from "./questionStore.ts";
 import { ROLE_CATALOG } from "./roles/catalog.ts";
 import { makeTodoQueries, TODO_MIGRATION, type TodoQueries } from "./todoStore.ts";
@@ -79,7 +80,8 @@ export type OutboxKind =
   | "achat"
   | "plan_decision"
   | "parent_question"
-  | "question_answer";
+  | "question_answer"
+  | "mode_enabled";
 export type OutboxState = "pending" | "sent" | "abandoned";
 export type OutboxDelivery = "started" | "queued" | "steered" | "restarted" | "inline";
 
@@ -89,6 +91,7 @@ export interface ModeRow {
   readonly maxDepth: number;
   readonly maxActive: number;
   readonly scriptsForLeads: boolean;
+  readonly unassignedCanDelegate: boolean;
   readonly quietAfterMs: number;
   readonly source: "owner" | "migration";
   readonly revision: number;
@@ -103,6 +106,7 @@ export interface ModePatch {
   readonly maxDepth?: number | undefined;
   readonly maxActive?: number | undefined;
   readonly scriptsForLeads?: boolean | undefined;
+  readonly unassignedCanDelegate?: boolean | undefined;
   readonly quietAfterMs?: number | undefined;
   readonly source: "owner" | "migration";
 }
@@ -316,6 +320,7 @@ export interface RoleRow {
   readonly chainJson: string;
   readonly maxConcurrent: number | null;
   readonly poolName: string | null;
+  readonly canDelegate: boolean;
   readonly sortKey: number;
   readonly revision: number;
   readonly updatedAt: string;
@@ -796,6 +801,7 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
     ],
   ],
   [8, QUESTION_MIGRATION],
+  [9, DELEGATION_MIGRATION],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];
@@ -812,6 +818,7 @@ interface ModeDb {
   readonly max_depth: number;
   readonly max_active: number;
   readonly scripts_for_leads: number;
+  readonly unassigned_can_delegate: number;
   readonly quiet_after_ms: number;
   readonly source: "owner" | "migration";
   readonly revision: number;
@@ -827,6 +834,7 @@ const toMode = (row: ModeDb): ModeRow => ({
   maxDepth: row.max_depth,
   maxActive: row.max_active,
   scriptsForLeads: bool(row.scripts_for_leads),
+  unassignedCanDelegate: bool(row.unassigned_can_delegate),
   quietAfterMs: row.quiet_after_ms,
   source: row.source,
   revision: row.revision,
@@ -1019,6 +1027,7 @@ interface RoleDb {
   readonly chain_json: string;
   readonly max_concurrent: number | null;
   readonly pool_name: string | null;
+  readonly can_delegate: number;
   readonly sort_key: number;
   readonly revision: number;
   readonly updated_at: string;
@@ -1035,6 +1044,7 @@ const toRole = (row: RoleDb): RoleRow => ({
   chainJson: row.chain_json,
   maxConcurrent: row.max_concurrent,
   poolName: row.pool_name,
+  canDelegate: bool(row.can_delegate),
   sortKey: row.sort_key,
   revision: row.revision,
   updatedAt: row.updated_at,
@@ -1387,6 +1397,8 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
               maxDepth: patch.maxDepth ?? current?.maxDepth ?? MAX_DEPTH_DEFAULT,
               maxActive: patch.maxActive ?? current?.maxActive ?? MAX_ACTIVE_DEFAULT,
               scriptsForLeads: patch.scriptsForLeads ?? current?.scriptsForLeads ?? true,
+              unassignedCanDelegate:
+                patch.unassignedCanDelegate ?? current?.unassignedCanDelegate ?? false,
               quietAfterMs: patch.quietAfterMs ?? current?.quietAfterMs ?? QUIET_AFTER_DEFAULT_MS,
               source: patch.source,
               revision: currentRevision + 1,
@@ -1404,15 +1416,17 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
               updatedAt: at,
             };
             yield* sql`INSERT INTO fork_orch_modes (
-                thread_id, enabled, max_depth, max_active, scripts_for_leads, quiet_after_ms, source,
-                revision, enabled_at, disabled_at, deleted_at, updated_at
+                thread_id, enabled, max_depth, max_active, scripts_for_leads, unassigned_can_delegate,
+                quiet_after_ms, source, revision, enabled_at, disabled_at, deleted_at, updated_at
               ) VALUES (
                 ${threadId}, ${next.enabled ? 1 : 0}, ${next.maxDepth}, ${next.maxActive},
-                ${next.scriptsForLeads ? 1 : 0}, ${next.quietAfterMs}, ${next.source}, ${next.revision},
+                ${next.scriptsForLeads ? 1 : 0}, ${next.unassignedCanDelegate ? 1 : 0},
+                ${next.quietAfterMs}, ${next.source}, ${next.revision},
                 ${next.enabledAt}, ${next.disabledAt}, ${next.deletedAt}, ${at}
               ) ON CONFLICT (thread_id) DO UPDATE SET
                 enabled = excluded.enabled, max_depth = excluded.max_depth,
                 max_active = excluded.max_active, scripts_for_leads = excluded.scripts_for_leads,
+                unassigned_can_delegate = excluded.unassigned_can_delegate,
                 quiet_after_ms = excluded.quiet_after_ms, source = excluded.source,
                 revision = excluded.revision, enabled_at = excluded.enabled_at,
                 disabled_at = excluded.disabled_at, updated_at = excluded.updated_at`;
@@ -1920,11 +1934,11 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
           if (current === null) {
             yield* sql`INSERT INTO fork_orch_roles (
                 slug, label, kind, glyph, tint, inherits_from, upstream_role, chain_json,
-                max_concurrent, pool_name, sort_key, revision, updated_at
+                max_concurrent, pool_name, can_delegate, sort_key, revision, updated_at
               ) VALUES (
                 ${write.slug}, ${write.label}, ${write.kind}, ${write.glyph}, ${write.tint},
                 ${write.inheritsFrom}, ${write.upstreamRole}, ${write.chainJson},
-                ${write.maxConcurrent}, ${write.poolName},
+                ${write.maxConcurrent}, ${write.poolName}, ${write.canDelegate ? 1 : 0},
                 (SELECT COALESCE(max(sort_key), -1) + 1 FROM fork_orch_roles), 1, ${at}
               )`;
           } else {
@@ -1932,7 +1946,7 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
                 tint = ${write.tint}, inherits_from = ${write.inheritsFrom},
                 upstream_role = ${write.upstreamRole}, chain_json = ${write.chainJson},
                 max_concurrent = ${write.maxConcurrent}, pool_name = ${write.poolName},
-                revision = revision + 1, updated_at = ${at}
+                can_delegate = ${write.canDelegate ? 1 : 0}, revision = revision + 1, updated_at = ${at}
               WHERE slug = ${write.slug}`;
           }
           return (yield* readRole(write.slug))!;
