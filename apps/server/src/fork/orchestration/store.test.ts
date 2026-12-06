@@ -10,6 +10,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { DELEGATION_MIGRATION } from "./delegationMigration.ts";
 import { buildPlanView, PLAN_MIGRATION } from "./planStore.ts";
 import { PLAN_LIMITS, PLAN_VIEW_MAX_BYTES, PlanView } from "./planWire.ts";
 import {
@@ -29,6 +30,7 @@ import {
   type AChatBindingInput,
   type OutboxInput,
 } from "./store.ts";
+import { TODO_MIGRATION } from "./todoStore.ts";
 
 const inMemory = <A, E>(body: Effect.Effect<A, E, OrchStore>) =>
   body.pipe(Effect.provide(layerMemory));
@@ -54,7 +56,7 @@ const tempFile = Effect.gen(function* () {
   return path.join(directory, "orchestration.sqlite");
 });
 
-it.effect("migrates a fresh file to version 10 and reopens it", () =>
+it.effect("migrates a fresh file to version 11 and reopens it", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
@@ -70,7 +72,7 @@ it.effect("migrates a fresh file to version 10 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(10);
+    expect(KNOWN_VERSION).toBe(11);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -81,7 +83,7 @@ it.effect("refuses a file from a newer build", () =>
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* sql.unsafe("CREATE TABLE x (a)");
-      yield* sql.unsafe("PRAGMA user_version = 11");
+      yield* sql.unsafe("PRAGMA user_version = 12");
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
     const outcome = yield* Effect.asVoid(OrchStore).pipe(
       Effect.provide(layerFile(filename)),
@@ -482,7 +484,7 @@ it.effect("migrates a version 3 file to version 10 and keeps its notes", () =>
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(10);
+    expect(seen.version).toBe(11);
     expect(seen.old).toMatchObject({ kind: "quiet", bindingRevision: null });
     expect(seen.bindings).toEqual([]);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
@@ -882,7 +884,7 @@ it.effect("adds the role guidelines table at migration 6 and keeps an older file
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(10);
+    expect(seen.version).toBe(11);
     expect(seen.mode).toMatchObject({ enabled: true });
     expect(seen.rows).toMatchObject([
       { layer: "global", slug: "*", text: "Be brief.", revision: 1 },
@@ -1223,7 +1225,7 @@ it.effect("migrates a version 8 file to 10, keeping outbox rows and seeding who 
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(10);
+    expect(seen.version).toBe(11);
     expect(seen.accepted).toBe("Success");
     expect(seen.promotions).toBe(0);
     expect(seen.indexes).toEqual([
@@ -1243,6 +1245,88 @@ it.effect("migrates a version 8 file to 10, keeping outbox rows and seeding who 
       "lead",
     ]);
     expect(seen.mode?.unassignedCanDelegate).toBe(false);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("migrates a v10 file keeping flag and outbox rows and accepting worker_bloat", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+    const v10Flags = TODO_MIGRATION.find((statement) =>
+      statement.startsWith("CREATE TABLE fork_orch_flags"),
+    )!;
+    const v10FlagIndex = TODO_MIGRATION.find((statement) =>
+      statement.startsWith("CREATE INDEX fork_orch_flags_open"),
+    )!;
+    const v10Outbox = DELEGATION_MIGRATION.find((statement) =>
+      statement.includes("CREATE TABLE fork_orch_outbox_v9"),
+    )!.replace("fork_orch_outbox_v9", "fork_orch_outbox");
+    const v10OutboxIndexes = DELEGATION_MIGRATION.filter((statement) =>
+      /^CREATE (UNIQUE )?INDEX fork_orch_outbox_/.test(statement),
+    );
+    const insertFlag = (kind: string) =>
+      `INSERT INTO fork_orch_flags (thread_id, kind, episode, detail_json, raised_at) VALUES ('t', '${kind}', 'e-${kind}', '{}', 'x')`;
+    const insertOutbox = (kind: string) =>
+      `INSERT INTO fork_orch_outbox (command_id, message_id, thread_id, kind, dedupe_key, text, created_by, state, next_at, created_at, updated_at)
+        VALUES ('c-${kind}', 'm-${kind}', 'root', '${kind}', 'd-${kind}', 'body', 'agent', 'pending', 'x', 'x', 'x')`;
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      for (const statement of [
+        "DROP TABLE fork_orch_flags",
+        v10Flags,
+        v10FlagIndex,
+        insertFlag("quiet"),
+        "DROP TABLE fork_orch_outbox",
+        v10Outbox,
+        ...v10OutboxIndexes,
+        insertOutbox("quiet"),
+        "PRAGMA user_version = 10",
+      ]) {
+        yield* sql.unsafe(statement);
+      }
+      expect((yield* sql.unsafe(insertFlag("worker_bloat")).pipe(Effect.result))._tag).toBe(
+        "Failure",
+      );
+      expect((yield* sql.unsafe(insertOutbox("worker_bloat")).pipe(Effect.result))._tag).toBe(
+        "Failure",
+      );
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
+    const seen = yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const [version] = yield* sql.unsafe<{ readonly user_version: number }>("PRAGMA user_version");
+      const flagRows = yield* sql.unsafe<{ readonly kind: string }>(
+        "SELECT kind FROM fork_orch_flags ORDER BY kind",
+      );
+      const outboxRows = yield* sql.unsafe<{ readonly kind: string }>(
+        "SELECT kind FROM fork_orch_outbox ORDER BY kind",
+      );
+      const indexes = yield* sql.unsafe<{ readonly name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'fork_orch_flags_%' OR type = 'index' AND name LIKE 'fork_orch_outbox_%'",
+      );
+      const flag = yield* sql.unsafe(insertFlag("worker_bloat")).pipe(Effect.result);
+      const outbox = yield* sql.unsafe(insertOutbox("worker_bloat")).pipe(Effect.result);
+      return {
+        version: version?.user_version,
+        flagRows: flagRows.map((row) => row.kind),
+        outboxRows: outboxRows.map((row) => row.kind),
+        indexes: indexes.map((row) => row.name).sort(),
+        accepted: [flag._tag, outbox._tag],
+      };
+    }).pipe(
+      Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
+    );
+    expect(seen.version).toBe(11);
+    expect(seen.flagRows).toEqual(["quiet"]);
+    expect(seen.outboxRows).toEqual(["quiet"]);
+    expect(seen.indexes).toEqual([
+      "fork_orch_flags_open",
+      "fork_orch_outbox_achat_pending",
+      "fork_orch_outbox_pending",
+      "fork_orch_outbox_plan_pending",
+      "fork_orch_outbox_question_pending",
+      "fork_orch_outbox_unpark",
+    ]);
+    expect(seen.accepted).toEqual(["Success", "Success"]);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 

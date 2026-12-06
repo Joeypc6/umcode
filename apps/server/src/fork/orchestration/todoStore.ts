@@ -57,6 +57,61 @@ export const TODO_MIGRATION: ReadonlyArray<string> = [
   `CREATE INDEX fork_orch_flags_open ON fork_orch_flags (thread_id) WHERE cleared_at IS NULL`,
 ];
 
+export const WORKER_BLOAT_MIGRATION: ReadonlyArray<string> = [
+  `CREATE TABLE fork_orch_flags_v11 (
+    thread_id   TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK (kind IN ('silent_exit','quiet','needs_recheck','worker_bloat')),
+    episode     TEXT NOT NULL,
+    detail_json TEXT NOT NULL,
+    raised_at   TEXT NOT NULL,
+    cleared_at  TEXT,
+    notified_at TEXT,
+    PRIMARY KEY (thread_id, kind, episode)
+  )`,
+  `INSERT INTO fork_orch_flags_v11 (thread_id, kind, episode, detail_json, raised_at, cleared_at, notified_at)
+    SELECT thread_id, kind, episode, detail_json, raised_at, cleared_at, notified_at FROM fork_orch_flags`,
+  `DROP TABLE fork_orch_flags`,
+  `ALTER TABLE fork_orch_flags_v11 RENAME TO fork_orch_flags`,
+  `CREATE INDEX fork_orch_flags_open ON fork_orch_flags (thread_id) WHERE cleared_at IS NULL`,
+  `CREATE TABLE fork_orch_outbox_v11 (
+    command_id       TEXT PRIMARY KEY,
+    message_id       TEXT NOT NULL,
+    thread_id        TEXT NOT NULL,
+    kind             TEXT NOT NULL CHECK (kind IN ('unpark','bubble_up','quiet','silent_exit','ancestor_cancel','failover','achat','plan_decision','parent_question','question_answer','mode_enabled','worker_bloat')),
+    dedupe_key       TEXT NOT NULL UNIQUE,
+    subject_id       TEXT,
+    from_revision    INTEGER,
+    title            TEXT,
+    text             TEXT NOT NULL,
+    created_by       TEXT NOT NULL CHECK (created_by IN ('user','agent')),
+    state            TEXT NOT NULL CHECK (state IN ('pending','sent','abandoned')),
+    delivery         TEXT CHECK (delivery IN ('started','queued','steered','restarted','inline')),
+    last_error       TEXT,
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    next_at          TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    binding_revision INTEGER,
+    CHECK (kind <> 'unpark' OR (subject_id IS NOT NULL AND from_revision IS NOT NULL AND title IS NOT NULL)),
+    CHECK (kind <> 'plan_decision' OR (subject_id IS NOT NULL AND from_revision IS NOT NULL)),
+    CHECK (kind NOT IN ('parent_question','question_answer') OR subject_id IS NOT NULL)
+  )`,
+  `INSERT INTO fork_orch_outbox_v11 (
+    command_id, message_id, thread_id, kind, dedupe_key, subject_id, from_revision, title, text,
+    created_by, state, delivery, last_error, attempts, next_at, created_at, updated_at, binding_revision
+  ) SELECT
+    command_id, message_id, thread_id, kind, dedupe_key, subject_id, from_revision, title, text,
+    created_by, state, delivery, last_error, attempts, next_at, created_at, updated_at, binding_revision
+  FROM fork_orch_outbox`,
+  `DROP TABLE fork_orch_outbox`,
+  `ALTER TABLE fork_orch_outbox_v11 RENAME TO fork_orch_outbox`,
+  `CREATE INDEX fork_orch_outbox_pending ON fork_orch_outbox (next_at) WHERE state = 'pending'`,
+  `CREATE UNIQUE INDEX fork_orch_outbox_unpark ON fork_orch_outbox (thread_id, subject_id, from_revision) WHERE kind = 'unpark'`,
+  `CREATE INDEX fork_orch_outbox_achat_pending ON fork_orch_outbox (thread_id) WHERE kind = 'achat' AND state = 'pending'`,
+  `CREATE INDEX fork_orch_outbox_plan_pending ON fork_orch_outbox (subject_id) WHERE kind = 'plan_decision' AND state = 'pending'`,
+  `CREATE INDEX fork_orch_outbox_question_pending ON fork_orch_outbox (subject_id) WHERE kind IN ('parent_question','question_answer') AND state = 'pending'`,
+];
+
 export interface TodoRow {
   readonly threadId: string;
   readonly id: string;
@@ -99,6 +154,10 @@ export interface FlagDetail {
   readonly parentThreadId?: string;
   readonly moved?: ReadonlyArray<MovedTodo>;
   readonly minutes?: number;
+  readonly tokens?: number;
+  readonly items?: number;
+  readonly context?: string;
+  readonly recovered?: boolean;
 }
 
 export interface FlagRow {
@@ -390,6 +449,16 @@ export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) =>
       ),
     );
 
+  const latestFlag = (threadId: string, kind: FlagKind): StoreResult<FlagRow | null> =>
+    query(
+      "Could not read the flag.",
+      sql<FlagDb>`SELECT * FROM fork_orch_flags WHERE thread_id = ${threadId} AND kind = ${kind}
+        ORDER BY CASE WHEN episode GLOB 'b[0-9]*' AND episode NOT GLOB 'b*[^0-9]*'
+                      THEN CAST(substr(episode, 2) AS INTEGER) ELSE -1 END DESC,
+                 raised_at DESC, episode DESC
+        LIMIT 1`.pipe(Effect.map((rows) => (rows[0] === undefined ? null : toFlag(rows[0])))),
+    );
+
   const setFlagDetail = (
     flag: Pick<FlagRow, "threadId" | "kind" | "episode">,
     detail: FlagDetail,
@@ -477,6 +546,7 @@ export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) =>
     unparkNote,
     raiseFlag,
     getFlag,
+    latestFlag,
     setFlagDetail,
     markFlagNotified,
     clearFlags,

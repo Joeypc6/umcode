@@ -25,7 +25,12 @@ import {
 import { DELEGATION_MIGRATION } from "./delegationMigration.ts";
 import { makeQuestionQueries, QUESTION_MIGRATION, type QuestionQueries } from "./questionStore.ts";
 import { ROLE_CATALOG } from "./roles/catalog.ts";
-import { makeTodoQueries, TODO_MIGRATION, type TodoQueries } from "./todoStore.ts";
+import {
+  makeTodoQueries,
+  TODO_MIGRATION,
+  WORKER_BLOAT_MIGRATION,
+  type TodoQueries,
+} from "./todoStore.ts";
 import {
   type CooldownReason,
   MAX_ACTIVE_DEFAULT,
@@ -82,7 +87,8 @@ export type OutboxKind =
   | "plan_decision"
   | "parent_question"
   | "question_answer"
-  | "mode_enabled";
+  | "mode_enabled"
+  | "worker_bloat";
 export type OutboxState = "pending" | "sent" | "abandoned";
 export type OutboxDelivery = "started" | "queued" | "steered" | "restarted" | "inline";
 
@@ -855,6 +861,7 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [8, QUESTION_MIGRATION],
   [9, DELEGATION_MIGRATION],
   [10, PLAN_V2_MIGRATION],
+  [11, WORKER_BLOAT_MIGRATION],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];

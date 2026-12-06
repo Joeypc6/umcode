@@ -21,6 +21,7 @@ const FLAG_TITLES = {
   silent_exit: "Silent exit",
   quiet: "Quiet worker",
   needs_recheck: "Needs recheck after restart",
+  worker_bloat: "Bloated worker",
 } as const;
 
 const tid = (threadId: string) => ThreadId.make(threadId);

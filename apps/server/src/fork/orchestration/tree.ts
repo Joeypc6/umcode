@@ -3,6 +3,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import { num } from "./bloat.ts";
 import { linkOf } from "./context.ts";
 import { routeOf } from "./roles/intake.ts";
 import { liveRoleView } from "./roles/store.ts";
@@ -219,10 +220,14 @@ const treeMarks = Effect.fn("OrchTree.marks")(function* (threadIds: ReadonlyArra
 
 const treeFlagOf = (flag: FlagRow, nowMs: number): TreeFlag => {
   const since = flag.kind === "quiet" ? Number(flag.episode) : Date.parse(flag.raisedAt);
+  const tokens = num(flag.detail.tokens);
+  const items = num(flag.detail.items);
   return {
     kind: flag.kind,
     ...(Number.isFinite(since) ? { sinceMs: Math.max(0, nowMs - since) } : {}),
     ...(flag.detail.bgUnknown === true ? { bgUnknown: true as const } : {}),
+    ...(tokens === undefined ? {} : { tokens }),
+    ...(items === undefined ? {} : { items }),
   };
 };
 

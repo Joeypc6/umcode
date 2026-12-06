@@ -58,6 +58,11 @@ export const statusNoteFor = Effect.fn("OrchStatus.note")(function* (threadId: s
     times.push(flag.raisedAt);
   }
   for (const flag of yield* store.todos.openFlags(childIds)) {
+    if (flag.kind === "worker_bloat") {
+      lines.push(`Bloated: ${linkOf(flag.threadId)} at ${flag.detail.message ?? "threshold"}.`);
+      times.push(flag.raisedAt);
+      continue;
+    }
     if (flag.kind !== "quiet") continue;
     lines.push(
       `Quiet ${quietMinutes(flag, nowMs)}m: ${linkOf(flag.threadId)}${flag.detail.bgUnknown === true ? " (background unknown)" : ""}.`,

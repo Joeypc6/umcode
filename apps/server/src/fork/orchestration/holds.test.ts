@@ -245,6 +245,36 @@ it.effect(
 );
 
 it.effect(
+  "a bloat flag is a Bloated worker hold and a Bloated line in its lead's status note",
+  () => {
+    const phase3 = world();
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* tree;
+      yield* store.todos.raiseFlag({
+        threadId: LEAF,
+        kind: "worker_bloat",
+        episode: "b1",
+        detail: { tokens: 260_000, items: 12, context: "ctx", message: "260k tokens · 12 items" },
+      });
+      const hold = (yield* computeHolds(ROOT)).waiting.find(
+        (item) => item.id === `flag:${LEAF}:worker_bloat:b1`,
+      );
+      expect(hold).toMatchObject({
+        kind: "flag",
+        title: "Bloated worker",
+        detail: "260k tokens · 12 items",
+        flagKind: "worker_bloat",
+        flagEpisode: "b1",
+      });
+      const note = yield* statusNoteFor(LEAD);
+      expect(note?.text).toContain(`Bloated: thread ${LEAF} at 260k tokens · 12 items.`);
+      expect(note?.text).not.toContain("Quiet ");
+    }).pipe(provide(phase3));
+  },
+);
+
+it.effect(
   "an ended child's surviving PR watch still holds the tree; a deleted one does not",
   () => {
     const childPr = "https://github.test/o/r/pull/8";

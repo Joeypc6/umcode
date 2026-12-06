@@ -12,10 +12,11 @@ import * as Schema from "effect/Schema";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../../serverActivation.ts";
+import { evaluateBloat, isLeafWorker, sweepBloat } from "./bloat.ts";
 import { linkOf } from "./context.ts";
 import { deliver } from "./outbox.ts";
 import { providerSnapshot } from "./roles/cache.ts";
-import { OrchStore, type MemberRow } from "./store.ts";
+import { OrchStore, type MemberRow, type ModeRow } from "./store.ts";
 import type { TodoRow } from "./todoStore.ts";
 import { publishTodoChange } from "./todos.ts";
 
@@ -84,7 +85,7 @@ export const quietNoteText = (input: QuietNoteInput): string => {
 const isAntigravity = (instanceId: string) =>
   providerSnapshot(instanceId)?.driver === "antigravity";
 
-const workerOf = (member: MemberRow) =>
+export const workerOf = (member: MemberRow) =>
   member.kind === "script_worker" && member.scriptRunId !== null
     ? {
         label: `${member.callName ?? "call"}${(member.attempt ?? 0) > 0 ? ` (attempt ${member.attempt})` : ""}`,
@@ -226,17 +227,21 @@ const treeThreadIds = Effect.fn("OrchWatchdog.treeThreadIds")(function* () {
   return ids;
 });
 
-const quietPass = Effect.fn("OrchWatchdog.pass")(function* () {
+export const quietPass = Effect.fn("OrchWatchdog.pass")(function* () {
   const store = yield* OrchStore;
   const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-  const quietAfter = new Map<string, number>();
+  const modes = new Map<string, ModeRow | null>();
+  const rolesBySlug = new Map((yield* store.listRoles()).map((role) => [role.slug, role] as const));
+  const keep = new Map<string, string | null>();
+  const liveIds = new Set<string>();
   for (const member of yield* store.liveMembersOfEnabledRoots()) {
     if (member.deletedAt !== null) continue;
-    let after = quietAfter.get(member.rootThreadId);
-    if (after === undefined) {
-      after = (yield* store.getMode(member.rootThreadId))?.quietAfterMs ?? 9 * 60_000;
-      quietAfter.set(member.rootThreadId, after);
+    let mode = modes.get(member.rootThreadId);
+    if (mode === undefined) {
+      mode = yield* store.getMode(member.rootThreadId);
+      modes.set(member.rootThreadId, mode);
     }
+    const after = mode?.quietAfterMs ?? 9 * 60_000;
     yield* evaluateQuiet(member, after, nowMs).pipe(
       Effect.catch((error: { readonly message?: string }) =>
         Effect.logWarning("Orchestration watchdog skipped a member.", {
@@ -245,7 +250,32 @@ const quietPass = Effect.fn("OrchWatchdog.pass")(function* () {
         }),
       ),
     );
+    if (member.endedAt !== null) continue;
+    liveIds.add(member.threadId);
+    if (mode === null || !isLeafWorker(member, mode, rolesBySlug)) continue;
+    keep.set(member.threadId, null);
+    const result = yield* evaluateBloat(member).pipe(
+      Effect.catch((error: { readonly message?: string }) =>
+        Effect.logWarning("Orchestration bloat check skipped a member.", {
+          threadId: member.threadId,
+          message: String(error.message ?? error),
+        }).pipe(Effect.as(undefined)),
+      ),
+    );
+    if (result?.deleted === true) {
+      keep.delete(member.threadId);
+      liveIds.delete(member.threadId);
+    } else if (result !== undefined) {
+      keep.set(member.threadId, result.keepContext);
+    }
   }
+  yield* sweepBloat(keep, liveIds).pipe(
+    Effect.catch((error: { readonly message?: string }) =>
+      Effect.logWarning("Orchestration bloat sweep failed.", {
+        message: String(error.message ?? error),
+      }),
+    ),
+  );
   yield* refreshLiveWork(yield* treeThreadIds());
 });
 

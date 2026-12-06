@@ -352,3 +352,37 @@ it.effect("reports the kind of a pending runtime request and lets it outrank wai
     expect(none.nodes[1]).toMatchObject({ pendingQuestion: false, pendingRequestKind: null });
   }).pipe(Effect.provide(env(fake)));
 });
+
+it.effect("a bloat flag carries its tokens and items and ignores malformed numbers", () => {
+  const fake = new FakeWorld();
+  fake.add("root");
+  fake.child("root", "worker", "task-worker");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.upsertMember({
+      threadId: "worker",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      taskId: "task-worker",
+      source: "delegate",
+    });
+    yield* store.todos.raiseFlag({
+      threadId: "worker",
+      kind: "worker_bloat",
+      episode: "b1",
+      detail: { tokens: 260_000, items: "many" as never, context: "ctx" },
+    });
+    const tree = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
+    const flags = tree.nodes.find((node) => node.threadId === "worker")?.flags;
+    expect(flags).toEqual([
+      expect.objectContaining({
+        kind: "worker_bloat",
+        tokens: 260_000,
+        sinceMs: expect.any(Number),
+      }),
+    ]);
+    expect(flags?.[0]).not.toHaveProperty("items");
+  }).pipe(Effect.provide(env(fake)));
+});

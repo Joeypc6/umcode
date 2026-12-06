@@ -34,6 +34,7 @@ import { clearListenerBlockPersistent, listenerStatusOf } from "../achat/listene
 import { ACHAT_IDENTITY_PATTERN } from "../achat/wire.ts";
 import { publicNotifyError } from "../fronts/notify.ts";
 import { WorkflowsJobStore, storeLayer as workflowsStoreLayer } from "../workflows/store.ts";
+import { num } from "./bloat.ts";
 import * as Bus from "./bus.ts";
 import { cancelTaskAsThread } from "./cancel.ts";
 import { resumeTreeMember } from "./resume.ts";
@@ -590,6 +591,8 @@ const readAChatInfo = Effect.fn("orchestration.http.achatInfo")(function* (rootT
 
 const flagViewOf = (flag: FlagRow, nowMs: number): FlagView => {
   const since = flag.kind === "quiet" ? Number(flag.episode) : Date.parse(flag.raisedAt);
+  const tokens = num(flag.detail.tokens);
+  const items = num(flag.detail.items);
   return {
     threadId: ThreadId.make(flag.threadId),
     kind: flag.kind,
@@ -600,6 +603,8 @@ const flagViewOf = (flag: FlagRow, nowMs: number): FlagView => {
       ...(flag.detail.count === undefined ? {} : { count: flag.detail.count }),
       ...(flag.detail.todoId === undefined ? {} : { todoId: flag.detail.todoId }),
       ...(flag.detail.message === undefined ? {} : { message: flag.detail.message }),
+      ...(tokens === undefined ? {} : { tokens }),
+      ...(items === undefined ? {} : { items }),
     },
     raisedAt: flag.raisedAt,
   };

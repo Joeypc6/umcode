@@ -52,6 +52,11 @@ export class Phase3World {
     readonly commandId: string;
     readonly messageId: string;
   }> = [];
+  readonly providerTurns = new Map<
+    string,
+    Array<{ readonly tokenUsage: { readonly usedTokens: number } | null }>
+  >();
+  readonly shellFailOnce = new Set<string>();
   sendFailures = 0;
   beforeSend: ((input: { readonly threadId: string }) => Effect.Effect<void>) | null = null;
   shellGate: ((id: string) => Effect.Effect<void>) | null = null;
@@ -121,7 +126,14 @@ export class Phase3World {
     return Layer.mock(ThreadManagementService.ThreadManagementService)({
       getThreadShell: (id) =>
         (world.shellGate?.(id) ?? Effect.void).pipe(
-          Effect.andThen(Effect.sync(() => world.shellOf(id))),
+          Effect.andThen(
+            Effect.suspend(() => {
+              if (world.shellFailOnce.delete(id)) {
+                return Effect.fail({ _tag: "ShellReadFailed", message: "boom" } as never);
+              }
+              return Effect.sync(() => world.shellOf(id));
+            }),
+          ),
         ),
       getThreadRecords: (id, _fields, filter) =>
         Effect.succeed({
@@ -152,6 +164,7 @@ export class Phase3World {
           ),
           runtimeRequests: world.runtimeRequests.get(id) ?? [],
           turnItems: world.turnItems.get(id) ?? [],
+          providerTurns: world.providerTurns.get(id) ?? [],
         } as never),
       sendToThread: (input) =>
         (world.beforeSend?.(input) ?? Effect.void).pipe(
