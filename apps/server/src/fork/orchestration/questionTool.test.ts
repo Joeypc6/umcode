@@ -276,14 +276,15 @@ it.effect(
     return Effect.gen(function* () {
       yield* setup;
       const store = yield* OrchStore;
-      let reads = 0;
+      let rootReads = 0;
       const flipping = {
         ...store,
-        getMode: (rootThreadId: string) =>
+        getMode: (threadId: string) =>
           Effect.gen(function* () {
-            reads++;
-            const row = yield* store.getMode(rootThreadId);
-            return reads === 1 ? row : row === null ? null : { ...row, enabled: false };
+            const row = yield* store.getMode(threadId);
+            if (threadId !== ROOT) return row;
+            rootReads++;
+            return rootReads === 1 ? row : row === null ? null : { ...row, enabled: false };
           }),
       };
       const refused = yield* invoke(
@@ -291,7 +292,7 @@ it.effect(
         { question: "Still active?", blocking: false },
         "t3_orch_ask_parent",
       ).pipe(Effect.provideService(OrchStore, flipping));
-      expect(reads).toBeGreaterThan(1);
+      expect(rootReads).toBeGreaterThanOrEqual(2);
       expect(refused.isFailure).toBe(true);
       expect(JSON.stringify(refused.result)).toContain("t3_orch_ask_parent works only");
       expect(yield* store.questions.openFor(LEAD)).toEqual([]);
