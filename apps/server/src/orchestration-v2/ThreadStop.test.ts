@@ -2789,3 +2789,303 @@ it.effect.each(["active", "idle"] as const)(
       assert.equal(wake?.queueHeld === true, before === "active");
     }).pipe(Effect.provide(layerTest)),
 );
+
+const otherInstanceId = ProviderInstanceId.make("codex-other");
+const otherAdapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+  ...adapter,
+  instanceId: otherInstanceId,
+  openSession: (input) =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      return {
+        instanceId: otherInstanceId,
+        driver: adapter.driver,
+        providerSessionId: input.providerSessionId,
+        providerSession: {
+          id: input.providerSessionId,
+          driver: adapter.driver,
+          providerInstanceId: otherInstanceId,
+          status: "ready",
+          cwd: input.runtimePolicy.cwd ?? "",
+          model: modelSelection.model,
+          capabilities: CodexProviderCapabilitiesV2,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+        events: Stream.never,
+        ensureThread: () => Effect.die("unused"),
+        resumeThread: () => Effect.die("unused"),
+        startTurn: () => Effect.die("unused"),
+        steerTurn: () => Effect.die("unused"),
+        interruptTurn: () => Effect.die("unused"),
+        respondToRuntimeRequest: () => Effect.die("unused"),
+        readThreadSnapshot: () => Effect.die("unused"),
+        rollbackThread: () => Effect.die("unused"),
+        forkThread: () => Effect.die("unused"),
+      };
+    }),
+};
+const layerWithLiveOtherSession = ThreadManagementService.layer.pipe(
+  Layer.provideMerge(
+    Layer.mergeAll(
+      layerDatabase,
+      ProjectionStore.layer.pipe(
+        Layer.provide(NodeCrypto.layerDigest),
+        Layer.provide(layerDatabase),
+      ),
+      EventStore.layer.pipe(Layer.provide(layerDatabase)),
+      EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
+      ProviderReplayHarness.layerWithRegistry(
+        { name: "thread-stop-background-work" },
+        ProviderAdapterRegistry.layerFromAdapters([adapter, otherAdapter]),
+        { databaseLayer: layerDatabase, runEffectWorker: false },
+      ),
+    ),
+  ),
+  Layer.provideMerge(ServerSettings.layerTest()),
+  Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+);
+
+/** R1 ended with a command still running on another live provider thread; R2 follows it. */
+const seedBackgroundWorkBeforeStop = Effect.fnUntraced(function* (
+  key: string,
+  input: { readonly r1: "completed" | "running"; readonly r2: "preparing" | "running" | "failed" },
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const cwd = yield* checkpointWorkspace(`thread-stop-background-work-${key}`);
+  const threadId = ThreadId.make(`thread:stop-bg:${key}`);
+  yield* orchestrator.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make(`create:${threadId}`),
+    threadId,
+    projectId: ProjectId.make("project:thread-stop"),
+    title: key,
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: cwd,
+    createdBy: "user",
+    creationSource: "web",
+  });
+  yield* send(threadId, "first", "start_immediately");
+  const now = yield* DateTime.now;
+  let sequence = 0;
+  const apply = (event: Omit<OrchestrationV2DomainEvent, "id">) =>
+    projections.apply({
+      ...event,
+      id: EventId.make(`event:stop-bg:${key}:${sequence++}`),
+    } as OrchestrationV2DomainEvent);
+  const first = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+  yield* apply({
+    type: "run.updated",
+    threadId,
+    runId: first.id,
+    occurredAt: now,
+    payload: { ...first, status: "completed", completedAt: now },
+  });
+  yield* send(threadId, "second", "start_immediately");
+  const before = yield* orchestrator.getThreadProjection(threadId);
+  const second = before.runs[1]!;
+  const main = before.providerThreads.find((thread) => thread.id === second.providerThreadId)!;
+  const otherThread = {
+    ...main,
+    id: ProviderThreadId.make(`provider-thread:stop-bg:${key}:other`),
+    providerInstanceId: otherInstanceId,
+    providerSessionId: ProviderSessionId.make(`session:stop-bg:${key}:other`),
+  };
+  yield* sessions.open({
+    threadId,
+    providerSessionId: otherThread.providerSessionId,
+    modelSelection: { ...modelSelection, instanceId: otherInstanceId },
+    runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd },
+    expectedDriver: adapter.driver,
+  });
+  yield* apply({
+    type: "provider-thread.updated",
+    threadId,
+    occurredAt: now,
+    payload: otherThread,
+  });
+  const otherTurnId = ProviderTurnId.make(`turn:stop-bg:${key}:other`);
+  yield* apply({
+    type: "provider-turn.updated",
+    threadId,
+    occurredAt: now,
+    payload: {
+      id: otherTurnId,
+      providerThreadId: otherThread.id,
+      nodeId: first.rootNodeId!,
+      runAttemptId: first.activeAttemptId!,
+      nativeTurnRef: null,
+      ordinal: 1,
+      status: "running",
+      startedAt: now,
+      completedAt: null,
+    },
+  });
+  yield* apply({
+    type: "provider-turn.updated",
+    threadId,
+    occurredAt: now,
+    payload: {
+      id: ProviderTurnId.make(`turn:stop-bg:${key}:first`),
+      providerThreadId: main.id,
+      nodeId: first.rootNodeId!,
+      runAttemptId: first.activeAttemptId!,
+      nativeTurnRef: null,
+      ordinal: 1,
+      status: "completed",
+      startedAt: now,
+      completedAt: now,
+    },
+  });
+  const commandItemId = TurnItemId.make(`item:stop-bg:${key}:command`);
+  yield* apply({
+    type: "turn-item.updated",
+    threadId,
+    occurredAt: now,
+    payload: {
+      id: commandItemId,
+      threadId,
+      runId: first.id,
+      nodeId: first.rootNodeId!,
+      providerThreadId: otherThread.id,
+      providerTurnId: otherTurnId,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 500,
+      status: "running",
+      title: "sleep 600",
+      startedAt: now,
+      completedAt: null,
+      updatedAt: now,
+      type: "command_execution",
+      input: "sleep 600",
+    },
+  });
+  // The roster on the stopped thread makes a later run's own listing non-empty.
+  yield* apply({
+    type: "provider-thread.updated",
+    threadId,
+    occurredAt: now,
+    payload: { ...main, pendingBackgroundTasks: [{ taskId: "bg-main", kind: "command" }] },
+  });
+  if (input.r1 === "running") {
+    yield* apply({
+      type: "run.updated",
+      threadId,
+      runId: first.id,
+      occurredAt: now,
+      payload: { ...first, status: "running", completedAt: null },
+    });
+  }
+  if (input.r2 !== "preparing") {
+    yield* apply({
+      type: "run.updated",
+      threadId,
+      runId: second.id,
+      occurredAt: now,
+      payload: {
+        ...second,
+        status: input.r2,
+        completedAt: input.r2 === "failed" ? now : null,
+      },
+    });
+  }
+  return { threadId, second, otherTurnId, commandItemId };
+});
+
+const outboxInterrupts = (commandId: CommandId) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ payload_json: string }>`
+      SELECT payload_json FROM orchestration_v2_effect_outbox WHERE command_id = ${commandId}
+    `;
+    return rows
+      .map((row): { type: string; providerTurnId?: string } => JSON.parse(row.payload_json))
+      .filter((request) => request.type === "provider-turn.interrupt")
+      .map((request) => request.providerTurnId);
+  });
+
+it.effect(
+  "run.interrupt of a running follow-up leaves earlier background work on another provider thread running",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { threadId, second, otherTurnId, commandItemId } = yield* seedBackgroundWorkBeforeStop(
+        "run-scoped-running",
+        { r1: "completed", r2: "running" },
+      );
+      const commandId = CommandId.make("stop-bg:run-scoped-running");
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId,
+        threadId,
+        runId: second.id,
+      });
+      assert.notInclude(yield* outboxInterrupts(commandId), otherTurnId);
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(after.turnItems.find((item) => item.id === commandItemId)?.status, "running");
+    }).pipe(Effect.provide(layerWithLiveOtherSession)),
+);
+
+it.effect("thread.stop interrupts the follow-up and fans out to earlier background work", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const { threadId, otherTurnId } = yield* seedBackgroundWorkBeforeStop("thread-stop-running", {
+      r1: "completed",
+      r2: "running",
+    });
+    const commandId = CommandId.make("stop-bg:thread-stop-running");
+    yield* orchestrator.dispatch({ type: "thread.stop", commandId, threadId });
+    assert.include(yield* outboxInterrupts(commandId), otherTurnId);
+    const after = yield* orchestrator.getThreadProjection(threadId);
+    assert.equal(after.runs[1]?.status, "interrupted");
+  }).pipe(Effect.provide(layerWithLiveOtherSession)),
+);
+
+it.effect(
+  "run.interrupt of a preparing follow-up does not interrupt the provider thread's older turn",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { threadId, second } = yield* seedBackgroundWorkBeforeStop("run-scoped-preparing", {
+        r1: "completed",
+        r2: "preparing",
+      });
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make("stop-bg:run-scoped-preparing"),
+        threadId,
+        runId: second.id,
+      });
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      const request = after.turnItems.find(
+        (item) => item.runId === second.id && item.type === "run_interrupt_request",
+      );
+      assert.equal(request?.providerTurnId, null);
+      assert.equal(after.runs[1]?.status, "interrupted");
+    }).pipe(Effect.provide(layerWithLiveOtherSession)),
+);
+
+it.effect(
+  "run.interrupt of a terminal latest run neither falls back nor fans out while an earlier run is active",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { threadId, second, otherTurnId } = yield* seedBackgroundWorkBeforeStop(
+        "projection-wide",
+        { r1: "running", r2: "failed" },
+      );
+      const commandId = CommandId.make("stop-bg:projection-wide");
+      const exit = yield* Effect.exit(
+        orchestrator.dispatch({ type: "run.interrupt", commandId, threadId, runId: second.id }),
+      );
+      assert.isTrue(Exit.isFailure(exit));
+      assert.notInclude(yield* outboxInterrupts(commandId), otherTurnId);
+    }).pipe(Effect.provide(layerWithLiveOtherSession)),
+);

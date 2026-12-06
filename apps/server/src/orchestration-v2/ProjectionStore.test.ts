@@ -13,6 +13,7 @@ import {
   MessageId,
   type ModelSelection,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadShellSnapshot,
@@ -12699,6 +12700,361 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         for (const detail of plan) {
           assert.notMatch(detail, /turn_items_(thread_ordinal|thread_run)_idx \(thread_id=\?\)$/);
         }
+      }
+    }),
+  );
+});
+
+it.layer(layerTest)("ProjectionStoreV2 background work while a run is live", (it) => {
+  const at = DateTime.makeUnsafe("2026-12-01T12:00:00.000Z");
+  type SeededRun = {
+    readonly name: string;
+    readonly status: "completed" | "queued" | "running" | "waiting";
+    readonly silent?: true;
+    readonly delegatedCompletion?: OrchestrationV2Run["delegatedCompletion"];
+  };
+  type SeededItem = {
+    readonly run: string;
+    readonly type: "command_execution" | "file_search";
+    readonly nativeId: string;
+    readonly status: "completed" | "running";
+  };
+
+  const seed = Effect.fnUntraced(function* (
+    key: string,
+    input: {
+      readonly runs: ReadonlyArray<SeededRun>;
+      readonly items?: ReadonlyArray<SeededItem>;
+      readonly roster?: ReadonlyArray<{ readonly taskId: string; readonly kind: "command" }>;
+    },
+  ) {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make(`thread:bg-live:${key}`);
+    const runId = (name: string) => RunId.make(`run:bg-live:${key}:${name}`);
+    yield* store.apply({
+      id: EventId.make(`event:bg-live:${key}:thread`),
+      type: "thread.created",
+      threadId,
+      occurredAt: at,
+      payload: {
+        createdBy: "user",
+        creationSource: "web",
+        id: threadId,
+        projectId: ProjectId.make("project:bg-live"),
+        title: key,
+        providerInstanceId,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: null,
+        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+        forkedFrom: null,
+        createdAt: at,
+        updatedAt: at,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        lastVisitedAt: null,
+        deletedAt: null,
+      },
+    });
+    for (const [index, run] of input.runs.entries()) {
+      const messageId = MessageId.make(`message:bg-live:${key}:${run.name}`);
+      if (run.silent) {
+        yield* store.apply({
+          id: EventId.make(`event:bg-live:${key}:${run.name}:message`),
+          type: "message.updated",
+          threadId,
+          occurredAt: at,
+          payload: {
+            createdBy: "agent",
+            creationSource: "server",
+            id: messageId,
+            threadId,
+            runId: runId(run.name),
+            nodeId: null,
+            role: "user",
+            text: "/compact",
+            attachments: [],
+            streaming: false,
+            createdAt: at,
+            updatedAt: at,
+          },
+        });
+      }
+      yield* store.apply({
+        id: EventId.make(`event:bg-live:${key}:${run.name}:run`),
+        type: "run.created",
+        threadId,
+        runId: runId(run.name),
+        driver,
+        providerInstanceId,
+        occurredAt: at,
+        payload: {
+          id: runId(run.name),
+          threadId,
+          ordinal: index + 1,
+          providerInstanceId,
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: messageId,
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: run.status,
+          requestedAt: at,
+          startedAt: run.status === "queued" ? null : at,
+          completedAt: run.status === "completed" ? at : null,
+          checkpointId: null,
+          contextHandoffId: null,
+          ...(run.delegatedCompletion === undefined
+            ? {}
+            : { delegatedCompletion: run.delegatedCompletion }),
+        },
+      });
+    }
+    for (const [index, item] of (input.items ?? []).entries()) {
+      yield* store.apply({
+        id: EventId.make(`event:bg-live:${key}:item:${index}`),
+        type: "turn-item.updated",
+        threadId,
+        runId: runId(item.run),
+        nodeId: NodeId.make(`node:bg-live:${key}`),
+        driver,
+        occurredAt: at,
+        payload: {
+          id: TurnItemId.make(`item:bg-live:${key}:${index}`),
+          threadId,
+          runId: runId(item.run),
+          nodeId: NodeId.make(`node:bg-live:${key}`),
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: { driver, nativeId: item.nativeId, strength: "strong" as const },
+          parentItemId: null,
+          ordinal: index + 1,
+          status: item.status,
+          title: item.nativeId,
+          startedAt: at,
+          completedAt: item.status === "completed" ? at : null,
+          updatedAt: at,
+          ...(item.type === "command_execution"
+            ? { type: "command_execution" as const, input: item.nativeId }
+            : { type: "file_search" as const, pattern: item.nativeId }),
+        },
+      });
+    }
+    if (input.roster !== undefined) {
+      yield* store.apply({
+        id: EventId.make(`event:bg-live:${key}:provider-thread`),
+        type: "provider-thread.updated",
+        threadId,
+        driver,
+        providerInstanceId,
+        occurredAt: at,
+        payload: {
+          id: ProviderThreadId.make(`provider-thread:bg-live:${key}`),
+          driver,
+          providerInstanceId,
+          providerSessionId: null,
+          appThreadId: threadId,
+          ownerNodeId: null,
+          nativeThreadRef: null,
+          nativeConversationHeadRef: null,
+          status: "idle",
+          firstRunOrdinal: 1,
+          lastRunOrdinal: 1,
+          handoffIds: [],
+          forkedFrom: null,
+          pendingBackgroundTasks: input.roster,
+          createdAt: at,
+          updatedAt: at,
+        },
+      });
+    }
+    return threadId;
+  });
+
+  const assertListsTasks = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    expected: ReadonlyArray<string>,
+    options: { readonly sqlOnly?: true } = {},
+  ) {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const listed = (yield* store.getShellSnapshot()).threads.find(
+      (thread) => thread.id === threadId,
+    );
+    const shells = [
+      yield* store.getThreadShell(threadId),
+      listed,
+      ProjectionStore.threadShellFromProjection(yield* store.getThreadProjection(threadId)),
+    ];
+    // Owed delegates are read only from SQL, so the in-memory projection never lists them.
+    for (const shell of options.sqlOnly === true ? shells.slice(0, 2) : shells) {
+      assert.deepEqual(
+        (shell?.pendingBackgroundTasks ?? []).map((task) => task.taskId),
+        expected,
+      );
+    }
+    assert.deepEqual(shells[0]?.pendingBackgroundTasks, shells[1]?.pendingBackgroundTasks);
+  });
+
+  it.effect("lists a prior run's command while a silent idle compaction runs", () =>
+    Effect.gen(function* () {
+      const threadId = yield* seed("silent-compaction", {
+        runs: [
+          { name: "first", status: "completed" },
+          { name: "compact", status: "running", silent: true },
+        ],
+        items: [
+          { run: "first", type: "command_execution", nativeId: "dev-server", status: "running" },
+        ],
+      });
+      yield* assertListsTasks(threadId, ["dev-server"]);
+    }),
+  );
+
+  it.effect("lists a roster task behind a queued follow-up", () =>
+    Effect.gen(function* () {
+      const threadId = yield* seed("queued-follow-up", {
+        runs: [
+          { name: "first", status: "waiting" },
+          { name: "second", status: "queued" },
+        ],
+        roster: [{ taskId: "bg-1", kind: "command" }],
+      });
+      yield* assertListsTasks(threadId, ["bg-1"]);
+    }),
+  );
+
+  it.effect("lists the roster task once its live item settles before the roster clears", () =>
+    Effect.gen(function* () {
+      const threadId = yield* seed("settled-before-clear", {
+        runs: [{ name: "first", status: "running" }],
+        items: [{ run: "first", type: "command_execution", nativeId: "X", status: "completed" }],
+        roster: [{ taskId: "X", kind: "command" }],
+      });
+      yield* assertListsTasks(threadId, ["X"]);
+    }),
+  );
+
+  it.effect("hides the active run's own command", () =>
+    Effect.gen(function* () {
+      const threadId = yield* seed("active-command", {
+        runs: [{ name: "first", status: "running" }],
+        items: [{ run: "first", type: "command_execution", nativeId: "cmd", status: "running" }],
+      });
+      yield* assertListsTasks(threadId, []);
+    }),
+  );
+
+  it.effect("lists a roster task named like a pending live file search", () =>
+    Effect.gen(function* () {
+      const threadId = yield* seed("file-search-name", {
+        runs: [{ name: "first", status: "running" }],
+        items: [{ run: "first", type: "file_search", nativeId: "X", status: "running" }],
+        roster: [{ taskId: "X", kind: "command" }],
+      });
+      yield* assertListsTasks(threadId, ["X"]);
+    }),
+  );
+
+  it.effect("lists a claimed owed delegate during its delivery run until it is delivered", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const key = "owed-delegate";
+      const taskNodeId = NodeId.make(`node:bg-live:${key}:task`);
+      const threadId = yield* seed(key, {
+        runs: [
+          {
+            name: "first",
+            status: "completed",
+            delegatedCompletion: {
+              disposition: "open",
+              nextGeneration: 2,
+              delivery: {
+                generation: 1,
+                messageId: MessageId.make(`message:bg-live:${key}:delivery`),
+                taskIds: [taskNodeId],
+              },
+            },
+          },
+          { name: "delivery", status: "running" },
+        ],
+      });
+      const first = RunId.make(`run:bg-live:${key}:first`);
+      const rootNodeId = NodeId.make(`node:bg-live:${key}:root`);
+      const childThreadId = ThreadId.make(`thread:bg-live:${key}:child`);
+      yield* store.apply({
+        id: EventId.make(`event:bg-live:${key}:subagent-item`),
+        type: "turn-item.updated",
+        threadId,
+        runId: first,
+        nodeId: taskNodeId,
+        driver,
+        occurredAt: at,
+        payload: {
+          id: TurnItemId.make(`item:bg-live:${key}:task`),
+          type: "subagent",
+          threadId,
+          runId: first,
+          nodeId: taskNodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 100,
+          status: "completed",
+          title: "review",
+          startedAt: at,
+          completedAt: at,
+          updatedAt: at,
+          subagentId: taskNodeId,
+          origin: "app_owned",
+          driver,
+          providerInstanceId,
+          childThreadId,
+          prompt: "Review",
+          result: null,
+        },
+      });
+      const subagent = (state: "claimed" | "delivered") => ({
+        id: taskNodeId,
+        threadId,
+        runId: first,
+        parentNodeId: rootNodeId,
+        origin: "app_owned" as const,
+        createdBy: "agent" as const,
+        driver,
+        providerInstanceId,
+        providerThreadId: ProviderThreadId.make(`provider-thread:bg-live:${key}:child`),
+        childThreadId,
+        nativeTaskRef: null,
+        prompt: "Review",
+        title: "review",
+        model: null,
+        completionDelivery: { state, observedByRunId: null },
+        status: "completed" as const,
+        result: null,
+        startedAt: at,
+        completedAt: at,
+        updatedAt: at,
+      });
+      for (const state of ["claimed", "delivered"] as const) {
+        yield* store.apply({
+          id: EventId.make(`event:bg-live:${key}:subagent:${state}`),
+          type: "subagent.updated",
+          threadId,
+          runId: first,
+          nodeId: taskNodeId,
+          driver,
+          providerInstanceId,
+          occurredAt: at,
+          payload: subagent(state),
+        });
+        yield* assertListsTasks(threadId, state === "claimed" ? [`item:bg-live:${key}:task`] : [], {
+          sqlOnly: true,
+        });
       }
     }),
   );

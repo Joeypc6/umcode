@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { ProviderInstanceId, ProviderThreadId } from "@t3tools/contracts";
 import {
   backgroundWorkHoldsCompletion,
+  backgroundWorkParksThread,
   derivePendingBackgroundWork,
   monitorHoldsWakeCompletion,
 } from "./orchestrationV2PendingBackgroundWork.ts";
@@ -14,6 +15,48 @@ describe("backgroundWorkHoldsCompletion", () => {
     ["a subagent", true, [{ taskId: "review", kind: "subagent" }]],
   ] as const)("with %s pending, holds completion: %s", (_case, holds, tasks) => {
     expect(backgroundWorkHoldsCompletion(tasks)).toBe(holds);
+  });
+});
+
+describe("backgroundWorkParksThread", () => {
+  const subagent = [{ kind: "subagent" as const }];
+  it.each([
+    [
+      "no run is active",
+      { activeRunId: null, status: "completed", pendingBackgroundTasks: subagent },
+      true,
+    ],
+    [
+      "a run is active",
+      { activeRunId: "run-1", status: "running", pendingBackgroundTasks: subagent },
+      false,
+    ],
+    [
+      "a follow-up is queued",
+      { activeRunId: null, status: "queued", pendingBackgroundTasks: subagent },
+      false,
+    ],
+    [
+      "the thread is waiting on an awaited command",
+      {
+        activeRunId: null,
+        status: "waiting",
+        pendingBackgroundTasks: [{ kind: "command" as const, awaited: true as const }],
+      },
+      true,
+    ],
+    [
+      "only an unawaited command remains",
+      {
+        activeRunId: null,
+        status: "completed",
+        pendingBackgroundTasks: [{ kind: "command" as const }],
+      },
+      false,
+    ],
+    ["no roster is supplied", { activeRunId: null, status: "completed" }, false],
+  ])("when %s: %s", (_case, thread, parks) => {
+    expect(backgroundWorkParksThread(thread)).toBe(parks);
   });
 });
 
@@ -62,27 +105,171 @@ describe("derivePendingBackgroundWork", () => {
     expect(tasks).toEqual([{ taskId: "roster-item", kind: "subagent", providerInstanceId: owner }]);
   });
 
-  it("returns empty while the latest run is not settled", () => {
-    const tasks = derivePendingBackgroundWork({
-      latestRun: { id: "run-1" as never, ordinal: 1, status: "running" },
-      providerThreads: [
+  describe("while a run is live", () => {
+    const run1 = { id: "run-1" as never, ordinal: 1, status: "running" as const };
+    const run2 = { id: "run-2" as never, ordinal: 2, status: "running" as const };
+    const doneRun1 = { ...run1, status: "completed" as const };
+    const command = (id: string, runId: string, status: "running" | "completed" = "running") => ({
+      id: `item-${id}` as never,
+      type: "command_execution" as const,
+      status,
+      title: id,
+      runId,
+      nativeItemRef: { nativeId: id },
+      input: id,
+    });
+
+    it("lists a roster task the first live run launched and hides that run's own command", () => {
+      const tasks = derivePendingBackgroundWork({
+        latestRun: run1,
+        providerThreads: [
+          {
+            id: "pt-1" as never,
+            pendingBackgroundTasks: [{ taskId: "bg-1", description: "sleep 20", kind: "command" }],
+          },
+        ],
+        turnItems: [command("cmd-1", "run-1")],
+        runs: [run1],
+      });
+      expect(tasks).toEqual([{ taskId: "bg-1", description: "sleep 20", kind: "command" }]);
+    });
+
+    it("keeps excluding the latest running run's items when activeRunId is omitted", () => {
+      expect(
+        derivePendingBackgroundWork({
+          latestRun: run1,
+          providerThreads: [],
+          turnItems: [command("cmd-1", "run-1")],
+        }),
+      ).toEqual([]);
+    });
+
+    it("lists a prior run's command while a later run is live and hides the live run's", () => {
+      const tasks = derivePendingBackgroundWork({
+        latestRun: run2,
+        providerThreads: [],
+        turnItems: [command("old", "run-1"), command("live", "run-2")],
+        activeRunId: "run-2",
+        runs: [doneRun1, run2],
+      });
+      expect(tasks.map((task) => task.taskId)).toEqual(["old"]);
+    });
+
+    it("drops a roster task whose taskId names a live run's active item", () => {
+      const tasks = derivePendingBackgroundWork({
+        latestRun: run2,
+        providerThreads: [
+          { id: "pt-1" as never, pendingBackgroundTasks: [{ taskId: "live", kind: "command" }] },
+        ],
+        turnItems: [command("live", "run-2")],
+        activeRunId: "run-2",
+        runs: [doneRun1, run2],
+      });
+      expect(tasks).toEqual([]);
+    });
+
+    it("keeps a roster task rolled back with its run while a later run is completed or live", () => {
+      const rolledBack = { ...run1, status: "rolled_back" as const };
+      const providerThreads = [
         {
           id: "pt-1" as never,
-          pendingBackgroundTasks: [{ taskId: "bg-1", description: "sleep 20", kind: "command" }],
+          pendingBackgroundTasks: [
+            { taskId: "bg-1", kind: "command" as const, runId: "run-1" as never },
+          ],
         },
-      ],
-      turnItems: [
-        {
-          id: "item-1" as never,
-          type: "command_execution",
-          status: "running",
-          title: "npm test",
-          nativeItemRef: null,
-          input: "npm test",
-        },
-      ],
+      ];
+      const completed = { ...run2, status: "completed" as const };
+      expect(
+        derivePendingBackgroundWork({
+          latestRun: completed,
+          providerThreads,
+          turnItems: [],
+          runs: [completed],
+        }).map((task) => task.taskId),
+      ).toEqual(["bg-1"]);
+      expect(
+        derivePendingBackgroundWork({
+          latestRun: run2,
+          providerThreads,
+          turnItems: [],
+          activeRunId: "run-2",
+          runs: [run2],
+        }).map((task) => task.taskId),
+      ).toEqual(["bg-1"]);
+      expect(
+        derivePendingBackgroundWork({
+          latestRun: rolledBack,
+          providerThreads,
+          turnItems: [],
+          runs: [rolledBack],
+          pullRequests: [],
+        }),
+      ).toEqual([]);
     });
-    expect(tasks).toEqual([]);
+
+    it("never matches a roster task's nativeItemId against live items", () => {
+      const tasks = derivePendingBackgroundWork({
+        latestRun: run2,
+        providerThreads: [
+          {
+            id: "pt-1" as never,
+            pendingBackgroundTasks: [
+              { taskId: "task-1", nativeItemId: "X", kind: "background_task" },
+            ],
+          },
+        ],
+        turnItems: [command("X", "run-2")],
+        activeRunId: "run-2",
+        runs: [run2],
+      });
+      expect(tasks.map((task) => task.taskId)).toEqual(["task-1"]);
+    });
+
+    it("lists the roster task once its live item settles before the roster clears", () => {
+      const tasks = derivePendingBackgroundWork({
+        latestRun: run2,
+        providerThreads: [
+          { id: "pt-1" as never, pendingBackgroundTasks: [{ taskId: "X", kind: "command" }] },
+        ],
+        turnItems: [command("X", "run-2", "completed")],
+        activeRunId: "run-2",
+        runs: [run2],
+      });
+      expect(tasks.map((task) => task.taskId)).toEqual(["X"]);
+    });
+
+    it("does not let a live non-background item filter the roster", () => {
+      const tasks = derivePendingBackgroundWork({
+        latestRun: run2,
+        providerThreads: [
+          { id: "pt-1" as never, pendingBackgroundTasks: [{ taskId: "X", kind: "command" }] },
+        ],
+        turnItems: [
+          {
+            id: "item-search" as never,
+            type: "file_search",
+            status: "running",
+            title: null,
+            runId: "run-2",
+            nativeItemRef: { nativeId: "X" },
+          },
+        ],
+        activeRunId: "run-2",
+        runs: [run2],
+      });
+      expect(tasks.map((task) => task.taskId)).toEqual(["X"]);
+    });
+
+    it("treats a queued latest run as live for its own items only", () => {
+      const queued = { id: "run-3" as never, ordinal: 3, status: "queued" as const };
+      const tasks = derivePendingBackgroundWork({
+        latestRun: queued,
+        providerThreads: [],
+        turnItems: [command("old", "run-1"), command("queued-item", "run-3")],
+        runs: [doneRun1, queued],
+      });
+      expect(tasks.map((task) => task.taskId)).toEqual(["old"]);
+    });
   });
 
   it("does not keep a settled parent waiting for an idle child", () => {
@@ -256,7 +443,7 @@ describe("derivePendingBackgroundWork", () => {
     expect(tasks).toEqual([]);
   });
 
-  it("does not reclassify an older active run as background work", () => {
+  it("does not reclassify an older active run's own items as background work", () => {
     const tasks = derivePendingBackgroundWork({
       latestRun: { id: "run-2" as never, ordinal: 2, status: "cancelled" },
       providerThreads: [
@@ -282,7 +469,7 @@ describe("derivePendingBackgroundWork", () => {
       ],
     });
 
-    expect(tasks).toEqual([]);
+    expect(tasks).toEqual([{ taskId: "provider-task", kind: "background_task" }]);
   });
 
   it("includes items with a null run id even when runs list has rolled_back rows", () => {
@@ -566,15 +753,22 @@ describe("derivePendingBackgroundWork kinds", () => {
       expect(backgroundWorkHoldsCompletion(untilMerged)).toBe(true);
     });
 
-    it("lists no watch while a run is active", () => {
+    it("keeps listing watches while a run is active", () => {
       expect(
         derivePendingBackgroundWork({
           latestRun: { id: "run-1" as never, ordinal: 1, status: "running" },
           providerThreads: [],
           turnItems: [],
           pullRequests,
-        }),
-      ).toEqual([]);
+        }).map((task) => task.taskId),
+      ).toEqual(
+        derivePendingBackgroundWork({
+          latestRun: { id: "run-1" as never, ordinal: 1, status: "completed" },
+          providerThreads: [],
+          turnItems: [],
+          pullRequests,
+        }).map((task) => task.taskId),
+      );
     });
   });
 });

@@ -93,7 +93,13 @@ it.effect(
       const blockers: ReadonlyArray<() => void> = [
         () =>
           world.working(CHILD, {
-            pendingBackgroundTasks: [{ kind: "command", taskId: "bg-1" }] as never,
+            pendingBackgroundTasks: [{ kind: "command", taskId: "bg-1", awaited: true }] as never,
+          }),
+        () =>
+          world.working(CHILD, {
+            pendingBackgroundTasks: [
+              { kind: "command", taskId: "bg-2", runId: `run:${CHILD}` },
+            ] as never,
           }),
         () =>
           world.working(CHILD, {
@@ -137,6 +143,24 @@ it.effect(
       world.task(CHILD, { id: "task-done", childThreadId: "thread:dog-done", status: "completed" });
       expect(yield* evaluateQuiet(row, QUIET, late)).toBe(true);
       expect(world.sent).toHaveLength(1);
+    }).pipe(provide(world));
+  },
+);
+
+it.effect(
+  "a prior run's unawaited command or a pull request watch does not mute a quiet run",
+  () => {
+    const world = new Phase3World().idle(ROOT).working(CHILD);
+    return Effect.gen(function* () {
+      const row = yield* setup(world);
+      const late = T0 + 60 * 60_000;
+      world.working(CHILD, {
+        pendingBackgroundTasks: [
+          { kind: "command", taskId: "dev-server", runId: "run:previous" },
+          { kind: "monitor", taskId: "pull-request-watch:github.com/acme/app#1", awaited: true },
+        ] as never,
+      });
+      expect(yield* evaluateQuiet(row, QUIET, late)).toBe(true);
     }).pipe(provide(world));
   },
 );

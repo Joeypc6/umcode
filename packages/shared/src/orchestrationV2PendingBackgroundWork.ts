@@ -27,24 +27,13 @@ const EXECUTION_TURN_ITEM_TYPES = new Set<OrchestrationV2TurnItem["type"]>([
   "compaction",
 ]);
 
-const TERMINAL_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
-  "cancelled",
-  "completed",
-  "failed",
-  "interrupted",
-  "rolled_back",
+const ACTIVE_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
+  "preparing",
+  "starting",
+  "running",
 ]);
 
-// waiting is completed work awaiting checkpoints; exclude rolled_back entirely because provider threads are not run-tied.
-const SETTLED_FOR_BACKGROUND_WAIT_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
-  "cancelled",
-  "completed",
-  "failed",
-  "interrupted",
-  "waiting",
-]);
-
-void TERMINAL_RUN_STATUSES;
+const LIVE_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>(["queued", ...ACTIVE_RUN_STATUSES]);
 
 export type PendingBackgroundWorkTask = OrchestrationV2PendingBackgroundTask;
 
@@ -104,6 +93,21 @@ export function backgroundWorkHoldsCompletion(
 ): boolean {
   return tasks.some(
     (task) => task.awaited === true || backgroundWorkKindHoldsCompletion(task.kind),
+  );
+}
+
+/** The thread is parked by work it waits on: no run is active and no follow-up is queued. */
+export function backgroundWorkParksThread(thread: {
+  readonly activeRunId: string | null;
+  readonly status: string;
+  readonly pendingBackgroundTasks?:
+    | ReadonlyArray<Pick<PendingBackgroundWorkTask, "kind" | "awaited">>
+    | undefined;
+}): boolean {
+  return (
+    thread.activeRunId === null &&
+    thread.status !== "queued" &&
+    backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])
   );
 }
 
@@ -170,15 +174,6 @@ type PendingBackgroundWorkTurnItem = {
   readonly prompt?: string | undefined;
   readonly childThreadId?: ThreadId | null;
 };
-
-function isLatestRunSettledForBackgroundWait(
-  latestRun: PendingBackgroundWorkRun | null | undefined,
-): boolean {
-  if (latestRun === undefined || latestRun === null) {
-    return false;
-  }
-  return SETTLED_FOR_BACKGROUND_WAIT_RUN_STATUSES.has(latestRun.status);
-}
 
 function isPersistentDynamicToolInput(input: unknown): boolean {
   if (input === null || typeof input !== "object" || Array.isArray(input)) {
@@ -263,27 +258,34 @@ export function derivePendingBackgroundWork(input: {
   readonly providerThreads: ReadonlyArray<PendingBackgroundWorkProviderThread>;
   readonly turnItems: ReadonlyArray<PendingBackgroundWorkTurnItem>;
   readonly activeProviderThreadId?: string | null;
-  readonly hasActiveRun?: boolean;
+  /** The latest non-silent preparing/starting/running run; derived from `runs` when omitted. */
+  readonly activeRunId?: string | null;
   /** Excludes rolled-back runs; optional only when the caller already filtered them, as SQL shell reads do. */
   readonly runs?: ReadonlyArray<PendingBackgroundWorkRun>;
   readonly pullRequests?: ReadonlyArray<PendingBackgroundWorkPullRequest> | undefined;
 }): ReadonlyArray<PendingBackgroundWorkTask> {
-  const hasActiveRun =
-    input.hasActiveRun ??
-    input.runs?.some(
-      (run) => run.status === "preparing" || run.status === "starting" || run.status === "running",
-    ) ??
-    false;
-  if (hasActiveRun) {
-    return [];
-  }
   // A rewind leaves the thread's pull request watches in place.
   if (input.latestRun == null || input.latestRun.status === "rolled_back") {
     return pullRequestWatchTasks(input.pullRequests);
   }
-  if (!isLatestRunSettledForBackgroundWait(input.latestRun)) {
-    return [];
-  }
+
+  const activeRunId =
+    input.activeRunId !== undefined
+      ? input.activeRunId
+      : (input.runs?.findLast((run) => ACTIVE_RUN_STATUSES.has(run.status))?.id ?? null);
+  const liveRunIds = new Set<string>();
+  if (activeRunId !== null) liveRunIds.add(String(activeRunId));
+  if (LIVE_RUN_STATUSES.has(input.latestRun.status)) liveRunIds.add(String(input.latestRun.id));
+  const foregroundNativeIds = new Set(
+    input.turnItems.flatMap((item) =>
+      item.runId != null &&
+      liveRunIds.has(String(item.runId)) &&
+      BACKGROUND_TURN_ITEM_TYPES.has(item.type) &&
+      isOrchestrationV2WorkActive(item.status)
+        ? [nativeTaskIdFromTurnItem(item)]
+        : [],
+    ),
+  );
 
   const byTaskId = new Map<string, PendingBackgroundWorkTask>();
 
@@ -294,7 +296,11 @@ export function derivePendingBackgroundWork(input: {
 
   for (const providerThread of providerThreads) {
     for (const task of providerThread.pendingBackgroundTasks ?? []) {
-      if (task.taskId.length === 0 || byTaskId.has(task.taskId)) {
+      if (
+        task.taskId.length === 0 ||
+        byTaskId.has(task.taskId) ||
+        foregroundNativeIds.has(task.taskId)
+      ) {
         continue;
       }
       const { description: rawDescription, ...named } = task;
@@ -310,6 +316,7 @@ export function derivePendingBackgroundWork(input: {
   }
 
   for (const item of pendingBackgroundTurnItems(input)) {
+    if (item.runId != null && liveRunIds.has(String(item.runId))) continue;
     const taskId = nativeTaskIdFromTurnItem(item);
     if (byTaskId.has(taskId)) {
       continue;

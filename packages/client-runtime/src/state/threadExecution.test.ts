@@ -24,6 +24,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
 import {
+  backgroundWorkStopAvailable,
   canResumeThread,
   deriveReportedModelSelection,
   deriveLatestThreadRun,
@@ -1047,5 +1048,47 @@ describe("presentPendingBackgroundWork", () => {
       },
     ]);
     expect(presentation?.items[0]?.label).toBe("mv a.ts b.ts\ncat > b.ts <<'EOF'\nexport {};\nEOF");
+  });
+});
+
+describe("background work and the live run", () => {
+  const subagent = { taskId: "review", kind: "subagent" as const };
+  const withRoster = (runs: ReadonlyArray<ReturnType<typeof run>>) =>
+    ({
+      ...v2Projection,
+      thread: { ...v2Projection.thread, activeProviderThreadId: ProviderThreadId.make("pt-1") },
+      providerThreads: [
+        {
+          id: ProviderThreadId.make("pt-1"),
+          providerInstanceId: v2Projection.thread.providerInstanceId,
+          pendingBackgroundTasks: [subagent],
+        },
+      ],
+      runs,
+    }) as unknown as typeof v2Projection;
+
+  it("keeps a live follow-up running while an earlier subagent is pending", () => {
+    expect(
+      deriveThreadRuntime(withRoster([run("first", 1, "completed"), run("second", 2, "running")])),
+    ).toMatchObject({ status: "running", activeRunId: RunId.make("second") });
+  });
+
+  it("keeps a queued follow-up queued while an earlier subagent is pending", () => {
+    expect(
+      deriveThreadRuntime(withRoster([run("first", 1, "completed"), run("second", 2, "queued")])),
+    ).toMatchObject({ status: "queued", activeRunId: null });
+  });
+
+  it("parks a waiting run on an awaited subagent at idle", () => {
+    expect(deriveThreadRuntime(withRoster([run("first", 1, "waiting")]))).toMatchObject({
+      status: "idle",
+      activeRunId: null,
+    });
+  });
+
+  it("offers the background Stop only without a preparing, starting or running run", () => {
+    expect(backgroundWorkStopAvailable(null)).toBe(true);
+    expect(backgroundWorkStopAvailable({ activeRunId: null })).toBe(true);
+    expect(backgroundWorkStopAvailable({ activeRunId: RunId.make("live") })).toBe(false);
   });
 });

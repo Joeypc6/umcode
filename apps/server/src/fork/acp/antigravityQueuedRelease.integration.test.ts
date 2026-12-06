@@ -514,9 +514,9 @@ describe("antigravity queued release integration", () => {
           const webMidB = derivePendingBackgroundWork({
             latestRun: runA,
             providerThreads: midB.providerThreads,
-            turnItems: midB.turnItems.filter((item) => item.runId !== runB.id),
+            turnItems: midB.turnItems,
             activeProviderThreadId: midB.thread.activeProviderThreadId,
-            hasActiveRun: false,
+            activeRunId: runB.id,
             runs: midB.runs,
             pullRequests: midB.thread.pullRequests,
           });
@@ -529,7 +529,14 @@ describe("antigravity queued release integration", () => {
             ),
           );
           const shellMidB = yield* ctx.orchestrator.getThreadShell(threadId);
-          assert.lengthOf(shellMidB?.pendingBackgroundTasks ?? [], 0);
+          assert.isTrue(
+            (shellMidB?.pendingBackgroundTasks ?? []).some(
+              (task) =>
+                task.taskId === "call_wedge_command_1" &&
+                task.kind === "command" &&
+                task.awaited === undefined,
+            ),
+          );
 
           yield* ctx.wedgeRequest("_wedge/settle-prompt", { n: 2 });
           yield* ctx.waitFor(() => hasRunStatus(ctx.domainEvents, threadId, 2, "completed"));

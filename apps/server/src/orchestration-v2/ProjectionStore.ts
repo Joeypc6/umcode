@@ -1991,6 +1991,7 @@ export function threadShellFromProjection(
     providerThreads: projection.providerThreads,
     turnItems: projection.turnItems,
     activeProviderThreadId: projection.thread.activeProviderThreadId,
+    activeRunId: activeRun?.id ?? null,
     runs,
     pullRequests: projection.thread.pullRequests,
   });
@@ -9556,7 +9557,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     providerThreads: providerThreadsByThreadId.get(thread.id) ?? [],
                     turnItems: pendingTurnItemsByThreadId.get(thread.id) ?? [],
                     activeProviderThreadId: thread.activeProviderThreadId,
-                    hasActiveRun: false,
                     pullRequests: thread.pullRequests,
                   }),
                 } satisfies ProjectionSettlementCandidate;
@@ -9815,7 +9815,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             providerThreads: providerThreadsByThreadId.get(thread.id) ?? [],
             turnItems: pendingTurnItemsByThreadId.get(thread.id) ?? [],
             activeProviderThreadId: thread.activeProviderThreadId,
-            hasActiveRun: row.active_run_id !== null,
+            activeRunId: row.active_run_id,
             pullRequests: thread.pullRequests,
           }),
         ];

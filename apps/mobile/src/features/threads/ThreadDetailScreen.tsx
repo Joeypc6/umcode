@@ -74,6 +74,7 @@ import {
 import { useDeadlinePassed } from "../../lib/clock";
 import {
   BACKGROUND_WORK_STOP_RETRY_AFTER_MS,
+  backgroundWorkStopAvailable,
   type BackgroundWorkStopRequest,
   isBackgroundWorkStopPending,
   limitRecoveryOwnsSnooze,
@@ -801,12 +802,16 @@ function ThreadDetailBody(
           threadId: props.selectedThread.id,
         });
       },
-      action: {
-        label: statusPending ? gt`Stopping...` : gt({ context: "verb, button" })`Stop`,
-        accessibilityLabel: gt`Stop background work`,
-        disabled: !props.canOperateThread || statusPending,
-        onPress: () => void runStatusAction("stop"),
-      },
+      ...(backgroundWorkStopAvailable(props.selectedThread.runtime)
+        ? {
+            action: {
+              label: statusPending ? gt`Stopping...` : gt({ context: "verb, button" })`Stop`,
+              accessibilityLabel: gt`Stop background work`,
+              disabled: !props.canOperateThread || statusPending,
+              onPress: () => void runStatusAction("stop"),
+            },
+          }
+        : {}),
     };
   })();
   const lifecycleLine = ((): ThreadStatusLineModel | null => {

@@ -17,6 +17,7 @@ import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 import { v2Now, v2ShellSnapshot, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import { threadKey } from "./entities.ts";
 import { applyShellStreamEvent } from "./shellReducer.ts";
+import { delegatedChildIsWorking } from "./models.ts";
 import { isThreadWorking } from "./threadInbox.ts";
 import {
   childThreadInputsTitle,
@@ -881,5 +882,33 @@ describe("resolveListedAncestorThreadRef", () => {
     expect(rowOf(task.id, environmentId, [parent, task])).toEqual(
       ref(remoteEnvironmentId, parent.id),
     );
+  });
+});
+
+describe("delegatedChildIsWorking", () => {
+  const background = [{ taskId: "dev", kind: "subagent" as const }];
+
+  it("stays working through a live run that has earlier background work", () => {
+    expect(
+      delegatedChildIsWorking({
+        ...v2ThreadShell,
+        latestRunId: RunId.make("run-2"),
+        activeRunId: RunId.make("run-2"),
+        status: "running",
+        activityRunStatus: "running",
+        pendingBackgroundTasks: background,
+      }),
+    ).toBe(true);
+  });
+
+  it("parks at idle once the run ends while the background work waits", () => {
+    expect(
+      delegatedChildIsWorking({
+        ...v2ThreadShell,
+        latestRunId: RunId.make("run-2"),
+        status: "completed",
+        pendingBackgroundTasks: background,
+      }),
+    ).toBe(false);
   });
 });

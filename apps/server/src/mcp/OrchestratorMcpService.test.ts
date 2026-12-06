@@ -6280,7 +6280,7 @@ describe("OrchestratorMcpService thread list", () => {
     waiting = false,
     pinned = false,
   ) => ({
-    ...liveThreadShell(ThreadId.make(id)),
+    ...liveThreadShell(ThreadId.make(id), { activeRunId: null }),
     projectId: ProjectId.make(projectId),
     status: "completed" as const,
     snoozedUntil: snoozed ? DateTime.makeUnsafe("2099-01-01T00:00:00Z") : null,
@@ -6307,6 +6307,15 @@ describe("OrchestratorMcpService thread list", () => {
     {
       ...shell("thread:a-awaiting-command", "project:a", false),
       activityRunStatus: null,
+      pendingBackgroundTasks: [
+        { taskId: "sleep-600", kind: "command" as const, awaited: true as const },
+      ],
+    },
+    {
+      ...shell("thread:d-live-follow-up", "project:d", false),
+      activeRunId: RunId.make("run:d-follow-up"),
+      activityRunStatus: null,
+      status: "running" as const,
       pendingBackgroundTasks: [
         { taskId: "sleep-600", kind: "command" as const, awaited: true as const },
       ],
@@ -6445,6 +6454,17 @@ describe("OrchestratorMcpService thread list", () => {
       assert.deepStrictEqual(
         listed.threads.map((thread) => thread.threadId),
         ["thread:a-awaiting-command"],
+      );
+    }).pipe(Effect.provide(service)),
+  );
+
+  it.effect("reports a live follow-up as running while an earlier awaited command is pending", () =>
+    Effect.gen(function* () {
+      const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const listed = yield* mcp.listThreads(client, { projectId: ProjectId.make("project:d") });
+      assert.deepStrictEqual(
+        listed.threads.map((thread) => [thread.threadId, thread.status]),
+        [["thread:d-live-follow-up", "running"]],
       );
     }).pipe(Effect.provide(service)),
   );

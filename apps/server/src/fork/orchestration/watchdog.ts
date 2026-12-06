@@ -4,6 +4,7 @@ import {
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItemStatus,
 } from "@t3tools/contracts";
+import { isPullRequestWatchTask } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -110,7 +111,14 @@ export const evaluateQuiet = Effect.fn("OrchWatchdog.evaluate")(function* (
   const bgUnknown = isAntigravity(shell.providerInstanceId);
   const threshold = bgUnknown ? Math.max(quietAfterMs, ANTIGRAVITY_FLOOR_MS) : quietAfterMs;
   if (nowMs - last < threshold) return false;
-  if ((shell.pendingBackgroundTasks ?? []).some((task) => BACKGROUND_KINDS.has(task.kind)))
+  if (
+    (shell.pendingBackgroundTasks ?? []).some(
+      (task) =>
+        BACKGROUND_KINDS.has(task.kind) &&
+        !isPullRequestWatchTask(task) &&
+        (task.awaited === true || task.runId === shell.activeRunId),
+    )
+  )
     return false;
   if (shell.pendingRuntimeRequest !== null || shell.blockedOnThreadWait === true) return false;
   const records = yield* threads.getThreadRecords(

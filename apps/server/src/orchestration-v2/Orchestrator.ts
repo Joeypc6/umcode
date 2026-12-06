@@ -14814,7 +14814,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       run?.providerThreadId === null
         ? undefined
         : projection.providerThreads.find((candidate) => candidate.id === run?.providerThreadId);
+    const anyRunActive = projection.runs.some(
+      (candidate) =>
+        candidate.status === "preparing" ||
+        candidate.status === "starting" ||
+        candidate.status === "running",
+    );
     const hasBackgroundWork =
+      !anyRunActive &&
       run?.id === projection.runs.findLast((candidate) => candidate.status !== "queued")?.id &&
       derivePendingBackgroundWork({
         latestRun: run,

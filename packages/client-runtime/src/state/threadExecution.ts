@@ -29,6 +29,7 @@ import {
 } from "@t3tools/contracts";
 import {
   backgroundWorkHoldsCompletion,
+  backgroundWorkParksThread,
   derivePendingBackgroundWork,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
@@ -453,6 +454,11 @@ export function deriveThreadRuntime(
     : { ...runtime, updatedAt: DateTime.formatIso(projection.updatedAt) };
 }
 
+/** The Stop-background-work action must not reach a live run: only a queued or waiting run allows it. */
+export const backgroundWorkStopAvailable = (
+  runtime: Pick<ThreadRuntimeSummary, "activeRunId"> | null,
+) => runtime?.activeRunId == null;
+
 /** The runtime summary a thread's structure determines: all of it but `updatedAt`. */
 export function deriveThreadStructureRuntime(
   projection: ThreadStructure,
@@ -467,20 +473,23 @@ export function deriveThreadStructureRuntime(
   const liveActivityRun = latestMatchingRun(projection, (run) =>
     ACTIVITY_RUN_STATUSES.has(run.status),
   );
-  const backgroundWorkHoldsRun = backgroundWorkHoldsCompletion(
-    derivePendingBackgroundWork({
+  const activeRunId =
+    latestMatchingRun(projection, (run) => INTERRUPTIBLE_RUN_STATUSES.has(run.status))?.id ?? null;
+  const backgroundWorkHoldsRun = backgroundWorkParksThread({
+    activeRunId,
+    status: latestRunProjection?.status ?? "idle",
+    pendingBackgroundTasks: derivePendingBackgroundWork({
       latestRun: latestRunProjection,
       providerThreads: projection.providerThreads,
       turnItems: projection.turnItems,
       activeProviderThreadId: projection.thread.activeProviderThreadId,
+      activeRunId,
       runs: projection.runs,
       pullRequests: projection.thread.pullRequests,
     }),
-  );
+  });
   // A pull request watch can hold a thread that never ran.
   if (latestRun === null && !backgroundWorkHoldsRun) return null;
-  const activeRunId =
-    latestMatchingRun(projection, (run) => INTERRUPTIBLE_RUN_STATUSES.has(run.status))?.id ?? null;
   const failureItem = latestRootProviderFailureItem(latestRunProjection, projection.turnItems);
   const sessionError = providerSession?.lastError ?? null;
   return {

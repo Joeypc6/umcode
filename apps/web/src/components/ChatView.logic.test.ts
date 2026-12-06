@@ -1733,6 +1733,24 @@ describe("deriveThreadPendingBackgroundTasks", () => {
     ).toEqual([{ taskId: "b1htjkjev", kind: "monitor" }]);
   });
 
+  it("lists a roster task the only live run launched while hiding that run's own command", () => {
+    expect(
+      deriveThreadPendingBackgroundTasks(
+        projection({
+          runs: [run(1, "running")],
+          providerThreads: [
+            {
+              id: "provider-thread-1",
+              providerInstanceId: base.thread.providerInstanceId,
+              pendingBackgroundTasks: [{ taskId: "bg-1", kind: "background_task" }],
+            },
+          ],
+          turnItems: [item(1, "command_execution", "shell-1", "sleep 15")],
+        }),
+      ),
+    ).toEqual([{ taskId: "bg-1", kind: "background_task" }]);
+  });
+
   it("keeps the provider roster while a follow-up run only waits in the queue", () => {
     expect(
       deriveThreadPendingBackgroundTasks(
