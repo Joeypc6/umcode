@@ -1968,3 +1968,26 @@ it.effect("closes only the snapshotted questions when a committed Stop is recove
     expect(yield* journalStates(store)).toEqual(["settled"]);
   }).pipe(Effect.provide(Layer.mergeAll(env(fake, true), workflowsSpy(stopped))));
 });
+
+it.effect("refuses a direct Stop, with no upstream call, when its snapshot cannot be read", () => {
+  const fake = tree();
+  const { seen, run } = recorder();
+  return Effect.gen(function* () {
+    const real = yield* seed;
+    const failing = {
+      ...real,
+      questions: {
+        ...real.questions,
+        closableBy: () => Effect.fail(new OrchStoreError({ message: "SQLITE_BUSY" })),
+      },
+    } as OrchStore["Service"];
+    const refused = yield* forkCancelTask(scopeOf("root"), cancelInput("task-lead"), run).pipe(
+      Effect.provideService(OrchStore, failing),
+      Effect.flip,
+    );
+    expect(refused.code).toBe("orchestration_error");
+    expect(seen).toHaveLength(0);
+    expect(barrierOver("lead")).toBeUndefined();
+    expect(yield* journalStates(real)).toEqual([]);
+  }).pipe(Effect.provide(env(fake)));
+});

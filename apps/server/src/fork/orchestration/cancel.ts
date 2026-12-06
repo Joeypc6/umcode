@@ -775,19 +775,22 @@ const prepareCascade = Effect.fn("OrchCancel.prepareCascade")(function* (
   taskId: string,
   stopCommandId: string | undefined,
 ) {
-  const plain = {
-    ownerThreadId,
-    childThreadId,
-    taskId,
-    state: "prepared" as const,
-    ...(stopCommandId === undefined ? {} : { stopCommandId }),
-  };
-  const bound = yield* Effect.gen(function* () {
+  const plan = yield* Effect.gen(function* () {
     const owner = yield* services.threads.getThreadShell(ThreadId.make(ownerThreadId));
     const child = yield* services.threads.getThreadShell(ThreadId.make(childThreadId));
-    if (owner === null || child === null) return undefined;
+    if (owner === null || child === null) {
+      return yield* failure(
+        "orchestration_error",
+        "This task's thread is gone, so its Stop cannot be journaled. Nothing was stopped.",
+      );
+    }
     const collected = yield* collect(services, childThreadId);
-    if (collected.overflow) return undefined;
+    if (collected.overflow) {
+      return yield* failure(
+        "orchestration_error",
+        `This subtree has more than ${cancelLimits.maxCollected} threads, too many to journal before stopping. Nothing was stopped.`,
+      );
+    }
     const effectiveCeiling = ceilingOf([owner, child]);
     const questionIds = yield* snapshotQuestionIds(childThreadId, []).pipe(
       Effect.provideService(OrchStore, services.store),
@@ -798,20 +801,24 @@ const prepareCascade = Effect.fn("OrchCancel.prepareCascade")(function* (
       questionIds,
     };
   }).pipe(
-    Effect.catch((error) =>
-      Effect.logWarning(
-        "Could not snapshot a task's subtree before stopping; its cascade rescans.",
-        {
-          taskId,
-          message: String(error),
-        },
-      ).pipe(Effect.as(undefined)),
+    Effect.mapError((error) =>
+      typeof error === "object" &&
+      error !== null &&
+      "_tag" in error &&
+      error._tag === "OrchestratorMcpFailure"
+        ? (error as OrchestratorMcpFailure)
+        : unexpected(error),
     ),
   );
-  return yield* recordCascadeIntent(
-    services.store,
-    bound === undefined ? plain : { ...plain, plan: bound, bound: true },
-  ).pipe(Effect.mapError(unexpected));
+  return yield* recordCascadeIntent(services.store, {
+    ownerThreadId,
+    childThreadId,
+    taskId,
+    state: "prepared",
+    plan,
+    bound: true,
+    ...(stopCommandId === undefined ? {} : { stopCommandId }),
+  }).pipe(Effect.mapError(unexpected));
 });
 
 export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
