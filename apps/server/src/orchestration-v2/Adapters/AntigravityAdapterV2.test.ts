@@ -1713,7 +1713,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     };
     /** The armed hook pauses the notification callback that reached it, holding runtimeCallbackPermit. */
     readonly permitGate?: {
-      readonly armed: Ref.Ref<"commands" | "finalizeScheduled" | null>;
+      readonly armed: Ref.Ref<"commands" | "finalizeScheduled" | "awaitBackgroundTasks" | null>;
       readonly reached: Deferred.Deferred<void>;
       readonly release: Deferred.Deferred<void>;
     };
@@ -1846,7 +1846,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
   const finalizeGate = options?.finalizeGate;
   const trailingTranscriptGate = options?.trailingTranscriptGate;
   const permitGate = options?.permitGate;
-  const holdPermit = (at: "commands" | "finalizeScheduled") =>
+  const holdPermit = (at: "commands" | "finalizeScheduled" | "awaitBackgroundTasks") =>
     Effect.gen(function* () {
       if (permitGate === undefined || (yield* Ref.get(permitGate.armed)) !== at) return;
       yield* Ref.set(permitGate.armed, null);
@@ -1941,6 +1941,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
               ),
             afterPromptSettledWithBackgroundWork: () =>
               Queue.offer(promptSettledWithBackgroundWork, undefined),
+            beforeAwaitBackgroundTasksPermit: () => holdPermit("awaitBackgroundTasks"),
           },
         });
   const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
@@ -5919,7 +5920,9 @@ describe("AntigravityAdapterV2 held tool roster", () => {
   );
 
   const openGated = Effect.fn("openGated")(function* () {
-    const armed = yield* Ref.make<"commands" | "finalizeScheduled" | null>(null);
+    const armed = yield* Ref.make<"commands" | "finalizeScheduled" | "awaitBackgroundTasks" | null>(
+      null,
+    );
     const reached = yield* Deferred.make<void>();
     const release = yield* Deferred.make<void>();
     const opened = yield* openSessionWithRunningCommand(
@@ -6009,6 +6012,88 @@ describe("AntigravityAdapterV2 held tool roster", () => {
       const events = yield* gated.until((event) => event.type === "turn.terminal");
       assert.deepEqual(rosters(events).at(-1), []);
     }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "ignores a queued release from an ended turn after a successor turn starts on the same session",
+    () =>
+      Effect.gen(function* () {
+        const gated = yield* openGated();
+        yield* Ref.set(gated.armed, "awaitBackgroundTasks");
+        const releaseDone = yield* Deferred.make<void>();
+        const releaseA = yield* gated.session.awaitBackgroundTasks!({
+          providerThread: gated.providerThread,
+          taskIds: ["mock-session-1/task-2"],
+          awaited: false,
+        }).pipe(
+          Effect.tap(() => Deferred.succeed(releaseDone, undefined)),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* Deferred.await(gated.reached);
+        assert.isFalse(yield* Deferred.isDone(releaseDone));
+
+        yield* gated.send({
+          sessionUpdate: "tool_call_update",
+          ...gated.command,
+          status: "completed",
+          rawOutput: { output: "Command exited with code 0.", exit_code: 0 },
+        });
+        yield* gated.send(gated.usage);
+        yield* Queue.take(gated.scheduledFinalizes);
+        yield* TestClock.adjust("3 seconds");
+        yield* gated.until((event) => event.type === "turn.terminal");
+
+        yield* gated.startTurn(2, false);
+        yield* gated.send({
+          sessionUpdate: "tool_call",
+          toolCallId: "call_second",
+          kind: "execute",
+          title: "Ran command",
+          status: "in_progress",
+          rawInput: { CommandLine: "sleep 60", WaitMsBeforeAsync: 10000 },
+        });
+        yield* gated.until(sentinelSeen("call_second"));
+        yield* gated.releaseSteer;
+        yield* Queue.take(gated.promptSettledWithBackgroundWork);
+        const listedB = yield* gated.until(
+          (event) =>
+            event.type === "provider_thread.updated" &&
+            (event.providerThread.pendingBackgroundTasks?.some(
+              (task) => task.taskId === "outliving:call_second",
+            ) ??
+              false),
+        );
+        const turnBRoster = rosters(listedB).at(-1);
+        assert.deepEqual(turnBRoster, [
+          {
+            taskId: "outliving:call_second",
+            nativeItemId: "call_second",
+            kind: "command",
+            command: "sleep 60",
+            description: "sleep 60",
+            awaited: true,
+            runId: RunId.make("run-antigravity-wake-2"),
+          },
+        ]);
+
+        yield* Deferred.succeed(gated.release, undefined);
+        assert.deepEqual(yield* Fiber.join(releaseA), { matched: [] });
+
+        yield* gated.send({
+          sessionUpdate: "usage_update",
+          used: 23456,
+          size: 1048576,
+        });
+        yield* gated.send(sentinel("call_same_session_done"));
+        const afterRelease = yield* gated.until(sentinelSeen("call_same_session_done"));
+        const published = afterRelease.flatMap((event) =>
+          event.type === "provider_thread.updated" ? [event.providerThread] : [],
+        );
+        assert.isAbove(published.length, 0);
+        for (const thread of published) {
+          assert.deepEqual(thread.pendingBackgroundTasks, turnBRoster);
+        }
+      }).pipe(Effect.provide(layerSession)),
   );
 
   it.effect("describes a held command by its command line, not agy's generic title", () =>

@@ -979,6 +979,7 @@ export interface AcpAdapterV2Options {
     readonly afterPromptWireSettled?: () => Effect.Effect<void>;
     readonly afterPromptSettledWithBackgroundWork?: () => Effect.Effect<void>;
     readonly afterPromptCallback?: () => Effect.Effect<void>;
+    readonly beforeAwaitBackgroundTasksPermit?: () => Effect.Effect<void>;
     readonly onNativeResponseLifecycle?: (event: {
       readonly generation?: number;
       readonly requestId?: string;
@@ -12323,13 +12324,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   awaited,
                 }) {
                   const outlives = flavor.toolOutlivesPrompt;
+                  const targetContext = yield* Ref.get(activeTurn);
+                  if (
+                    outlives === undefined ||
+                    !defersFinalizeForBackgroundWork ||
+                    targetContext === null ||
+                    targetContext.finalized ||
+                    targetContext.interrupted ||
+                    targetContext.nativeThreadId !== providerThread.nativeThreadRef?.nativeId
+                  ) {
+                    return { matched: [] };
+                  }
+                  yield* options.testHooks?.beforeAwaitBackgroundTasksPermit?.() ?? Effect.void;
                   const settled = yield* runtimeCallbackPermit.withPermit(
                     Effect.gen(function* () {
                       const context = yield* Ref.get(activeTurn);
                       if (
-                        outlives === undefined ||
-                        !defersFinalizeForBackgroundWork ||
-                        context === null ||
+                        context !== targetContext ||
                         context.finalized ||
                         context.interrupted ||
                         context.nativeThreadId !== providerThread.nativeThreadRef?.nativeId
