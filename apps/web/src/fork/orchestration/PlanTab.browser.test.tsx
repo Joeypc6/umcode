@@ -649,6 +649,7 @@ describe("PlanTab Gate-1, findings, Tree/DAG, drawer and child threads", () => {
     using _stub = installStub(plan);
     const threadId = nextThread("tree-dag");
     await using screen = await mountPlan(threadId);
+    await press("Tree");
 
     await expect.element(page.getByText("Gate-1: 1 error")).toBeVisible();
     await expect.element(page.getByText("Truncated")).toBeVisible();
@@ -749,6 +750,7 @@ describe("PlanTab Gate-1, findings, Tree/DAG, drawer and child threads", () => {
     using _stub = installStub(plan);
     const threadId = nextThread("long-thread-id");
     await using screen = await mountPlan(threadId);
+    await press("Tree");
 
     await expect.element(page.getByText("Long Delegated Lane")).toBeVisible();
     const rowBtn = document.querySelector<HTMLButtonElement>(
@@ -819,6 +821,7 @@ describe("PlanTab Gate-1, findings, Tree/DAG, drawer and child threads", () => {
     using _stub = installStub(plan);
     const threadId = nextThread("fileless-review-base");
     await using _screen = await mountPlan(threadId);
+    await press("Tree");
 
     const clickRow = async (nodeId: string) => {
       const btn = document.querySelector<HTMLButtonElement>(
@@ -843,6 +846,261 @@ describe("PlanTab Gate-1, findings, Tree/DAG, drawer and child threads", () => {
     const laneDrawer = document.querySelector('[data-umcode-plan-drawer="lane-prep"]')!;
     expect(laneDrawer.querySelector("[data-umcode-drawer-base]")?.textContent).toBe(
       "Base pending: worktree still being prepared",
+    );
+  });
+});
+
+const HEX = (c: string) => c.repeat(40);
+
+const sharedPlanHeader = (view: PlanView): PlanView => ({
+  ...view,
+  plan: {
+    ...view.plan!,
+    workspace: { mode: "shared", path: "/projects/sunrise/.worktrees/sunrise/engine" },
+    ambientFiles: ["Cargo.lock", "**/*.snap"],
+  },
+});
+
+const clickDagNode = async (nodeId: string) => {
+  const target = document.querySelector(`[data-umcode-plan-dag-node="${nodeId}"]`)!;
+  await act(async () => {
+    target.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+};
+
+const dagStatus = (nodeId: string) =>
+  document.querySelector(`[data-umcode-plan-dag-node="${nodeId}"] [data-umcode-plan-node-status]`)
+    ?.textContent;
+
+describe("PlanTab DAG default and v10 plan surfaces", () => {
+  it("opens in the DAG view by default, tints ready nodes, and still switches to Tree", async () => {
+    const plan = activePlan({
+      nodes: [
+        node("a", { status: "done", doneVia: "report", sortKey: 1 }),
+        node("b", { status: "pending", sortKey: 2 }),
+        node("c", { status: "pending", sortKey: 3 }),
+      ],
+      edges: [
+        { nodeId: "b", dependsOn: "a" },
+        { nodeId: "c", dependsOn: "b" },
+      ],
+    });
+    using _stub = installStub(plan);
+    await using _screen = await mountPlan(nextThread("dag-default"));
+
+    await expect.element(page.getByRole("img", { name: "Plan dependency graph" })).toBeVisible();
+    expect(document.querySelector('[role="tree"]')).toBeNull();
+    expect(page.getByRole("button", { name: "DAG" }).element().getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    const accent = (nodeId: string) =>
+      document
+        .querySelector(`[data-umcode-plan-dag-node="${nodeId}"] [data-umcode-plan-node-accent]`)
+        ?.getAttribute("data-umcode-plan-node-accent");
+    expect(accent("a")).toBe("done");
+    expect(accent("b")).toBe("ready");
+    expect(accent("c")).toBe("pending");
+    expect(dagStatus("b")).toBe("ready");
+    expect(dagStatus("c")).toBe("pending");
+
+    await press("Tree");
+    await expect.element(page.getByRole("tree", { name: "Plan nodes" })).toBeVisible();
+    expect(document.querySelector('[data-umcode-plan-tree-row="b"]')?.textContent).toContain(
+      "ready",
+    );
+    expect(localStorage.getItem("umcode:orch:plan-view")).toContain("tree");
+  });
+
+  it("renders an old-server view without v10 fields exactly as before", async () => {
+    const plan = activePlan({
+      nodes: [
+        node("seam", {
+          status: "done",
+          ownedFiles: ["src/a.ts"],
+          baseCommitSha: HEX("a"),
+          baseSource: "manual",
+          verifiedHeadSha: HEX("b"),
+          stamp: {
+            stampId: 3,
+            launchAttemptId: "la_1",
+            baseCommitSha: HEX("a"),
+            verifiedHeadSha: HEX("b"),
+            diffHash: "c".repeat(64),
+            policyRevision: 1,
+            changedCount: 1,
+            verifiedBy: "root",
+            verifiedAt: "2026-12-04T10:30:00.000Z",
+          },
+        }),
+      ],
+    });
+    using _stub = installStub(plan);
+    await using _screen = await mountPlan(nextThread("old-server"));
+
+    expect(dagStatus("seam")).toBe("done");
+    expect(document.querySelector("[data-umcode-plan-workspace]")).toBeNull();
+    expect(document.querySelector("[data-umcode-plan-node-chip=slot]")).toBeNull();
+
+    await clickDagNode("seam");
+    const drawer = document.querySelector('[data-umcode-plan-drawer="seam"]')!;
+    expect(drawer.querySelector("[data-umcode-drawer-attested]")).toBeNull();
+    expect(drawer.querySelector("[data-umcode-drawer-ambient]")).toBeNull();
+    expect(drawer.querySelector("[data-umcode-drawer-stamp]")?.textContent).toContain(
+      `head ${"b".repeat(12)} · base ${"a".repeat(12)} (manual)`,
+    );
+    expect(drawer.textContent).toContain(`base ${"a".repeat(12)} (manual)`);
+    expect(drawer.textContent).not.toContain("base tree");
+  });
+
+  it("shows the shared workspace chip, ambient patterns, completion badges and slot cues", async () => {
+    const treeStamp = {
+      stampId: 9,
+      launchAttemptId: "la_t",
+      baseCommitSha: HEX("a"),
+      verifiedHeadSha: HEX("1"),
+      diffHash: "d".repeat(64),
+      policyRevision: 2,
+      changedCount: 4,
+      verifiedBy: "root",
+      verifiedAt: "2026-12-04T10:30:00.000Z",
+      evidenceKind: "tree" as const,
+      baseTree: HEX("2"),
+      verifiedCommitSha: HEX("3"),
+    };
+    const plan = sharedPlanHeader(
+      activePlan({
+        nodes: [
+          node("verified", {
+            title: "Verified Lane",
+            status: "done",
+            doneVia: "verify",
+            ownedFiles: ["crates/a/**"],
+            baseCommitSha: HEX("a"),
+            baseSource: "prepared",
+            verifiedHeadSha: HEX("1"),
+            stamp: treeStamp,
+            sortKey: 1,
+          }),
+          node("adopted", {
+            title: "Adopted Lane",
+            status: "done",
+            doneVia: "direct",
+            ownedFiles: ["crates/b/**"],
+            attestedSha: HEX("4"),
+            sortKey: 2,
+          }),
+          node("direct", {
+            title: "Direct Build",
+            kind: "build",
+            status: "done",
+            doneVia: "direct",
+            sortKey: 3,
+          }),
+          node("report", {
+            title: "Reported Build",
+            kind: "build",
+            status: "done",
+            doneVia: "report",
+            sortKey: 4,
+          }),
+          node("rev-1", {
+            title: "Review One",
+            kind: "review",
+            status: "done",
+            doneVia: "report",
+            reviewSlot: "rev-a",
+            threadId: "reviewer-1",
+            threadEnded: true,
+            sortKey: 5,
+          }),
+          node("rev-2", {
+            title: "Review Two",
+            kind: "review",
+            status: "running",
+            reviewSlot: "rev-a",
+            threadId: "reviewer-1",
+            threadEnded: false,
+            sortKey: 6,
+          }),
+          node("prep", {
+            title: "Prepared Lane",
+            status: "running",
+            ownedFiles: ["crates/c/**"],
+            launchAttemptId: "la_p",
+            baseCommitSha: HEX("5"),
+            baseSource: "prepared",
+            sortKey: 7,
+          }),
+        ],
+        edges: [{ nodeId: "rev-2", dependsOn: "rev-1" }],
+      }),
+    );
+    using _stub = installStub(plan);
+    await using _screen = await mountPlan(nextThread("shared-surfaces"));
+
+    const chip = document.querySelector<HTMLElement>("[data-umcode-plan-workspace]")!;
+    expect(chip.textContent).toBe("Shared workspace · engine");
+    expect(chip.getAttribute("title")).toBe("/projects/sunrise/.worktrees/sunrise/engine");
+
+    expect(dagStatus("verified")).toBe("verified");
+    expect(dagStatus("adopted")).toBe("adopted");
+    expect(dagStatus("direct")).toBe("done");
+    expect(dagStatus("report")).toBe("done");
+    expect(
+      document.querySelector(
+        '[data-umcode-plan-dag-node="rev-2"] [data-umcode-plan-node-chip=slot]',
+      )?.textContent,
+    ).toBe("slot rev-a");
+
+    await clickDagNode("verified");
+    let drawer = document.querySelector('[data-umcode-plan-drawer="verified"]')!;
+    expect(drawer.querySelector("[data-umcode-drawer-stamp]")?.textContent).toContain(
+      `tree ${"1".repeat(12)} · commit ${"3".repeat(12)}`,
+    );
+    expect(drawer.querySelector("[data-umcode-drawer-stamp]")?.textContent).not.toContain("head ");
+    expect(drawer.querySelector("[data-umcode-drawer-stamp]")?.textContent).toContain(
+      `base tree ${"2".repeat(12)}`,
+    );
+    expect(drawer.querySelector("[data-umcode-drawer-base]")?.textContent).toBe(
+      `base ${"a".repeat(12)} (prepared) · base tree ${"2".repeat(12)}`,
+    );
+    const ambient = drawer.querySelector("[data-umcode-drawer-ambient]")!;
+    expect(ambient.textContent).toContain("Ambient files (2)");
+    expect(ambient.textContent).toContain("Cargo.lock");
+    expect(ambient.textContent).toContain("**/*.snap");
+
+    await clickDagNode("adopted");
+    drawer = document.querySelector('[data-umcode-plan-drawer="adopted"]')!;
+    expect(drawer.querySelector("[data-umcode-drawer-stamp]")).toBeNull();
+    expect(drawer.querySelector("[data-umcode-drawer-attested]")?.textContent).toContain(`Adopted`);
+    expect(drawer.querySelector("[data-umcode-drawer-attested]")?.textContent).toContain(
+      `attested ${"4".repeat(12)}`,
+    );
+
+    await clickDagNode("prep");
+    drawer = document.querySelector('[data-umcode-plan-drawer="prep"]')!;
+    expect(drawer.querySelector("[data-umcode-drawer-base]")?.textContent).toBe(
+      `base ${"5".repeat(12)} (prepared) · base tree`,
+    );
+
+    await clickDagNode("rev-1");
+    drawer = document.querySelector('[data-umcode-plan-drawer="rev-1"]')!;
+    expect(drawer.querySelector("[data-umcode-drawer-slot]")?.textContent).toBe("slot rev-a");
+    expect(drawer.textContent).toContain("Ended");
+    await clickDagNode("rev-2");
+    drawer = document.querySelector('[data-umcode-plan-drawer="rev-2"]')!;
+    expect(drawer.textContent).not.toContain("Ended");
+
+    await press("Tree");
+    expect(
+      document.querySelector('[data-umcode-plan-tree-row="rev-2"] [data-umcode-node-slot]')
+        ?.textContent,
+    ).toBe("slot rev-a");
+    expect(document.querySelector('[data-umcode-plan-tree-row="adopted"]')?.textContent).toContain(
+      "adopted",
+    );
+    expect(document.querySelector('[data-umcode-plan-tree-row="verified"]')?.textContent).toContain(
+      "verified",
     );
   });
 });

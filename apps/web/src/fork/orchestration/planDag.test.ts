@@ -5,7 +5,11 @@ import {
   PLAN_NODE_WIDTH,
   buildPlanTree,
   layoutPlanDag,
+  planCardChips,
+  planCompletion,
   planNodeTone,
+  planStatusLabel,
+  readyPlanNodeIds,
   visibleTreeRows,
   type PlanDagLayout,
   type PlanTreeNode,
@@ -466,6 +470,122 @@ describe("visibleTreeRows", () => {
   });
 });
 
+describe("large plan fixture", () => {
+  const FAN_IN = 64;
+  const buildLargePlan = () => {
+    const ids = Array.from({ length: 100 }, (_, i) => `n${String(i).padStart(3, "0")}`);
+    const nodes = ids.map((id, i) => makeNode(id, i));
+    const edges: Array<PlanEdgeView> = [];
+    const seen = new Set<string>();
+    const add = (from: number, to: number) => {
+      const key = `${from}>${to}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      edges.push(makeEdge(ids[from]!, ids[to]!));
+    };
+    for (let i = 0; i < FAN_IN; i += 1) add(i, 99);
+    for (let offset = 1; edges.length < 512; offset += 1) {
+      for (let to = offset; to < 99 && edges.length < 512; to += 1) add(to - offset, to);
+    }
+    return { plan: makePlan(nodes, edges), ids };
+  };
+
+  it("lays out 100 nodes, 512 edges and a 64-way fan-in without back edges", () => {
+    const { plan, ids } = buildLargePlan();
+    expect(plan.edges).toHaveLength(512);
+    expect(plan.edges.filter((edge) => edge.nodeId === ids[99]).length).toBeGreaterThanOrEqual(
+      FAN_IN,
+    );
+
+    for (const orientation of ["horizontal", "vertical"] as const) {
+      const layout = layoutPlanDag(plan, orientation);
+      assertValidLayout(layout, 100);
+      expect(layout.hasCycles).toBe(false);
+      expect(layout.edges).toHaveLength(512);
+      expect(layout.edges.every((edge) => !edge.isBackEdge)).toBe(true);
+      const sink = layout.nodes.find((placed) => placed.nodeId === ids[99])!;
+      expect(sink.rank).toBe(FAN_IN);
+    }
+  });
+
+  it("builds the tree view and ready set for the same fixture", () => {
+    const { plan } = buildLargePlan();
+    expect(buildPlanTree(plan).nodeCount).toBe(100);
+    expect([...readyPlanNodeIds(plan)]).toEqual(["n000"]);
+  });
+});
+
+describe("readyPlanNodeIds", () => {
+  const withStatus = (node: PlanNodeView, status: PlanNodeView["status"]): PlanNodeView => ({
+    ...node,
+    status,
+  });
+
+  it("marks pending nodes whose prerequisites are all done, excluding decisions", () => {
+    const plan = makePlan(
+      [
+        withStatus(makeNode("a", 0), "done"),
+        withStatus(makeNode("b", 1), "running"),
+        makeNode("c", 2),
+        makeNode("d", 3),
+        makeNode("e", 4),
+        makeNode("dec", 5, "decision"),
+      ],
+      [makeEdge("a", "c"), makeEdge("b", "d"), makeEdge("a", "e"), makeEdge("a", "dec")],
+    );
+    expect([...readyPlanNodeIds(plan)].toSorted()).toEqual(["c", "e"]);
+  });
+
+  it("ignores edges that reference missing nodes", () => {
+    const plan = makePlan([makeNode("a", 0)], [makeEdge("ghost", "a")]);
+    expect([...readyPlanNodeIds(plan)]).toEqual(["a"]);
+  });
+});
+
+describe("planCompletion and card chips", () => {
+  const done = (over: Partial<PlanNodeView>): PlanNodeView => ({
+    ...makeNode("x"),
+    status: "done",
+    ...over,
+  });
+
+  it("maps doneVia and file ownership to verified, adopted and done", () => {
+    expect(planCompletion(done({ doneVia: "verify", ownedFiles: ["a.ts"] }))).toBe("verified");
+    expect(planCompletion(done({ doneVia: "direct", ownedFiles: ["a.ts"] }))).toBe("adopted");
+    expect(planCompletion(done({ doneVia: "direct" }))).toBe("done");
+    expect(planCompletion(done({ doneVia: "report" }))).toBe("done");
+    expect(planCompletion(done({ doneVia: "decision" }))).toBeNull();
+  });
+
+  it("stays null for old servers and non-done nodes", () => {
+    expect(planCompletion(done({}))).toBeNull();
+    expect(planCompletion({ ...makeNode("x"), doneVia: "verify" })).toBeNull();
+    expect(planStatusLabel(done({}), false)).toBe("done");
+    expect(planStatusLabel(makeNode("x"), true)).toBe("ready");
+    expect(planStatusLabel(makeNode("x"), false)).toBe("pending");
+  });
+
+  it("keeps chips in priority order and drops those that do not fit", () => {
+    const node: PlanNodeView = {
+      ...makeNode("x", 0, "review"),
+      reviewSlot: "rev-a",
+      ownedFiles: ["a.ts"],
+    };
+    expect(planCardChips(node, "pending", 2).map((chip) => chip.key)).toEqual([
+      "findings",
+      "files",
+    ]);
+    expect(planCardChips(node, "pending", 0).map((chip) => chip.key)).toEqual(["slot"]);
+    expect(planCardChips(node, "ready", 0).map((chip) => chip.key)).toEqual(["slot", "files"]);
+    expect(planCardChips(makeNode("y"), "pending", 0)).toEqual([]);
+    const total = planCardChips(node, "verified", 99).reduce(
+      (sum, chip) => sum + chip.width + 4,
+      0,
+    );
+    expect(total + 50).toBeLessThanOrEqual(PLAN_NODE_WIDTH);
+  });
+});
+
 describe("planNodeTone", () => {
   it("colors cards by status", () => {
     expect(planNodeTone("done", "lane").card).toContain("fill-success/10");
@@ -473,6 +593,16 @@ describe("planNodeTone", () => {
     expect(planNodeTone("pending", "lane").accent).toContain("muted-foreground");
     expect(planNodeTone("failed", "lane").accent).toBe("fill-destructive");
     expect(planNodeTone("blocked", "lane").accent).toBe("fill-warning");
+  });
+
+  it("gives ready pending nodes a distinct primary accent", () => {
+    const ready = planNodeTone("pending", "lane", true);
+    const waiting = planNodeTone("pending", "lane", false);
+    expect(ready.card).toContain("stroke-primary/50");
+    expect(ready.accent).toBe("fill-primary");
+    expect(ready).not.toEqual(waiting);
+    expect(planNodeTone("running", "lane", true)).toEqual(planNodeTone("running", "lane"));
+    expect(planNodeTone("pending", "decision", true).accent).toBe("fill-warning");
   });
 
   it("marks pending decisions amber", () => {

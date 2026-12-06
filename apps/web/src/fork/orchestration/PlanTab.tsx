@@ -47,7 +47,14 @@ import {
 import {
   buildPlanTree,
   layoutPlanDag,
+  planCardChips,
+  planCompletion,
+  planChipWidth,
   planNodeTone,
+  planStatusLabel,
+  readyPlanNodeIds,
+  PLAN_CARD_CHIP_GAP,
+  PLAN_CARD_PILL_HEIGHT,
   PLAN_DAG_HORIZONTAL_MIN_WIDTH,
   PLAN_NODE_HEIGHT,
   PLAN_NODE_WIDTH,
@@ -78,9 +85,9 @@ const clipText = (value: string, max = NAME_CLIP) =>
 
 function readPlanViewMode(): PlanViewMode {
   try {
-    return getLocalStorageItem(PLAN_VIEW_STORAGE_KEY, PlanViewModeSchema) ?? "tree";
+    return getLocalStorageItem(PLAN_VIEW_STORAGE_KEY, PlanViewModeSchema) ?? "dag";
   } catch {
-    return "tree";
+    return "dag";
   }
 }
 
@@ -102,6 +109,9 @@ const NODE_STATUS_VARIANT: Record<
   failed: "error",
   blocked: "warning",
 };
+
+const statusVariant = (node: PlanNodeView, ready: boolean) =>
+  node.status === "pending" && ready ? "default" : NODE_STATUS_VARIANT[node.status];
 
 const NODE_KIND_LABEL: Record<PlanNodeKind, string> = {
   seam: "seam",
@@ -177,21 +187,33 @@ function formatConflictMessage(
   return parts.join(" ");
 }
 
-function formatBaseStatus(node: PlanNodeView): string | null {
+const short = (sha: string) => sha.slice(0, 12);
+
+function workspaceBasename(path: string): string {
+  const parts = path.split(/[\\/]/).filter((part) => part.length > 0);
+  return parts[parts.length - 1] ?? path;
+}
+
+function formatBaseStatus(node: PlanNodeView, shared: boolean): string | null {
   if (node.ownedFiles.length === 0) return null;
   if (node.baseSource === "unknown") return "Base unknown: supply an explicit baseRef";
   if (
     (node.baseSource === "prepared" || node.baseSource === "manual") &&
     node.baseCommitSha !== null
   ) {
-    return `base ${node.baseCommitSha.slice(0, 12)} (${node.baseSource})`;
+    const base = `base ${short(node.baseCommitSha)} (${node.baseSource})`;
+    if (!shared) return base;
+    const tree = node.stamp?.baseTree;
+    return `${base} · base tree${tree ? ` ${short(tree)}` : ""}`;
   }
   if (
     !node.worktreeBound &&
     node.baseSource === null &&
     (node.launchAttemptId !== null || node.status === "running")
   ) {
-    return "Base pending: worktree still being prepared";
+    return shared
+      ? "Base pending: workspace snapshot still being prepared"
+      : "Base pending: worktree still being prepared";
   }
   return null;
 }
@@ -759,6 +781,7 @@ function PlanDagGraph({
 
   const orientation = width >= PLAN_DAG_HORIZONTAL_MIN_WIDTH ? "horizontal" : "vertical";
   const layout = layoutPlanDag(planView, orientation);
+  const readyNodeIds = readyPlanNodeIds(planView);
 
   return (
     <div ref={containerRef} className="flex w-full min-w-0 flex-col gap-2 overflow-x-auto">
@@ -807,21 +830,27 @@ function PlanDagGraph({
           {layout.nodes.map((placed) => {
             const { node } = placed;
             const selected = selectedNodeId === node.nodeId;
-            const tone = planNodeTone(node.status, node.kind);
+            const ready = readyNodeIds.has(node.nodeId);
+            const tone = planNodeTone(node.status, node.kind, ready);
             const openCount = openFindingsByNode.get(node.nodeId) ?? 0;
-            const metaParts = [
-              `${NODE_KIND_LABEL[node.kind]} · ${node.status}`,
-              ...(node.ownedFiles.length > 0 ? [`${node.ownedFiles.length}f`] : []),
-              ...(openCount > 0 ? [`${openCount} open`] : []),
-            ];
+            const statusLabel = planStatusLabel(node, ready);
+            const chips = planCardChips(node, statusLabel, openCount);
+            let chipX = 12 + planChipWidth(statusLabel) + PLAN_CARD_CHIP_GAP;
+            const tooltip = [
+              `${node.title} (${node.nodeId})`,
+              `${NODE_KIND_LABEL[node.kind]} · ${statusLabel}`,
+              ...(node.reviewSlot ? [`slot ${node.reviewSlot}`] : []),
+              ...(openCount > 0 ? [`${openCount} open findings`] : []),
+            ].join("\n");
             return (
               <g
                 key={node.nodeId}
                 transform={`translate(${placed.x} ${placed.y})`}
                 data-umcode-plan-dag-node={node.nodeId}
+                data-umcode-plan-dag-ready={ready ? "true" : undefined}
                 role="button"
                 tabIndex={0}
-                aria-label={`${node.title} (${node.kind}, ${node.status})`}
+                aria-label={`${node.title} (${node.kind}, ${statusLabel})`}
                 className="cursor-pointer outline-none"
                 onClick={() => onSelectNode(node.nodeId)}
                 onKeyDown={(event) => {
@@ -831,7 +860,7 @@ function PlanDagGraph({
                   }
                 }}
               >
-                <title>{`${node.title} (${node.nodeId})`}</title>
+                <title>{tooltip}</title>
                 <rect
                   width={PLAN_NODE_WIDTH}
                   height={PLAN_NODE_HEIGHT}
@@ -846,17 +875,66 @@ function PlanDagGraph({
                   height={PLAN_NODE_HEIGHT - 20}
                   rx={1.5}
                   className={tone.accent}
-                  data-umcode-plan-node-accent={node.status}
+                  data-umcode-plan-node-accent={ready ? "ready" : node.status}
                 />
-                <text x={12} y={22} fontSize={12} fontWeight={600} className="fill-foreground">
-                  {clipText(node.title, 22)}
+                <text x={12} y={21} fontSize={12} fontWeight={600} className="fill-foreground">
+                  {clipText(node.title, 21)}
                 </text>
-                <text x={12} y={40} fontSize={10} className="fill-muted-foreground">
-                  {clipText(node.nodeId, 26)}
+                <text x={12} y={35} fontSize={10} className="fill-muted-foreground">
+                  {clipText(`${NODE_KIND_LABEL[node.kind]} · ${node.nodeId}`, 26)}
                 </text>
-                <text x={12} y={56} fontSize={10} className="fill-muted-foreground">
-                  {clipText(metaParts.join(" · "), 28)}
+                <rect
+                  x={12}
+                  y={42}
+                  width={planChipWidth(statusLabel)}
+                  height={PLAN_CARD_PILL_HEIGHT}
+                  rx={PLAN_CARD_PILL_HEIGHT / 2}
+                  className={tone.pill}
+                />
+                <text
+                  x={12 + planChipWidth(statusLabel) / 2}
+                  y={53}
+                  fontSize={10}
+                  fontWeight={600}
+                  textAnchor="middle"
+                  className={tone.pillText}
+                  data-umcode-plan-node-status
+                >
+                  {statusLabel}
                 </text>
+                {chips.map((chip) => {
+                  const x = chipX;
+                  chipX += chip.width + PLAN_CARD_CHIP_GAP;
+                  return (
+                    <g key={chip.key} data-umcode-plan-node-chip={chip.key}>
+                      <rect
+                        x={x}
+                        y={42}
+                        width={chip.width}
+                        height={PLAN_CARD_PILL_HEIGHT}
+                        rx={PLAN_CARD_PILL_HEIGHT / 2}
+                        className={
+                          chip.key === "findings"
+                            ? "fill-warning/15"
+                            : "fill-transparent stroke-border"
+                        }
+                      />
+                      <text
+                        x={x + chip.width / 2}
+                        y={53}
+                        fontSize={10}
+                        textAnchor="middle"
+                        className={
+                          chip.key === "findings"
+                            ? "fill-warning-foreground"
+                            : "fill-muted-foreground"
+                        }
+                      >
+                        {chip.text}
+                      </text>
+                    </g>
+                  );
+                })}
               </g>
             );
           })}
@@ -885,6 +963,7 @@ function PlanTreeList({
 }) {
   const tree = buildPlanTree(planView);
   const rows = visibleTreeRows(tree, collapsed);
+  const readyNodeIds = readyPlanNodeIds(planView);
 
   if (rows.length === 0) {
     return <p className="text-xs text-muted-foreground">No nodes in this plan yet.</p>;
@@ -902,6 +981,7 @@ function PlanTreeList({
           const { node } = row;
           const openCount = openFindingsByNode.get(node.nodeId) ?? 0;
           const selected = selectedNodeId === node.nodeId;
+          const ready = readyNodeIds.has(node.nodeId);
           return (
             <li
               key={row.key}
@@ -943,10 +1023,15 @@ function PlanTreeList({
                 <Badge size="sm" variant="outline">
                   {NODE_KIND_LABEL[node.kind]}
                 </Badge>
-                <Badge size="sm" variant={NODE_STATUS_VARIANT[node.status]}>
-                  {node.status}
+                <Badge size="sm" variant={statusVariant(node, ready)}>
+                  {planStatusLabel(node, ready)}
                 </Badge>
                 <span className="min-w-0 truncate font-medium text-sm">{node.title}</span>
+                {node.reviewSlot ? (
+                  <Badge size="sm" variant="outline" data-umcode-node-slot={node.nodeId}>
+                    slot {node.reviewSlot}
+                  </Badge>
+                ) : null}
                 {row.isCycleRef ? (
                   <Badge size="sm" variant="warning">
                     ↻ cycle
@@ -990,6 +1075,9 @@ function PlanTreeList({
 
 function NodeDetailDrawer({
   node,
+  ready,
+  shared,
+  ambientFiles,
   findings,
   gateIssues,
   nodeById,
@@ -997,13 +1085,17 @@ function NodeDetailDrawer({
   onClose,
 }: {
   readonly node: PlanNodeView;
+  readonly ready: boolean;
+  readonly shared: boolean;
+  readonly ambientFiles: ReadonlyArray<string>;
   readonly findings: ReadonlyArray<FindingView>;
   readonly gateIssues: ReadonlyArray<ValidationIssue>;
   readonly nodeById: ReadonlyMap<PlanNodeId, PlanNodeView>;
   readonly openThread: OpenPlanThread;
   readonly onClose: () => void;
 }) {
-  const baseLine = formatBaseStatus(node);
+  const baseLine = formatBaseStatus(node, shared);
+  const attestedSha = node.attestedSha ?? null;
   return (
     <section
       aria-label="Node details"
@@ -1017,9 +1109,14 @@ function NodeDetailDrawer({
             <Badge size="sm" variant="outline">
               {NODE_KIND_LABEL[node.kind]}
             </Badge>
-            <Badge size="sm" variant={NODE_STATUS_VARIANT[node.status]}>
-              {node.status}
+            <Badge size="sm" variant={statusVariant(node, ready)}>
+              {planStatusLabel(node, ready)}
             </Badge>
+            {node.reviewSlot ? (
+              <Badge size="sm" variant="outline" data-umcode-drawer-slot>
+                slot {node.reviewSlot}
+              </Badge>
+            ) : null}
           </div>
           <span className="font-mono text-2xs text-muted-foreground">{node.nodeId}</span>
         </div>
@@ -1059,13 +1156,32 @@ function NodeDetailDrawer({
         </p>
       )}
 
+      {node.stamp !== null || attestedSha === null ? null : (
+        <div className="flex flex-col gap-0.5 rounded-sm border p-2" data-umcode-drawer-attested>
+          <span className="font-medium">
+            {planCompletion(node) === "adopted" ? "Adopted" : "Completed directly"}
+          </span>
+          <span className="font-mono text-2xs text-muted-foreground">
+            attested {short(attestedSha)}
+          </span>
+        </div>
+      )}
+
       {node.stamp === null ? null : (
         <div className="flex flex-col gap-0.5 rounded-sm border p-2" data-umcode-drawer-stamp>
           <span className="font-medium">Verified stamp #{node.stamp.stampId}</span>
           <span className="font-mono text-2xs text-muted-foreground">
-            head {node.stamp.verifiedHeadSha.slice(0, 12)} · base{" "}
-            {node.stamp.baseCommitSha.slice(0, 12)}
+            {node.stamp.evidenceKind === "tree"
+              ? `tree ${short(node.stamp.verifiedHeadSha)} · commit ${
+                  node.stamp.verifiedCommitSha ? short(node.stamp.verifiedCommitSha) : "none"
+                }`
+              : `head ${short(node.stamp.verifiedHeadSha)}`}
+            {" · base "}
+            {short(node.stamp.baseCommitSha)}
             {node.baseSource === null ? "" : ` (${node.baseSource})`}
+            {node.stamp.evidenceKind === "tree" && node.stamp.baseTree
+              ? ` · base tree ${short(node.stamp.baseTree)}`
+              : ""}
           </span>
           <span className="font-mono text-2xs text-muted-foreground">
             diff {node.stamp.diffHash.slice(0, 12)} · {node.stamp.changedCount} changed · policy r
@@ -1086,6 +1202,17 @@ function NodeDetailDrawer({
           </ul>
         )}
       </div>
+
+      {ambientFiles.length > 0 ? (
+        <div className="flex flex-col gap-1" data-umcode-drawer-ambient>
+          <span className="font-medium">Ambient files ({ambientFiles.length})</span>
+          <ul className="flex flex-col gap-0.5 font-mono text-2xs">
+            {ambientFiles.map((pattern) => (
+              <li key={pattern}>{pattern}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
 
       {node.produces.length > 0 || node.consumes.length > 0 ? (
         <div className="flex flex-col gap-1">
@@ -1303,9 +1430,21 @@ export function PlanTab({
       <div className="flex items-start justify-between gap-2">
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <h3 className="truncate font-medium text-sm">{plan.title}</h3>
-          <span className="text-xs text-muted-foreground">
-            {planView.counts.done}/{planView.nodes.length} done · rev {plan.revision}
-          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-xs text-muted-foreground">
+              {planView.counts.done}/{planView.nodes.length} done · rev {plan.revision}
+            </span>
+            {plan.workspace?.mode === "shared" ? (
+              <Badge
+                size="sm"
+                variant="outline"
+                title={plan.workspace.path}
+                data-umcode-plan-workspace={plan.workspace.path}
+              >
+                Shared workspace · {workspaceBasename(plan.workspace.path)}
+              </Badge>
+            ) : null}
+          </div>
         </div>
         {canOperate && plan.state === "active" ? (
           <Button
@@ -1423,6 +1562,9 @@ export function PlanTab({
       {selectedNode === null ? null : (
         <NodeDetailDrawer
           node={selectedNode}
+          ready={readyPlanNodeIds(planView).has(selectedNode.nodeId)}
+          shared={plan.workspace?.mode === "shared"}
+          ambientFiles={plan.ambientFiles ?? []}
           findings={selectedNodeFindings}
           gateIssues={selectedNodeGateIssues}
           nodeById={nodeById}

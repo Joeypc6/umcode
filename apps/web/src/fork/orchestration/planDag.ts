@@ -8,25 +8,148 @@ export const PLAN_DAG_HORIZONTAL_MIN_WIDTH = 480;
 export interface PlanNodeTone {
   readonly card: string;
   readonly accent: string;
+  readonly pill: string;
+  readonly pillText: string;
 }
 
-/** Status tones for DAG cards; same tokens as the list-view badges. */
-export function planNodeTone(status: PlanNodeStatus, kind: PlanNodeKind): PlanNodeTone {
-  if (kind === "decision" && status === "pending") {
-    return { card: "fill-warning/10 stroke-warning/50", accent: "fill-warning" };
-  }
+const TONE_SUCCESS: PlanNodeTone = {
+  card: "fill-success/10 stroke-success/50",
+  accent: "fill-success",
+  pill: "fill-success/15",
+  pillText: "fill-success-foreground",
+};
+const TONE_INFO: PlanNodeTone = {
+  card: "fill-info/10 stroke-info/50",
+  accent: "fill-info",
+  pill: "fill-info/15",
+  pillText: "fill-info-foreground",
+};
+const TONE_ERROR: PlanNodeTone = {
+  card: "fill-destructive/10 stroke-destructive/50",
+  accent: "fill-destructive",
+  pill: "fill-destructive/15",
+  pillText: "fill-destructive-foreground",
+};
+const TONE_WARNING: PlanNodeTone = {
+  card: "fill-warning/10 stroke-warning/50",
+  accent: "fill-warning",
+  pill: "fill-warning/15",
+  pillText: "fill-warning-foreground",
+};
+const TONE_READY: PlanNodeTone = {
+  card: "fill-primary/10 stroke-primary/50",
+  accent: "fill-primary",
+  pill: "fill-primary/15",
+  pillText: "fill-primary",
+};
+const TONE_IDLE: PlanNodeTone = {
+  card: "fill-muted/50 stroke-border",
+  accent: "fill-muted-foreground/50",
+  pill: "fill-muted",
+  pillText: "fill-muted-foreground",
+};
+
+/** Status tones for DAG cards; `ready` lifts a runnable pending node above waiting ones. */
+export function planNodeTone(
+  status: PlanNodeStatus,
+  kind: PlanNodeKind,
+  ready = false,
+): PlanNodeTone {
+  if (kind === "decision" && status === "pending") return TONE_WARNING;
   switch (status) {
     case "done":
-      return { card: "fill-success/10 stroke-success/50", accent: "fill-success" };
+      return TONE_SUCCESS;
     case "running":
-      return { card: "fill-info/10 stroke-info/50", accent: "fill-info" };
+      return TONE_INFO;
     case "failed":
-      return { card: "fill-destructive/10 stroke-destructive/50", accent: "fill-destructive" };
+      return TONE_ERROR;
     case "blocked":
-      return { card: "fill-warning/10 stroke-warning/50", accent: "fill-warning" };
+      return TONE_WARNING;
     case "pending":
-      return { card: "fill-muted/50 stroke-border", accent: "fill-muted-foreground/50" };
+      return ready ? TONE_READY : TONE_IDLE;
   }
+}
+
+/** Pending, non-decision nodes whose prerequisites are all done. */
+export function readyPlanNodeIds(plan: PlanView): ReadonlySet<PlanNodeId> {
+  const statusById = new Map<PlanNodeId, PlanNodeStatus>();
+  for (const node of plan.nodes) statusById.set(node.nodeId, node.status);
+  const waiting = new Set<PlanNodeId>();
+  for (const edge of plan.edges) {
+    if (statusById.has(edge.dependsOn) && statusById.get(edge.dependsOn) !== "done") {
+      waiting.add(edge.nodeId);
+    }
+  }
+  const ready = new Set<PlanNodeId>();
+  for (const node of plan.nodes) {
+    if (node.status === "pending" && node.kind !== "decision" && !waiting.has(node.nodeId)) {
+      ready.add(node.nodeId);
+    }
+  }
+  return ready;
+}
+
+export type PlanCompletion = "verified" | "adopted" | "done";
+
+/** Completion badge for done nodes; null on old servers that send no `doneVia`. */
+export function planCompletion(node: PlanNodeView): PlanCompletion | null {
+  if (node.status !== "done") return null;
+  switch (node.doneVia ?? null) {
+    case "verify":
+      return "verified";
+    case "direct":
+      return node.ownedFiles.length > 0 ? "adopted" : "done";
+    case "report":
+      return "done";
+    default:
+      return null;
+  }
+}
+
+export function planStatusLabel(node: PlanNodeView, ready: boolean): string {
+  if (node.status === "pending" && ready) return "ready";
+  return planCompletion(node) ?? node.status;
+}
+
+export interface PlanCardChip {
+  readonly key: "findings" | "slot" | "files";
+  readonly text: string;
+  readonly width: number;
+}
+
+const CARD_CONTENT_WIDTH = PLAN_NODE_WIDTH - 12 - 8;
+export const PLAN_CARD_CHIP_GAP = 4;
+const CHIP_GAP = PLAN_CARD_CHIP_GAP;
+const CHAR_WIDTH = 5.6;
+const CHIP_PAD = 10;
+export const PLAN_CARD_PILL_HEIGHT = 16;
+
+export const planChipWidth = (text: string) => Math.ceil(text.length * CHAR_WIDTH + CHIP_PAD);
+
+/** Chips that fit on the card's bottom row after the status pill, highest priority first. */
+export function planCardChips(
+  node: PlanNodeView,
+  statusLabel: string,
+  openFindings: number,
+): ReadonlyArray<PlanCardChip> {
+  const candidates: Array<Omit<PlanCardChip, "width">> = [];
+  if (openFindings > 0) candidates.push({ key: "findings", text: `${openFindings} open` });
+  if (node.reviewSlot !== undefined && node.reviewSlot !== null) {
+    const slot = node.reviewSlot.length > 10 ? `${node.reviewSlot.slice(0, 9)}…` : node.reviewSlot;
+    candidates.push({ key: "slot", text: `slot ${slot}` });
+  }
+  if (node.ownedFiles.length > 0)
+    candidates.push({ key: "files", text: `${node.ownedFiles.length}f` });
+
+  let used = planChipWidth(statusLabel);
+  const chips: Array<PlanCardChip> = [];
+  for (const candidate of candidates) {
+    const width = planChipWidth(candidate.text);
+    if (used + CHIP_GAP + width > CARD_CONTENT_WIDTH) continue;
+    used += CHIP_GAP + width;
+    chips.push({ ...candidate, width });
+  }
+  return chips;
 }
 
 const RANK_GAP = 56;

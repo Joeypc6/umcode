@@ -108,7 +108,7 @@ const OrchDelegateInput = Schema.Struct({
   planNodeId: Schema.optional(
     PlanNodeId.annotate({
       description:
-        "Launches a ready plan node in its own worktree with its deterministic brief prepended.",
+        "Launches a ready plan node in the plan's workspace (its own worktree, or the shared checkout when the plan is shared) with its deterministic brief prepended.",
     }),
   ),
   planId: Schema.optional(
@@ -145,7 +145,7 @@ const OrchDelegateInput = Schema.Struct({
   reviewerThreadId: Schema.optional(
     PlanThreadId.annotate({
       description:
-        "With planNodeId on a review node: send the node to this existing reviewer thread of the tree instead of a new one. Rejected while another running node holds it.",
+        "With planNodeId on a review node: send the node to this existing reviewer thread of the tree instead of a new one. Without it, a node with a reviewSlot reuses the slot's last reviewer. Rejected while another running node holds the thread or slot.",
     }),
   ),
 });
@@ -186,7 +186,7 @@ const OrchRolesTool = Tool.make("t3_orch_roles", {
 
 const OrchDelegateTool = Tool.make("t3_orch_delegate", {
   description:
-    "Start one child agent by role: the owner's model chain for that role picks the provider and model, skipping limited ones. Same task rules as delegate_task; keep `taskId` for task_status and task_cancel. No secrets in `task`. Role guidelines are attached to the task for you; don't restate them. `planNodeId` launches a ready plan node in its own worktree with its brief.",
+    "Start one child agent by role: the owner's model chain for that role picks the provider and model, skipping limited ones. Same task rules as delegate_task; keep `taskId` for task_status and task_cancel. No secrets in `task`. Role guidelines are attached to the task for you; don't restate them. `planNodeId` launches a ready plan node in the plan's workspace (own worktree, or the shared checkout) with its brief.",
   parameters: OrchDelegateInput,
   success: OrchDelegateResult,
   failure: OrchestratorMcpFailure,

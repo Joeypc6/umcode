@@ -14,6 +14,7 @@ This repository (`UMCEKO/umcode`) is an unofficial fork of `pingdotgg/t3code`, b
 - Edit engine and upstream files directly whenever that is cleaner than a workaround. No file-level edit budget or automated guard applies.
 - Keep fork database tables, migrations, and wire endpoints isolated and backward-compatible where practical, so official clients (including T3 Code Mobile) keep working.
 - Keep fork unit tests under `fork/*.test.mjs` and `fork/brand/*.test.mjs`.
+- Plan DAG shared-workspace attribution limits: [18_plan-shared-workspace.md](docs/internals/18_plan-shared-workspace.md).
 
 ## Build-time rebrand
 
