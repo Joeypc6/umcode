@@ -1,5 +1,6 @@
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import {
   ProviderInstanceId,
   ProviderInteractionMode,
@@ -13,6 +14,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as McpToolAccessTestkit from "../../mcp/McpToolAccess.testkit.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -23,7 +25,19 @@ import * as ServerSettings from "../../serverSettings.ts";
 import { applyMode } from "./membership.ts";
 import { openFallback, resetForTests } from "./membershipCache.ts";
 import { resetBarriers } from "./admission.ts";
-import { layerMemory, OrchStore } from "./store.ts";
+import { layerFromSql, layerMemory, OrchStore } from "./store.ts";
+
+/** An in-memory store with the migration-seeded role guidelines removed, for tests of guideline mechanics. */
+export const layerMemoryBare = Layer.effectDiscard(
+  Effect.gen(function* () {
+    yield* OrchStore;
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`DELETE FROM fork_orch_role_guidelines`;
+  }),
+).pipe(
+  Layer.provideMerge(layerFromSql()),
+  Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })),
+);
 
 /** An in-memory store whose given threads are enabled roots, in the store and in the sync cache. */
 export const layerWithRoots = (

@@ -24,7 +24,7 @@ import {
 } from "./planStore.ts";
 import { DELEGATION_MIGRATION } from "./delegationMigration.ts";
 import { makeQuestionQueries, QUESTION_MIGRATION, type QuestionQueries } from "./questionStore.ts";
-import { ROLE_CATALOG } from "./roles/catalog.ts";
+import { DEFAULT_ROLE_GUIDELINES, ROLE_CATALOG } from "./roles/catalog.ts";
 import {
   makeTodoQueries,
   TODO_MIGRATION,
@@ -862,6 +862,15 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
   [9, DELEGATION_MIGRATION],
   [10, PLAN_V2_MIGRATION],
   [11, WORKER_BLOAT_MIGRATION],
+  [
+    12,
+    Object.entries(DEFAULT_ROLE_GUIDELINES).map(
+      ([slug, text]) =>
+        `INSERT INTO fork_orch_role_guidelines (scope_kind, root_thread_id, slug, text, revision, updated_at)
+        VALUES ('global', '', ${sqlText(slug)}, ${sqlText(text)}, 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        ON CONFLICT (scope_kind, root_thread_id, slug) DO NOTHING`,
+    ),
+  ],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];

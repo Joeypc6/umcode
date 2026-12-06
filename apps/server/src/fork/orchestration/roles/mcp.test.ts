@@ -45,7 +45,7 @@ import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import { delegateRouted, failoverClientRequestId } from "../delegate.ts";
 import { applyMode } from "../membership.ts";
 import { OrchStore } from "../store.ts";
-import { layerWithRoots } from "../testkit.ts";
+import { layerMemoryBare, layerWithRoots } from "../testkit.ts";
 import type { RoleChainEntry } from "../wire.ts";
 import { resetLiveRolesForTests } from "./cache.ts";
 import { OrchRolesToolkit } from "./mcp.ts";
@@ -191,7 +191,7 @@ const harness = () => {
   const dependencies = Layer.mergeAll(
     NodeServices.layer,
     NodeCrypto.layer,
-    layerWithRoots([parentThreadId]),
+    layerWithRoots([parentThreadId], layerMemoryBare),
     Layer.mock(ThreadManagementService.ThreadManagementService)({
       hasReceipt: () => Effect.succeed(false),
       getThreadShell: (id) =>
@@ -357,7 +357,7 @@ const replayHarness = (workspaceRoot = "/work") => {
   const dependencies = Layer.mergeAll(
     NodeServices.layer,
     NodeCrypto.layer,
-    layerWithRoots([parentThreadId]),
+    layerWithRoots([parentThreadId], layerMemoryBare),
     Layer.mock(ThreadManagementService.ThreadManagementService)({
       hasReceipt: (commandId) => Effect.sync(() => receipts.has(commandId)),
       getThreadShell: (id) =>

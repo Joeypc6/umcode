@@ -34,7 +34,13 @@ import { promotionBarrierToken, resetPromotionForTests } from "./promotion.ts";
 import { OrchStore } from "./store.ts";
 import { resetLiveRolesForTests } from "./roles/cache.ts";
 import { resetRolesSnapshotForTests } from "./roles/store.ts";
-import { FakeRouting, FakeWorld, fakeProvider, layerWithRoots } from "./testkit.ts";
+import {
+  FakeRouting,
+  FakeWorld,
+  fakeProvider,
+  layerMemoryBare,
+  layerWithRoots,
+} from "./testkit.ts";
 import { retireFrontByAgent, upsertTodo } from "./todos.ts";
 
 const ROOT = "thread-root";
@@ -84,7 +90,7 @@ const run = <A, E>(
       resetRolesSnapshotForTests();
       resetLiveRolesForTests();
       const revoked = yield* Deferred.make<void>();
-      const store = yield* Layer.build(layerWithRoots([ROOT]));
+      const store = yield* Layer.build(layerWithRoots([ROOT], layerMemoryBare));
       yield* harness(scopes, revoked, fake, routing, extra).pipe(
         Effect.provide(Layer.succeedContext(store)),
       );

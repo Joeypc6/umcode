@@ -1,7 +1,8 @@
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
-import { layerMemory, OrchStale, OrchStore, type CooldownRow } from "../store.ts";
+import { OrchStale, OrchStore, type CooldownRow } from "../store.ts";
+import { layerMemoryBare } from "../testkit.ts";
 import { ROLE_CATALOG } from "./catalog.ts";
 import {
   deleteRole,
@@ -16,7 +17,10 @@ import {
 } from "./store.ts";
 
 const inMemory = <A, E>(body: Effect.Effect<A, E, OrchStore>) =>
-  Effect.sync(resetRolesSnapshotForTests).pipe(Effect.andThen(body), Effect.provide(layerMemory));
+  Effect.sync(resetRolesSnapshotForTests).pipe(
+    Effect.andThen(body),
+    Effect.provide(layerMemoryBare),
+  );
 
 const opus = { providerInstanceId: "claudeAgent", model: "claude-opus" };
 const gpt = { providerInstanceId: "codex", model: "gpt-5" };

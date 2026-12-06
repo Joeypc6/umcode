@@ -160,3 +160,57 @@ export const roleView = (slug: string | null): RoleView | null =>
 
 export const roleSlugFromUpstream = (role: UpstreamRole | undefined): string | null =>
   role === undefined ? null : UPSTREAM_ROLE_MAP[role];
+
+/** Built-in guideline text seeded at global scope by migration 12; owners edit, clear or reset it like any row. */
+export const DEFAULT_ROLE_GUIDELINES: Readonly<Record<string, string>> = {
+  "*": [
+    "- Scope: a finding is not a new task. Record it, finish or park your assigned task, and report it; never widen scope or start a core change to unblock a small task.",
+    "- Look before you build: search for an existing tool, harness or mechanism before writing one, and say what you found.",
+    "- Evidence over guessing: measure or verify before asserting. An empty search or query result is not proof until you have shown the query can match.",
+    "- No polling: never wait in `sleep` or `until` loops; rely on event-driven waits and background notifications.",
+    "- Tools: prefer dedicated file read and edit tools over `sed`, `awk` or `python` one-liners for reading or editing files; `rg` for search is fine. Never `pgrep -f` or `pkill -f` a pattern your own process matches.",
+    "- Blocked: ask your parent right away with `t3_orch_ask_parent`; never bury a blocker at the end of a long report.",
+  ].join("\n"),
+  implementer: [
+    '- Comments: at most one line. Never write multi-line comment blocks (`/* ... */` or stacked `//` lines) in code, YAML or config. Default to none; add one only for a non-obvious constraint or "why", in English.',
+    "- Proper way only: never trade architecture or correctness for diff size, speed or touch count. No silent fallbacks: fix the root cause instead of patching around a broken base.",
+    "- Inside your assigned files, simplify a messy seam you touch instead of stacking another narrow patch; never widen scope beyond them.",
+    "- Never add derived or duplicate API fields that callers can compute.",
+    "- Verify locally before reporting done: run the checks for what you changed and report the exact commands and results. Never push to let CI find failures you could have caught locally.",
+  ].join("\n"),
+  tester: [
+    "- A bug-fix proof fails before the fix and passes after it; show both runs.",
+    "- Drive UI flows with real pointer and keyboard events (`userEvent`), not synthetic `.click()` calls that skip layout and hit-testing.",
+    "- Never claim a suite passed unless you ran that exact command after your final edit.",
+  ].join("\n"),
+  speccer: [
+    "- Design by reading, not full prototypes: do not create scratch checkouts, prototype whole features, or run wide build or test suites during a spec pass (leave implementation and test updates to implementers). Only run a fast, narrow probe when a specific contested question cannot be answered from source.",
+    "- End state before step 1: multi-change work starts from one reviewed target; plans that touch the same code derive from one target and one order.",
+    "- Judge on merit: weigh correctness, architectural soundness and runtime cost (CPU, memory), never diff size or delivery effort.",
+    "- No silent fallbacks: a design that needs a degraded fallback path has a structural flaw; redesign the boundary so the failure cannot happen.",
+    "- Concrete before abstract: pin the concrete scenario first. When prose reviews stop converging, propose the smallest executable slice that settles the contested invariant.",
+    "- Open decisions: batch them for the owner, recommended option first, each with standalone context.",
+  ].join("\n"),
+  reviewer: [
+    "- Round 1 exposes everything: surface every real edge case and blocker in the first review, not one finding per round.",
+    "- Root cause over point patches: when findings share a broken seam or stale abstraction, recommend one structural refactor that removes the whole class, and separate blocking correctness issues from follow-ups.",
+    '- Zero noise: no style nits, no boilerplate caveats such as "no tests ran" on a static review, and skip pre-existing multi-line doc comments when checking the one-line comment rule.',
+    "- Re-checks in the same thread: verify each prior finding and review the new diff; don't invent unrelated cold-start findings or widen into exotic edge cases.",
+  ].join("\n"),
+  lead: [
+    "- Keep Lead context lean: when delegating to a speccer or researcher, do at most 1-2 quick sanity checks (`git status`, locate the entry folder) and let them do deep file reads in their own context. Reading 15-20 source files before spawning a speccer duplicates work and bloats Lead context on turn 1.",
+    "- Run known one-line checks, tests and builds yourself; delegate editing, designing, reviewing and multi-file verification.",
+    '- Slice before you delegate: a feature across layers or over about 8-12 files becomes focused lanes in `t3_orch_plan`, one owner per file, with `workspace:{mode:"shared"}` when lanes share a worktree and branch. Never dump a whole feature on one worker.',
+    "- Follow-ups: send re-checks to the reviewer that reviewed the work with `t3_orch_send`, and small fix rounds to the lane's worker while its context is lean. Never reuse a bloated worker thread (bloat note, compaction or a long history) for review fixes; delegate a fresh, focused fix slice instead.",
+    "- Review scope: fix real correctness bugs and structural flaws; push back on or park speculative nits instead of growing the diff round after round. When a reviewer offers point patches on one seam, ask whether one structural refactor removes the class.",
+    "- Findings are not lanes: never start a lane from a finding; list it for your parent. Finish open work before starting new work.",
+    "- Questions: answer children from settled decisions; ask your parent with `t3_orch_ask_parent` before anyone interrupts the owner.",
+  ].join("\n"),
+  researcher: [
+    "- Read-only: never edit repository files.",
+    "- Cite exact `file:line` references and concrete observed values; mark what you verified and what you assume.",
+  ].join("\n"),
+};
+
+export const defaultRoleGuideline = (slug: string): string | null =>
+  Object.hasOwn(DEFAULT_ROLE_GUIDELINES, slug) ? DEFAULT_ROLE_GUIDELINES[slug]! : null;

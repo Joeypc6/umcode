@@ -8,7 +8,8 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
-import { layerMemory, OrchStore, OrchStoreError, type RoleGuidelineRow } from "../store.ts";
+import { OrchStore, OrchStoreError, type RoleGuidelineRow } from "../store.ts";
+import { layerMemoryBare } from "../testkit.ts";
 import {
   checkGuidelineText,
   GUIDELINES_MAX_BYTES,
@@ -535,7 +536,7 @@ describe("readRepoGuideline", () => {
 
 describe("guideline context", () => {
   const withStore = <A, E>(body: Effect.Effect<A, E, OrchStore>) =>
-    body.pipe(Effect.provide(layerMemory));
+    body.pipe(Effect.provide(layerMemoryBare));
 
   it.effect("reads rows for global and the given root only, and the repo once per slug", () =>
     withStore(

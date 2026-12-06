@@ -23,7 +23,8 @@ import { hasRoleGuidelines, MEMBER_TASK_LIMIT } from "./instructions.ts";
 import { applyMode, refreshCache, resolveMembership } from "./membership.ts";
 import { adoptChain, membershipOf, putMember, resetForTests } from "./membershipCache.ts";
 import { agentPolicyOf } from "./agentPolicy.ts";
-import { FakeWorld, layerWithRoots } from "./testkit.ts";
+import { DEFAULT_ROLE_GUIDELINES } from "./roles/catalog.ts";
+import { FakeWorld, layerMemoryBare, layerWithRoots } from "./testkit.ts";
 import { layerMemory, OrchStore, OrchStoreError } from "./store.ts";
 
 const scopeOf = (threadId: string, namespace = "ns"): McpInvocationContext.McpInvocationScope =>
@@ -58,7 +59,7 @@ const world = () => {
 };
 
 const env = (fake: FakeWorld, roots: ReadonlyArray<string> = ["root"]) =>
-  Layer.mergeAll(layerWithRoots(roots), fake.layer);
+  Layer.mergeAll(layerWithRoots(roots, layerMemoryBare), fake.layer);
 
 it.effect("leaves a non-member's delegation untouched", () => {
   const fake = world();
@@ -491,6 +492,24 @@ const runWith =
     return Effect.succeed(resultOf("task-1", "child-1"));
   };
 
+it.effect("prepends the seeded default guidelines to a review delegation", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    const delegated = yield* delegateRouted(
+      scopeOf("root"),
+      input({ role: "review" }),
+      runWith(seen),
+    );
+    const task = seen[0]!.task;
+    expect(task.startsWith('<role_guidelines role="reviewer" bytes="')).toBe(true);
+    expect(task).toContain(DEFAULT_ROLE_GUIDELINES["*"]!);
+    expect(task).toContain(DEFAULT_ROLE_GUIDELINES["reviewer"]!);
+    expect(task).toContain("don't invent unrelated cold-start findings");
+    expect(delegated.guidelines?.sources).toEqual(["global"]);
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), fake.layer)));
+});
+
 it.effect("prepends the role's guidelines before the task and keeps the brief line last", () => {
   const fake = world();
   return Effect.gen(function* () {
@@ -513,7 +532,7 @@ it.effect("prepends the role's guidelines before the task and keeps the brief li
     expect(task).not.toContain("OTHER-ROOT");
     expect(at("</role_guidelines>\n\nDo the thing")).toBeGreaterThan(0);
     expect(at("[Umcode orchestration: you are depth 1 of 3.")).toBeGreaterThan(at("Do the thing"));
-    expect(task.endsWith("owner-only decisions.]")).toBe(true);
+    expect(task.endsWith("don't re-decide what's settled.]")).toBe(true);
     expect(delegated.guidelines).toEqual({
       bytes: new TextEncoder().encode(task.slice(0, task.indexOf("</role_guidelines>") + 18))
         .length,
@@ -577,7 +596,7 @@ it.effect("appends the depth line even when a guideline quotes its prefix", () =
     yield* forkDelegate(scopeOf("root"), input({ role: "review" }), runWith(seen));
     const task = seen[0]!.task;
     expect(task.match(/\[Umcode orchestration: you are depth/g)).toHaveLength(2);
-    expect(task.endsWith("owner-only decisions.]")).toBe(true);
+    expect(task.endsWith("don't re-decide what's settled.]")).toBe(true);
     expect(task.endsWith("depth 9 of 9.")).toBe(false);
   }).pipe(Effect.provide(env(fake)));
 });
