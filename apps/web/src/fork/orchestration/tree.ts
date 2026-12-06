@@ -155,7 +155,7 @@ export interface AgentTreeView {
 /** The threads bound to the active plan's nodes, and when that plan began. */
 export interface ActivePlanScope {
   readonly threadIds: ReadonlySet<string>;
-  readonly createdAt: number;
+  readonly createdAt: number | null;
 }
 
 export interface AgentTreeViewOptions {
@@ -173,15 +173,15 @@ export function activePlanScope(
   } | null,
 ): ActivePlanScope | null {
   if (view === null || view.plan === null || view.plan.state !== "active") return null;
-  const createdAt = Date.parse(view.plan.createdAt);
-  if (Number.isNaN(createdAt)) return null;
+  const parsed = Date.parse(view.plan.createdAt);
+  const createdAt = Number.isNaN(parsed) ? null : parsed;
   const threadIds = new Set<string>();
   for (const { threadId } of view.nodes) if (threadId !== null) threadIds.add(threadId);
   return { threadIds, createdAt };
 }
 
-const startedSince = (node: TreeNode, instant: number) =>
-  node.startedAt !== null && Date.parse(node.startedAt) >= instant;
+const startedSince = (node: TreeNode, instant: number | null) =>
+  instant !== null && node.startedAt !== null && Date.parse(node.startedAt) >= instant;
 
 const entryKey = (entry: ForestNode) => (entry.kind === "thread" ? entry.node.threadId : entry.key);
 

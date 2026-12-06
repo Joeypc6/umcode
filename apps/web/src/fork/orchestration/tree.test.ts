@@ -332,9 +332,11 @@ describe("viewAgentTree", () => {
       expect(withPlan(null).root?.hidden).toBe(6);
     });
 
-    it("ignores an archived plan and one without a creation time", () => {
+    it("ignores an archived plan and preserves bindings when createdAt is malformed", () => {
       expect(planned(["bound"], "2026-01-01T00:00:10.000Z", "archived")).toBeNull();
-      expect(planned(["bound"], "not a date")).toBeNull();
+      const malformed = planned(["bound"], "not a date");
+      expect(malformed).toEqual({ threadIds: new Set(["bound"]), createdAt: null });
+      expect(keys(withPlan(malformed).root)).toEqual(["root", "bound", "bound-child", "live"]);
       expect(activePlanScope({ plan: null, nodes: [] })).toBeNull();
       expect(activePlanScope(null)).toBeNull();
     });
