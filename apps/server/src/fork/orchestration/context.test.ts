@@ -353,6 +353,7 @@ it("keeps the promotion notes inside their byte caps and says what was cut", () 
       taskId: `task-${index}`,
     })),
     natives: [],
+    linked: [],
     scripts: [],
     stillStopping: ["thread-1"],
     settleSeconds: 120,
@@ -364,4 +365,28 @@ it("keeps the promotion notes inside their byte caps and says what was cut", () 
   expect(stopped).toContain("- still stopping after 120 s: thread-1");
   expect(stopped).toMatch(/- \+\d+ more\n- still stopping/);
   expect(stopped.endsWith("and task_cancel leftovers.")).toBe(true);
+});
+
+it("caps the whole stopped note when 64 threads are still stopping", () => {
+  const bytes = (text: string) => new TextEncoder().encode(text).length;
+  const link = (index: number) =>
+    `[thread ${index}](t3-thread://environment/${"e".repeat(60)}/${index})`;
+  const note = promotionStoppedNote({
+    rootStopped: true,
+    agents: Array.from({ length: 64 }, (_, index) => ({
+      link: link(index),
+      title: "x".repeat(60),
+      roleSlug: "reviewer",
+      depth: 1,
+      taskId: `task-${index}`,
+    })),
+    natives: [],
+    linked: [{ taskId: "task-linked", ownerLink: link(0) }],
+    scripts: [],
+    stillStopping: Array.from({ length: 64 }, (_, index) => link(index)),
+    settleSeconds: 120,
+  });
+  expect(bytes(note)).toBeLessThanOrEqual(PROMOTION_STOPPED_MAX_BYTES);
+  expect(note).toMatch(/- still stopping after 120 s: .*, \+\d+ more still stopping\n/);
+  expect(note.endsWith("and task_cancel leftovers.")).toBe(true);
 });

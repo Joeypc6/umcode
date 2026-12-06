@@ -7,6 +7,8 @@ export const NOTE_MAX_BYTES = 4000;
 export const PROMOTION_NOTE_KEY = "umcode_orchestration_promotion";
 export const PROMOTION_PASSIVE_MAX_BYTES = 600;
 export const PROMOTION_STOPPED_MAX_BYTES = 4000;
+const STILL_STOPPING_MAX_BYTES = 1500;
+const STILL_ITEM_MAX = 240;
 
 export const PHASE_TOOLS: ReadonlyArray<string> = [
   "delegate_task",
@@ -214,16 +216,34 @@ export interface PromotionStoppedScript {
   readonly runId: string;
 }
 
+export interface PromotionStoppedLinked {
+  readonly taskId: string;
+  readonly ownerLink: string;
+}
+
+/** The unsettled list as one line cut to 1,500 bytes, whole entries then `+N more still stopping`. */
+const stillStoppingLine = (items: ReadonlyArray<string>, seconds: number): string => {
+  const prefix = `- still stopping after ${seconds} s: `;
+  for (let count = items.length; count > 0; count--) {
+    const left = items.length - count;
+    const line = `${prefix}${items.slice(0, count).join(", ")}${left === 0 ? "" : `, +${left} more still stopping`}`;
+    if (encoder.encode(line).length <= STILL_STOPPING_MAX_BYTES) return line;
+  }
+  return `${prefix}+${items.length} more still stopping`;
+};
+
 /** The one note after an active promotion: what was stopped, what still winds down, how to take over; at most 4,000 bytes. */
 export const promotionStoppedNote = (input: {
   readonly rootStopped: boolean;
   readonly agents: ReadonlyArray<PromotionStoppedAgent>;
   readonly natives: ReadonlyArray<PromotionStoppedNative>;
+  readonly linked: ReadonlyArray<PromotionStoppedLinked>;
   readonly scripts: ReadonlyArray<PromotionStoppedScript>;
   readonly stillStopping: ReadonlyArray<string>;
   readonly settleSeconds: number;
 }): string => {
-  const count = input.agents.length + input.natives.length + input.scripts.length;
+  const count =
+    input.agents.length + input.natives.length + input.linked.length + input.scripts.length;
   const head = [
     `[Umcode] Orchestration Mode is on. I stopped ${
       input.rootStopped ? "this thread and " : ""
@@ -240,6 +260,10 @@ export const promotionStoppedNote = (input: {
       (native) =>
         `- (native ${native.driver}${native.isWorkflow ? " Workflow" : ""}) "${oneLine(native.title)}": can't be resumed; re-delegate with t3_orch_delegate`,
     ),
+    ...input.linked.map(
+      (task) =>
+        `- (linked task) ${task.taskId} of ${task.ownerLink}: stopped; re-delegate with t3_orch_delegate`,
+    ),
     ...input.scripts.map(
       (script) => `- (script) run ${script.runId}: stopped; start it again with t3_workflow_script`,
     ),
@@ -247,7 +271,14 @@ export const promotionStoppedNote = (input: {
   const tail = [
     ...(input.stillStopping.length === 0
       ? []
-      : [`- still stopping after ${input.settleSeconds} s: ${input.stillStopping.join(", ")}`]),
+      : [
+          stillStoppingLine(
+            input.stillStopping.map((item) =>
+              item.replace(/\s+/g, " ").trim().slice(0, STILL_ITEM_MAX),
+            ),
+            input.settleSeconds,
+          ),
+        ]),
     "You coordinate now. Resume what is worth keeping (t3_thread_send), re-shape the rest (t3_todos, t3_orch_plan, t3_orch_delegate), and task_cancel leftovers.",
   ];
   return fitLines(head, lines, tail, PROMOTION_STOPPED_MAX_BYTES);

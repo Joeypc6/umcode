@@ -2151,6 +2151,10 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
             yield* sql`UPDATE fork_orch_outbox SET state = 'abandoned', last_error = ${outcome.reason},
               updated_at = ${at}
             WHERE command_id = ${commandId} AND state = 'pending'`;
+            if (before.kind === "mode_enabled") {
+              yield* sql`UPDATE fork_orch_promotions SET state = 'abandoned', updated_at = ${at}
+                WHERE root_thread_id = ${before.threadId} AND state = 'notified'`;
+            }
           }
           if (before.kind === "unpark") yield* bump(before.threadId);
           return yield* readOutbox(commandId);

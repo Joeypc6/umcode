@@ -21,7 +21,7 @@ import * as Workflows from "../../workflows/Workflows.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import { lowerBarrier, raiseBarrier } from "./admission.ts";
 import * as Bus from "./bus.ts";
-import { collect } from "./cancel.ts";
+import { cancelTaskAsRoot, collect } from "./cancel.ts";
 import { linkOf, resetPassivePromotionNotes, setPassivePromotionNote } from "./context.ts";
 import { PROMOTION_NOTE_KEY, promotionPassiveNote, promotionStoppedNote } from "./instructions.ts";
 import { deliver } from "./outbox.ts";
@@ -31,10 +31,12 @@ const SETTLE_SECONDS = 120;
 const STOP_REASON = "Orchestration Mode enabled";
 const IDLE_LIST_LIMIT = 12;
 const RETRIES = 3;
+const RECOVERY_DELAY = Duration.seconds(30);
+const RECOVERY_RETRIES = 5;
 const STARTED = new Set(["running", "waiting", "completed", "failed", "interrupted", "cancelled"]);
 
 const PromotionSnapshot = Schema.Struct({
-  rootRunning: Schema.Boolean,
+  rootRunId: Schema.NullOr(Schema.String),
   agents: Schema.Array(
     Schema.Struct({
       threadId: Schema.String,
@@ -42,9 +44,11 @@ const PromotionSnapshot = Schema.Struct({
       roleSlug: Schema.NullOr(Schema.String),
       depth: Schema.Int,
       taskId: Schema.NullOr(Schema.String),
+      ownerThreadId: Schema.String,
       kind: Schema.String,
     }),
   ),
+  linked: Schema.Array(Schema.Struct({ taskId: Schema.String, ownerThreadId: Schema.String })),
   idle: Schema.Array(Schema.Struct({ threadId: Schema.String, title: Schema.String })),
   natives: Schema.Array(
     Schema.Struct({
@@ -111,13 +115,14 @@ const takeSnapshot = Effect.fn("OrchPromotion.snapshot")(function* (rootThreadId
   for (const [taskId, task] of collected.tasks) {
     if (task.childThreadId !== null) taskByChild.set(task.childThreadId, taskId);
   }
-  let rootRunning = false;
+  let rootRunId: string | null = null;
   const agents: Array<PromotionSnapshot["agents"][number]> = [];
   const idle: Array<PromotionSnapshot["idle"][number]> = [];
   const natives: Array<PromotionSnapshot["natives"][number]> = [];
   for (const threadId of collected.threads.keys()) {
     const records = yield* threads.getThreadRecords(ThreadId.make(threadId), ["runs", "subagents"]);
-    const running = records.runs.some(isActiveRun);
+    const activeRun = records.runs.find(isActiveRun);
+    const running = activeRun !== undefined;
     for (const task of records.subagents) {
       if (task.origin !== "provider_native" || !isOrchestrationV2WorkActive(task.status)) continue;
       natives.push({
@@ -129,18 +134,23 @@ const takeSnapshot = Effect.fn("OrchPromotion.snapshot")(function* (rootThreadId
       });
     }
     if (threadId === rootThreadId) {
-      rootRunning = running;
+      rootRunId = activeRun?.id ?? null;
       continue;
     }
     const member = yield* store.getMember(threadId);
     const title = records.thread.title ?? threadId;
     if (running || taskByChild.has(threadId)) {
+      const taskId = member?.taskId ?? taskByChild.get(threadId) ?? null;
       agents.push({
         threadId,
         title,
         roleSlug: member?.roleSlug ?? null,
         depth: member?.depth ?? 1,
-        taskId: member?.taskId ?? taskByChild.get(threadId) ?? null,
+        taskId,
+        ownerThreadId:
+          (taskId === null ? undefined : collected.tasks.get(taskId)?.ownerThreadId) ??
+          member?.parentThreadId ??
+          rootThreadId,
         kind: member?.kind ?? "subagent",
       });
     } else if (member?.kind === "subagent") {
@@ -149,8 +159,9 @@ const takeSnapshot = Effect.fn("OrchPromotion.snapshot")(function* (rootThreadId
   }
   agents.sort((a, b) => a.depth - b.depth || (a.threadId < b.threadId ? -1 : 1));
   return {
-    rootRunning,
+    rootRunId,
     agents,
+    linked: [...collected.linked.values()],
     idle: idle.slice(0, IDLE_LIST_LIMIT),
     natives,
     scripts: [...collected.jobs.keys()].map((runId) => ({ runId })),
@@ -176,27 +187,120 @@ const warn = (what: string) => (error: unknown) =>
         : String(error),
   });
 
+const taskActive = Effect.fn("OrchPromotion.taskActive")(function* (
+  ownerThreadId: string,
+  taskId: string,
+) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const records = yield* threads.getThreadRecords(ThreadId.make(ownerThreadId), ["subagents"], {
+    subagentIds: [NodeId.make(taskId)],
+  });
+  return records.subagents.some(
+    (task) => task.id === taskId && isOrchestrationV2WorkActive(task.status),
+  );
+});
+
+const activeRunIdOf = Effect.fn("OrchPromotion.activeRunId")(function* (threadId: string) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const records = yield* threads.getThreadRecords(ThreadId.make(threadId), ["runs"]);
+  return records.runs.find(isActiveRun)?.id ?? null;
+});
+
+/** Stops that failed or have not settled, keyed by item so a retry or a later check never lists one twice. */
+type StillStopping = Map<string, string>;
+
 const stopEverything = Effect.fn("OrchPromotion.stop")(function* (
   row: PromotionRow,
   snapshot: PromotionSnapshot,
+  still: StillStopping,
 ) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const workflows = Option.getOrUndefined(yield* Effect.serviceOption(Workflows.Workflows));
-  if (workflows !== undefined) {
-    for (const script of snapshot.scripts) {
-      yield* workflows
-        .cancel(script.runId, STOP_REASON)
-        .pipe(Effect.catch(warn(`could not stop script ${script.runId}`)));
+  const failed = (key: string, label: string, what: string) => (error: unknown) =>
+    warn(what)(error).pipe(Effect.andThen(Effect.sync(() => void still.set(key, label))));
+  for (const script of snapshot.scripts) {
+    const key = `script:${script.runId}`;
+    const label = `script run ${script.runId}`;
+    yield* workflows === undefined
+      ? Effect.sync(() => void still.set(key, label))
+      : workflows
+          .cancel(script.runId, STOP_REASON)
+          .pipe(Effect.catch(failed(key, label, `could not stop script ${script.runId}`)));
+  }
+  const stopTask = (taskId: string, ownerThreadId: string, key: string, label: string) =>
+    taskActive(ownerThreadId, taskId).pipe(
+      Effect.flatMap((active) =>
+        active
+          ? cancelTaskAsRoot(row.rootThreadId, {
+              taskId: NodeId.make(taskId),
+              reason: STOP_REASON,
+            }).pipe(
+              Effect.asVoid,
+              Effect.catch((error) =>
+                taskActive(ownerThreadId, taskId).pipe(
+                  Effect.orElseSucceed(() => true),
+                  Effect.flatMap((remains) =>
+                    remains
+                      ? failed(key, label, `could not stop task ${taskId}`)(error)
+                      : Effect.void,
+                  ),
+                ),
+              ),
+            )
+          : Effect.void,
+      ),
+      Effect.catch(failed(key, label, `could not read task ${taskId}`)),
+    );
+  const rootId = ThreadId.make(row.rootThreadId);
+  const stopCommandId = CommandId.make(row.stopCommandId);
+  const receipt = yield* threads.hasReceipt(stopCommandId);
+  const current = receipt
+    ? null
+    : yield* activeRunIdOf(row.rootThreadId).pipe(Effect.orElseSucceed(() => undefined));
+  const rootStillRunning =
+    receipt || (snapshot.rootRunId !== null && current === snapshot.rootRunId);
+  let rootStopped = false;
+  if (rootStillRunning) {
+    const key = `thread:${row.rootThreadId}`;
+    const label = linkOf(row.rootThreadId);
+    yield* threads
+      .dispatch({
+        type: "thread.stop",
+        commandId: stopCommandId,
+        threadId: rootId,
+        reason: STOP_REASON,
+      })
+      .pipe(
+        Effect.map(() => void (rootStopped = true)),
+        Effect.catch(failed(key, label, "could not stop the thread")),
+      );
+    for (const linked of snapshot.linked) {
+      yield* stopTask(
+        linked.taskId,
+        linked.ownerThreadId,
+        `linked:${linked.taskId}`,
+        `linked task ${linked.taskId}`,
+      );
+    }
+  } else {
+    for (const agent of snapshot.agents) {
+      if (agent.taskId === null) continue;
+      yield* stopTask(
+        agent.taskId,
+        agent.ownerThreadId,
+        `thread:${agent.threadId}`,
+        linkOf(agent.threadId),
+      );
+    }
+    for (const linked of snapshot.linked) {
+      yield* stopTask(
+        linked.taskId,
+        linked.ownerThreadId,
+        `linked:${linked.taskId}`,
+        `linked task ${linked.taskId}`,
+      );
     }
   }
-  yield* threads
-    .dispatch({
-      type: "thread.stop",
-      commandId: CommandId.make(row.stopCommandId),
-      threadId: ThreadId.make(row.rootThreadId),
-      reason: STOP_REASON,
-    })
-    .pipe(Effect.catch(warn("could not stop the thread")));
   for (const native of snapshot.natives) {
     if (!native.isWorkflow) continue;
     yield* threads
@@ -204,11 +308,20 @@ const stopEverything = Effect.fn("OrchPromotion.stop")(function* (
         threadId: ThreadId.make(native.ownerThreadId),
         subagentId: NodeId.make(native.subagentId),
       })
-      .pipe(Effect.catch(warn(`could not stop workflow ${native.subagentId}`)));
+      .pipe(
+        Effect.catch(
+          failed(
+            `workflow:${native.subagentId}`,
+            `workflow "${native.title}"`,
+            `could not stop workflow ${native.subagentId}`,
+          ),
+        ),
+      );
   }
+  return { rootStopped };
 });
 
-/** Threads still running after the bound; each wait is bounded by the same deadline, so a stuck thread never holds the rest. */
+/** Threads still running after the bound, or whose wait failed; each wait shares the deadline, so a stuck thread never holds the rest. */
 const settle = Effect.fn("OrchPromotion.settle")(function* (threadIds: ReadonlyArray<string>) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const settled = new Set<string>();
@@ -225,12 +338,45 @@ const settle = Effect.fn("OrchPromotion.settle")(function* (threadIds: ReadonlyA
         });
         return !waited.timedOut;
       }).pipe(
-        Effect.orElseSucceed(() => true),
+        Effect.orElseSucceed(() => false),
         Effect.tap((done) => Effect.sync(() => void (done && settled.add(threadId)))),
       ),
     { concurrency: "unbounded", discard: true },
   ).pipe(Effect.timeoutOption(Duration.seconds(SETTLE_SECONDS)));
   return threadIds.filter((threadId) => !settled.has(threadId));
+});
+
+/** What is still running once the threads settled; a failed read counts as still running. */
+const verifyStopped = Effect.fn("OrchPromotion.verify")(function* (
+  snapshot: PromotionSnapshot,
+  still: StillStopping,
+) {
+  const jobs = Option.getOrUndefined(yield* Effect.serviceOption(WorkflowsJobStore));
+  for (const native of snapshot.natives) {
+    const key = `workflow:${native.subagentId}`;
+    if (!native.isWorkflow || still.has(key)) continue;
+    const active = yield* taskActive(native.ownerThreadId, native.subagentId).pipe(
+      Effect.orElseSucceed(() => true),
+    );
+    if (active) still.set(key, `workflow "${native.title}"`);
+  }
+  for (const linked of snapshot.linked) {
+    const key = `linked:${linked.taskId}`;
+    if (still.has(key)) continue;
+    const active = yield* taskActive(linked.ownerThreadId, linked.taskId).pipe(
+      Effect.orElseSucceed(() => true),
+    );
+    if (active) still.set(key, `linked task ${linked.taskId}`);
+  }
+  if (jobs === undefined) return;
+  for (const script of snapshot.scripts) {
+    const key = `script:${script.runId}`;
+    if (still.has(key)) continue;
+    const job = yield* jobs.jobByRun(script.runId).pipe(Effect.orElseSucceed(() => undefined));
+    if (job === undefined || (job !== null && job.state !== "ended")) {
+      still.set(key, `script run ${script.runId}`);
+    }
+  }
 });
 
 const modeEnabledNote = (row: PromotionRow, text: string): OutboxInput => {
@@ -258,9 +404,10 @@ const settleRoot = Effect.fn("OrchPromotion.settleRoot")(function* (row: Promoti
   }
   const snapshot = yield* snapshotOf(row);
   const nothingRunning =
-    !snapshot.rootRunning &&
+    snapshot.rootRunId === null &&
     snapshot.agents.length === 0 &&
     snapshot.natives.length === 0 &&
+    snapshot.linked.length === 0 &&
     snapshot.scripts.length === 0;
   if (nothingRunning) {
     const text = promotionPassiveNote({
@@ -273,18 +420,24 @@ const settleRoot = Effect.fn("OrchPromotion.settleRoot")(function* (row: Promoti
     }
     return null;
   }
-  yield* stopEverything(row, snapshot);
-  const active = [
-    ...(snapshot.rootRunning ? [row.rootThreadId] : []),
+  const still: StillStopping = new Map();
+  const { rootStopped } = yield* stopEverything(row, snapshot, still);
+  const unsettled = yield* settle([
+    ...(rootStopped ? [row.rootThreadId] : []),
     ...snapshot.agents.map((agent) => agent.threadId),
-  ];
-  const stillStopping = yield* settle(active);
+  ]);
+  for (const threadId of unsettled) still.set(`thread:${threadId}`, linkOf(threadId));
+  yield* verifyStopped(snapshot, still);
   const text = promotionStoppedNote({
-    rootStopped: snapshot.rootRunning,
+    rootStopped,
     agents: snapshot.agents.map((agent) => ({ ...agent, link: linkOf(agent.threadId) })),
     natives: snapshot.natives,
+    linked: snapshot.linked.map((entry) => ({
+      taskId: entry.taskId,
+      ownerLink: linkOf(entry.ownerThreadId),
+    })),
     scripts: snapshot.scripts,
-    stillStopping: stillStopping.map(linkOf),
+    stillStopping: [...still.values()],
     settleSeconds: SETTLE_SECONDS,
   });
   return yield* store.notifyPromotion(row.rootThreadId, modeEnabledNote(row, text));
@@ -298,33 +451,41 @@ const retried = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     }),
   );
 
-/** One promotion from `stopping` to its end state; the barrier is always lowered before the note is sent, and on failure or interruption. */
+/** One promotion from `stopping` to its end state; the barrier covers every read and write, and is down before the note is sent, on failure and on interruption. */
 export const runPromotion = Effect.fn("OrchPromotion.run")(function* (rootThreadId: string) {
   const store = yield* OrchStore;
-  const row = yield* store.getPromotion(rootThreadId);
-  if (row === null || row.state !== "stopping") return;
   const token = promotionBarrierToken(rootThreadId);
+  let handled = false;
   const note = yield* Effect.acquireUseRelease(
     Effect.sync(() => raiseBarrier([rootThreadId], token)),
-    () => retried(settleRoot(row)),
+    () =>
+      retried(
+        Effect.gen(function* () {
+          const row = yield* store.getPromotion(rootThreadId);
+          if (row === null || row.state !== "stopping") return null;
+          handled = true;
+          return yield* settleRoot(row);
+        }),
+      ),
     () =>
       Effect.sync(() => {
         lowerBarrier([rootThreadId], token);
-        publishPromotion(rootThreadId);
+        if (handled) publishPromotion(rootThreadId);
       }),
   );
-  if (note === null) return;
-  const sent = yield* deliver(note);
-  if (sent?.state === "abandoned") yield* store.markPromotionAbandoned(rootThreadId);
+  if (note !== null) yield* deliver(note);
 });
+
+const runStarted = (
+  run: { readonly status: string; readonly requestedAt: DateTime.DateTime },
+  since: string,
+): boolean =>
+  STARTED.has(run.status) && DateTime.toEpochMillis(run.requestedAt) >= Date.parse(since);
 
 const startedAfter = (event: OrchestrationV2DomainEvent): string | undefined => {
   if (event.type !== "run.updated" && event.type !== "run.created") return undefined;
   const since = passive.get(event.threadId);
-  if (since === undefined || !STARTED.has(event.payload.status)) return undefined;
-  return DateTime.toEpochMillis(event.payload.requestedAt) >= Date.parse(since)
-    ? event.threadId
-    : undefined;
+  return since !== undefined && runStarted(event.payload, since) ? event.threadId : undefined;
 };
 
 const deliverPassive = Effect.fn("OrchPromotion.deliverPassive")(function* (rootThreadId: string) {
@@ -343,10 +504,9 @@ const bootPassive = Effect.fn("OrchPromotion.bootPassive")(function* () {
     const records = yield* threads
       .getThreadRecords(ThreadId.make(row.rootThreadId), ["runs"])
       .pipe(Effect.option);
-    const since = Date.parse(row.updatedAt);
     if (
       Option.isSome(records) &&
-      records.value.runs.some((run) => DateTime.toEpochMillis(run.requestedAt) >= since)
+      records.value.runs.some((run) => runStarted(run, row.updatedAt))
     ) {
       yield* deliverPassive(row.rootThreadId);
     }
@@ -408,6 +568,10 @@ export const promotionLayer = Layer.effectDiscard(
               running.add(rootThreadId);
               yield* Effect.forkScoped(
                 runPromotion(rootThreadId).pipe(
+                  Effect.retry({
+                    schedule: Schedule.spaced(RECOVERY_DELAY),
+                    times: RECOVERY_RETRIES,
+                  }),
                   Effect.catchCause((cause) =>
                     Effect.logWarning("Promotion failed; it resumes at the next start.", {
                       rootThreadId,

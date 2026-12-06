@@ -4,6 +4,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -15,6 +16,7 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import * as Workflows from "../../workflows/Workflows.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import { barrierOver } from "./admission.ts";
+import { rememberCancelRunner } from "./cancel.ts";
 import { forkOrchestrationNotes } from "./context.ts";
 import { PROMOTION_NOTE_KEY } from "./instructions.ts";
 import { applyMode } from "./membership.ts";
@@ -26,7 +28,8 @@ import {
   runPromotion,
 } from "./promotion.ts";
 import { drain } from "./outbox.ts";
-import { OrchStore } from "./store.ts";
+import { setEnvironmentId } from "./membershipCache.ts";
+import { layerMemory, OrchStore, OrchStoreError } from "./store.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
 import { raiseBarrier } from "./admission.ts";
 
@@ -62,6 +65,15 @@ class PromoWorld {
   readonly workflowStops: Array<{ readonly threadId: string; readonly subagentId: string }> = [];
   readonly scriptStops: Array<string> = [];
   readonly sent: Array<SentNote> = [];
+  readonly linked = new Map<string, Array<{ readonly id: string; status: string }>>();
+  readonly runsOf = new Map<
+    string,
+    Array<{ readonly id: string; readonly status: string; readonly requestedAt: DateTime.DateTime }>
+  >();
+  readonly runIds = new Map<string, string>();
+  readonly cancels: Array<string> = [];
+  readonly streamed = Deferred.makeUnsafe<void>();
+  failWorkflowStop = false;
   readonly gates = new Map<string, Deferred.Deferred<void>>();
   readonly waiting = new Map<string, Deferred.Deferred<void>>();
   events: Queue.Queue<unknown> | undefined;
@@ -111,15 +123,18 @@ class PromoWorld {
           const thread = world.fake.threads.get(id);
           return Effect.succeed({
             thread: { title: `Title ${id}` },
-            runs: world.running.has(id)
-              ? [
-                  {
-                    id: `run-${id}`,
-                    status: "running",
-                    requestedAt: DateTime.makeUnsafe("2026-12-06T00:00:00.000Z"),
-                  },
-                ]
-              : [],
+            runs: [
+              ...(world.running.has(id)
+                ? [
+                    {
+                      id: world.runIds.get(id) ?? `run-${id}`,
+                      status: "running",
+                      requestedAt: DateTime.makeUnsafe("2026-12-06T00:00:00.000Z"),
+                    },
+                  ]
+                : []),
+              ...(world.runsOf.get(id) ?? []),
+            ],
             subagents: [
               ...(thread?.tasks ?? []).map((task) => ({
                 id: task.id,
@@ -127,6 +142,14 @@ class PromoWorld {
                 status: task.status,
                 title: task.id,
                 childThreadId: task.childThreadId,
+              })),
+              ...(world.linked.get(id) ?? []).map((task) => ({
+                id: task.id,
+                origin: "app_owned",
+                status: task.status,
+                title: task.id,
+                childThreadId: null,
+                remoteChild: {},
               })),
               ...(world.natives.get(id) ?? []).map((native) => ({
                 id: native.id,
@@ -152,7 +175,16 @@ class PromoWorld {
             }
             return {} as never;
           }),
-        stopWorkflow: (input) => Effect.sync(() => void world.workflowStops.push(input)),
+        stopWorkflow: (input) =>
+          Effect.suspend(() => {
+            world.workflowStops.push(input);
+            if (world.failWorkflowStop) return Effect.fail({ message: "rejected" } as never);
+            const left = (world.natives.get(input.threadId) ?? []).filter(
+              (native) => native.id !== input.subagentId,
+            );
+            world.natives.set(input.threadId, left);
+            return Effect.void;
+          }),
         waitForThread: (input) =>
           Effect.gen(function* () {
             Deferred.doneUnsafe(world.waited(input.threadId), Effect.void);
@@ -164,9 +196,10 @@ class PromoWorld {
             }
             return { threadId: input.threadId, run: null, timedOut: false };
           }) as never,
-        streamDomainEvents: Stream.suspend(() =>
-          world.events === undefined ? Stream.never : Stream.fromQueue(world.events),
-        ) as never,
+        streamDomainEvents: Stream.suspend(() => {
+          Deferred.doneUnsafe(world.streamed, Effect.void);
+          return world.events === undefined ? Stream.never : Stream.fromQueue(world.events);
+        }) as never,
         hasReceipt: () => Effect.succeed(false),
         sendToThread: (input) => {
           if (world.sendFailures > 0) {
@@ -189,14 +222,21 @@ class PromoWorld {
         openJobsByCallerThread: (id) =>
           Effect.succeed(
             id === ROOT
-              ? (world.scripts.map((runId) => ({
-                  runId,
-                  state: "running",
-                  callerThreadId: ROOT,
-                  payloadJson: "{}",
-                })) as never)
+              ? (world.scripts
+                  .filter((runId) => !world.scriptStops.includes(runId))
+                  .map((runId) => ({
+                    runId,
+                    state: "running",
+                    callerThreadId: ROOT,
+                    payloadJson: "{}",
+                  })) as never)
               : [],
           ),
+        jobByRun: (runId) =>
+          Effect.succeed({
+            runId,
+            state: world.scriptStops.includes(runId) ? "ended" : "running",
+          } as never),
         liveWorkersOfRun: () => Effect.succeed([]),
       }),
     );
@@ -238,6 +278,58 @@ const promote = Effect.fn("promote")(function* () {
   });
   return promotion!;
 });
+
+const snapshotJson = (over: Record<string, unknown>) =>
+  JSON.stringify({
+    rootRunId: null,
+    agents: [],
+    linked: [],
+    idle: [],
+    natives: [],
+    scripts: [],
+    ...over,
+  });
+
+/** An OrchStore whose promotion reads fail while `fails.left` is above zero. */
+const flakyStore = (fails: { left: number }) =>
+  Layer.effect(
+    OrchStore,
+    Effect.gen(function* () {
+      const real = yield* OrchStore;
+      return {
+        ...real,
+        getPromotion: (rootThreadId: string) =>
+          fails.left > 0
+            ? Effect.sync(() => void (fails.left -= 1)).pipe(
+                Effect.andThen(Effect.fail(new OrchStoreError({ message: "read failed" }))),
+              )
+            : real.getPromotion(rootThreadId),
+      };
+    }),
+  ).pipe(Layer.provide(layerMemory));
+
+/** The upstream cancel the promotion's per-task stop goes through, recording what it stopped. */
+const withCancelRunner = <A, E, R>(promo: PromoWorld, effect: Effect.Effect<A, E, R>) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      setEnvironmentId("environment:local");
+      rememberCancelRunner((_scope, input) =>
+        Effect.sync(() => {
+          promo.cancels.push(input.taskId);
+          for (const tasks of promo.linked.values()) {
+            for (const task of tasks) if (task.id === input.taskId) task.status = "cancelled";
+          }
+          return { taskId: input.taskId, status: "cancel_requested" } as never;
+        }),
+      );
+    }),
+    () => effect,
+    () =>
+      Effect.sync(() => {
+        rememberCancelRunner(undefined);
+        setEnvironmentId(undefined);
+      }),
+  );
 
 const STOPPED_NOTE = [
   "[Umcode] Orchestration Mode is on. I stopped this thread and the 3 agents running under it:",
@@ -417,13 +509,13 @@ it.effect("leaves a settings edit on an enabled root without a promotion", () =>
 });
 
 it.effect("resumes a stopping row at boot with its saved snapshot and sends one note", () => {
-  const promo = world({ rootRunning: false, kidRunning: false });
+  const promo = world({ kidRunning: false });
   return Effect.scoped(
     Effect.gen(function* () {
       const store = yield* OrchStore;
       yield* promote();
-      const saved = JSON.stringify({
-        rootRunning: true,
+      const saved = snapshotJson({
+        rootRunId: `run-${ROOT}`,
         agents: [
           {
             threadId: KID,
@@ -431,12 +523,10 @@ it.effect("resumes a stopping row at boot with its saved snapshot and sends one 
             roleSlug: null,
             depth: 1,
             taskId: null,
+            ownerThreadId: ROOT,
             kind: "subagent",
           },
         ],
-        idle: [],
-        natives: [],
-        scripts: [],
       });
       expect(yield* store.savePromotionSnapshot(ROOT, saved)).toBe(true);
       expect(yield* store.savePromotionSnapshot(ROOT, "{}")).toBe(false);
@@ -505,6 +595,208 @@ it.effect("abandons a notified promotion whose root disappears before the note l
     };
     yield* runPromotion(ROOT);
     expect(promo.sent).toEqual([]);
+    expect((yield* store.getPromotion(ROOT))?.state).toBe("abandoned");
+  }).pipe(Effect.provide(env(promo)));
+});
+
+it.effect(
+  "lowers the barrier when the first promotion read keeps failing, and a rerun recovers",
+  () => {
+    const promo = world();
+    const fails = { left: 0 };
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* promote();
+      fails.left = 4;
+      const fiber = yield* Effect.forkChild(Effect.exit(runPromotion(ROOT)));
+      yield* TestClock.adjust("10 seconds");
+      const exit = yield* Fiber.join(fiber);
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(fails.left).toBe(0);
+      expect(barrierOver(ROOT)).toBeUndefined();
+      expect(promo.sent).toEqual([]);
+      expect((yield* store.getPromotion(ROOT))?.state).toBe("stopping");
+      yield* runPromotion(ROOT);
+      expect((yield* store.getPromotion(ROOT))?.state).toBe("notified");
+      expect(promo.sent).toHaveLength(1);
+      expect(barrierOver(ROOT)).toBeUndefined();
+    }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots([], flakyStore(fails)), promo.services)));
+  },
+);
+
+it.effect("never interrupts a newer root turn that started after the snapshot", () => {
+  const promo = world({ kidRunning: false });
+  promo.runIds.set(ROOT, "run-newer");
+  promo.fake.threads.get(ROOT)!.tasks[0]!.status = "completed";
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* promote();
+    expect(
+      yield* store.savePromotionSnapshot(
+        ROOT,
+        snapshotJson({
+          rootRunId: "run-older",
+          agents: [
+            {
+              threadId: KID,
+              title: "Kid",
+              roleSlug: null,
+              depth: 1,
+              taskId: "task-kid",
+              ownerThreadId: ROOT,
+              kind: "subagent",
+            },
+          ],
+        }),
+      ),
+    ).toBe(true);
+    yield* runPromotion(ROOT);
+    expect(promo.stops).toEqual([]);
+    expect(promo.cancels).toEqual([]);
+    expect(promo.running.has(ROOT)).toBe(true);
+    expect(promo.sent[0]!.text).not.toContain("still stopping");
+    expect(promo.sent[0]!.text).toContain("I stopped the 1 agents running under this thread:");
+  }).pipe(Effect.provide(env(promo)));
+});
+
+it.effect("stops only the captured tasks when the root's run is gone, linked ones included", () => {
+  const promo = world({ rootRunning: false, kidRunning: false });
+  promo.fake.threads.get(ROOT)!.tasks[0]!.status = "completed";
+  promo.linked.set(ROOT, [{ id: "linked-1", status: "running" }]);
+  return withCancelRunner(
+    promo,
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* promote();
+      yield* runPromotion(ROOT);
+      expect(promo.stops).toEqual([]);
+      expect(promo.cancels).toEqual(["linked-1"]);
+      expect(promo.sent).toHaveLength(1);
+      expect(promo.sent[0]!.text).toContain("I stopped the 1 agents running under this thread:");
+      expect(promo.sent[0]!.text).toMatch(/- \(linked task\) linked-1 of .*: stopped/);
+      expect(promo.sent[0]!.text).not.toContain("still stopping");
+      expect(JSON.parse((yield* store.getPromotion(ROOT))!.snapshotJson!)).toMatchObject({
+        rootRunId: null,
+        linked: [{ taskId: "linked-1", ownerThreadId: ROOT }],
+      });
+    }).pipe(Effect.provide(env(promo))),
+  );
+});
+
+it.effect("lists a linked task that is still running after the stop", () => {
+  const promo = world({ rootRunning: false, kidRunning: false });
+  promo.fake.threads.get(ROOT)!.tasks[0]!.status = "completed";
+  promo.linked.set(ROOT, [{ id: "linked-1", status: "running" }]);
+  return Effect.gen(function* () {
+    yield* promote();
+    yield* runPromotion(ROOT);
+    expect(promo.sent[0]!.text).toContain("- still stopping after 120 s: linked task linked-1");
+  }).pipe(Effect.provide(env(promo)));
+});
+
+it.effect("reports a workflow whose stop was rejected as still stopping", () => {
+  const promo = world();
+  withActiveWork(promo);
+  promo.failWorkflowStop = true;
+  return Effect.gen(function* () {
+    yield* promote();
+    yield* runPromotion(ROOT);
+    expect(promo.workflowStops).toEqual([{ threadId: KID, subagentId: "wf-1" }]);
+    expect(promo.sent[0]!.text).toContain('- still stopping after 120 s: workflow "Deep research"');
+    expect(promo.sent[0]!.text).not.toContain("script run run-1");
+  }).pipe(Effect.provide(env(promo)));
+});
+
+it.effect("reports a thread whose stop was rejected and one whose wait failed", () => {
+  const promo = world();
+  return Effect.gen(function* () {
+    yield* promote();
+    const dispatch = ThreadManagementService.ThreadManagementService;
+    const failing = Layer.mock(dispatch)({
+      getThreadShell: (id) => Effect.succeed(promo.fake.shellOf(id)),
+      listAppOwnedChildThreadIds: () => Effect.succeed([]),
+      getThreadRecords: () =>
+        Effect.succeed({
+          thread: { title: "t" },
+          runs: [
+            {
+              id: "run-1",
+              status: "running",
+              requestedAt: DateTime.makeUnsafe("2026-12-06T00:00:00.000Z"),
+            },
+          ],
+          subagents: [],
+        } as never),
+      hasReceipt: () => Effect.succeed(false),
+      dispatch: () => Effect.fail({ message: "rejected" } as never),
+      waitForThread: () => Effect.fail({ message: "wait failed" } as never),
+      sendToThread: (input) =>
+        Effect.sync(() => {
+          promo.sent.push({
+            threadId: input.threadId,
+            text: input.text,
+            commandId: input.commandId,
+            mode: input.mode ?? "auto",
+          });
+          return { delivery: "started" } as never;
+        }),
+    });
+    yield* runPromotion(ROOT).pipe(Effect.provide(failing));
+    expect(promo.sent[0]!.text).toContain(`- still stopping after 120 s: thread ${ROOT}`);
+    expect(promo.sent[0]!.text).toContain("I stopped the 0 agents");
+  }).pipe(Effect.provide(env(promo)));
+});
+
+const bootedPassive = (status: string) => {
+  const promo = world({ rootRunning: false, kidRunning: false });
+  promo.fake.threads.get(ROOT)!.tasks[0]!.status = "completed";
+  return Effect.scoped(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* promote();
+      yield* runPromotion(ROOT);
+      const row = yield* store.getPromotion(ROOT);
+      promo.runsOf.set(ROOT, [
+        {
+          id: "run-later",
+          status,
+          requestedAt: DateTime.makeUnsafe(Date.parse(row!.updatedAt) + 60_000),
+        },
+      ]);
+      promo.events = yield* Queue.unbounded<unknown>();
+      yield* Layer.build(promotionLayer);
+      yield* Deferred.await(promo.streamed);
+      return (yield* store.getPromotion(ROOT))?.state;
+    }).pipe(Effect.provide(env(promo))),
+  );
+};
+
+it.effect("keeps the passive note at boot when the root only has a queued run", () =>
+  Effect.gen(function* () {
+    expect(yield* bootedPassive("queued")).toBe("pending_passive");
+  }),
+);
+
+it.effect("hands over the passive note at boot when the root's run has started", () =>
+  Effect.gen(function* () {
+    expect(yield* bootedPassive("running")).toBe("delivered");
+  }),
+);
+
+it.effect("abandons the promotion when its note is abandoned in the outbox", () => {
+  const promo = world();
+  promo.sendFailures = 1;
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* promote();
+    yield* runPromotion(ROOT);
+    expect((yield* store.getPromotion(ROOT))?.state).toBe("notified");
+    promo.fake.threads.get(ROOT)!.deleted = true;
+    yield* TestClock.adjust("10 minutes");
+    yield* drain();
+    expect((yield* store.getOutbox(`command:umcode-orch:mode-enabled:${ROOT}:1`))?.state).toBe(
+      "abandoned",
+    );
     expect((yield* store.getPromotion(ROOT))?.state).toBe("abandoned");
   }).pipe(Effect.provide(env(promo)));
 });
