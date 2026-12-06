@@ -15,7 +15,7 @@ import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import { lowerBarrier, raiseBarrier, sweep } from "./admission.ts";
 import { delegateRouted, forkDelegate } from "./delegate.ts";
 import { hasRoleGuidelines, MEMBER_TASK_LIMIT } from "./instructions.ts";
-import { applyMode } from "./membership.ts";
+import { applyMode, refreshCache } from "./membership.ts";
 import { adoptChain, membershipOf, putMember } from "./membershipCache.ts";
 import { agentPolicyOf } from "./agentPolicy.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
@@ -746,3 +746,85 @@ it.effect("forgets the pending role of a delegation that failed to launch", () =
     expect(membershipOf(failed!.id)?.roleSlug).toBeNull();
   }).pipe(Effect.provide(env(fake)));
 });
+
+const childOf = (clientRequestId: string) =>
+  derive.delegatedTaskThread({
+    commandId: CommandId.make(
+      `command:mcp:ns:delegate-task:${encodeURIComponent(clientRequestId)}`,
+    ),
+  });
+
+it.effect("keeps the assigned role when a first-turn lookup stored the member without one", () => {
+  const fake = world();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const mode = yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+    applyMode(
+      yield* store.putMode(
+        "root",
+        { enabled: true, unassignedCanDelegate: true, source: "owner" },
+        mode.revision,
+      ),
+    );
+    const childId = childOf("first-turn");
+    yield* forkDelegate(
+      scopeOf("root"),
+      input({ role: "implementation", clientRequestId: "first-turn" as never }),
+      () =>
+        Effect.gen(function* () {
+          yield* store.upsertMember({
+            threadId: childId,
+            rootThreadId: "root",
+            parentThreadId: "root",
+            depth: 1,
+            kind: "subagent",
+            source: "fallback",
+          });
+          expect((yield* store.getMember(childId))?.roleSlug).toBeNull();
+          return resultOf("task-1", childId);
+        }).pipe(Effect.orDie),
+    );
+    expect(yield* store.getMember(childId)).toMatchObject({
+      roleSlug: "implementer",
+      roleSource: "delegate_role",
+    });
+    yield* refreshCache();
+    expect(membershipOf(childId)?.roleSlug).toBe("implementer");
+    expect(agentPolicyOf(childId)?.kind).toBe("worker");
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect(
+  "leaves no pending role behind when the reservation check fails before the launch",
+  () => {
+    const fake = world();
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const broken = {
+        ...store,
+        getReservation: () => Effect.fail(new OrchStoreError({ message: "disk gone" })),
+      } as typeof store;
+      const launched: Array<string> = [];
+      const refused = yield* forkDelegate(
+        scopeOf("root"),
+        input({ role: "implementation", clientRequestId: "never-launched" as never }),
+        (next) =>
+          Effect.suspend(() => {
+            launched.push(next.task);
+            return Effect.succeed(resultOf("task-1", childOf("never-launched")));
+          }),
+      ).pipe(Effect.provideService(OrchStore, broken), Effect.flip);
+      expect(refused.message).toContain("disk gone");
+      expect(launched).toHaveLength(0);
+      const childId = childOf("never-launched");
+      putMember(childId, {
+        rootThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        parentThreadId: "root",
+        roleSlug: null,
+      });
+      expect(membershipOf(childId)?.roleSlug).toBeNull();
+    }).pipe(Effect.provide(env(fake)));
+  },
+);

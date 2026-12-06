@@ -1522,6 +1522,12 @@ const make = Effect.fn("OrchStore.make")(function* (options: StoreOptions) {
               THEN NULL ELSE fork_orch_members.ended_at END,
             task_id = COALESCE(excluded.task_id, fork_orch_members.task_id),
             review_subject = COALESCE(fork_orch_members.review_subject, excluded.review_subject),
+            role_source = CASE WHEN fork_orch_members.role_slug IS NULL
+              THEN excluded.role_source ELSE fork_orch_members.role_source END,
+            route_json = CASE WHEN fork_orch_members.role_slug IS NULL
+              THEN excluded.route_json ELSE fork_orch_members.route_json END,
+            role_slug = COALESCE(fork_orch_members.role_slug, excluded.role_slug),
+            reservation_id = COALESCE(fork_orch_members.reservation_id, excluded.reservation_id),
             child_run_id = COALESCE(fork_orch_members.child_run_id, excluded.child_run_id)`;
         return (yield* readMember(input.threadId))!;
       }),

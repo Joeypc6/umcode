@@ -218,6 +218,7 @@ export function RolesView({
               adding ? (
                 <AddRoleForm
                   existing={data.roles.map((role) => role.slug)}
+                  canDelegateSupported={data.roles.some((role) => role.canDelegate !== undefined)}
                   onCreate={create}
                   onCancel={() => setAdding(false)}
                 />

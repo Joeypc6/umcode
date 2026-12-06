@@ -525,61 +525,66 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
       const childThreadId = remote
         ? null
         : derive.delegatedTaskThread({ commandId: CommandId.make(requestKey) });
-      if (childThreadId !== null) bindPendingRole(childThreadId, roleSlug);
-      const exit = yield* Effect.exit(
-        whileDispatching(
-          slot.row,
-          launch.pipe(
-            Effect.onExit((done) =>
-              services(
-                afterRun({
-                  row: slot.row,
-                  commandId: requestKey,
-                  parentThreadId: callerId,
-                  rootThreadId: root,
-                  depth: childDepth,
-                  remote,
-                  roleSlug,
-                  roleSource,
-                  exit: done,
-                  ...(owned === undefined
-                    ? {}
-                    : {
-                        owned: {
-                          originKey,
-                          attempt: owned.attempt,
-                          target: owned.target,
-                          failed: owned.failed,
-                          canonicalModel: catalogProvider(owned.target.providerInstanceId).pipe(
-                            Effect.map((provider) =>
-                              provider === undefined
-                                ? owned.target.model
-                                : canonicalModel(provider, owned.target.model),
-                            ),
-                          ),
-                        },
+      const exit = yield* Effect.acquireUseRelease(
+        Effect.sync(() => {
+          if (childThreadId !== null) bindPendingRole(childThreadId, roleSlug);
+        }),
+        () =>
+          Effect.exit(
+            whileDispatching(
+              slot.row,
+              launch.pipe(
+                Effect.onExit((done) =>
+                  services(
+                    afterRun({
+                      row: slot.row,
+                      commandId: requestKey,
+                      parentThreadId: callerId,
+                      rootThreadId: root,
+                      depth: childDepth,
+                      remote,
+                      roleSlug,
+                      roleSource,
+                      exit: done,
+                      ...(owned === undefined
+                        ? {}
+                        : {
+                            owned: {
+                              originKey,
+                              attempt: owned.attempt,
+                              target: owned.target,
+                              failed: owned.failed,
+                              canonicalModel: catalogProvider(owned.target.providerInstanceId).pipe(
+                                Effect.map((provider) =>
+                                  provider === undefined
+                                    ? owned.target.model
+                                    : canonicalModel(provider, owned.target.model),
+                                ),
+                              ),
+                            },
+                          }),
+                    }),
+                  ).pipe(
+                    Effect.catch((error) =>
+                      Effect.logWarning("Could not settle an orchestration reservation.", {
+                        message: String(error),
                       }),
-                }),
-              ).pipe(
-                Effect.ensuring(
-                  Effect.sync(() => {
-                    if (childThreadId !== null) clearPendingRole(childThreadId);
-                  }),
-                ),
-                Effect.catch((error) =>
-                  Effect.logWarning("Could not settle an orchestration reservation.", {
-                    message: String(error),
-                  }),
+                    ),
+                  ),
                 ),
               ),
+            ).pipe(
+              services,
+              Effect.catchTags({
+                OrchStoreError: (error) =>
+                  Effect.fail(refuse(error.message, "orchestration_error")),
+              }),
             ),
           ),
-        ).pipe(
-          services,
-          Effect.catchTags({
-            OrchStoreError: (error) => Effect.fail(refuse(error.message, "orchestration_error")),
+        () =>
+          Effect.sync(() => {
+            if (childThreadId !== null) clearPendingRole(childThreadId);
           }),
-        ),
       );
       if (Exit.isSuccess(exit)) {
         if (Option.isNone(exit.value)) return { _tag: "Moved" } as const;

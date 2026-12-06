@@ -35,10 +35,12 @@ export interface NewRole {
 
 export function AddRoleForm({
   existing,
+  canDelegateSupported,
   onCreate,
   onCancel,
 }: {
   readonly existing: ReadonlyArray<string>;
+  readonly canDelegateSupported: boolean;
   readonly onCreate: (role: NewRole) => Promise<boolean>;
   readonly onCancel: () => void;
 }) {
@@ -72,7 +74,7 @@ export function AddRoleForm({
         chain: [],
         ...(parsedCap.value === null ? {} : { maxConcurrent: parsedCap.value }),
         ...(pool === "" ? {} : { poolName: pool }),
-        ...(canDelegate ? { canDelegate } : {}),
+        ...(canDelegateSupported && canDelegate ? { canDelegate } : {}),
       },
     });
     setBusy(false);
@@ -201,14 +203,17 @@ export function AddRoleForm({
         <span className="flex items-center gap-2">
           <Switch
             size="sm"
-            checked={canDelegate}
+            checked={canDelegateSupported && canDelegate}
+            disabled={!canDelegateSupported}
             aria-label="Can delegate"
             onCheckedChange={setCanDelegate}
           />
           Can delegate
         </span>
         <span className="text-muted-foreground">
-          Roles that can delegate may start their own subagents; others do the work themselves.
+          {canDelegateSupported
+            ? "Roles that can delegate may start their own subagents; others do the work themselves."
+            : "This server is too old to set this. Update it to change who can delegate."}
         </span>
       </label>
       <div className="flex gap-2">

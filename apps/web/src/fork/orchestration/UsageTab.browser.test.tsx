@@ -928,6 +928,28 @@ describe("roles view", () => {
     });
   });
 
+  it("disables the new-role delegation switch and omits it when the server lacks the setting", async () => {
+    const withoutDelegate = ({ canDelegate: _canDelegate, ...rest }: any) => rest;
+    const { stub, screen } = await openRoles({
+      roles: [IMPLEMENTER, SPECCER, REVIEWER, SPEC_REVIEWER, TESTER].map(withoutDelegate),
+    });
+    using _s = stub;
+    await using _m = screen;
+    await clickButton(/^Specialized & custom roles/);
+    await clickButton("Add role");
+    const form = page.getByRole("form", { name: "Add role" });
+    const toggle = form.getByRole("switch", { name: "Can delegate" });
+    await expect.element(toggle).toBeDisabled();
+    await expect.element(form.getByText(/This server is too old to set this/)).toBeVisible();
+    await userEvent.fill(form.getByLabelText("Slug"), "docs-writer");
+    await userEvent.fill(form.getByLabelText("Label"), "Docs Writer");
+    await act(() =>
+      (page.getByRole("button", { name: "Create role" }).element() as HTMLElement).click(),
+    );
+    await expect.poll(() => lastCall(stub)?.path).toBe("/roles/docs-writer");
+    expect(lastCall(stub)?.body).not.toHaveProperty("canDelegate");
+  });
+
   it("saves the concurrency cap and pool name on blur", async () => {
     const { stub, screen } = await openRoles();
     using _s = stub;
