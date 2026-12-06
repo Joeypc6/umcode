@@ -1,6 +1,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import { useAtomValue } from "@effect/atom-react";
 import { parseThreadKey } from "@t3tools/client-runtime/state/entities";
-import type { ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -8,6 +9,7 @@ import * as Stream from "effect/Stream";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import * as PrimaryEnvironmentHttpLayer from "../../environments/primary/httpLayer";
+import { usePrimaryEnvironmentId } from "../../state/environments";
 import { resolvePrimaryEnvironmentHttpUrl } from "../../environments/primary/target";
 import {
   archivePlanAt,
@@ -29,6 +31,8 @@ import {
   questionsStreamAt,
   postAgentCancelAt,
   postFlagDismissAt,
+  postMemberResumeAt,
+  postStopAllAt,
   postTodoActionAt,
   putCooldownAt,
   putGlobalRoleGuidelinesAt,
@@ -102,6 +106,35 @@ export const rootEntryAtomFamily = Atom.family((threadId: string) =>
 export const NO_ROOT_ATOM = Atom.make<RootEntry | undefined>(undefined).pipe(
   Atom.withLabel("fork-orchestration:no-root"),
 );
+
+export type OrchestrationRootState = "root" | "plain" | "unknown";
+
+const rootStateAtomFamily = Atom.family((threadId: string) =>
+  Atom.make((get): OrchestrationRootState => {
+    const state = get(modesAtom);
+    if (state === null) return "unknown";
+    return state._tag === "Ready" && state.roots.has(threadId) ? "root" : "plain";
+  }).pipe(Atom.withLabel(`fork-orchestration:root-state:${threadId}`)),
+);
+
+const PLAIN_ROOT_STATE_ATOM = Atom.make<OrchestrationRootState>("plain").pipe(
+  Atom.withLabel("fork-orchestration:plain-root-state"),
+);
+
+/** Whether a thread is an orchestration root; "unknown" until the modes snapshot loads. */
+export const useOrchestrationRootState = (
+  threadRef:
+    | { readonly environmentId: EnvironmentId; readonly threadId: string }
+    | null
+    | undefined,
+): OrchestrationRootState => {
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  return useAtomValue(
+    threadRef != null && threadRef.environmentId === primaryEnvironmentId
+      ? rootStateAtomFamily(threadRef.threadId)
+      : PLAIN_ROOT_STATE_ATOM,
+  );
+};
 
 export interface MemberRole {
   readonly rootThreadId: ThreadId;
@@ -483,6 +516,44 @@ export const cancelAgentNow = ({ threadId, taskId }: AgentCancelInput) =>
     urlOrOff(
       () => threadUrl(threadId, `agents/${encodeURIComponent(taskId)}/cancel`),
       postAgentCancelAt,
+    ).pipe(
+      Effect.provide(PrimaryEnvironmentHttpLayer.layer),
+      Effect.catchCause(() =>
+        Effect.succeed({ _tag: "Failed", message: "Could not reach the server." } as const),
+      ),
+    ),
+  );
+
+export interface StopAllInput {
+  readonly rootThreadId: string;
+  readonly clientRequestId: string;
+}
+
+export const stopAllNow = ({ rootThreadId, clientRequestId }: StopAllInput) =>
+  Effect.runPromise(
+    urlOrOff(
+      () => threadUrl(rootThreadId, "stop-all"),
+      (url) => postStopAllAt(url, { clientRequestId }),
+    ).pipe(
+      Effect.provide(PrimaryEnvironmentHttpLayer.layer),
+      Effect.catchCause(() =>
+        Effect.succeed({ _tag: "Failed", message: "Could not reach the server." } as const),
+      ),
+    ),
+  );
+
+export interface MemberResumeInput {
+  readonly rootThreadId: string;
+  readonly threadId: string;
+  readonly clientRequestId: string;
+}
+
+/** Strict T3 Resume on one thread of the tree; a 409 (Stale) carries the server's reason. */
+export const resumeMemberNow = ({ rootThreadId, threadId, clientRequestId }: MemberResumeInput) =>
+  Effect.runPromise(
+    urlOrOff(
+      () => threadUrl(rootThreadId, `members/${encodeURIComponent(threadId)}/resume`),
+      (url) => postMemberResumeAt(url, { clientRequestId }),
     ).pipe(
       Effect.provide(PrimaryEnvironmentHttpLayer.layer),
       Effect.catchCause(() =>

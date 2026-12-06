@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, vi } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -14,7 +15,9 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { WorkflowDefinitions } from "../../workflows/WorkflowRuntime.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
+import { lowerBarrier, raiseBarrier } from "../orchestration/barrier.ts";
 import {
+  awaitAdmissionsDrained,
   kickDrivers,
   needsPerson,
   realmHooks,
@@ -1201,6 +1204,7 @@ it.effect("leaves an admitted job alone while its admission is in flight", () =>
         yield* Effect.forkDetach(
           whileAdmitting(
             "script:racing",
+            "thread-caller",
             Effect.andThen(admitOnly(kit, "script:racing", "return 1;"), Deferred.await(gate)),
           ),
         );
@@ -1216,6 +1220,45 @@ it.effect("leaves an admitted job alone while its admission is in flight", () =>
         expect(yield* jobOf(kit, "script:racing")).toMatchObject({ outcome: "completed" });
       }),
     );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("withdraws an admitted job whose caller is being stopped instead of starting it", () =>
+  Effect.gen(function* () {
+    const { kit } = yield* setup();
+    raiseBarrier(["thread-caller"], "stop-token");
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => lowerBarrier(["thread-caller"], "stop-token")),
+    );
+    yield* serve(
+      kit,
+      Effect.gen(function* () {
+        yield* admitOnly(kit, "script:fenced", "return 1;");
+        yield* kickDrivers("script:fenced");
+        yield* untilJob(kit, "script:fenced", (job) => job === null);
+        expect(yield* jobOf(kit, "script:fenced")).toBeNull();
+      }),
+    );
+  }).pipe(ok, Effect.scoped),
+);
+
+it.effect("lets a stop wait for the admission in flight under its root", () =>
+  Effect.gen(function* () {
+    const gate = Deferred.makeUnsafe<void>();
+    const started = Deferred.makeUnsafe<void>();
+    yield* Effect.forkDetach(
+      whileAdmitting(
+        "script:inflight",
+        "thread-caller",
+        Effect.andThen(Deferred.succeed(started, undefined), Deferred.await(gate)),
+      ),
+    );
+    yield* Deferred.await(started);
+    const drained = yield* Effect.forkDetach(awaitAdmissionsDrained("thread-caller"));
+    yield* real(100);
+    expect(drained.pollUnsafe()).toBeUndefined();
+    yield* Deferred.succeed(gate, undefined);
+    yield* Fiber.join(drained);
   }).pipe(ok, Effect.scoped),
 );
 

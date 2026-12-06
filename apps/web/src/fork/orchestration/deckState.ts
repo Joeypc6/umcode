@@ -89,6 +89,9 @@ export function isActiveTreeNode(node: TreeNode): boolean {
   );
 }
 
+export const isStoppedTreeNode = (node: TreeNode): boolean =>
+  node.status === "cancelled" || node.status === "interrupted";
+
 export function needsAttentionTreeNode(node: TreeNode): boolean {
   return needsOwnerInput(node) || node.flags.length > 0;
 }

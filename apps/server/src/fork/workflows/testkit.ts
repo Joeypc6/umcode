@@ -420,6 +420,7 @@ export const makeKit = Effect.fn("forkWorkflows.kit")(function* (options: KitOpt
       };
       const runId = yield* whileAdmitting(
         startKey,
+        threadId,
         Effect.gen(function* () {
           yield* inspect((store) =>
             store.admit({

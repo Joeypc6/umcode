@@ -30,6 +30,7 @@ import {
 } from "../workflows/scriptHooks.ts";
 import { requestBubble } from "./bubbleUp.ts";
 import * as Bus from "./bus.ts";
+import { barrierOver } from "./barrier.ts";
 import { setPlanMetadataListener } from "./membership.ts";
 import { cachedMembership, registerAdmittedWorker, rootModeOf } from "./membershipCache.ts";
 import { bootPlanRecover, handlePlanMetadataUpdate } from "./plan.ts";
@@ -51,7 +52,6 @@ const LEASE_MS = 2 * 60 * 60 * 1000;
 const ABANDON_AFTER_MS = 2 * 60 * 1000;
 const PRUNE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 const SWEEP_EVERY = Duration.minutes(1);
-const MAX_ANCESTORS = 64;
 
 export const delegateRequestKey = (
   namespace: string,
@@ -63,39 +63,7 @@ export const delegateRequestKey = (
 export const scriptRequestKey = (scriptRunId: string, attemptKey: string): string =>
   `${scriptRunId}/${attemptKey}`;
 
-const cancelling = new Map<string, Set<string>>();
-
-export const raiseBarrier = (threadIds: Iterable<string>, token: string): void => {
-  for (const id of threadIds) {
-    let tokens = cancelling.get(id);
-    if (tokens === undefined) {
-      tokens = new Set<string>();
-      cancelling.set(id, tokens);
-    }
-    tokens.add(token);
-  }
-};
-
-export const lowerBarrier = (threadIds: Iterable<string>, token: string): void => {
-  for (const id of threadIds) {
-    const tokens = cancelling.get(id);
-    if (tokens === undefined) continue;
-    tokens.delete(token);
-    if (tokens.size === 0) cancelling.delete(id);
-  }
-};
-
-/** The first thread on the caller's own chain (itself included) whose subtree is being cancelled. */
-export const barrierOver = (threadId: string): string | undefined => {
-  let current: string | null = threadId;
-  for (let hops = 0; current !== null && hops <= MAX_ANCESTORS; hops++) {
-    if (cancelling.has(current)) return current;
-    current = cachedMembership(current)?.parentThreadId ?? null;
-  }
-  return undefined;
-};
-
-export const resetBarriers = (): void => cancelling.clear();
+export { barrierOver, lowerBarrier, raiseBarrier, resetBarriers } from "./barrier.ts";
 
 export type Slot =
   | { readonly _tag: "Reserved"; readonly row: ReservationRow; readonly replay: boolean }
@@ -228,7 +196,24 @@ export const releaseRefusedSlot = Effect.fn("OrchAdmission.releaseRefused")(func
   if (root !== null) publishSummary(root);
 });
 
-const dispatching = new Map<string, number>();
+const dispatching = new Map<string, { readonly root: string; n: number }>();
+let dispatchWaiters: Array<() => void> = [];
+
+/** Waits until no delegation under this root is mid-dispatch. */
+export const awaitDispatchesDrained = (rootThreadId: string): Effect.Effect<void> => {
+  const drained: Effect.Effect<void> = Effect.suspend(() =>
+    [...dispatching.values()].some((entry) => entry.root === rootThreadId)
+      ? Effect.callback<void>((resume) => {
+          const wake = () => resume(Effect.void);
+          dispatchWaiters.push(wake);
+          return Effect.sync(
+            () => void (dispatchWaiters = dispatchWaiters.filter((waiter) => waiter !== wake)),
+          );
+        }).pipe(Effect.andThen(drained))
+      : Effect.void,
+  );
+  return drained;
+};
 
 export const isDispatching = (reservationId: string): boolean => dispatching.has(reservationId);
 
@@ -245,7 +230,10 @@ export const whileDispatching = Effect.fn("OrchAdmission.whileDispatching")(func
         Effect.map((current) => current !== null && current.state !== "released"),
         Effect.tap((live) =>
           Effect.sync(() => {
-            if (live) dispatching.set(row.id, (dispatching.get(row.id) ?? 0) + 1);
+            if (!live) return;
+            const entry = dispatching.get(row.id);
+            if (entry === undefined) dispatching.set(row.id, { root: row.rootThreadId, n: 1 });
+            else entry.n++;
           }),
         ),
       ),
@@ -254,9 +242,12 @@ export const whileDispatching = Effect.fn("OrchAdmission.whileDispatching")(func
     (live) =>
       Effect.sync(() => {
         if (!live) return;
-        const left = (dispatching.get(row.id) ?? 1) - 1;
-        if (left > 0) dispatching.set(row.id, left);
-        else dispatching.delete(row.id);
+        const entry = dispatching.get(row.id);
+        if (entry !== undefined && --entry.n > 0) return;
+        dispatching.delete(row.id);
+        const waiting = dispatchWaiters;
+        dispatchWaiters = [];
+        for (const resume of waiting) resume();
       }),
   );
 });

@@ -14,6 +14,21 @@ const UNDELIVERABLE = "undeliverable";
 const FIRST_BACKOFF_MS = 5000;
 const MAX_BACKOFF_MS = 10 * 60 * 1000;
 
+const inflight = new Map<
+  string,
+  { readonly threadId: string; readonly pending: Deferred.Deferred<Exit.Exit<WakeRow | null>> }
+>();
+
+/** Waits for every wake delivery now in flight to one of these threads to land. */
+export const awaitWakeInflight = (threadIds: ReadonlySet<string>): Effect.Effect<void> =>
+  Effect.suspend(() =>
+    Effect.forEach(
+      [...inflight.values()].filter((entry) => threadIds.has(entry.threadId)),
+      (entry) => Deferred.await(entry.pending).pipe(Effect.ignore),
+      { discard: true },
+    ),
+  );
+
 export interface WakeNotifier {
   readonly deliver: (row: WakeRow) => Effect.Effect<WakeRow | null>;
   readonly scan: Effect.Effect<void>;
@@ -28,8 +43,6 @@ export const makeWakeNotifier = (
   jobs: WorkflowsJobStore["Service"],
   threads: ThreadManagementService.ThreadManagementService["Service"],
 ): WakeNotifier => {
-  const inflight = new Map<string, Deferred.Deferred<Exit.Exit<WakeRow | null>>>();
-
   const record = (row: WakeRow, outcome: WakeOutcome) =>
     jobs.markWake(row.commandId, outcome).pipe(
       Effect.catch((error) =>
@@ -106,6 +119,8 @@ export const makeWakeNotifier = (
       .pipe(Effect.catch((error) => Effect.succeed({ failure: error } as const)));
     if (shell !== null && "failure" in shell) return yield* failed(row, shell.failure);
     if (shell === null || shell.deletedAt !== null) return yield* abandonUnlessDelivered(row, GONE);
+    const current = yield* read(row);
+    if (current === null || current.state !== "pending") return current;
     return yield* threads
       .sendToThread({
         projectId: ProjectId.make(row.projectId),
@@ -136,13 +151,13 @@ export const makeWakeNotifier = (
         const existing = inflight.get(row.commandId);
         if (existing !== undefined) {
           return restore(
-            Deferred.await(existing).pipe(
+            Deferred.await(existing.pending).pipe(
               Effect.flatMap((exit) => (Exit.hasInterrupts(exit) ? deliver(row) : exit)),
             ),
           );
         }
         const pending = Deferred.makeUnsafe<Exit.Exit<WakeRow | null>>();
-        inflight.set(row.commandId, pending);
+        inflight.set(row.commandId, { threadId: row.threadId, pending });
         return restore(send(row)).pipe(
           Effect.onExit((exit) =>
             Effect.sync(() => inflight.delete(row.commandId)).pipe(

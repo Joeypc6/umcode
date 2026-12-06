@@ -440,6 +440,11 @@ export class WorkflowsJobStore extends Context.Service<
       detail: string | null,
       wake: WakeInput,
     ) => Effect.Effect<boolean, Failure>;
+    readonly suppressWake: (runId: string, reason: string) => Effect.Effect<void, Failure>;
+    readonly abandonPendingWakesForCallers: (
+      threadIds: ReadonlyArray<string>,
+      reason: string,
+    ) => Effect.Effect<number, Failure>;
     readonly wake: (commandId: string) => Effect.Effect<WakeRow | null, Failure>;
     readonly pendingWakes: (now: string) => Effect.Effect<ReadonlyArray<WakeRow>, Failure>;
     readonly markWake: (
@@ -591,6 +596,13 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
         updated_at        TEXT NOT NULL,
         PRIMARY KEY (run_id, seq)
       )`,
+    ],
+  ],
+  [
+    6,
+    [
+      `ALTER TABLE fork_wf_jobs ADD COLUMN wake_suppressed INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE fork_wf_jobs ADD COLUMN wake_suppressed_reason TEXT`,
     ],
   ],
 ];
@@ -1525,13 +1537,14 @@ const make = Effect.gen(function* () {
   const finish: WorkflowsJobStore["Service"]["finish"] = (runId) =>
     transition(runId, ["stopping"], "finishing");
 
-  const insertWake = (runId: string, wake: WakeInput, at: string) =>
+  const insertWake = (runId: string, wake: WakeInput, at: string, abandonedReason?: string) =>
     sql<{
       readonly command_id: string;
     }>`INSERT OR IGNORE INTO fork_wf_wakes (command_id, message_id, run_id, thread_id,
-      project_id, text, state, attempts, next_at, created_at, updated_at)
+      project_id, text, state, last_error, attempts, next_at, created_at, updated_at)
       VALUES (${wake.commandId}, ${wake.messageId}, ${runId}, ${wake.threadId},
-      ${wake.projectId}, ${wake.text}, 'pending', 0, ${at}, ${at}, ${at})
+      ${wake.projectId}, ${wake.text}, ${abandonedReason === undefined ? "pending" : "abandoned"},
+      ${abandonedReason ?? null}, 0, ${at}, ${at}, ${at})
       RETURNING command_id`.pipe(Effect.map((rows) => rows.length > 0));
 
   const ended: WorkflowsJobStore["Service"]["ended"] = (runId, outcome, detail, wake) =>
@@ -1539,12 +1552,50 @@ const make = Effect.gen(function* () {
       "Could not end a workflow script.",
       Effect.gen(function* () {
         const at = yield* now;
+        const suppressed = yield* sql<{
+          readonly wake_suppressed: number;
+          readonly wake_suppressed_reason: string | null;
+        }>`SELECT wake_suppressed, wake_suppressed_reason FROM fork_wf_jobs WHERE run_id = ${runId}`;
         yield* sql`UPDATE fork_wf_jobs SET state = 'ended', outcome = ${outcome},
           outcome_detail = ${detail}, updated_at = ${at}
           WHERE run_id = ${runId} AND state <> 'ended'`;
-        return yield* insertWake(runId, wake, at);
+        const reason =
+          suppressed[0]?.wake_suppressed === 1
+            ? (suppressed[0].wake_suppressed_reason ?? "wake suppressed")
+            : undefined;
+        return yield* insertWake(runId, wake, at, reason);
       }),
     );
+
+  const suppressWake: WorkflowsJobStore["Service"]["suppressWake"] = (runId, reason) =>
+    tx(
+      "Could not suppress a workflow script's wake.",
+      Effect.gen(function* () {
+        const at = yield* now;
+        yield* sql`UPDATE fork_wf_jobs SET wake_suppressed = 1, wake_suppressed_reason = ${reason},
+          updated_at = ${at} WHERE run_id = ${runId}`;
+        yield* sql`UPDATE fork_wf_wakes SET state = 'abandoned', last_error = ${reason},
+          updated_at = ${at} WHERE run_id = ${runId} AND state = 'pending'
+          AND command_id = ${`fork-wf:${runId}:end`}`;
+      }),
+    );
+
+  const abandonPendingWakesForCallers: WorkflowsJobStore["Service"]["abandonPendingWakesForCallers"] =
+    (threadIds, reason) =>
+      threadIds.length === 0
+        ? Effect.succeed(0)
+        : tx(
+            "Could not abandon workflow wakes.",
+            Effect.gen(function* () {
+              const at = yield* now;
+              const rows = yield* sql<{
+                readonly command_id: string;
+              }>`UPDATE fork_wf_wakes SET state = 'abandoned', last_error = ${reason},
+                updated_at = ${at} WHERE state = 'pending' AND thread_id IN ${sql.in(threadIds)}
+                RETURNING command_id`;
+              return rows.length;
+            }),
+          );
 
   const notice: WorkflowsJobStore["Service"]["notice"] = (wake) =>
     tx(
@@ -1798,6 +1849,8 @@ const make = Effect.gen(function* () {
       if (thread !== undefined) publishJobChange(thread);
       return written;
     }),
+    suppressWake,
+    abandonPendingWakesForCallers,
     wake,
     pendingWakes,
     markWake,

@@ -173,6 +173,7 @@ const threadState = (threadId: ThreadId) =>
 
 it.effect.each([
   ["idle", "thread.stop"],
+  ["idle", "thread.stop.keep"],
   ["idle", "run.interrupt"],
   ["idle", "subagent.stop"],
   ["running", "subagent.stop"],
@@ -446,7 +447,14 @@ it.effect.each([
           ? { ...stop, type, runId: parent.runs.at(-1)!.id, holdQueue: true }
           : type === "subagent.stop"
             ? { ...stop, type, runId: original.runId!, subagentId: taskId }
-            : { ...stop, type },
+            : type === "thread.stop.keep"
+              ? {
+                  ...stop,
+                  type: "thread.stop",
+                  stopDelegatedTasks: false,
+                  keepDelegatedCompletions: true,
+                }
+              : { ...stop, type },
       );
       const after = yield* orchestrator.getThreadProjection(parentThreadId);
       // The Lineage stop of one subagent leaves the parent's watches alone.
@@ -456,7 +464,7 @@ it.effect.each([
       );
       // A task with a bound run, live or ended, keeps its settlement path.
       const expected =
-        childState === "bound" || childState === "correlated"
+        childState === "bound" || childState === "correlated" || type === "thread.stop.keep"
           ? "running"
           : type === "subagent.stop" || childState === "idle" || childState === "archived"
             ? "cancelled"
@@ -466,7 +474,9 @@ it.effect.each([
       assert.equal(after.turnItems.find((item) => item.id === itemId)?.status, expected);
       assert.equal(
         after.subagents.find((task) => task.id === taskId)?.completionDelivery?.state,
-        type === "subagent.stop" && expected === "running" ? undefined : "disposed",
+        (type === "subagent.stop" || type === "thread.stop.keep") && expected === "running"
+          ? undefined
+          : "disposed",
       );
       assert.equal(
         after.subagents.find((task) => task.id === original.id)?.result,
@@ -727,6 +737,46 @@ it.effect(
       );
       assert.deepEqual((yield* threadState(activeGrandchildId)).runs, ["interrupted"]);
       assert.deepEqual((yield* threadState(followupChildId)).runs, ["completed", "interrupted"]);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([
+  { keep: true, delivery: undefined, disposition: undefined, effects: [] },
+  { keep: false, delivery: "disposed", disposition: "stopped", effects: ["delegated-tasks.stop"] },
+])(
+  "thread.stop keepDelegatedCompletions=$keep leaves or disposes the delegated results",
+  ({ keep, delivery, disposition, effects }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sql = yield* SqlClient.SqlClient;
+      const parentThreadId = ThreadId.make(`thread:stop-keep:${keep}`);
+      yield* createWatchingThread(parentThreadId, 40);
+      yield* send(parentThreadId, "parent", "start_immediately");
+      const childThreadId = yield* delegate(parentThreadId, `keep child ${keep}`);
+      const stopCommandId = CommandId.make(`stop-keep:${keep}`);
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: stopCommandId,
+        threadId: parentThreadId,
+        ...(keep ? { stopDelegatedTasks: false, keepDelegatedCompletions: true } : {}),
+      });
+      const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+      assert.deepEqual(
+        parent.runs.map((run) => run.status),
+        ["interrupted"],
+      );
+      assert.equal(parent.subagents[0]?.completionDelivery?.state, delivery);
+      assert.equal(parent.runs[0]?.delegatedCompletion?.disposition, disposition);
+      const rows = yield* sql<{ readonly effect_type: string }>`
+        SELECT effect_type FROM orchestration_v2_effect_outbox
+        WHERE command_id = ${stopCommandId} AND effect_type = 'delegated-tasks.stop'
+      `;
+      assert.deepEqual(
+        rows.map((row) => row.effect_type),
+        effects,
+      );
+      const child = yield* threadState(childThreadId);
+      assert.notInclude(child.runs, "interrupted");
     }).pipe(Effect.provide(layerTest)),
 );
 

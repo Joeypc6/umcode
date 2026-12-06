@@ -36,6 +36,8 @@ import { publicNotifyError } from "../fronts/notify.ts";
 import { WorkflowsJobStore, storeLayer as workflowsStoreLayer } from "../workflows/store.ts";
 import * as Bus from "./bus.ts";
 import { cancelTaskAsThread } from "./cancel.ts";
+import { resumeTreeMember } from "./resume.ts";
+import { stopAllUnderRoot } from "./stopAll.ts";
 import { computeHolds } from "./holds.ts";
 import { daemonsLayer } from "./mcp.ts";
 import { deliver } from "./outbox.ts";
@@ -108,6 +110,9 @@ import {
   type RoleGuidelinesPreviewResponse,
   type RoleGuidelinesSaveResponse,
   type NotifyStatus,
+  ResumeRequest,
+  StopAllRequest,
+  type StopAllResponse,
   type Summary,
   type TodoActionResponse,
 } from "./wire.ts";
@@ -139,6 +144,7 @@ type Ok =
   | { readonly version: 1; readonly role: RoleConfigView }
   | { readonly version: 1; readonly deleted: boolean }
   | { readonly version: 1; readonly ok: true }
+  | StopAllResponse
   | { readonly version: 1; readonly overridden: boolean; readonly revision: number }
   | { readonly version: 1; readonly cooldown: CooldownView }
   | RoleGuidelinesPreviewResponse
@@ -923,6 +929,62 @@ const agentCancelRoute = (services: Services) =>
     ),
   );
 
+const stopAllRoute = (services: Services) =>
+  HttpRouter.add(
+    "POST",
+    `${ORCH_ROUTE}/threads/:threadId/stop-all`,
+    guarded(services)(
+      Effect.gen(function* () {
+        yield* authorize(AuthOrchestrationOperateScope);
+        const threadId = yield* pathThreadId();
+        const body = yield* decodedBody(StopAllRequest);
+        const membership = yield* rootOf(threadId);
+        if (membership.rootThreadId !== threadId) {
+          return yield* Effect.fail(fail(404, "member_not_found", "That thread is not a root."));
+        }
+        const result = yield* stopAllUnderRoot(threadId, body.clientRequestId).pipe(
+          Effect.mapError(internal("Could not stop everything.")),
+        );
+        return ok({ version: ORCH_API_VERSION, ok: true, ...result } satisfies StopAllResponse);
+      }),
+    ),
+  );
+
+const memberResumeRoute = (services: Services) =>
+  HttpRouter.add(
+    "POST",
+    `${ORCH_ROUTE}/threads/:threadId/members/:memberThreadId/resume`,
+    guarded(services)(
+      Effect.gen(function* () {
+        yield* authorize(AuthOrchestrationOperateScope);
+        const threadId = yield* pathThreadId();
+        const memberThreadId = yield* pathParam("memberThreadId");
+        const body = yield* decodedBody(ResumeRequest);
+        const membership = yield* rootOf(threadId);
+        if (membership.rootThreadId !== threadId) {
+          return yield* Effect.fail(fail(404, "member_not_found", "That thread is not a root."));
+        }
+        yield* resumeTreeMember({
+          rootThreadId: threadId,
+          threadId: memberThreadId,
+          clientRequestId: body.clientRequestId,
+        }).pipe(
+          Effect.mapError((error) =>
+            error._tag === "ResumeNotFound"
+              ? fail(404, "member_not_found", "That agent is not in this tree.")
+              : error._tag === "ResumeConflict"
+                ? HttpServerResponse.jsonUnsafe(
+                    { error: "conflict", message: error.message, reason: error.reason },
+                    { status: 409, headers: NO_STORE },
+                  )
+                : fail(500, "internal", "Could not resume the agent."),
+          ),
+        );
+        return ok({ version: ORCH_API_VERSION, ok: true });
+      }),
+    ),
+  );
+
 const modesEventsRoute = (services: Services) =>
   HttpRouter.add(
     "GET",
@@ -1395,6 +1457,8 @@ export const routesLayer = Layer.unwrap(
       questionRoute(services),
       flagDismissRoute(services),
       agentCancelRoute(services),
+      stopAllRoute(services),
+      memberResumeRoute(services),
       modesEventsRoute(services),
       opsEventsRoute(services),
       roleOrderRoute(services),

@@ -83,6 +83,14 @@ export class FakeWorld {
   readonly lastErrors = new Map<string, string>();
   /** Pending runtime request kind by thread id, as the thread shell's `pendingRuntimeRequest`. */
   readonly pendingRequests = new Map<string, string>();
+  readonly dispatched: Array<{ readonly type: string; readonly threadId: string } & object> = [];
+  readonly stoppedTasks: Array<string> = [];
+  /** Extra projection records by thread id, merged over the empty ones `getThreadRecords` returns. */
+  readonly records = new Map<string, object>();
+  /** Thread shell `lastErrorClass` by thread id. */
+  readonly errorClasses = new Map<string, string>();
+  dispatchFailures = 0;
+  onDispatch: ((command: { readonly type: string }) => void) | undefined;
   sendFailures = 0;
 
   add(
@@ -122,6 +130,7 @@ export class FakeWorld {
       ...base,
       ...(this.worktrees.has(id) ? { worktreePath: this.worktrees.get(id) } : {}),
       ...(this.lastErrors.has(id) ? { lastError: this.lastErrors.get(id) } : {}),
+      ...(this.errorClasses.has(id) ? { lastErrorClass: this.errorClasses.get(id) } : {}),
       ...(this.pendingRequests.has(id)
         ? { pendingRuntimeRequest: { kind: this.pendingRequests.get(id) } }
         : {}),
@@ -191,12 +200,31 @@ export class FakeWorld {
           })),
           providerTurns: [],
           runs: [],
+          turnItems: [],
+          attempts: [],
+          providerThreads: [],
+          providerSessions: [],
+          runtimeRequests: [],
+          ...world.records.get(id),
         } as never);
       },
       streamStoredEventsFrom: (input) =>
         Stream.fromIterable(
           world.events.filter((event) => event.sequence > (input?.afterSequence ?? 0)),
         ) as never,
+      dispatch: (command) => {
+        world.onDispatch?.(command);
+        world.dispatched.push(command as never);
+        if (world.dispatchFailures > 0) {
+          world.dispatchFailures -= 1;
+          return Effect.fail({ _tag: "OrchestratorDispatchError", message: "no" } as never);
+        }
+        return Effect.succeed({ sequence: 1 } as never);
+      },
+      stopDelegatedTasks: (input) => {
+        world.stoppedTasks.push(input.threadId);
+        return Effect.succeed(undefined as never);
+      },
       hasReceipt: (commandId) => Effect.succeed(world.receipts.has(commandId)),
       sendToThread: (input) => {
         if (world.sendFailures > 0) {

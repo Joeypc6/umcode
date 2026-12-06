@@ -1,18 +1,12 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
 import { useAtomValue } from "@effect/atom-react";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
-import {
-  AuthOrchestrationOperateScope,
-  type ScopedThreadRef,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
-  DiffIcon,
   LayoutGridIcon,
   NetworkIcon,
   PinIcon,
@@ -20,7 +14,6 @@ import {
   ScanIcon,
   SearchIcon,
   SquareIcon,
-  TerminalIcon,
   XIcon,
   ZoomInIcon,
   ZoomOutIcon,
@@ -33,8 +26,10 @@ import { Input } from "~/components/ui/input";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { toastManager } from "~/components/ui/toast";
 import { useStableCallback } from "~/hooks/useStableCallback";
+import { useAtomCommand } from "~/state/use-atom-command";
+import { threadEnvironment } from "~/state/threads";
 import { observeResize } from "~/lib/observeResize";
-import { cn } from "~/lib/utils";
+import { cn, randomUUID } from "~/lib/utils";
 import { useEnvironmentScope } from "~/state/session";
 import {
   AGENT_NODE_WIDTH,
@@ -42,8 +37,13 @@ import {
   layoutAgentTree,
   type PositionedAgentNode,
 } from "./agentTreeLayout";
-import { cancelAgentNow, planOpsAtomFamily } from "./clientAtoms";
-import { formatRelativeTime, isActiveTreeNode, needsAttentionTreeNode } from "./deckState";
+import { cancelAgentNow, planOpsAtomFamily, resumeMemberNow } from "./clientAtoms";
+import {
+  formatRelativeTime,
+  isActiveTreeNode,
+  isStoppedTreeNode,
+  needsAttentionTreeNode,
+} from "./deckState";
 import { QuestionsFromChildrenChip, WaitingOnParentMark } from "./QuestionMarks";
 import { ROLE_TINT_COLOR, RoleGlyph } from "./roles/RoleGlyph";
 import {
@@ -71,7 +71,7 @@ const STATUS_TEXT: Record<TreeNode["status"], string> = {
   completed: "Done",
   failed: "Failed",
   cancelled: "Stopped",
-  interrupted: "Interrupted",
+  interrupted: "Stopped",
 };
 
 const STATUS_VARIANT: Record<
@@ -85,8 +85,8 @@ const STATUS_VARIANT: Record<
   idle: "secondary",
   completed: "success",
   failed: "error",
-  cancelled: "outline",
-  interrupted: "outline",
+  cancelled: "warning",
+  interrupted: "warning",
 };
 
 const ZOOM = { min: 0.4, max: 1.5, step: 1.2 } as const;
@@ -105,7 +105,6 @@ export function AgentTreeTab({
   onOpenPanes,
   onOpenScripts,
   onFocusAsker,
-  onOpenUtilityDrawer,
   onRefreshOps,
 }: {
   readonly root: ScopedThreadRef;
@@ -117,15 +116,16 @@ export function AgentTreeTab({
   readonly onOpenPanes: () => void;
   readonly onOpenScripts: () => void;
   readonly onFocusAsker: (threadId: string) => void;
-  readonly onOpenUtilityDrawer: (threadRef: ScopedThreadRef, kind: "diff" | "shell") => void;
   readonly onRefreshOps: () => void;
 }) {
+  const interruptTurn = useAtomCommand(threadEnvironment.interruptTurn);
   const canOperate = useEnvironmentScope(root.environmentId, AuthOrchestrationOperateScope);
   const [filter, setFilter] = useState<AgentTreeFilter>("active");
   const [query, setQuery] = useState("");
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const [stopping, setStopping] = useState<ReadonlySet<string>>(() => new Set());
+  const [resuming, setResuming] = useState<ReadonlySet<string>>(() => new Set());
   const [zoom, setZoom] = useState<"fit" | number>("fit");
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
   const pan = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
@@ -164,27 +164,69 @@ export function AgentTreeTab({
   const titles = new Map(tree.map((node) => [node.threadId as string, node.title]));
   const titleOf = (threadId: string) => titles.get(threadId) ?? "Agent";
 
-  const stop = async (node: TreeNode) => {
-    const taskId = node.taskId;
-    if (taskId === null) return;
-    setStopping((current) => new Set(current).add(taskId));
-    const result = await cancelAgentNow({ threadId: root.threadId, taskId });
-    setStopping((current) => {
-      const next = new Set(current);
-      next.delete(taskId);
-      return next;
-    });
-    if (result._tag === "Done") {
-      onRefreshOps();
-      return;
-    }
-    toastManager.add({
-      type: "error",
-      title: `Could not stop ${node.title}`,
-      description: result._tag === "Failed" ? result.message : "It already finished.",
-    });
-    if (result._tag === "Stale") onRefreshOps();
+  const withBusy = async (
+    setBusy: (update: (current: ReadonlySet<string>) => ReadonlySet<string>) => void,
+    key: string,
+    run: () => Promise<void>,
+  ) => {
+    setBusy((current) => new Set(current).add(key));
+    await run().finally(() =>
+      setBusy((current) => {
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      }),
+    );
   };
+
+  const stop = (node: TreeNode) =>
+    withBusy(setStopping, node.threadId, async () => {
+      if (node.threadId === root.threadId) {
+        const result = await interruptTurn({
+          environmentId: root.environmentId,
+          input: { threadId: root.threadId, keepDelegatedTasks: true },
+        });
+        onRefreshOps();
+        if (result._tag === "Failure") {
+          toastManager.add({ type: "error", title: `Could not stop ${node.title}` });
+        }
+        return;
+      }
+      const taskId = node.taskId;
+      if (taskId === null) return;
+      const result = await cancelAgentNow({ threadId: root.threadId, taskId });
+      if (result._tag === "Done") {
+        onRefreshOps();
+        return;
+      }
+      onRefreshOps();
+      toastManager.add({
+        type: "error",
+        title: `Could not stop ${node.title}`,
+        description: result._tag === "Failed" ? result.message : "It already finished.",
+      });
+    });
+
+  const resume = (node: TreeNode) =>
+    withBusy(setResuming, node.threadId, async () => {
+      const result = await resumeMemberNow({
+        rootThreadId: root.threadId,
+        threadId: node.threadId,
+        clientRequestId: randomUUID(),
+      });
+      onRefreshOps();
+      if (result._tag === "Done") return;
+      toastManager.add({
+        type: "error",
+        title: `Could not resume ${node.title}`,
+        description:
+          result._tag === "Stale" &&
+          result.reason === "already_running" &&
+          node.activeBackground > 0
+            ? `${node.title} is still finishing background work. Try again when it ends, or stop it from its chat.`
+            : (result.message ?? "It can't be resumed right now."),
+      });
+    });
 
   const startPan = (event: PointerEvent<HTMLDivElement>) => {
     const onControl = (event.target as Element).closest(
@@ -207,7 +249,11 @@ export function AgentTreeTab({
 
   const zoomBy = (factor: number) => setZoom(clampZoom(scale * factor));
   const pillCount = (id: AgentTreeFilter) =>
-    id === "active" ? view.totals.active : id === "failed" ? view.totals.failed : view.totals.all;
+    id === "active"
+      ? view.totals.active + view.totals.stopped
+      : id === "failed"
+        ? view.totals.failed
+        : view.totals.all;
 
   return (
     <div data-umcode-agent-tree className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -390,7 +436,6 @@ export function AgentTreeTab({
                 <AgentNodeCard
                   key={placed.key}
                   placed={placed}
-                  root={root}
                   rootThreadId={root.threadId}
                   tree={tree}
                   titleOf={titleOf}
@@ -399,16 +444,17 @@ export function AgentTreeTab({
                   expanded={expanded}
                   canOperate={canOperate}
                   stopping={stopping}
+                  resuming={resuming}
                   onOpen={(threadId) =>
                     threadId === root.threadId ? onOpenCoordinator() : onOpenAgent(threadId)
                   }
                   onToggleCollapse={(key) => setCollapsed((current) => toggle(current, key))}
                   onToggleHistory={(key) => setExpanded((current) => toggle(current, key))}
                   onStop={(node) => void stop(node)}
+                  onResume={(node) => void resume(node)}
                   onAddSplit={onAddSplit}
                   onOpenScripts={onOpenScripts}
                   onFocusAsker={onFocusAsker}
-                  onOpenUtilityDrawer={onOpenUtilityDrawer}
                 />
               ))}
 
@@ -491,7 +537,6 @@ function EmptyNote({
 
 function AgentNodeCard({
   placed,
-  root,
   rootThreadId,
   tree,
   titleOf,
@@ -500,17 +545,17 @@ function AgentNodeCard({
   expanded,
   canOperate,
   stopping,
+  resuming,
   onOpen,
   onToggleCollapse,
   onToggleHistory,
   onStop,
+  onResume,
   onAddSplit,
   onOpenScripts,
   onFocusAsker,
-  onOpenUtilityDrawer,
 }: {
   readonly placed: PositionedAgentNode;
-  readonly root: ScopedThreadRef;
   readonly rootThreadId: string;
   readonly tree: ReadonlyArray<TreeNode>;
   readonly titleOf: (threadId: string) => string;
@@ -519,14 +564,15 @@ function AgentNodeCard({
   readonly expanded: ReadonlySet<string>;
   readonly canOperate: boolean;
   readonly stopping: ReadonlySet<string>;
+  readonly resuming: ReadonlySet<string>;
   readonly onOpen: (threadId: string) => void;
   readonly onToggleCollapse: (key: string) => void;
   readonly onToggleHistory: (key: string) => void;
   readonly onStop: (node: TreeNode) => void;
+  readonly onResume: (node: TreeNode) => void;
   readonly onAddSplit: (threadId: string) => void;
   readonly onOpenScripts: () => void;
   readonly onFocusAsker: (threadId: string) => void;
-  readonly onOpenUtilityDrawer: (threadRef: ScopedThreadRef, kind: "diff" | "shell") => void;
 }) {
   const { view } = placed;
   const style = { left: placed.x, top: placed.y, width: AGENT_NODE_WIDTH, height: placed.height };
@@ -585,7 +631,6 @@ function AgentNodeCard({
 
   const { node } = view;
   const isRoot = node.threadId === rootThreadId;
-  const paneRef = scopeThreadRef(root.environmentId, node.threadId as ThreadId);
   const accent = isRoot
     ? "var(--umcode-orch-accent)"
     : node.status === "completed"
@@ -595,8 +640,12 @@ function AgentNodeCard({
         : ROLE_TINT_COLOR[node.role.tint];
   const active = isActiveTreeNode(node);
   const rel = formatRelativeTime(active ? node.startedAt : (node.endedAt ?? node.startedAt));
-  const canStop = !isRoot && active && node.taskId !== null;
-  const stopBusy = node.taskId !== null && stopping.has(node.taskId);
+  const stoppable =
+    node.kind !== "script_worker" &&
+    (isRoot ? active || node.activeBackground > 0 : active && node.taskId !== null);
+  const resumable = node.kind !== "script_worker" && !stoppable && isStoppedTreeNode(node);
+  const stopBusy = stopping.has(node.threadId);
+  const resumeBusy = resuming.has(node.threadId);
   const flagCount = node.flags.length;
 
   return (
@@ -672,7 +721,7 @@ function AgentNodeCard({
           ) : null}
           {historyPill}
           <div className="ml-auto flex shrink-0 items-center">
-            {canStop ? (
+            {stoppable ? (
               <SharedTooltipTrigger
                 render={
                   <Button
@@ -684,39 +733,40 @@ function AgentNodeCard({
                   />
                 }
                 side="bottom"
-                label={stopBusy ? "Stopping…" : "Stop agent and its subtree"}
+                label={
+                  stopBusy
+                    ? "Stopping…"
+                    : isRoot
+                      ? "Stop coordinator turn (agents keep running)"
+                      : "Stop agent and its subtree"
+                }
               >
                 <SquareIcon className="size-3.5" />
               </SharedTooltipTrigger>
             ) : null}
-            <SharedTooltipTrigger
-              render={
-                <Button
-                  size="icon-xs"
-                  variant="ghost"
-                  aria-label={`Diff for ${node.title}`}
-                  onClick={() => onOpenUtilityDrawer(paneRef, "diff")}
-                />
-              }
-              side="bottom"
-              label="Diff"
-            >
-              <DiffIcon className="size-3.5" />
-            </SharedTooltipTrigger>
-            <SharedTooltipTrigger
-              render={
-                <Button
-                  size="icon-xs"
-                  variant="ghost"
-                  aria-label={`Terminal for ${node.title}`}
-                  onClick={() => onOpenUtilityDrawer(paneRef, "shell")}
-                />
-              }
-              side="bottom"
-              label="Terminal"
-            >
-              <TerminalIcon className="size-3.5" />
-            </SharedTooltipTrigger>
+            {resumable ? (
+              <SharedTooltipTrigger
+                render={
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={`Resume ${node.title}`}
+                    disabled={!canOperate || resumeBusy}
+                    onClick={() => onResume(node)}
+                  />
+                }
+                side="bottom"
+                label={
+                  resumeBusy
+                    ? "Resuming…"
+                    : node.activeBackground > 0
+                      ? "Resume (background work still listed)"
+                      : "Resume"
+                }
+              >
+                <PlayIcon className="size-3.5" />
+              </SharedTooltipTrigger>
+            ) : null}
             {isRoot ? null : (
               <SharedTooltipTrigger
                 render={

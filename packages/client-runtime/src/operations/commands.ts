@@ -32,6 +32,7 @@ import {
   type UploadChatAttachment,
   type GuestMessageId,
 } from "@t3tools/contracts";
+import { MANUAL_CONTINUATION_FALLBACK_TEXT } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -225,6 +226,8 @@ export interface InterruptThreadTurnInput extends ThreadCommandInput {
   readonly runId?: RunId;
   readonly subagentId?: NodeId;
   readonly turnId?: string;
+  // Stops only this thread's turn; its delegated tasks keep running and their results stay deliverable.
+  readonly keepDelegatedTasks?: boolean;
 }
 
 export interface RespondToThreadApprovalInput extends ThreadCommandInput {
@@ -815,9 +818,6 @@ export const setThreadToolOverrides = Effect.fn("EnvironmentCommands.setThreadTo
     });
   },
 );
-// Servers without native resume dispatch command.text verbatim; newer ones clear
-// it when manualContinuationOfRunId is set.
-const MANUAL_CONTINUATION_FALLBACK_TEXT = "Continue where you left off.";
 
 export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(function* (
   input: StartThreadTurnInput,
@@ -954,9 +954,45 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
   );
 });
 
+const interruptThreadTurnKeepingTasks = Effect.fn(
+  "EnvironmentCommands.interruptThreadTurnKeepingTasks",
+)(function* (input: InterruptThreadTurnInput) {
+  const runId = input.runId ?? (input.turnId as RunId | undefined);
+  const config = yield* getInitialServerConfig();
+  if (config.environment.capabilities.threadStopKeepDelegatedCompletions === true) {
+    return yield* dispatch({
+      type: "thread.stop",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      stopDelegatedTasks: false,
+      keepDelegatedCompletions: true,
+      ...(runId !== undefined ? { expectedRunId: runId } : {}),
+    });
+  }
+  // run.interrupt with holdQueue would cascade to every task, so an older server only interrupts the turn.
+  const liveRunId =
+    runId ??
+    (yield* getProjection(input.threadId)).runs.findLast(
+      (run) =>
+        run.status === "preparing" ||
+        run.status === "starting" ||
+        run.status === "running" ||
+        run.status === "waiting",
+    )?.id;
+  if (liveRunId === undefined) return { sequence: 0 };
+  return yield* dispatch({
+    type: "run.interrupt",
+    commandId: yield* allocateCommandId(input),
+    threadId: input.threadId,
+    runId: liveRunId,
+    holdQueue: false,
+  });
+});
+
 export const interruptThreadTurn = Effect.fn("EnvironmentCommands.interruptThreadTurn")(function* (
   input: InterruptThreadTurnInput,
 ) {
+  if (input.keepDelegatedTasks === true) return yield* interruptThreadTurnKeepingTasks(input);
   let threadId = input.threadId;
   if (input.subagentId !== undefined) {
     const projection = yield* getProjection(input.threadId);

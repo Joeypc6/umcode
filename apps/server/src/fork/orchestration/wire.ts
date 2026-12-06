@@ -874,12 +874,42 @@ export const OrchErrorCode = Schema.Literals([
   "internal",
 ]);
 
+export const ResumeConflictReason = Schema.Literals([
+  "already_running",
+  "pending_request",
+  "not_resumable",
+]);
+export type ResumeConflictReason = typeof ResumeConflictReason.Type;
+
+export const ResumeRequest = Schema.Struct({ clientRequestId: Schema.String });
+export type ResumeRequest = typeof ResumeRequest.Type;
+
+export const ResumeResponse = Schema.Struct({
+  version: Schema.Literal(ORCH_API_VERSION),
+  ok: Schema.Literal(true),
+});
+export type ResumeResponse = typeof ResumeResponse.Type;
+
+export const StopAllRequest = Schema.Struct({ clientRequestId: Schema.String });
+export type StopAllRequest = typeof StopAllRequest.Type;
+
+export const StopAllResponse = Schema.Struct({
+  version: Schema.Literal(ORCH_API_VERSION),
+  ok: Schema.Literal(true),
+  replay: Schema.Boolean,
+  scriptsCancelled: Schema.Int,
+  scriptsLeft: Schema.NullOr(Schema.Int),
+  linkedStopping: Schema.Int,
+  overflow: Schema.Boolean,
+});
+export type StopAllResponse = typeof StopAllResponse.Type;
+
 export const OrchErrorResponse = Schema.Struct({
   error: OrchErrorCode,
   message: Schema.String,
   currentRevision: Schema.optionalKey(Schema.Int),
   currentPlanId: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  reason: Schema.optionalKey(PlanConflictReason),
+  reason: Schema.optionalKey(Schema.Union([PlanConflictReason, ResumeConflictReason])),
   affected: Schema.optionalKey(Schema.Array(PlanNodeId)),
   prerequisites: Schema.optionalKey(Schema.Array(DecisionPrerequisite)),
 });

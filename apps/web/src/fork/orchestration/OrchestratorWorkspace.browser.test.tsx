@@ -9,6 +9,7 @@ import "~/index.css";
 
 import { act, render } from "../../../test/render";
 import { SidebarProvider } from "~/components/ui/sidebar";
+import { ToastProvider } from "~/components/ui/toast";
 import type { DraftId } from "~/composerDraftStore";
 import { threadFamilies } from "~/state/threads";
 import { makeThreadFixture } from "~/test-fixtures";
@@ -29,7 +30,23 @@ const state = vi.hoisted(() => ({
   hiding: false,
   deletedIds: new Set<string>() as ReadonlySet<string>,
   presentIds: new Set<string>() as ReadonlySet<string>,
+  interrupts: [] as Array<unknown>,
 }));
+
+vi.mock("~/state/use-atom-command", async (importOriginal) => {
+  const original = await importOriginal<typeof import("~/state/use-atom-command")>();
+  const { threadEnvironment } = await import("~/state/threads");
+  return {
+    ...original,
+    useAtomCommand: ((command: Parameters<typeof original.useAtomCommand>[0]) =>
+      command === (threadEnvironment.interruptTurn as unknown)
+        ? async (input: unknown) => {
+            state.interrupts.push(input);
+            return { _tag: "Success" };
+          }
+        : original.useAtomCommand(command)) as typeof original.useAtomCommand,
+  };
+});
 
 vi.mock("~/state/entities", async (importOriginal) => {
   const original = await importOriginal<typeof import("~/state/entities")>();
@@ -155,6 +172,12 @@ interface Stub {
   cancels: Array<string>;
   cancelReply: { status: number; body: object };
   cancelHold: Promise<void> | undefined;
+  resumes: Array<{ threadId: string; body: unknown }>;
+  resumeReply: { status: number; body: object };
+  stopAlls: Array<unknown>;
+  stopAllReply: { status: number; body: object };
+  summary: { active: number; activeScripts: number };
+  opsHold: Promise<void> | undefined;
   legacyMode: boolean;
   promotion: { state: string; updatedAt: string } | undefined;
   plan: PlanView | undefined;
@@ -222,6 +245,23 @@ function installStub(rootId: string): Stub & Disposable {
     cancels: [],
     cancelReply: { status: 200, body: { version: 1, ok: true } },
     cancelHold: undefined,
+    resumes: [],
+    resumeReply: { status: 200, body: { version: 1, ok: true } },
+    stopAlls: [],
+    stopAllReply: {
+      status: 200,
+      body: {
+        version: 1,
+        ok: true,
+        replay: false,
+        scriptsCancelled: 0,
+        scriptsLeft: 0,
+        linkedStopping: 0,
+        overflow: false,
+      },
+    },
+    summary: { active: 1, activeScripts: 0 },
+    opsHold: undefined,
     legacyMode: false,
     promotion: undefined,
     plan: undefined,
@@ -278,12 +318,13 @@ function installStub(rootId: string): Stub & Disposable {
     }
     const opsMatch = new RegExp(`^${API}/threads/([^/]+)/ops$`).exec(url.pathname);
     if (opsMatch !== null && request.method === "GET") {
+      await active.opsHold;
       const threadId = decodeURIComponent(opsMatch[1]!);
       return json(200, {
         version: 1,
         mode: active.legacyMode ? withoutDelegation(modeFor(threadId)) : modeFor(threadId),
         ...(active.promotion === undefined ? {} : { promotion: active.promotion }),
-        summary: { active: 1, activeScripts: 0 },
+        summary: active.summary,
         tree: active.tree,
         roles: {
           roles: [],
@@ -319,6 +360,23 @@ function installStub(rootId: string): Stub & Disposable {
       await active.cancelHold;
       return json(active.cancelReply.status, active.cancelReply.body);
     }
+    const resumeMatch = new RegExp(`^${API}/threads/([^/]+)/members/([^/]+)/resume$`).exec(
+      url.pathname,
+    );
+    if (resumeMatch !== null && request.method === "POST") {
+      active.resumes.push({
+        threadId: decodeURIComponent(resumeMatch[2]!),
+        body: await request.json(),
+      });
+      return json(active.resumeReply.status, active.resumeReply.body);
+    }
+    if (
+      new RegExp(`^${API}/threads/([^/]+)/stop-all$`).test(url.pathname) &&
+      request.method === "POST"
+    ) {
+      active.stopAlls.push(await request.json());
+      return json(active.stopAllReply.status, active.stopAllReply.body);
+    }
     const modeMatch = new RegExp(`^${API}/threads/([^/]+)/mode$`).exec(url.pathname);
     if (modeMatch !== null && request.method === "PUT") {
       const body = (await request.json()) as Record<string, unknown>;
@@ -351,15 +409,17 @@ const clickElement = async (el: Element | null) => {
 };
 
 const workspace = (rootId: string, initialFocusThreadId: string | null = null) => (
-  <SidebarProvider>
-    <OrchestratorWorkspace
-      key={rootId}
-      shown={ref(rootId)}
-      root={ref(rootId)}
-      initialFocusThreadId={initialFocusThreadId}
-      background={false}
-    />
-  </SidebarProvider>
+  <ToastProvider>
+    <SidebarProvider>
+      <OrchestratorWorkspace
+        key={rootId}
+        shown={ref(rootId)}
+        root={ref(rootId)}
+        initialFocusThreadId={initialFocusThreadId}
+        background={false}
+      />
+    </SidebarProvider>
+  </ToastProvider>
 );
 
 describe("OrchestratorWorkspace", () => {
@@ -706,7 +766,6 @@ describe("OrchestratorWorkspace", () => {
 
     const stopButton = () => page.getByRole("button", { name: "Stop Lead One" });
     await expect.element(stopButton()).toBeEnabled();
-    expect(page.getByRole("button", { name: /^Stop Workspace Root/ }).elements()).toHaveLength(0);
     await userEvent.click(stopButton());
     await expect.poll(() => stub.cancels).toEqual(["task-lead-1"]);
     await expect.element(stopButton()).toBeEnabled();
@@ -758,13 +817,17 @@ describe("OrchestratorWorkspace", () => {
     expect(stub.cancels).toEqual([]);
   });
 
-  it("opens diff and terminal drawers from a node and restores the Coordinator from the root card", async () => {
+  it("opens diff and terminal drawers from the Inspector and restores the Coordinator from the root card", async () => {
     const rootId = nextRootId();
     using _stub = installStub(rootId);
     localStorage.clear();
     await page.viewport(1440, 900);
     await using _screen = await render(workspace(rootId));
 
+    expect(page.getByRole("button", { name: "Diff for Lead One" }).elements()).toHaveLength(0);
+    expect(page.getByRole("button", { name: "Terminal for Lead One" }).elements()).toHaveLength(0);
+
+    await userEvent.click(page.getByRole("button", { name: /^Lead One/ }).first());
     await userEvent.click(page.getByRole("button", { name: "Diff for Lead One" }));
     await expect.element(page.getByText("Workspace Diff")).toBeVisible();
     await userEvent.keyboard("{Escape}");
@@ -776,6 +839,7 @@ describe("OrchestratorWorkspace", () => {
     await userEvent.keyboard("{Escape}");
     await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
 
+    await userEvent.click(page.getByRole("button", { name: "Back to Tree" }));
     await userEvent.click(page.getByRole("button", { name: "Expand operations stage" }));
     expect(document.querySelector('[data-umcode-pane="coordinator"]')).toBeNull();
     await userEvent.click(page.getByRole("button", { name: /^Coordinator · / }));
@@ -783,6 +847,225 @@ describe("OrchestratorWorkspace", () => {
     await expect
       .poll(() => document.activeElement?.getAttribute("data-umcode-pane"))
       .toBe("coordinator");
+  });
+
+  it("stops only the coordinator turn from the Root card, never through the cancel route", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    state.interrupts = [];
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    await userEvent.click(page.getByRole("button", { name: "Stop Workspace Root" }));
+    await expect
+      .poll(() => state.interrupts)
+      .toEqual([
+        { environmentId: expect.anything(), input: { threadId: rootId, keepDelegatedTasks: true } },
+      ]);
+    expect(stub.cancels).toEqual([]);
+  });
+
+  it("shows exactly one of Stop or Resume on every live or stopped card", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    stub.tree = [
+      treeNode(rootId, null, 0, { title: "Workspace Root", status: "idle", activeBackground: 2 }),
+      treeNode(`${rootId}-lead-1`, rootId, 1, {
+        title: "Lead One",
+        status: "working",
+        taskId: "task-lead-1",
+      }),
+      treeNode(`${rootId}-lead-2`, rootId, 1, {
+        title: "Lead Two",
+        status: "interrupted",
+        taskId: "task-lead-2",
+        activeBackground: 1,
+      }),
+      treeNode(`${rootId}-lead-3`, rootId, 1, {
+        title: "Lead Three",
+        status: "cancelled",
+        taskId: "task-lead-3",
+      }),
+    ];
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    await expect.element(page.getByRole("button", { name: "Stop Workspace Root" })).toBeVisible();
+    expect(page.getByRole("button", { name: "Resume Workspace Root" }).elements()).toHaveLength(0);
+    await expect.element(page.getByRole("button", { name: "Stop Lead One" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Resume Lead Two" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Resume Lead Three" })).toBeVisible();
+    expect(page.getByRole("button", { name: "Stop Lead Two" }).elements()).toHaveLength(0);
+    expect(
+      document.querySelector(`[data-umcode-tree-node="${rootId}-lead-3"] [data-umcode-tree-status]`)
+        ?.textContent,
+    ).toBe("Stopped");
+  });
+
+  it("shows a stopped root's Resume and posts the member resume route", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    stub.tree = [treeNode(rootId, null, 0, { title: "Workspace Root", status: "interrupted" })];
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    await userEvent.click(page.getByRole("button", { name: "Resume Workspace Root" }));
+    await expect.poll(() => stub.resumes.map((entry) => entry.threadId)).toEqual([rootId]);
+    expect(stub.resumes[0]?.body).toEqual({ clientRequestId: expect.any(String) });
+  });
+
+  it("resumes a stopped child, toasts a 409 message and keeps Resume usable", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    stub.tree = stub.tree.map((entry) =>
+      (entry as { threadId: string }).threadId === `${rootId}-lead-1`
+        ? { ...entry, status: "interrupted" }
+        : entry,
+    );
+    stub.resumeReply = {
+      status: 409,
+      body: {
+        error: "conflict",
+        reason: "not_resumable",
+        message: "This agent can't resume where it stopped. Open it and send a message.",
+      },
+    };
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    const resumeButton = () => page.getByRole("button", { name: "Resume Lead One" });
+    await expect.element(resumeButton()).toBeVisible();
+    await userEvent.click(resumeButton());
+    await expect
+      .poll(() => stub.resumes.map((entry) => entry.threadId))
+      .toEqual([`${rootId}-lead-1`]);
+    await expect
+      .element(
+        page.getByText("This agent can't resume where it stopped. Open it and send a message."),
+      )
+      .toBeVisible();
+    await expect.element(resumeButton()).toBeEnabled();
+  });
+
+  it("explains a 409 already_running on a stopped child that lists background work", async () => {
+    const rootId = nextRootId();
+    using stub = installStub(rootId);
+    stub.tree = stub.tree.map((entry) =>
+      (entry as { threadId: string }).threadId === `${rootId}-lead-1`
+        ? { ...entry, status: "interrupted", activeBackground: 1 }
+        : entry,
+    );
+    stub.resumeReply = {
+      status: 409,
+      body: {
+        error: "conflict",
+        reason: "already_running",
+        message: "This agent is already running.",
+      },
+    };
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    await userEvent.click(page.getByRole("button", { name: "Resume Lead One" }));
+    await expect.element(page.getByText(/is still finishing background work/)).toBeVisible();
+  });
+
+  describe("Stop all", () => {
+    const stopAllButton = () => page.getByRole("button", { name: "Stop all" });
+    const idleTree = (rootId: string, over: object = {}) => [
+      treeNode(rootId, null, 0, { title: "Workspace Root", status: "idle", ...over }),
+      treeNode(`${rootId}-lead-1`, rootId, 1, {
+        title: "Lead One",
+        status: "completed",
+        endedAt: "2026-01-01T00:05:30.000Z",
+      }),
+    ];
+
+    it("shows for a background-only root", async () => {
+      const rootId = nextRootId();
+      using stub = installStub(rootId);
+      stub.tree = idleTree(rootId, { activeBackground: 1 });
+      stub.summary = { active: 0, activeScripts: 0 };
+      localStorage.clear();
+      await page.viewport(1440, 900);
+      await using _screen = await render(workspace(rootId));
+      await expect.element(stopAllButton()).toBeVisible();
+    });
+
+    it("shows when only a script is active", async () => {
+      const rootId = nextRootId();
+      using stub = installStub(rootId);
+      stub.tree = idleTree(rootId);
+      stub.summary = { active: 0, activeScripts: 1 };
+      localStorage.clear();
+      await page.viewport(1440, 900);
+      await using _screen = await render(workspace(rootId));
+      await expect.element(stopAllButton()).toBeVisible();
+    });
+
+    it("shows for an idle root with an active child, also with the stage expanded", async () => {
+      const rootId = nextRootId();
+      using stub = installStub(rootId);
+      stub.tree = [
+        treeNode(rootId, null, 0, { title: "Workspace Root", status: "idle" }),
+        treeNode(`${rootId}-lead-1`, rootId, 1, { title: "Lead One", status: "working" }),
+      ];
+      stub.summary = { active: 0, activeScripts: 0 };
+      localStorage.clear();
+      await page.viewport(1440, 900);
+      await using _screen = await render(workspace(rootId));
+      await expect.element(stopAllButton()).toBeVisible();
+      await userEvent.click(page.getByRole("button", { name: "Expand operations stage" }));
+      await expect.element(stopAllButton()).toBeVisible();
+    });
+
+    it("stays hidden while ops loads and when everything is idle", async () => {
+      const rootId = nextRootId();
+      using stub = installStub(rootId);
+      let release = () => {};
+      stub.opsHold = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      localStorage.clear();
+      await page.viewport(1440, 900);
+      await using _screen = await render(workspace(rootId));
+      expect(stopAllButton().elements()).toHaveLength(0);
+      stub.tree = idleTree(rootId);
+      stub.summary = { active: 0, activeScripts: 0 };
+      release();
+      await expect.poll(() => document.querySelector("[data-umcode-agent-tree]")).not.toBeNull();
+      expect(stopAllButton().elements()).toHaveLength(0);
+    });
+
+    it("posts the stop-all route and toasts what is left", async () => {
+      const rootId = nextRootId();
+      using stub = installStub(rootId);
+      stub.stopAllReply = {
+        status: 200,
+        body: {
+          version: 1,
+          ok: true,
+          replay: false,
+          scriptsCancelled: 1,
+          scriptsLeft: 0,
+          linkedStopping: 2,
+          overflow: false,
+        },
+      };
+      localStorage.clear();
+      await page.viewport(1440, 900);
+      await using _screen = await render(workspace(rootId));
+      await userEvent.click(stopAllButton());
+      await expect.poll(() => stub.stopAlls).toEqual([{ clientRequestId: expect.any(String) }]);
+      await expect
+        .element(page.getByText("2 linked agent(s) stop when their machine is reachable."))
+        .toBeVisible();
+    });
   });
 
   it("shows a compact all-caught-up state with Show history when no agent is live", async () => {

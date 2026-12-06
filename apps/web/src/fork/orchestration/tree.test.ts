@@ -198,7 +198,21 @@ describe("viewAgentTree", () => {
     expect(result.root?.hidden).toBe(3);
     const lead = result.root?.children[0];
     expect(lead?.hidden).toBe(1);
-    expect(result.totals).toEqual({ all: 5, active: 1, failed: 1 });
+    expect(result.totals).toEqual({ all: 5, active: 1, failed: 1, stopped: 0 });
+  });
+
+  it("keeps stopped agents under Active, counts them and leaves them out of hidden", () => {
+    const nodes = history.map((entry) =>
+      entry.threadId === "lead-done"
+        ? { ...entry, status: "interrupted" as const }
+        : entry.threadId === "mid-done"
+          ? { ...entry, status: "cancelled" as const }
+          : entry,
+    );
+    const result = view(nodes);
+    expect(keys(result.root)).toEqual(["root", "lead-live", "lead-done", "mid-done"]);
+    expect(result.root?.hidden).toBe(1);
+    expect(result.totals.stopped).toBe(2);
   });
 
   it("keeps the whole ancestor chain of a live agent under done parents", () => {
@@ -328,30 +342,43 @@ describe("viewAgentTree", () => {
     ) => view(nodes, { plan, ...over });
 
     it("keeps the old behavior without a plan", () => {
-      expect(keys(withPlan(null).root)).toEqual(["root", "live"]);
-      expect(withPlan(null).root?.hidden).toBe(6);
+      expect(keys(withPlan(null).root)).toEqual(["root", "late-cancelled", "live"]);
+      expect(withPlan(null).root?.hidden).toBe(5);
     });
 
     it("ignores an archived plan and preserves bindings when createdAt is malformed", () => {
       expect(planned(["bound"], "2026-01-01T00:00:10.000Z", "archived")).toBeNull();
       const malformed = planned(["bound"], "not a date");
       expect(malformed).toEqual({ threadIds: new Set(["bound"]), createdAt: null });
-      expect(keys(withPlan(malformed).root)).toEqual(["root", "bound", "bound-child", "live"]);
+      expect(keys(withPlan(malformed).root)).toEqual([
+        "root",
+        "bound",
+        "bound-child",
+        "late-cancelled",
+        "live",
+      ]);
       expect(activePlanScope({ plan: null, nodes: [] })).toBeNull();
       expect(activePlanScope(null)).toBeNull();
     });
 
     it("keeps completed agents bound to a plan node, under one, or started since the plan", () => {
       const result = withPlan(planned(["bound", null], "2026-01-01T00:00:10.000Z"));
-      expect(keys(result.root)).toEqual(["root", "bound", "bound-child", "late", "live"]);
-      expect(result.root?.hidden).toBe(2);
+      expect(keys(result.root)).toEqual([
+        "root",
+        "bound",
+        "bound-child",
+        "late",
+        "late-cancelled",
+        "live",
+      ]);
+      expect(result.root?.hidden).toBe(1);
       expect(result.root?.children.find((child) => child.key === "bound")?.hidden).toBe(1);
     });
 
     it("folds the previous plan's agents away once a newer plan replaces it", () => {
       const next = withPlan(planned(["live"], "2026-01-01T00:00:40.000Z"));
-      expect(keys(next.root)).toEqual(["root", "live"]);
-      expect(next.root?.hidden).toBe(6);
+      expect(keys(next.root)).toEqual(["root", "late-cancelled", "live"]);
+      expect(next.root?.hidden).toBe(5);
     });
 
     it("leaves Failed, All and search as they were", () => {
@@ -367,8 +394,8 @@ describe("viewAgentTree", () => {
 
     it("pulls in the ancestors of a kept agent and counts only what stays hidden", () => {
       const result = withPlan(planned(["bound-child"], "2026-01-01T00:01:00.000Z"));
-      expect(keys(result.root)).toEqual(["root", "bound", "bound-child", "live"]);
-      expect(result.root?.hidden).toBe(3);
+      expect(keys(result.root)).toEqual(["root", "bound", "bound-child", "late-cancelled", "live"]);
+      expect(result.root?.hidden).toBe(2);
     });
   });
 });

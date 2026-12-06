@@ -19,6 +19,7 @@ import {
   NetworkIcon,
   Rows2Icon,
   Settings2Icon,
+  SquareIcon,
   TerminalIcon,
 } from "lucide-react";
 import {
@@ -36,12 +37,13 @@ import { Input } from "~/components/ui/input";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { Sheet, SheetHeader, SheetPopup, SheetTitle } from "~/components/ui/sheet";
 import { SidebarInset } from "~/components/ui/sidebar";
+import { toastManager } from "~/components/ui/toast";
 import { Switch } from "~/components/ui/switch";
 import { type ToolCallDiffTarget, useDiffPanelStore } from "~/diffPanelStore";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { isEditableFocused } from "~/lib/editableFocus";
 import { observeResize } from "~/lib/observeResize";
-import { cn } from "~/lib/utils";
+import { cn, randomUUID } from "~/lib/utils";
 import { useQuietThreadShell } from "~/state/entities";
 import { useEnvironmentScope } from "~/state/session";
 import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "~/workspaceTitlebar";
@@ -50,7 +52,7 @@ import { BindingDialog } from "../achat/BindingDialog";
 import { useFrontsBadgeCount } from "../fronts/FrontsDrawer";
 import { frontsLiveAtomFamily } from "../fronts/liveAtom";
 import { useScriptRunsSummary } from "../workflows/ScriptRunsPanel";
-import { opsAtomFamily, rootEntryAtomFamily, saveModeOnceAtom } from "./clientAtoms";
+import { opsAtomFamily, rootEntryAtomFamily, saveModeOnceAtom, stopAllNow } from "./clientAtoms";
 import {
   chatPanesOf,
   clampSplitterRatio,
@@ -58,6 +60,7 @@ import {
   DECK_WIDE_PORTRAIT_WIDTH,
   type DeckOrientationMode,
   type DeckPrefs,
+  isActiveTreeNode,
   OPS_PANE_TABS,
   type OpsPaneTab,
   pinLatest,
@@ -239,6 +242,45 @@ export function OrchestratorWorkspace({
   const opsResult = Option.getOrUndefined(AsyncResult.value(useAtomValue(opsAtom)));
   const refreshOps = useAtomRefresh(opsAtom);
   const ops = opsResult?._tag === "Ok" ? opsResult.data : undefined;
+
+  const canOperate = useEnvironmentScope(root.environmentId, AuthOrchestrationOperateScope);
+  const [stoppingAll, setStoppingAll] = useState(false);
+  const stopAllVisible =
+    ops !== undefined &&
+    (ops.tree.some((n) => isActiveTreeNode(n) || n.activeBackground > 0) ||
+      ops.summary.activeScripts > 0 ||
+      ops.summary.active > 0);
+  const stopAll = async () => {
+    setStoppingAll(true);
+    const result = await stopAllNow({
+      rootThreadId: root.threadId,
+      clientRequestId: randomUUID(),
+    });
+    setStoppingAll(false);
+    refreshOps();
+    if (result._tag !== "Done") {
+      toastManager.add({
+        type: "error",
+        title: "Could not stop everything",
+        description: result._tag === "Failed" ? result.message : "Try again.",
+      });
+      return;
+    }
+    const { scriptsLeft, linkedStopping, overflow } = result.value;
+    const notes = [
+      ...(overflow
+        ? ["The tree was too large to check fully, so some work may keep running."]
+        : []),
+      ...(scriptsLeft !== null && scriptsLeft > 0
+        ? [`${scriptsLeft} script(s) could not be stopped.`]
+        : []),
+      ...(linkedStopping > 0
+        ? [`${linkedStopping} linked agent(s) stop when their machine is reachable.`]
+        : []),
+    ];
+    if (notes.length > 0)
+      toastManager.add({ type: "warning", title: "Stopped.", description: notes.join(" ") });
+  };
 
   const entry = useAtomValue(rootEntryAtomFamily(root.threadId));
   const rootShell = useQuietThreadShell(root);
@@ -559,6 +601,24 @@ export function OrchestratorWorkspace({
                 <span aria-hidden className="size-1.5 rounded-full bg-warning" />
                 Stopping agents…
               </span>
+            ) : null}
+
+            {stopAllVisible ? (
+              <SharedTooltipTrigger
+                render={
+                  <Button
+                    size="xs"
+                    variant="destructive-outline"
+                    disabled={!canOperate || stoppingAll}
+                    onClick={() => void stopAll()}
+                  />
+                }
+                side="bottom"
+                label="Stop the coordinator, every agent and every script"
+              >
+                <SquareIcon className="size-3.5" />
+                <span>Stop all</span>
+              </SharedTooltipTrigger>
             ) : null}
 
             {attentionCount > 0 ? (

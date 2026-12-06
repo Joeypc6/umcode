@@ -1,3 +1,4 @@
+import { useOrchestrationRootState } from "../fork/orchestration/clientAtoms";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages, plural, part as gtPart } from "gt-react";
@@ -2132,6 +2133,9 @@ export default function ChatView(props: ChatViewProps) {
     useComposerFocus(composerRef);
   const canInterruptRunningThread =
     canOperateThread && deriveCanInterruptRunningThread(activeThread !== undefined, activeRuntime);
+  const rootState = useOrchestrationRootState(
+    activeThread ? { environmentId: activeThread.environmentId, threadId: activeThread.id } : null,
+  );
   const onInterrupt = async () => {
     if (
       !activeThread ||
@@ -2140,7 +2144,10 @@ export default function ChatView(props: ChatViewProps) {
       return;
     const result = await interruptThreadTurn({
       environmentId,
-      input: { threadId: activeThread.id },
+      input: {
+        threadId: activeThread.id,
+        ...(rootState !== "plain" ? { keepDelegatedTasks: true } : {}),
+      },
     });
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);

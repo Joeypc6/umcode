@@ -42,7 +42,10 @@ import {
   type RoleGuidelinesSaveRequest,
   RoleGuidelinesPreviewResponse,
   RoleGuidelinesSaveResponse,
+  type ResumeRequest,
   RoleOrderResponse,
+  type StopAllRequest,
+  StopAllResponse,
   type RoleSaveRequest,
   RoleSaveResponse,
   type RootEntry,
@@ -554,7 +557,12 @@ export const putModeWithRetry = Effect.fn("orchestration.mode.putWithRetry")(fun
 
 export type Mutated<A> =
   | { readonly _tag: "Done"; readonly value: A; readonly retried?: true }
-  | { readonly _tag: "Stale"; readonly currentRevision: number | undefined }
+  | {
+      readonly _tag: "Stale";
+      readonly currentRevision: number | undefined;
+      readonly message?: string | undefined;
+      readonly reason?: string | undefined;
+    }
   | { readonly _tag: "Failed"; readonly message: string };
 
 const mutateAt = Effect.fn("orchestration.mutate")(
@@ -571,6 +579,9 @@ const mutateAt = Effect.fn("orchestration.mutate")(
       return {
         _tag: "Stale",
         currentRevision: Option.isSome(error) ? error.value.currentRevision : undefined,
+        ...(Option.isSome(error) && error.value.error === "conflict"
+          ? { message: error.value.message, reason: error.value.reason }
+          : {}),
       } as Mutated<S["Type"]>;
     }
     return {
@@ -623,6 +634,12 @@ export const postFlagDismissAt = (url: string) =>
 
 export const postAgentCancelAt = (url: string) =>
   mutateAt(HttpClientRequest.post(url), RoleOrderResponse);
+
+export const postStopAllAt = (url: string, body: StopAllRequest) =>
+  mutateAt(withBody(HttpClientRequest.post(url), body), StopAllResponse);
+
+export const postMemberResumeAt = (url: string, body: ResumeRequest) =>
+  mutateAt(withBody(HttpClientRequest.post(url), body), RoleOrderResponse);
 
 export type PlanMutation<A> =
   | { readonly _tag: "Done"; readonly value: A }

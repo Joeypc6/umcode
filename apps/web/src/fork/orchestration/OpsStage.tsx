@@ -286,7 +286,6 @@ export function OpsStage({
             onOpenPanes={onOpenPanes}
             onOpenScripts={() => onSelectTab("scripts")}
             onFocusAsker={onFocusAsker}
-            onOpenUtilityDrawer={onOpenUtilityDrawer}
             onRefreshOps={onRefreshOps}
           />
         )

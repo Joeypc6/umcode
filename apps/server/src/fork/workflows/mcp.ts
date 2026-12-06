@@ -24,6 +24,8 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import { providerRuntimeMode } from "../../orchestration-v2/RuntimePolicy.ts";
 import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import * as Workflows from "../../workflows/Workflows.ts";
+import { barrierOver } from "../orchestration/barrier.ts";
+import { linkOf } from "../orchestration/context.ts";
 import { requireMember, requireScriptCaller } from "../orchestration/gate.ts";
 import { OrchStore, storeLayer as orchStoreLayer } from "../orchestration/store.ts";
 import { orchestrationScriptCallers } from "../orchestration/visibility.ts";
@@ -275,7 +277,13 @@ const handleRun = Effect.fn("forkWorkflows.handleRun")(function* (
   };
   const started = yield* whileAdmitting(
     startKey,
+    payload.callerThreadId,
     Effect.gen(function* () {
+      if (barrierOver(payload.callerThreadId) !== undefined) {
+        return yield* invalid(
+          `${linkOf(payload.callerThreadId)} is being stopped; the script was not started.`,
+        );
+      }
       yield* store
         .admit({
           startKey,

@@ -1,3 +1,4 @@
+import { useOrchestrationRootState } from "../../fork/orchestration/clientAtoms";
 import { msg, useGT, useMessages } from "gt-react";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
@@ -436,6 +437,9 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     pendingBackgroundTasks,
     useDeadlinePassed(backgroundWorkStop?.retryAt ?? null),
   );
+  const rootState = useOrchestrationRootState(
+    activeThread ? { environmentId, threadId: activeThread.id } : null,
+  );
   const handleStopBackgroundWork = async () => {
     if (
       isStoppingBackgroundWork ||
@@ -451,7 +455,10 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     setBackgroundWorkStops((current) => ({ ...current, [request.threadKey]: request }));
     const result = await interruptThreadTurn({
       environmentId,
-      input: { threadId: activeThread.id },
+      input: {
+        threadId: activeThread.id,
+        ...(rootState !== "plain" ? { keepDelegatedTasks: true } : {}),
+      },
     });
     setBackgroundWorkStops((current) =>
       current[request.threadKey] !== request

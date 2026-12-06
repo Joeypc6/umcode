@@ -24,6 +24,8 @@ import {
   parseJson,
   splitAttemptKey,
 } from "./names.ts";
+import { barrierOver } from "../orchestration/barrier.ts";
+import { cachedMembership } from "../orchestration/membershipCache.ts";
 import { runWorkflowScript } from "./realm.ts";
 import {
   awaitScriptHooks,
@@ -87,19 +89,45 @@ const kickers = new Set<(startKey: string) => Effect.Effect<void>>();
 export const kickDrivers = (startKey: string): Effect.Effect<void> =>
   Effect.forEach([...kickers], (kick) => kick(startKey), { discard: true });
 
-const admitting = new Set<string>();
+const admitting = new Map<string, string>();
+let admissionWaiters: Array<() => void> = [];
 
 const isAdmitting = (startKey: string): boolean => admitting.has(startKey);
 
 export const whileAdmitting = <A, E, R>(
   startKey: string,
+  callerThreadId: string,
   body: Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E, R> =>
   Effect.acquireUseRelease(
-    Effect.sync(() => void admitting.add(startKey)),
+    Effect.sync(() => void admitting.set(startKey, callerThreadId)),
     () => body,
-    () => Effect.sync(() => void admitting.delete(startKey)),
+    () =>
+      Effect.sync(() => {
+        admitting.delete(startKey);
+        const waiting = admissionWaiters;
+        admissionWaiters = [];
+        for (const resume of waiting) resume();
+      }),
   );
+
+/** Waits until no script start by a caller in this root's tree is in flight. */
+export const awaitAdmissionsDrained = (rootThreadId: string): Effect.Effect<void> => {
+  const inTree = (caller: string) =>
+    caller === rootThreadId || cachedMembership(caller)?.rootThreadId === rootThreadId;
+  const drained: Effect.Effect<void> = Effect.suspend(() =>
+    [...admitting.values()].some(inTree)
+      ? Effect.callback<void>((resume) => {
+          const wake = () => resume(Effect.void);
+          admissionWaiters.push(wake);
+          return Effect.sync(
+            () => void (admissionWaiters = admissionWaiters.filter((waiter) => waiter !== wake)),
+          );
+        }).pipe(Effect.andThen(drained))
+      : Effect.void,
+  );
+  return drained;
+};
 
 export interface DriverEnv {
   readonly store: WorkflowsJobStore["Service"];
@@ -1604,16 +1632,31 @@ export const makeDriver = (env: DriverEnv) => {
     if (job === null || job.state === "ended") return;
     if (job.state === "admitted" && isAdmitting(startKey)) return;
     if (job.state === "admitted" || job.state === "running") {
-      const started = yield* startScript(job);
-      if (Result.isFailure(started)) {
-        yield* Effect.logError("A workflow script could not be started.", {
-          startKey,
-          message: started.failure.message,
-        });
-        if (job.state === "admitted") yield* db(store.refused(startKey));
-        return;
-      }
-      if (job.state === "admitted") yield* db(store.started(startKey, started.success.runId));
+      const admittedJob = job;
+      const proceeded = yield* whileAdmitting(
+        startKey,
+        admittedJob.callerThreadId,
+        Effect.gen(function* () {
+          if (barrierOver(admittedJob.callerThreadId) !== undefined) {
+            if (admittedJob.state === "admitted") yield* db(store.refused(startKey));
+            return false;
+          }
+          const started = yield* startScript(admittedJob);
+          if (Result.isFailure(started)) {
+            yield* Effect.logError("A workflow script could not be started.", {
+              startKey,
+              message: started.failure.message,
+            });
+            if (admittedJob.state === "admitted") yield* db(store.refused(startKey));
+            return false;
+          }
+          if (admittedJob.state === "admitted") {
+            yield* db(store.started(startKey, started.success.runId));
+          }
+          return true;
+        }),
+      );
+      if (!proceeded) return;
       job = yield* db(store.job(startKey));
       if (job === null) return;
     }

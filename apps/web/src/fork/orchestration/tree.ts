@@ -1,4 +1,4 @@
-import { isActiveTreeNode } from "./deckState";
+import { isActiveTreeNode, isStoppedTreeNode } from "./deckState";
 import { needsOwnerInput } from "./questionsLogic";
 import type { TreeNode } from "./wire";
 
@@ -145,6 +145,7 @@ export interface AgentTreeTotals {
   readonly all: number;
   readonly active: number;
   readonly failed: number;
+  readonly stopped: number;
 }
 
 export interface AgentTreeView {
@@ -219,7 +220,8 @@ export function viewAgentTree(
     (entry): entry is Extract<ForestNode, { kind: "thread" }> =>
       entry.kind === "thread" && entry.node.threadId === rootThreadId,
   );
-  if (rootEntry === undefined) return { root: null, totals: { all: 0, active: 0, failed: 0 } };
+  if (rootEntry === undefined)
+    return { root: null, totals: { all: 0, active: 0, failed: 0, stopped: 0 } };
   const top: ReadonlyArray<ForestNode> = [
     ...rootEntry.children,
     ...forest.filter((entry) => entry !== rootEntry),
@@ -237,18 +239,20 @@ export function viewAgentTree(
       : options.filter === "all" ||
         (options.filter === "active"
           ? isActiveTreeNode(node) ||
+            isStoppedTreeNode(node) ||
             needsAttention(node) ||
             node.flags.length > 0 ||
             planDone(node, underPlan)
           : isFailedNode(node));
 
-  const totals = { all: 0, active: 0, failed: 0 };
+  const totals = { all: 0, active: 0, failed: 0, stopped: 0 };
   const tally = (entries: ReadonlyArray<ForestNode>) => {
     for (const entry of entries) {
       if (entry.kind === "thread") {
         totals.all += 1;
         if (isActiveTreeNode(entry.node)) totals.active += 1;
         if (isFailedNode(entry.node)) totals.failed += 1;
+        if (isStoppedTreeNode(entry.node)) totals.stopped += 1;
       }
       tally(entry.children);
     }

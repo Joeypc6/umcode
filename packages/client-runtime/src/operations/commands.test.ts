@@ -81,6 +81,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   readonly projection?: OrchestrationV2ThreadProjection;
   readonly projectionRequests?: ThreadId[];
   readonly advertiseThreadStop?: boolean;
+  readonly advertiseKeepDelegatedCompletions?: boolean;
 }) {
   const client = {
     [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
@@ -129,6 +130,9 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
         capabilities: {
           repositoryIdentity: true,
           ...(input.advertiseThreadStop === true ? { threadStop: true } : {}),
+          ...(input.advertiseKeepDelegatedCompletions === true
+            ? { threadStopKeepDelegatedCompletions: true }
+            : {}),
         },
       },
     } as never),
@@ -1034,6 +1038,99 @@ describe("V2 environment commands", () => {
           type: "thread.stop",
           commandId: "stop-outside-history-window",
           threadId: v2ThreadId,
+        },
+      ]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect(
+    "stops only the root turn with thread.stop when the server keeps delegated results",
+    () =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const supervisor = yield* makeSupervisor({
+          commands,
+          projects: [],
+          advertiseThreadStop: true,
+          advertiseKeepDelegatedCompletions: true,
+        });
+        yield* interruptThreadTurn({
+          commandId: CommandId.make("keep-stop"),
+          threadId: v2ThreadId,
+          keepDelegatedTasks: true,
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+        yield* interruptThreadTurn({
+          commandId: CommandId.make("keep-stop-run"),
+          threadId: v2ThreadId,
+          runId: RunId.make("run-keep"),
+          keepDelegatedTasks: true,
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+        expect(commands).toEqual([
+          {
+            type: "thread.stop",
+            commandId: "keep-stop",
+            threadId: v2ThreadId,
+            stopDelegatedTasks: false,
+            keepDelegatedCompletions: true,
+          },
+          {
+            type: "thread.stop",
+            commandId: "keep-stop-run",
+            threadId: v2ThreadId,
+            stopDelegatedTasks: false,
+            keepDelegatedCompletions: true,
+            expectedRunId: "run-keep",
+          },
+        ]);
+      }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect.each([
+    { name: "threadStop only", advertiseThreadStop: true },
+    { name: "neither capability", advertiseThreadStop: false },
+  ])("falls back to run.interrupt without hold on $name", ({ advertiseThreadStop }) =>
+    Effect.gen(function* () {
+      const runId = RunId.make("run-live");
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({
+        commands,
+        projects: [],
+        advertiseThreadStop,
+        projection: {
+          ...v2Projection,
+          runs: [
+            {
+              id: runId,
+              threadId: v2ThreadId,
+              ordinal: 1,
+              providerInstanceId: v2Projection.thread.providerInstanceId,
+              modelSelection: v2Projection.thread.modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make("message-live"),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "running",
+              requestedAt: v2Now,
+              startedAt: v2Now,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          ],
+        },
+      });
+      yield* interruptThreadTurn({
+        commandId: CommandId.make("keep-fallback"),
+        threadId: v2ThreadId,
+        keepDelegatedTasks: true,
+      }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+      expect(commands).toEqual([
+        {
+          type: "run.interrupt",
+          commandId: "keep-fallback",
+          threadId: v2ThreadId,
+          runId,
+          holdQueue: false,
         },
       ]);
     }).pipe(Effect.provide(layerTestRandom)),

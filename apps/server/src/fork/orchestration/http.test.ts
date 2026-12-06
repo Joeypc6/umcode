@@ -1707,3 +1707,156 @@ it.live("answers 409 and stops nothing when the live task already finished", () 
     ),
   );
 });
+
+const stopAllUrl = (threadId: string) => `/api/fork/orchestration/threads/${threadId}/stop-all`;
+const resumeUrl = (threadId: string, memberId: string) =>
+  `/api/fork/orchestration/threads/${threadId}/members/${memberId}/resume`;
+
+it.live("stops everything under a root once per request id and lowers the barrier", () => {
+  const fake = world();
+  return run(fake, (client) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* seedMember(store, "thread-kid", ROOT, ROOT, 1, "task-kid");
+      const first = yield* post(client, stopAllUrl(ROOT), { clientRequestId: "stop-1" });
+      expect(first).toMatchObject({
+        status: 200,
+        body: { ok: true, replay: false, overflow: false, scriptsCancelled: 0, scriptsLeft: 0 },
+      });
+      expect(fake.dispatched).toEqual([
+        expect.objectContaining({ type: "thread.stop", threadId: ROOT, stopDelegatedTasks: false }),
+      ]);
+      expect(fake.stoppedTasks).toEqual([ROOT]);
+      expect(barrierOver(ROOT)).toBeUndefined();
+      const again = yield* post(client, stopAllUrl(ROOT), { clientRequestId: "stop-1" });
+      expect(again.body).toMatchObject({ replay: true, scriptsCancelled: 0 });
+      expect(fake.dispatched).toHaveLength(1);
+      const fresh = yield* post(client, stopAllUrl(ROOT), { clientRequestId: "stop-2" });
+      expect(fresh.body.replay).toBe(false);
+      expect(fake.dispatched).toHaveLength(2);
+    }),
+  );
+});
+
+it.live("retries a failed Stop all under the same request id instead of replaying it", () => {
+  const fake = world();
+  fake.dispatchFailures = 1;
+  return run(fake, (client) =>
+    Effect.gen(function* () {
+      const failed = yield* post(client, stopAllUrl(ROOT), { clientRequestId: "stop-1" });
+      expect(failed.status).toBeGreaterThanOrEqual(500);
+      expect(barrierOver(ROOT)).toBeUndefined();
+      const retried = yield* post(client, stopAllUrl(ROOT), { clientRequestId: "stop-1" });
+      expect(retried).toMatchObject({ status: 200, body: { ok: true, replay: false } });
+    }),
+  );
+});
+
+it.live("needs the operate scope and a root thread for Stop all", () => {
+  const fake = world();
+  return run(
+    fake,
+    (client) =>
+      Effect.gen(function* () {
+        expect((yield* post(client, stopAllUrl(ROOT), { clientRequestId: "a" })).status).toBe(403);
+        expect(fake.dispatched).toEqual([]);
+      }),
+    [AuthOrchestrationReadScope],
+  ).pipe(
+    Effect.andThen(
+      run(fake, (client) =>
+        Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* seedMember(store, "thread-kid", ROOT, ROOT, 1, "task-kid");
+          expect(
+            (yield* post(client, stopAllUrl("thread-kid"), { clientRequestId: "a" })).status,
+          ).toBe(404);
+          expect(
+            (yield* post(client, stopAllUrl("thread-plain"), { clientRequestId: "a" })).status,
+          ).toBe(404);
+          expect(fake.dispatched).toEqual([]);
+        }),
+      ),
+    ),
+  );
+});
+
+const interruptedRun = {
+  id: "run-1",
+  status: "interrupted",
+  startedAt: "2026-12-01T00:00:00.000Z",
+  endedAt: "2026-12-01T00:01:00.000Z",
+  createdAt: "2026-12-01T00:00:00.000Z",
+};
+
+it.live("resumes a stopped member with T3's manual continuation, once per request id", () => {
+  const fake = world();
+  fake.records.set("thread-kid", { runs: [interruptedRun] });
+  return run(fake, (client) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* seedMember(store, "thread-kid", ROOT, ROOT, 1, "task-kid");
+      const resumed = yield* post(client, resumeUrl(ROOT, "thread-kid"), {
+        clientRequestId: "r-1",
+      });
+      expect(resumed).toMatchObject({ status: 200, body: { ok: true } });
+      expect(fake.dispatched).toEqual([
+        expect.objectContaining({
+          type: "message.dispatch",
+          threadId: "thread-kid",
+          commandId: "command:umcode-orch:resume:thread-kid:r-1",
+          creationSource: "web",
+          manualContinuationOfRunId: "run-1",
+          text: "Continue where you left off.",
+          dispatchMode: { type: "start_immediately" },
+        }),
+      ]);
+    }),
+  );
+});
+
+it.live(
+  "refuses to resume a running member, a waiting member and one with nothing to resume",
+  () => {
+    const fake = world();
+    fake.child(ROOT, "thread-busy", "task-busy");
+    fake.child(ROOT, "thread-asking", "task-asking");
+    fake.records.set("thread-busy", { runs: [{ ...interruptedRun, status: "running" }] });
+    fake.records.set("thread-asking", {
+      runs: [interruptedRun],
+      runtimeRequests: [{ status: "pending" }],
+    });
+    return run(fake, (client) =>
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* seedMember(store, "thread-kid", ROOT, ROOT, 1, "task-kid");
+        yield* seedMember(store, "thread-busy", ROOT, ROOT, 1, "task-busy");
+        yield* seedMember(store, "thread-asking", ROOT, ROOT, 1, "task-asking");
+        const reasonOf = (member: string) =>
+          post(client, resumeUrl(ROOT, member), { clientRequestId: "r-1" }).pipe(
+            Effect.map((reply) => [reply.status, reply.body.reason] as const),
+          );
+        expect(yield* reasonOf("thread-busy")).toEqual([409, "already_running"]);
+        expect(yield* reasonOf("thread-asking")).toEqual([409, "pending_request"]);
+        expect(yield* reasonOf("thread-kid")).toEqual([409, "not_resumable"]);
+        expect(fake.dispatched).toEqual([]);
+      }),
+    );
+  },
+);
+
+it.live("answers 404 when resuming an unknown, foreign or non-root-scoped member", () => {
+  const fake = world();
+  return run(fake, (client) =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* seedMember(store, "thread-kid", ROOT, ROOT, 1, "task-kid");
+      yield* seedMember(store, "thread-foreign", "other-root", "other-root", 1, "task-foreign");
+      const body = { clientRequestId: "r-1" };
+      expect((yield* post(client, resumeUrl(ROOT, "thread-missing"), body)).status).toBe(404);
+      expect((yield* post(client, resumeUrl(ROOT, "thread-foreign"), body)).status).toBe(404);
+      expect((yield* post(client, resumeUrl("thread-kid", "thread-kid"), body)).status).toBe(404);
+      expect(fake.dispatched).toEqual([]);
+    }),
+  );
+});
