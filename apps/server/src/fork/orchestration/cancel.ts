@@ -1229,14 +1229,14 @@ export const forkCancelTask = Effect.fn("OrchCancel.cancel")(function* (
 
 const OWNER_NAMESPACE = "umcode-orch-owner";
 
-/** Stops a member's task on the root's behalf, so an owner click cascades through the same plan as `task_cancel`. */
-export const cancelTaskAsRoot = Effect.fn("OrchCancel.cancelAsRoot")(function* (
-  rootThreadId: string,
+/** Stops a task as `callerThreadId` would with `task_cancel` (its owner or an ancestor), through the same plan. */
+export const cancelTaskAsThread = Effect.fn("OrchCancel.cancelAsThread")(function* (
+  callerThreadId: string,
   input: OrchestratorMcpTaskCancelInput,
 ) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const shell = yield* threads
-    .getThreadShell(ThreadId.make(rootThreadId))
+    .getThreadShell(ThreadId.make(callerThreadId))
     .pipe(Effect.mapError(unexpected));
   const run = cancelRunner;
   const environmentId = environmentIdOf();
@@ -1248,7 +1248,7 @@ export const cancelTaskAsRoot = Effect.fn("OrchCancel.cancelAsRoot")(function* (
     environmentId: EnvironmentId.make(environmentId),
     requestNamespace: OWNER_NAMESPACE,
     thread: {
-      threadId: ThreadId.make(rootThreadId),
+      threadId: ThreadId.make(callerThreadId),
       providerSessionId: OWNER_NAMESPACE,
       providerInstanceId: shell.providerInstanceId,
     },

@@ -12,6 +12,7 @@ import {
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
+  RunId,
   RuntimeRequestId,
   ScheduledTaskId,
   ThreadId,
@@ -827,6 +828,32 @@ it.effect.each(["thread.stop", "run.interrupt"] as const)(
         [true, true],
       );
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("thread.stop with expectedRunId stops that run and leaves any other run running", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = ThreadId.make("thread:stop-expected-run");
+    yield* createWatchingThread(threadId, 7);
+    yield* send(threadId, "active", "start_immediately");
+    const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+    const before = yield* threadState(threadId);
+    assert.deepEqual(before.runs, [run.status]);
+    yield* orchestrator.dispatch({
+      type: "thread.stop",
+      commandId: CommandId.make("stop:expected-run:replacement"),
+      threadId,
+      expectedRunId: RunId.make("run:replacement"),
+    });
+    assert.deepEqual(yield* threadState(threadId), before);
+    yield* orchestrator.dispatch({
+      type: "thread.stop",
+      commandId: CommandId.make("stop:expected-run:match"),
+      threadId,
+      expectedRunId: run.id,
+    });
+    assert.notDeepEqual((yield* threadState(threadId)).runs, before.runs);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("a message the user sends after Stop releases the held queue; an agent's does not", () =>

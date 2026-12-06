@@ -15405,6 +15405,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
     if (projection.thread.deletedAt !== null) return undefined;
+    // Read under the thread lock, so a replacement turn is never taken for the run Stop was asked for.
+    if (
+      command.expectedRunId !== undefined &&
+      !projection.runs.some((run) => run.id === command.expectedRunId && isActiveRun(run))
+    ) {
+      return undefined;
+    }
     // Queued after the interrupt, since a thread's effects run in order.
     const stopDelegatedTasks =
       command.stopDelegatedTasks === false ||
@@ -17680,7 +17687,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (command.type !== "thread.stop") return dispatch;
     return dispatch.pipe(
       Effect.tap((result) =>
-        result.replayed ? Effect.void : worktreeSetupTracker.stopWorkspaceRetries(command.threadId),
+        // A Stop for a run that is gone changed nothing, so a replacement turn keeps its retries.
+        result.replayed || (command.expectedRunId !== undefined && result.storedEvents.length === 0)
+          ? Effect.void
+          : worktreeSetupTracker.stopWorkspaceRetries(command.threadId),
       ),
       Effect.uninterruptible,
     );

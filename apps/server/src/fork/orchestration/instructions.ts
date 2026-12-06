@@ -245,9 +245,15 @@ export const promotionStoppedNote = (input: {
   const count =
     input.agents.length + input.natives.length + input.linked.length + input.scripts.length;
   const head = [
-    `[Umcode] Orchestration Mode is on. I stopped ${
-      input.rootStopped ? "this thread and " : ""
-    }the ${count} agents running under ${input.rootStopped ? "it" : "this thread"}:`,
+    count === 0
+      ? `[Umcode] Orchestration Mode is on. ${
+          input.rootStopped
+            ? "I stopped this thread."
+            : "I could not confirm that any agent stopped."
+        }`
+      : `[Umcode] Orchestration Mode is on. I stopped ${
+          input.rootStopped ? "this thread and " : ""
+        }the ${count} agents running under ${input.rootStopped ? "it" : "this thread"}:`,
   ];
   const lines = [
     ...input.agents.map(

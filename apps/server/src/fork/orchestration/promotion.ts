@@ -2,6 +2,7 @@ import {
   CommandId,
   isOrchestrationV2WorkActive,
   NodeId,
+  RunId,
   ThreadId,
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
@@ -21,7 +22,7 @@ import * as Workflows from "../../workflows/Workflows.ts";
 import { WorkflowsJobStore } from "../workflows/store.ts";
 import { lowerBarrier, raiseBarrier } from "./admission.ts";
 import * as Bus from "./bus.ts";
-import { cancelTaskAsRoot, collect } from "./cancel.ts";
+import { cancelTaskAsThread, collect } from "./cancel.ts";
 import { linkOf, resetPassivePromotionNotes, setPassivePromotionNote } from "./context.ts";
 import { PROMOTION_NOTE_KEY, promotionPassiveNote, promotionStoppedNote } from "./instructions.ts";
 import { deliver } from "./outbox.ts";
@@ -209,6 +210,13 @@ const activeRunIdOf = Effect.fn("OrchPromotion.activeRunId")(function* (threadId
 /** Stops that failed or have not settled, keyed by item so a retry or a later check never lists one twice. */
 type StillStopping = Map<string, string>;
 
+const threadKey = (threadId: string) => `thread:${threadId}`;
+const linkedKey = (taskId: string) => `linked:${taskId}`;
+const workflowKey = (subagentId: string) => `workflow:${subagentId}`;
+const nativeKey = (subagentId: string) => `native:${subagentId}`;
+const scriptKey = (runId: string) => `script:${runId}`;
+const oneLineTitle = (title: string) => title.replace(/\s+/g, " ").trim().slice(0, 60);
+
 const stopEverything = Effect.fn("OrchPromotion.stop")(function* (
   row: PromotionRow,
   snapshot: PromotionSnapshot,
@@ -219,7 +227,7 @@ const stopEverything = Effect.fn("OrchPromotion.stop")(function* (
   const failed = (key: string, label: string, what: string) => (error: unknown) =>
     warn(what)(error).pipe(Effect.andThen(Effect.sync(() => void still.set(key, label))));
   for (const script of snapshot.scripts) {
-    const key = `script:${script.runId}`;
+    const key = scriptKey(script.runId);
     const label = `script run ${script.runId}`;
     yield* workflows === undefined
       ? Effect.sync(() => void still.set(key, label))
@@ -231,7 +239,7 @@ const stopEverything = Effect.fn("OrchPromotion.stop")(function* (
     taskActive(ownerThreadId, taskId).pipe(
       Effect.flatMap((active) =>
         active
-          ? cancelTaskAsRoot(row.rootThreadId, {
+          ? cancelTaskAsThread(ownerThreadId, {
               taskId: NodeId.make(taskId),
               reason: STOP_REASON,
             }).pipe(
@@ -251,55 +259,48 @@ const stopEverything = Effect.fn("OrchPromotion.stop")(function* (
       ),
       Effect.catch(failed(key, label, `could not read task ${taskId}`)),
     );
-  const rootId = ThreadId.make(row.rootThreadId);
-  const stopCommandId = CommandId.make(row.stopCommandId);
-  const receipt = yield* threads.hasReceipt(stopCommandId);
-  const current = receipt
-    ? null
-    : yield* activeRunIdOf(row.rootThreadId).pipe(Effect.orElseSucceed(() => undefined));
-  const rootStillRunning =
-    receipt || (snapshot.rootRunId !== null && current === snapshot.rootRunId);
   let rootStopped = false;
-  if (rootStillRunning) {
-    const key = `thread:${row.rootThreadId}`;
-    const label = linkOf(row.rootThreadId);
+  if (snapshot.rootRunId !== null) {
+    const expectedRunId = RunId.make(snapshot.rootRunId);
+    const stopCommandId = CommandId.make(row.stopCommandId);
+    const receipt = yield* threads.hasReceipt(stopCommandId);
+    const before = yield* activeRunIdOf(row.rootThreadId).pipe(Effect.orElseSucceed(() => null));
     yield* threads
       .dispatch({
         type: "thread.stop",
         commandId: stopCommandId,
-        threadId: rootId,
+        threadId: ThreadId.make(row.rootThreadId),
         reason: STOP_REASON,
+        expectedRunId,
+        stopDelegatedTasks: false,
       })
       .pipe(
-        Effect.map(() => void (rootStopped = true)),
-        Effect.catch(failed(key, label, "could not stop the thread")),
+        Effect.map(() => void (rootStopped = receipt || before === snapshot.rootRunId)),
+        Effect.catch(
+          failed(
+            threadKey(row.rootThreadId),
+            linkOf(row.rootThreadId),
+            "could not stop the thread",
+          ),
+        ),
       );
-    for (const linked of snapshot.linked) {
-      yield* stopTask(
-        linked.taskId,
-        linked.ownerThreadId,
-        `linked:${linked.taskId}`,
-        `linked task ${linked.taskId}`,
-      );
-    }
-  } else {
-    for (const agent of snapshot.agents) {
-      if (agent.taskId === null) continue;
-      yield* stopTask(
-        agent.taskId,
-        agent.ownerThreadId,
-        `thread:${agent.threadId}`,
-        linkOf(agent.threadId),
-      );
-    }
-    for (const linked of snapshot.linked) {
-      yield* stopTask(
-        linked.taskId,
-        linked.ownerThreadId,
-        `linked:${linked.taskId}`,
-        `linked task ${linked.taskId}`,
-      );
-    }
+  }
+  for (const agent of snapshot.agents) {
+    if (agent.taskId === null) continue;
+    yield* stopTask(
+      agent.taskId,
+      agent.ownerThreadId,
+      threadKey(agent.threadId),
+      linkOf(agent.threadId),
+    );
+  }
+  for (const linked of snapshot.linked) {
+    yield* stopTask(
+      linked.taskId,
+      linked.ownerThreadId,
+      linkedKey(linked.taskId),
+      `linked task ${linked.taskId}`,
+    );
   }
   for (const native of snapshot.natives) {
     if (!native.isWorkflow) continue;
@@ -311,8 +312,8 @@ const stopEverything = Effect.fn("OrchPromotion.stop")(function* (
       .pipe(
         Effect.catch(
           failed(
-            `workflow:${native.subagentId}`,
-            `workflow "${native.title}"`,
+            workflowKey(native.subagentId),
+            `workflow "${oneLineTitle(native.title)}"`,
             `could not stop workflow ${native.subagentId}`,
           ),
         ),
@@ -353,15 +354,21 @@ const verifyStopped = Effect.fn("OrchPromotion.verify")(function* (
 ) {
   const jobs = Option.getOrUndefined(yield* Effect.serviceOption(WorkflowsJobStore));
   for (const native of snapshot.natives) {
-    const key = `workflow:${native.subagentId}`;
-    if (!native.isWorkflow || still.has(key)) continue;
+    const key = native.isWorkflow ? workflowKey(native.subagentId) : nativeKey(native.subagentId);
+    if (still.has(key)) continue;
     const active = yield* taskActive(native.ownerThreadId, native.subagentId).pipe(
       Effect.orElseSucceed(() => true),
     );
-    if (active) still.set(key, `workflow "${native.title}"`);
+    if (active) {
+      const title = oneLineTitle(native.title);
+      still.set(
+        key,
+        native.isWorkflow ? `workflow "${title}"` : `native ${native.driver} "${title}"`,
+      );
+    }
   }
   for (const linked of snapshot.linked) {
-    const key = `linked:${linked.taskId}`;
+    const key = linkedKey(linked.taskId);
     if (still.has(key)) continue;
     const active = yield* taskActive(linked.ownerThreadId, linked.taskId).pipe(
       Effect.orElseSucceed(() => true),
@@ -370,7 +377,7 @@ const verifyStopped = Effect.fn("OrchPromotion.verify")(function* (
   }
   if (jobs === undefined) return;
   for (const script of snapshot.scripts) {
-    const key = `script:${script.runId}`;
+    const key = scriptKey(script.runId);
     if (still.has(key)) continue;
     const job = yield* jobs.jobByRun(script.runId).pipe(Effect.orElseSucceed(() => undefined));
     if (job === undefined || (job !== null && job.state !== "ended")) {
@@ -426,17 +433,24 @@ const settleRoot = Effect.fn("OrchPromotion.settleRoot")(function* (row: Promoti
     ...(rootStopped ? [row.rootThreadId] : []),
     ...snapshot.agents.map((agent) => agent.threadId),
   ]);
-  for (const threadId of unsettled) still.set(`thread:${threadId}`, linkOf(threadId));
+  for (const threadId of unsettled) still.set(threadKey(threadId), linkOf(threadId));
   yield* verifyStopped(snapshot, still);
+  const settledOnly = <T>(items: ReadonlyArray<T>, key: (item: T) => string) =>
+    items.filter((item) => !still.has(key(item)));
   const text = promotionStoppedNote({
-    rootStopped,
-    agents: snapshot.agents.map((agent) => ({ ...agent, link: linkOf(agent.threadId) })),
-    natives: snapshot.natives,
-    linked: snapshot.linked.map((entry) => ({
+    rootStopped: rootStopped && !still.has(threadKey(row.rootThreadId)),
+    agents: settledOnly(snapshot.agents, (agent) => threadKey(agent.threadId)).map((agent) => ({
+      ...agent,
+      link: linkOf(agent.threadId),
+    })),
+    natives: settledOnly(snapshot.natives, (native) =>
+      native.isWorkflow ? workflowKey(native.subagentId) : nativeKey(native.subagentId),
+    ),
+    linked: settledOnly(snapshot.linked, (entry) => linkedKey(entry.taskId)).map((entry) => ({
       taskId: entry.taskId,
       ownerLink: linkOf(entry.ownerThreadId),
     })),
-    scripts: snapshot.scripts,
+    scripts: settledOnly(snapshot.scripts, (script) => scriptKey(script.runId)),
     stillStopping: [...still.values()],
     settleSeconds: SETTLE_SECONDS,
   });
@@ -477,10 +491,16 @@ export const runPromotion = Effect.fn("OrchPromotion.run")(function* (rootThread
 });
 
 const runStarted = (
-  run: { readonly status: string; readonly requestedAt: DateTime.DateTime },
+  run: {
+    readonly status: string;
+    readonly requestedAt: DateTime.DateTime;
+    readonly startedAt: DateTime.DateTime | null;
+  },
   since: string,
 ): boolean =>
-  STARTED.has(run.status) && DateTime.toEpochMillis(run.requestedAt) >= Date.parse(since);
+  STARTED.has(run.status) &&
+  run.startedAt !== null &&
+  DateTime.toEpochMillis(run.requestedAt) >= Date.parse(since);
 
 const startedAfter = (event: OrchestrationV2DomainEvent): string | undefined => {
   if (event.type !== "run.updated" && event.type !== "run.created") return undefined;

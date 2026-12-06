@@ -35,7 +35,7 @@ import { ACHAT_IDENTITY_PATTERN } from "../achat/wire.ts";
 import { publicNotifyError } from "../fronts/notify.ts";
 import { WorkflowsJobStore, storeLayer as workflowsStoreLayer } from "../workflows/store.ts";
 import * as Bus from "./bus.ts";
-import { cancelTaskAsRoot } from "./cancel.ts";
+import { cancelTaskAsThread } from "./cancel.ts";
 import { computeHolds } from "./holds.ts";
 import { daemonsLayer } from "./mcp.ts";
 import { deliver } from "./outbox.ts";
@@ -904,7 +904,7 @@ const agentCancelRoute = (services: Services) =>
             fail(404, "member_not_found", "That agent is not in this tree."),
           );
         }
-        yield* cancelTaskAsRoot(root, {
+        yield* cancelTaskAsThread(root, {
           taskId: NodeId.make(taskId),
           reason: "stopped by the owner from the orchestrator tree",
         }).pipe(
