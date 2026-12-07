@@ -1,4 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import { toServerClock } from "@t3tools/client-runtime/clock";
 import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
 import {
   ChevronDownIcon,
@@ -145,29 +146,34 @@ export function AgentTreeTab({
 
   const searching = query.trim().length > 0;
   const readClock = (expiry: number | null) => ({
+    environmentId: root.environmentId,
     tree,
     filter,
     searching,
     expiry,
-    nowMs: Date.now(),
+    clientNowMs: Date.now(),
+    offsetMs: toServerClock(root.environmentId, 0),
   });
   const [clock, setClock] = useState(() => readClock(null));
-  const nextExpiry =
-    filter === "active" && !searching ? nextRecentlyEndedExpiryMs(tree, clock.nowMs) : null;
-  const expired = useDeadlinePassed(nextExpiry);
+  const serverNowMs = clock.clientNowMs + clock.offsetMs;
+  const nextServerExpiry =
+    filter === "active" && !searching ? nextRecentlyEndedExpiryMs(tree, serverNowMs) : null;
+  const nextDeadline = nextServerExpiry === null ? null : nextServerExpiry - clock.offsetMs;
+  const expired = useDeadlinePassed(nextDeadline);
   if (
+    clock.environmentId !== root.environmentId ||
     clock.tree !== tree ||
     clock.filter !== filter ||
     clock.searching !== searching ||
-    (expired && clock.expiry !== nextExpiry)
+    (expired && clock.expiry !== nextDeadline)
   ) {
-    setClock(() => readClock(expired ? nextExpiry : null));
+    setClock(() => readClock(expired ? nextDeadline : null));
   }
   const view = viewAgentTree(buildForest(tree), root.threadId, {
     filter,
     query,
     expanded,
-    nowMs: clock.nowMs,
+    nowMs: serverNowMs,
   });
   const layout = layoutAgentTree(view.root, searching ? new Set() : collapsed);
   const liveRoot = view.root;

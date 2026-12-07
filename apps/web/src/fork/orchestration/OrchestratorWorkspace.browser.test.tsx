@@ -725,10 +725,11 @@ describe("OrchestratorWorkspace", () => {
     expect(pill()).toBe("+5 done");
     expect(page.getByRole("button", { name: "Active 1" }).elements()).toHaveLength(1);
 
-    await clickElement(page.getByRole("button", { name: "All (6)" }).element());
-    expect(card("old-stopped")).not.toBeNull();
+    vi.useRealTimers();
+    await userEvent.click(page.getByRole("button", { name: "All (6)" }));
+    await expect.poll(() => card("old-stopped")).not.toBeNull();
     expect(card("old-done")).not.toBeNull();
-    expect(page.getByRole("button", { name: "Resume old-stopped" }).elements()).toHaveLength(1);
+    await expect.element(page.getByRole("button", { name: "Resume old-stopped" })).toBeVisible();
   });
 
   it("arms the 1-minute expiry timer when a live agent transitions to ended after mount", async () => {
