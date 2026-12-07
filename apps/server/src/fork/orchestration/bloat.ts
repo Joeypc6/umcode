@@ -365,12 +365,11 @@ export const evaluateBloat = Effect.fn("OrchBloat.evaluate")(function* (member: 
   }
 
   const saved = parseCtx(yield* store.getMeta(key));
-  const needsRunInspection =
+  const runBoundaryChanged =
     saved === null ||
     saved.legacy === true ||
     saved.runId !== shell.activeRunId ||
-    saved.context !== context ||
-    (saved.baseTokens === null && shell.activeProviderThreadId !== null);
+    saved.context !== context;
 
   let inspected: {
     readonly currentTokens: number | null;
@@ -378,7 +377,7 @@ export const evaluateBloat = Effect.fn("OrchBloat.evaluate")(function* (member: 
     readonly exactBaseItemCount: number | null;
     readonly priorRunTokens: number | null;
   };
-  if (needsRunInspection) {
+  if (runBoundaryChanged) {
     const records = yield* threads.getThreadRecords(
       ThreadId.make(id),
       shell.activeProviderThreadId === null
@@ -401,12 +400,30 @@ export const evaluateBloat = Effect.fn("OrchBloat.evaluate")(function* (member: 
             providerTurnThreadIds: [shell.activeProviderThreadId],
             latestProviderTurnUsageOnly: true,
           })).providerTurns[0]?.tokenUsage?.usedTokens ?? null);
-    inspected = {
-      currentTokens,
-      hasPriorRuns: false,
-      exactBaseItemCount: null,
-      priorRunTokens: null,
-    };
+    if (
+      saved.baseTokens === null &&
+      currentTokens !== null &&
+      shell.activeProviderThreadId !== null
+    ) {
+      // First token sample arrived after run start: inspect the run boundary once to anchor baseTokens.
+      const records = yield* threads.getThreadRecords(
+        ThreadId.make(id),
+        ["runs", "attempts", "providerTurns", "turnItems"],
+        {
+          latestRunLimit: 2,
+          turnItemRunId: shell.activeRunId,
+          providerTurnThreadIds: [shell.activeProviderThreadId],
+        },
+      );
+      inspected = inspectActiveRun(shell, records);
+    } else {
+      inspected = {
+        currentTokens,
+        hasPriorRuns: false,
+        exactBaseItemCount: null,
+        priorRunTokens: null,
+      };
+    }
   }
   const outcome = yield* store.transaction(
     Effect.gen(function* () {

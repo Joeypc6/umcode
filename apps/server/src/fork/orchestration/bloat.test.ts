@@ -1130,7 +1130,15 @@ it.effect(
       });
       expect(calls.at(-1)?.slices).not.toContain("providerTurns");
 
-      // Attach provider thread: initializes tokens once, then steady-state poll uses O(1) latestProviderTurnUsageOnly.
+      // Attach provider thread without token usage yet: repeated polls stay O(1) while waiting for the first sample.
+      observe(world, { runId: "run-1", context: "ctx-1", items: 12, tokens: null });
+      yield* quietPass();
+      calls.length = 0;
+      observe(world, { runId: "run-1", context: "ctx-1", items: 14, tokens: null });
+      yield* quietPass();
+      expect(calls).toEqual([{ slices: ["providerTurns"], latestOnly: true }]);
+
+      // First token sample arrives -> initializes baseTokens once, then steady-state polls stay O(1).
       observe(world, { runId: "run-1", context: "ctx-1", items: 15, tokens: 40_000 });
       yield* quietPass();
       calls.length = 0;
