@@ -1797,7 +1797,7 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
   let decisionsAwaitingPrerequisites = 0;
   const decisionViews: Array<DecisionView> = sortedDecisions.map((decision) => {
     const answer = truncateCodeUnits(decision.answer, PLAN_LIMITS.maxDecisionAnswerView);
-    const prerequisites: Array<DecisionPrerequisite> = [];
+    const allPrerequisites: Array<DecisionPrerequisite> = [];
     const listed = new Set<string>();
     const walked = new Set<string>([decision.nodeId]);
     const decisionQueue: Array<string> = [];
@@ -1805,7 +1805,7 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
       const depNode = nodeById.get(depId);
       if (!listed.has(depId)) {
         listed.add(depId);
-        prerequisites.push({
+        allPrerequisites.push({
           nodeId: depId,
           status: depNode?.status ?? "pending",
         });
@@ -1821,7 +1821,7 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
         const upNode = nodeById.get(upId);
         if (upNode !== undefined && upNode.status !== "done" && !listed.has(upId)) {
           listed.add(upId);
-          prerequisites.push({
+          allPrerequisites.push({
             nodeId: upId,
             status: upNode.status,
           });
@@ -1832,10 +1832,19 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
         }
       }
     }
-    if (
-      decision.status === "pending" &&
-      prerequisites.some((prerequisite) => prerequisite.status !== "done")
-    ) {
+    const hasIncompletePrerequisite = allPrerequisites.some(
+      (prerequisite) => prerequisite.status !== "done",
+    );
+    // Keep the wire list within DecisionView's maxDependsOnPerNode cap; when transitive
+    // prerequisites behind chained decisions would push past the cap, prioritize unfinished items.
+    const prerequisites =
+      allPrerequisites.length <= PLAN_LIMITS.maxDependsOnPerNode
+        ? allPrerequisites
+        : [
+            ...allPrerequisites.filter((prerequisite) => prerequisite.status !== "done"),
+            ...allPrerequisites.filter((prerequisite) => prerequisite.status === "done"),
+          ].slice(0, PLAN_LIMITS.maxDependsOnPerNode);
+    if (decision.status === "pending" && hasIncompletePrerequisite) {
       decisionsAwaitingPrerequisites += 1;
     }
     return {

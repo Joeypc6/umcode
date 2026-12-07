@@ -3098,3 +3098,59 @@ it.effect("migrates v13 to v14 on an existing plan with pending decision", () =>
     }
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
+
+it.effect(
+  "bounds chained decision prerequisites to maxDependsOnPerNode so PlanView decodes at 64+ upstream deps",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-cap64", { enabled: true, source: "owner" }, null);
+      const prereqIds = Array.from(
+        { length: PLAN_LIMITS.maxDependsOnPerNode },
+        (_, i) => `p-${String(i).padStart(2, "0")}`,
+      );
+      yield* store.plans.init({
+        planId: "plan_cap64",
+        rootThreadId: "root-cap64",
+        title: "Chained 64 Prereqs",
+        createdBy: "root-cap64",
+        nodes: prereqIds.map((nodeId) => ({
+          nodeId,
+          title: nodeId,
+          kind: "review" as const,
+        })),
+      });
+      const d1 = yield* store.plans.addDecision("plan_cap64", {
+        nodeId: "decision-d1",
+        title: "D1",
+        question: "First decision?",
+        dependsOn: prereqIds,
+        createdBy: "root-cap64",
+      });
+      const d2 = yield* store.plans.addDecision("plan_cap64", {
+        nodeId: "decision-d2",
+        title: "D2",
+        question: "Second decision?",
+        dependsOn: [d1.node.nodeId],
+        createdBy: "root-cap64",
+      });
+      yield* store.plans.resolveDecision("plan_cap64", d1.decision.decisionId, {
+        answer: "Approved",
+        optionId: null,
+        deferredFindingIds: [],
+        resolvedBy: "owner",
+      });
+
+      const view = yield* store.plans.getPlanView("root-cap64");
+      const decoded = yield* decodePlanView(view);
+      const d2View = decoded.decisions.find((d) => d.decisionId === d2.decision.decisionId);
+      expect(d2View?.prerequisites.length).toBe(PLAN_LIMITS.maxDependsOnPerNode);
+      expect(d2View?.prerequisites.every((p) => p.status !== "done")).toBe(true);
+      expect(decoded.counts.decisionsAwaitingPrerequisites).toBe(1);
+
+      const holds = yield* store.plans.listPendingDecisionHolds("root-cap64");
+      expect(holds.find((h) => h.decisionId === d2.decision.decisionId)?.prerequisitesPending).toBe(
+        PLAN_LIMITS.maxDependsOnPerNode,
+      );
+    }).pipe(Effect.provide(layerMemory)),
+);
