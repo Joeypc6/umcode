@@ -117,5 +117,8 @@ export const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
   getThreadRecords: () =>
     Effect.succeed({
       subagents: [{ origin: "app_owned", status: "running", completedAt: null }],
+      plans: [],
+      runs: [],
+      turnItems: [],
     } as never),
 });

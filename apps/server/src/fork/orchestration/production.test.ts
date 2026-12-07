@@ -91,6 +91,9 @@ const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
   getThreadRecords: () =>
     Effect.succeed({
       subagents: [{ origin: "app_owned", status: "running", completedAt: null }],
+      plans: [],
+      runs: [],
+      turnItems: [],
     } as never),
 });
 
@@ -1547,7 +1550,8 @@ it.live(
             }
             return Effect.succeed(base);
           },
-          getThreadRecords: () => Effect.succeed({ subagents: [] } as never),
+          getThreadRecords: () =>
+            Effect.succeed({ subagents: [], plans: [], runs: [], turnItems: [] } as never),
         });
 
         const serverContext = yield* Layer.mergeAll(
