@@ -10,7 +10,7 @@ import { OrchStore } from "./store.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
 import type { TodoRow } from "./todoStore.ts";
 import { buildTree } from "./tree.ts";
-import { noteTreeEvent } from "./treeCache.ts";
+import { noteTreeEvent, resetTreeCacheForTests } from "./treeCache.ts";
 import { TREE_NODE_LIMIT } from "./wire.ts";
 
 const env = (fake: FakeWorld) => Layer.mergeAll(layerWithRoots(["root"]), fake.layer);
@@ -1222,6 +1222,175 @@ it.effect(
         childrenDone: 1,
         childrenTotal: 2,
       });
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "does not resurrect an old completed native todo list when a native-only root starts a new active run",
+  () => {
+    const fake = new FakeWorld();
+    fake.add("root");
+    fake.records.set("root", {
+      plans: [
+        {
+          id: "plan-old-run",
+          threadId: "root",
+          runId: "run-1",
+          kind: "todo_list",
+          status: "completed",
+          steps: [
+            { text: "old 1", status: "completed" },
+            { text: "old 2", status: "completed" },
+          ],
+        },
+      ],
+      runs: [
+        {
+          id: "run-1",
+          ordinal: 1,
+          status: "completed",
+          completedAt: DateTime.makeUnsafe("2026-12-05T10:00:00.000Z"),
+        },
+        {
+          id: "run-2",
+          ordinal: 2,
+          status: "running",
+          completedAt: null,
+        },
+      ],
+    });
+    return Effect.gen(function* () {
+      resetTreeCacheForTests();
+      yield* TestClock.setTime(Date.parse("2026-12-05T12:00:00.000Z"));
+      const tree = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+        progress: true,
+      });
+      const rootNode = tree.nodes.find((n) => n.threadId === "root")!;
+      expect(rootNode.status).toBe("working");
+      expect("progress" in rootNode).toBe(false);
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "scopes native-only root progress to the list's owning run lifecycle and 60s expiry even with warm cache",
+  () => {
+    const fake = new FakeWorld();
+    fake.add("root");
+    let rootShellStatus: "running" | "idle" = "running";
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      return (
+        shell !== null && id === "root" && rootShellStatus === "idle"
+          ? { ...shell, status: "idle", activityRunStatus: null }
+          : shell
+      ) as never;
+    };
+    fake.records.set("root", {
+      plans: [
+        {
+          id: "plan-active-run",
+          threadId: "root",
+          runId: "run-1",
+          kind: "todo_list",
+          status: "active",
+          steps: [
+            { text: "step 1", status: "completed" },
+            { text: "step 2", status: "pending" },
+          ],
+        },
+      ],
+      runs: [
+        {
+          id: "run-1",
+          ordinal: 1,
+          status: "running",
+          completedAt: null,
+        },
+      ],
+    });
+    return Effect.gen(function* () {
+      resetTreeCacheForTests();
+      yield* TestClock.setTime(Date.parse("2026-12-05T12:00:00.000Z"));
+
+      const whileRunning = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+        progress: true,
+      });
+      expect(whileRunning.nodes.find((n) => n.threadId === "root")?.progress).toEqual({
+        done: 1,
+        total: 2,
+        ownDone: 1,
+        ownTotal: 2,
+        childrenDone: 0,
+        childrenTotal: 0,
+      });
+
+      // Owning run finishes at 11:59:30 and root returns to idle.
+      rootShellStatus = "idle";
+      fake.records.set("root", {
+        plans: [
+          {
+            id: "plan-active-run",
+            threadId: "root",
+            runId: "run-1",
+            kind: "todo_list",
+            status: "completed",
+            steps: [
+              { text: "step 1", status: "completed" },
+              { text: "step 2", status: "completed" },
+            ],
+          },
+        ],
+        runs: [
+          {
+            id: "run-1",
+            ordinal: 1,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-12-05T11:59:30.000Z"),
+          },
+        ],
+      });
+      noteTreeEvent({
+        threadId: ThreadId.make("root"),
+        type: "run.updated",
+        payload: {},
+      } as never);
+
+      const withinGrace = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+        progress: true,
+      });
+      expect(withinGrace.nodes.find((n) => n.threadId === "root")?.progress).toEqual({
+        done: 2,
+        total: 2,
+        ownDone: 2,
+        ownTotal: 2,
+        childrenDone: 0,
+        childrenTotal: 0,
+      });
+
+      // Past 60s from owning run completedAt, progress expires without a cache flush.
+      yield* TestClock.setTime(Date.parse("2026-12-05T12:00:31.000Z"));
+      fake.calls.length = 0;
+      const afterExpiry = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+        progress: true,
+      });
+      const rootNode = afterExpiry.nodes.find((n) => n.threadId === "root")!;
+      expect("progress" in rootNode).toBe(false);
+      expect(fake.calls.some((call) => call.startsWith("getThreadRecords:root:plans"))).toBe(false);
     }).pipe(Effect.provide(env(fake)));
   },
 );

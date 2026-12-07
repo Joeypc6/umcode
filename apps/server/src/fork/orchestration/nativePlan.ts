@@ -5,10 +5,53 @@ import {
   type OrchestrationV2TurnItem,
   type RunId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
-import { nativeProgressCache, type UnitCount } from "./treeCache.ts";
+import { nativeProgressCache, type NativeProgressEntry, type UnitCount } from "./treeCache.ts";
+
+const TERMINAL_RUN_STATUS: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
+  "completed",
+  "interrupted",
+  "failed",
+  "cancelled",
+  "rolled_back",
+]);
+
+export interface RootNativeProgressScope {
+  readonly recentSinceMs: number;
+  readonly recentUntilMs: number;
+  readonly allowRunless: boolean;
+}
+
+const runCompletedAtMs = (
+  completedAt: OrchestrationV2Run["completedAt"] | string | undefined,
+): number | null => {
+  if (completedAt === null || completedAt === undefined) return null;
+  if (DateTime.isDateTime(completedAt)) return DateTime.toEpochMillis(completedAt);
+  if (typeof completedAt === "string") {
+    const parsed = Date.parse(completedAt);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+};
+
+const isNativeProgressEligibleForRoot = (
+  entry: NativeProgressEntry,
+  scope: RootNativeProgressScope,
+): boolean => {
+  if (entry.runOwned !== true) return scope.allowRunless;
+  const status = entry.owningRunStatus ?? null;
+  if (status === null) return false;
+  if (!TERMINAL_RUN_STATUS.has(status)) return true;
+  const completedAtMs = entry.owningRunCompletedAtMs ?? null;
+  return (
+    completedAtMs !== null &&
+    completedAtMs >= scope.recentSinceMs &&
+    completedAtMs <= scope.recentUntilMs
+  );
+};
 
 export type TodoListPlan = Extract<OrchestrationV2PlanArtifact, { readonly kind: "todo_list" }>;
 
@@ -103,13 +146,19 @@ const readNativeProgressUncached = Effect.fn("OrchNativePlan.read")(function* (t
     ),
   ];
   if (runIds.length === 0) {
-    return unitsOf(pickLatestTodoList({ plans, runs: [], runTodoItems: [] }));
+    const units = unitsOf(pickLatestTodoList({ plans, runs: [], runTodoItems: [] }));
+    return units === null
+      ? null
+      : { ...units, runOwned: false, owningRunStatus: null, owningRunCompletedAtMs: null };
   }
 
   const { runs } = yield* threads.getThreadRecords(id, ["runs"], { runIds });
   const winner = findWinningRun(eligible, runs);
   if (winner === null) {
-    return unitsOf(pickLatestTodoList({ plans, runs, runTodoItems: [] }));
+    const units = unitsOf(pickLatestTodoList({ plans, runs, runTodoItems: [] }));
+    return units === null
+      ? null
+      : { ...units, runOwned: false, owningRunStatus: null, owningRunCompletedAtMs: null };
   }
 
   const runTodoItems =
@@ -120,13 +169,35 @@ const readNativeProgressUncached = Effect.fn("OrchNativePlan.read")(function* (t
         })).turnItems
       : [];
 
-  return unitsOf(pickLatestTodoList({ plans, runs, runTodoItems }));
+  const picked = pickLatestTodoList({ plans, runs, runTodoItems });
+  const units = unitsOf(picked);
+  if (units === null) return null;
+  const owningRun =
+    picked !== null && picked.runId !== null
+      ? runs.find((run) => run.id === picked.runId)
+      : undefined;
+  return {
+    ...units,
+    runOwned: picked !== null && picked.runId !== null,
+    owningRunStatus: owningRun?.status ?? null,
+    owningRunCompletedAtMs: runCompletedAtMs(owningRun?.completedAt),
+  };
 });
 
 /** Cached in nativeProgressCache; never fails (a failed read returns null and is not cached). */
 export const readNativeProgress = (
   threadId: string,
+  rootScope?: RootNativeProgressScope,
 ): Effect.Effect<UnitCount | null, never, ThreadManagementService.ThreadManagementService> =>
   nativeProgressCache
     .get(threadId, readNativeProgressUncached(threadId), () => true)
-    .pipe(Effect.orElseSucceed(() => null));
+    .pipe(
+      Effect.map((entry): UnitCount | null => {
+        if (entry === null) return null;
+        if (rootScope !== undefined && !isNativeProgressEligibleForRoot(entry, rootScope)) {
+          return null;
+        }
+        return { done: entry.done, total: entry.total };
+      }),
+      Effect.orElseSucceed(() => null),
+    );

@@ -1,9 +1,19 @@
-import type { OrchestrationV2DomainEvent, OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2Run,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 export interface UnitCount {
   readonly done: number;
   readonly total: number;
+}
+
+export interface NativeProgressEntry extends UnitCount {
+  readonly runOwned?: boolean;
+  readonly owningRunStatus?: OrchestrationV2Run["status"] | null;
+  readonly owningRunCompletedAtMs?: number | null;
 }
 
 export interface TodoUnits {
@@ -123,7 +133,7 @@ export const shellFactsOf = (shell: OrchestrationV2ThreadShell): NodeShellFacts 
 });
 
 export const shellFactsCache: ThreadCache<NodeShellFacts | null> = makeThreadCache();
-export const nativeProgressCache: ThreadCache<UnitCount | null> = makeThreadCache();
+export const nativeProgressCache: ThreadCache<NativeProgressEntry | null> = makeThreadCache();
 
 /** Every event drops its thread's card facts; an input of the native-list choice also drops its native progress. */
 export const noteTreeEvent = (event: OrchestrationV2DomainEvent): void => {

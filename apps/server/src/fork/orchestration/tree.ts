@@ -386,20 +386,32 @@ const buildProgress = Effect.fn("OrchTree.progress")(function* (input: {
   });
   const withTodos = new Set(units.map((u) => u.threadId));
   const rootNode = nodeById.get(rootThreadId);
-  const rootLiveForNative =
-    rootNode !== undefined &&
-    (!TERMINAL_STATUS.has(rootNode.status) ||
-      rootNode.activeBackground > 0 ||
-      isRecentIso(rootNode.endedAt));
-  // Never fall back to stale native plans on root once root has t3_todos history or is terminal.
+  // Never fall back to native plans once root has t3_todos history; scope native-only roots to the list's owning run.
   const rootHasTodoHistory =
     withTodos.has(rootThreadId) ||
     (relevantIds.has(rootThreadId) && (yield* store.todos.hasNonDroppedTodo(rootThreadId)));
-  const allowRootNative = !rootHasTodoHistory && rootLiveForNative;
+  const rootActivelyLive =
+    rootNode !== undefined &&
+    (rootNode.status === "starting" ||
+      rootNode.status === "working" ||
+      rootNode.status === "waiting" ||
+      rootNode.activeBackground > 0 ||
+      isRecentIso(rootNode.endedAt));
+  const rootNativeScope = {
+    recentSinceMs: recentCutoffMs,
+    recentUntilMs: recentUpperMs,
+    allowRunless: rootActivelyLive,
+  } as const;
   const native = new Map(
     yield* Effect.forEach(
-      progressIds.filter((id) => !withTodos.has(id) && (id !== rootThreadId || allowRootNative)),
-      (id) => Effect.map(readNativeProgress(id), (p) => [id, p] as const),
+      progressIds.filter(
+        (id) => !withTodos.has(id) && (id !== rootThreadId || !rootHasTodoHistory),
+      ),
+      (id) =>
+        Effect.map(
+          id === rootThreadId ? readNativeProgress(id, rootNativeScope) : readNativeProgress(id),
+          (p) => [id, p] as const,
+        ),
       { concurrency: 8 },
     ),
   );
