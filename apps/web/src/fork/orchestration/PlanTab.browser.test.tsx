@@ -960,6 +960,52 @@ describe("PlanTab DAG default and v10 plan surfaces", () => {
     expect(localStorage.getItem("umcode:orch:plan-view")).toContain("tree");
   });
 
+  it("opens the Plan DAG fullscreen and renders selected node details inside the fullscreen aside", async () => {
+    const plan = activePlan({
+      nodes: [
+        node("a", { title: "Foundation", status: "done", doneVia: "report", sortKey: 1 }),
+        node("b", { title: "Ship UI", status: "pending", ownedFiles: ["apps/web/**"], sortKey: 2 }),
+      ],
+      edges: [{ nodeId: "b", dependsOn: "a" }],
+    });
+    using _stub = installStub(plan);
+    await using _screen = await mountPlan(nextThread("dag-fullscreen-aside"));
+
+    await expect.element(page.getByRole("img", { name: "Plan dependency graph" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Fullscreen" }));
+
+    let dialog: HTMLElement | null = null;
+    await expect
+      .poll(() => {
+        dialog = document.body.querySelector<HTMLElement>(
+          '[role="dialog"][aria-label="Plan dependency graph canvas fullscreen"]',
+        );
+        return dialog;
+      })
+      .not.toBeNull();
+
+    const dagNodeB = dialog!.querySelector<HTMLElement>('[data-umcode-plan-dag-node="b"]')!;
+    await userEvent.click(dagNodeB);
+
+    await expect
+      .poll(() =>
+        dialog!.querySelector('[data-node-graph-fullscreen-aside] [data-umcode-plan-drawer="b"]'),
+      )
+      .not.toBeNull();
+    expect(dialog!.querySelector("[data-node-graph-fullscreen-aside]")?.textContent).toContain(
+      "apps/web/**",
+    );
+
+    await userEvent.keyboard("{Escape}");
+    await expect
+      .poll(() =>
+        document.body.querySelector(
+          '[role="dialog"][aria-label="Plan dependency graph canvas fullscreen"]',
+        ),
+      )
+      .toBeNull();
+  });
+
   it("isolates Ctrl+wheel zoom, pans when dragging a DAG node, and preserves node clicks and keyboard activation", async () => {
     const plan = activePlan({
       nodes: [

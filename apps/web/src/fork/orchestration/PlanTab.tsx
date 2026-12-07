@@ -24,7 +24,7 @@ import {
   RotateCcwIcon,
   XIcon,
 } from "lucide-react";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useId, useLayoutEffect, useRef, useState } from "react";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -774,11 +774,13 @@ function PlanDagGraph({
   selectedNodeId,
   openFindingsByNode,
   onSelectNode,
+  fullscreenAside,
 }: {
   readonly planView: PlanView;
   readonly selectedNodeId: PlanNodeId | null;
   readonly openFindingsByNode: ReadonlyMap<PlanNodeId, number>;
   readonly onSelectNode: (nodeId: PlanNodeId) => void;
+  readonly fullscreenAside?: ReactNode;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [orientation, setOrientation] = useState<"horizontal" | "vertical">("vertical");
@@ -822,6 +824,7 @@ function PlanDagGraph({
           resetKey={`${planView.plan?.planId ?? ""}:${layout.orientation}`}
           fitAnchor={layout.orientation === "vertical" ? { x: 0.5, y: 0 } : { x: 0, y: 0.5 }}
           content={{ width: layout.width, height: layout.height }}
+          fullscreenAside={fullscreenAside}
           className="overflow-hidden rounded-lg border border-border/60"
           style={{
             height: Math.min(Math.max(layout.height + PLAN_DAG_CONTROLS_BAR_HEIGHT, 240), 560),
@@ -1787,6 +1790,23 @@ export function PlanTab({
           openFindingsByNode={openFindingsByNode}
           onSelectNode={(nodeId) =>
             setSelectedNodeId((current) => (current === nodeId ? null : nodeId))
+          }
+          fullscreenAside={
+            selectedNode === null ? undefined : (
+              <div className="w-80 max-w-[40vw] p-3">
+                <NodeDetailDrawer
+                  node={selectedNode}
+                  ready={readyPlanNodeIds(planView).has(selectedNode.nodeId)}
+                  shared={plan.workspace?.mode === "shared"}
+                  ambientFiles={plan.ambientFiles ?? []}
+                  findings={selectedNodeFindings}
+                  gateIssues={selectedNodeGateIssues}
+                  nodeById={nodeById}
+                  openThread={openThread}
+                  onClose={() => setSelectedNodeId(null)}
+                />
+              </div>
+            )
           }
         />
       )}
