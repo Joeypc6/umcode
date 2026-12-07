@@ -19,7 +19,7 @@ export interface DelegationMode {
   readonly unassignedCanDelegate: boolean;
 }
 
-/** No enabled mode means no tree, so nothing is granted, not even to the root. */
+/** No enabled mode means no tree, so nothing is granted, not even to the root. A spec-reviewer never delegates, whatever its role settings say. */
 export const canDelegateWith = (
   subject: DelegationSubject,
   mode: DelegationMode | undefined,
@@ -27,7 +27,13 @@ export const canDelegateWith = (
 ): boolean => {
   if (mode === undefined) return false;
   if (subject.kind === "root") return true;
-  if (subject.kind === "script_worker" || subject.depth >= mode.maxDepth) return false;
+  if (
+    subject.kind === "script_worker" ||
+    subject.roleSlug === "spec-reviewer" ||
+    subject.depth >= mode.maxDepth
+  ) {
+    return false;
+  }
   return role === undefined ? mode.unassignedCanDelegate : role.canDelegate;
 };
 

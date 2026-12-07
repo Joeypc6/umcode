@@ -126,19 +126,19 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
     const store = yield* OrchStore;
     const live = yield* liveDelegation(store, caller.membership);
     if (live === null) return yield* invalid(refusalText("t3_orch_plan"));
-    if (!live.canDelegate) {
-      const row = yield* store.getMember(callerId);
-      const isReviewer =
-        row !== null &&
-        row.deletedAt === null &&
-        row.rootThreadId === rootThreadId &&
-        row.roleSlug === "spec-reviewer";
-      if (!isReviewer) {
-        return yield* invalid(
-          "t3_orch_plan is for the coordinator, leads and assigned spec-reviewers. Ask your parent with t3_orch_ask_parent.",
-        );
-      }
-      if (!REVIEWER_ACTIONS.has(input.action)) return yield* invalid(REVIEWER_ONLY_TEXT);
+    const row = yield* store.getMember(callerId);
+    const isReviewer =
+      row !== null &&
+      row.deletedAt === null &&
+      row.rootThreadId === rootThreadId &&
+      row.roleSlug === "spec-reviewer";
+    if (!live.canDelegate && !isReviewer) {
+      return yield* invalid(
+        "t3_orch_plan is for the coordinator, leads and assigned spec-reviewers. Ask your parent with t3_orch_ask_parent.",
+      );
+    }
+    if (isReviewer && !REVIEWER_ACTIONS.has(input.action)) {
+      return yield* invalid(REVIEWER_ONLY_TEXT);
     }
   }
 

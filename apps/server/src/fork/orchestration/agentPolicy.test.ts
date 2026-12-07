@@ -285,3 +285,30 @@ it.effect("returns null for a missing, disabled or deleted mode row", () =>
     }
   }),
 );
+
+it("never lets a spec-reviewer delegate, whatever its role settings say", () => {
+  seed();
+  const reviewer = {
+    rootThreadId: "root",
+    kind: "subagent" as const,
+    depth: 1,
+    roleSlug: "spec-reviewer",
+  };
+  expect(canDelegateWith(reviewer, mode(), { canDelegate: true })).toBe(false);
+  expect(canDelegateWith(reviewer, mode({ unassignedCanDelegate: true }), undefined)).toBe(false);
+  expect(canDelegateWith({ ...reviewer, roleSlug: "lead" }, mode(), { canDelegate: true })).toBe(
+    true,
+  );
+});
+
+it.effect("keeps an edited spec-reviewer a non-delegating worker in the live check", () =>
+  Effect.gen(function* () {
+    resetForTests();
+    resetRolesSnapshotForTests();
+    const store = fakeStore(modeRow(), [{ slug: "spec-reviewer", canDelegate: true }]);
+    expect(yield* liveDelegation(store, subject("subagent", 1, "spec-reviewer"))).toMatchObject({
+      canDelegate: false,
+      canAskUser: false,
+    });
+  }),
+);

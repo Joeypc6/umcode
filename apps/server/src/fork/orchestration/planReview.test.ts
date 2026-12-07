@@ -14,14 +14,18 @@ import {
   updatePlanPolicy,
 } from "./plan.ts";
 import { Phase3World, member } from "./phase3.testkit.ts";
+import { applyMode } from "./membership.ts";
 import {
+  admitReviewedPlan,
   decidePlanReview,
   getPlanFull,
   ownerSetPlanReview,
   requestPlanReview,
 } from "./planReview.ts";
 import { PLAN_FULL_PAGE_MAX_BYTES } from "./planWire.ts";
-import { OrchStore } from "./store.ts";
+import { resetLiveRolesForTests } from "./roles/cache.ts";
+import { resetRolesSnapshotForTests, saveRole } from "./roles/store.ts";
+import { layerMemory, OrchStore } from "./store.ts";
 import { layerWithRoots } from "./testkit.ts";
 
 const ROOT = "thread:review-root";
@@ -499,4 +503,134 @@ it.effect("classifies writes: only structural ones drop an approval", () => {
       drops,
     );
   }).pipe(Effect.provide(env(world())));
+});
+
+it.effect("refuses an archived or deleted reviewer thread and accepts an unarchived one", () => {
+  resetPlanRuntimeForTests();
+  const fake = world();
+  return Effect.gen(function* () {
+    const { planId } = yield* setup();
+    const reject = () =>
+      flipMessage(requestPlanReview({ rootThreadId: ROOT, planId, reviewerThreadId: REVIEWER }));
+    fake.thread(REVIEWER, { archivedAt: "2026-01-01T00:00:00.000Z" } as never);
+    expect(yield* reject()).toContain("archived and cannot act through MCP");
+    fake.thread(REVIEWER, { archivedAt: null, deletedAt: "2026-01-01T00:00:00.000Z" } as never);
+    expect(yield* reject()).toContain("deleted and cannot act through MCP");
+    fake.thread(REVIEWER, { deletedAt: null, status: "idle" } as never);
+    expect(
+      (yield* requestPlanReview({ rootThreadId: ROOT, planId, reviewerThreadId: REVIEWER })).review,
+    ).toMatchObject({ state: "in_review", reviewerThreadId: REVIEWER });
+  }).pipe(Effect.provide(env(fake)));
+});
+
+const classify = (slug: string, upstream?: string) =>
+  admitReviewedPlan({ root: ROOT, slug, upstream, commandId: `command:${slug}` }).pipe(
+    Effect.map((admission) => admission._tag),
+  );
+
+it.effect("keeps built-in roles in their gate class when their settings are edited", () => {
+  resetPlanRuntimeForTests();
+  resetRolesSnapshotForTests();
+  resetLiveRolesForTests();
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const mode = (yield* store.getMode(ROOT))!;
+    applyMode(
+      yield* store.putMode(
+        ROOT,
+        { enabled: true, source: "owner", requireReviewedPlan: true },
+        mode.revision,
+      ),
+    );
+    yield* saveRole("spec-reviewer", {
+      chain: [],
+      inheritsFrom: "implementer",
+      expectedRevision: 1,
+    });
+    yield* saveRole("tester", { chain: [], inheritsFrom: "reviewer", expectedRevision: 1 });
+    expect(yield* classify("spec-reviewer", "review")).toBe("Admitted");
+    expect(yield* classify("tester", "test")).toBe("Refused");
+    expect(yield* classify("implementer", "implementation")).toBe("Refused");
+    yield* saveRole("custom-tester", {
+      label: "Custom tester",
+      chain: [],
+      upstreamRole: "test",
+      expectedRevision: 0,
+    });
+    yield* saveRole("custom-impl", {
+      label: "Custom impl",
+      chain: [],
+      inheritsFrom: "implementer",
+      upstreamRole: "general",
+      expectedRevision: 0,
+    });
+    yield* saveRole("custom-reader", {
+      label: "Custom reader",
+      chain: [],
+      inheritsFrom: "reviewer",
+      upstreamRole: "research",
+      expectedRevision: 0,
+    });
+    expect(yield* classify("custom-tester", "test")).toBe("Refused");
+    expect(yield* classify("custom-impl", "general")).toBe("Refused");
+    expect(yield* classify("custom-reader", "research")).toBe("Admitted");
+    expect(yield* classify("researcher", "research")).toBe("Admitted");
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        resetRolesSnapshotForTests();
+        resetLiveRolesForTests();
+      }),
+    ),
+    Effect.provide(env(world())),
+  );
+});
+
+it.effect("reads plan_full inside one transaction", () => {
+  resetPlanRuntimeForTests();
+  let depth = 0;
+  const seenDepth: Array<number> = [];
+  const spied = Layer.effect(
+    OrchStore,
+    Effect.map(Effect.service(OrchStore), (inner) =>
+      OrchStore.of({
+        ...inner,
+        transaction: (effect) =>
+          Effect.acquireUseRelease(
+            Effect.sync(() => {
+              depth += 1;
+            }),
+            () => inner.transaction(effect),
+            () =>
+              Effect.sync(() => {
+                depth -= 1;
+              }),
+          ),
+        plans: {
+          ...inner.plans,
+          getActiveSnapshot: (root) =>
+            Effect.suspend(() => {
+              seenDepth.push(depth);
+              return inner.plans.getActiveSnapshot(root);
+            }),
+        },
+      }),
+    ),
+  ).pipe(Layer.provide(layerMemory));
+  const w = world();
+  return Effect.gen(function* () {
+    yield* setup();
+    seenDepth.length = 0;
+    const page = yield* getPlanFull({ rootThreadId: ROOT });
+    expect(page.full?.nodes).toHaveLength(1);
+    expect(seenDepth).toEqual([1]);
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        layerWithRoots([ROOT], spied as unknown as typeof layerMemory),
+        w.layer,
+        NodeServices.layer,
+      ),
+    ),
+  );
 });

@@ -22,14 +22,21 @@ import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore
 import { lowerBarrier, raiseBarrier, sweep } from "./admission.ts";
 import { delegateRouted, forkDelegate } from "./delegate.ts";
 import { hasRoleGuidelines, MEMBER_TASK_LIMIT } from "./instructions.ts";
-import { initPlan, launchPlanNode, resetPlanRuntimeForTests } from "./plan.ts";
+import {
+  initPlan,
+  launchPlanNode,
+  planDelegateNamespace,
+  resetPlanRuntimeForTests,
+} from "./plan.ts";
 import { approvePlanForTest } from "./planV9.testkit.ts";
-import { requestPlanReview } from "./planReview.ts";
+import { ownerSetPlanReview, requestPlanReview } from "./planReview.ts";
 import { applyMode, refreshCache, resolveMembership } from "./membership.ts";
 import { adoptChain, membershipOf, putMember, resetForTests } from "./membershipCache.ts";
 import { agentPolicyOf } from "./agentPolicy.ts";
+import { resetLiveRolesForTests } from "./roles/cache.ts";
 import { DEFAULT_ROLE_GUIDELINES } from "./roles/catalog.ts";
-import { FakeWorld, layerMemoryBare, layerWithRoots } from "./testkit.ts";
+import { resetRolesSnapshotForTests, roleRow, saveRole } from "./roles/store.ts";
+import { FakeRouting, FakeWorld, fakeProvider, layerMemoryBare, layerWithRoots } from "./testkit.ts";
 import { layerMemory, OrchStore, OrchStoreError } from "./store.ts";
 
 const scopeOf = (threadId: string, namespace = "ns"): McpInvocationContext.McpInvocationScope =>
@@ -1270,3 +1277,209 @@ it.live(
     }).pipe(Effect.provide(Layer.mergeAll(env(fake), absentReceipts())));
   },
 );
+
+const revokePlan = (planId: string) =>
+  Effect.gen(function* () {
+    const store = yield* OrchStore;
+    const plan = (yield* store.plans.get(planId))!;
+    yield* ownerSetPlanReview({
+      rootThreadId: "root",
+      planId,
+      action: "revoke",
+      structuralRevision: plan.structuralRevision,
+      reviewGeneration: plan.reviewGeneration,
+    });
+  });
+
+const approvedWorkPlan = Effect.gen(function* () {
+  const view = yield* initPlan({
+    rootThreadId: "root",
+    callerId: "root",
+    title: "Hard gate",
+    nodes: [
+      { nodeId: "a", title: "A", kind: "build" },
+      { nodeId: "rv", title: "Review", kind: "review" },
+    ],
+  });
+  const planId = view.plan!.planId;
+  yield* approvePlanForTest("root", planId);
+  return planId;
+});
+
+const planNodeScope = (planId: string, nodeId: string) =>
+  scopeOf("root", planDelegateNamespace(planId, nodeId));
+
+const delegateNode = (
+  planId: string,
+  nodeId: string,
+  role: string,
+  run: (
+    next: OrchestratorMcpDelegateTaskInput,
+  ) => Effect.Effect<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure>,
+) =>
+  delegateRouted(
+    planNodeScope(planId, nodeId),
+    input({ role, clientRequestId: `plan:${planId}:${nodeId}:la_1` } as never),
+    run,
+    { roleSlug: role === "review" ? "reviewer" : "implementer" },
+  );
+
+it.effect(
+  "refuses a plan work node whose approval was revoked, even when the tree does not require a reviewed plan",
+  () => {
+    resetPlanRuntimeForTests();
+    const fake = world();
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const planId = yield* approvedWorkPlan;
+      const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+      yield* delegateNode(planId, "a", "implementation", runWith(seen));
+      expect(seen).toHaveLength(1);
+      yield* revokePlan(planId);
+      const refusal = yield* delegateNode(planId, "a", "implementation", runWith(seen)).pipe(
+        Effect.flip,
+      );
+      expect(refusal.message).toContain(REQUIRE_PLAN);
+      expect(refusal.message).toContain("The owner revoked its approval");
+      expect(seen).toHaveLength(1);
+      expect(yield* store.liveReservations("root")).toHaveLength(1);
+    }).pipe(Effect.provide(Layer.mergeAll(env(fake), absentReceipts())));
+  },
+);
+
+it.effect("refuses a plan work node whose plan is no longer the active one", () => {
+  resetPlanRuntimeForTests();
+  const fake = world();
+  return Effect.gen(function* () {
+    const planId = yield* approvedWorkPlan;
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    const refusal = yield* delegateNode("plan_gone", "a", "implementation", runWith(seen)).pipe(
+      Effect.flip,
+    );
+    expect(refusal.message).toContain(REQUIRE_PLAN);
+    expect(seen).toHaveLength(0);
+    expect(planId).not.toBe("plan_gone");
+  }).pipe(Effect.provide(Layer.mergeAll(env(fake), absentReceipts())));
+});
+
+it.effect(
+  "still admits the exact attempt whose receipt was already accepted after a revoke",
+  () => {
+    resetPlanRuntimeForTests();
+    const fake = world();
+    const state = { status: "accepted" as "accepted" | "rejected" | null, failReads: false };
+    return Effect.gen(function* () {
+      const planId = yield* approvedWorkPlan;
+      yield* revokePlan(planId);
+      const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+      yield* delegateNode(planId, "a", "implementation", runWith(seen));
+      expect(seen).toHaveLength(1);
+      state.status = "rejected";
+      const refusal = yield* delegateNode(planId, "a", "implementation", runWith(seen)).pipe(
+        Effect.flip,
+      );
+      expect(refusal.message).toContain(REQUIRE_PLAN);
+      state.status = "accepted";
+      state.failReads = true;
+      expect(
+        (yield* delegateNode(planId, "a", "implementation", runWith(seen)).pipe(Effect.flip))
+          .message,
+      ).toContain("Could not check whether this delegation already started");
+    }).pipe(Effect.provide(Layer.mergeAll(env(fake), receiptLayer(state))));
+  },
+);
+
+it.effect("lets a plan review node run after the approval was revoked", () => {
+  resetPlanRuntimeForTests();
+  const fake = world();
+  return Effect.gen(function* () {
+    const planId = yield* approvedWorkPlan;
+    yield* revokePlan(planId);
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    yield* delegateNode(planId, "rv", "review", runWith(seen));
+    expect(seen).toHaveLength(1);
+  }).pipe(Effect.provide(Layer.mergeAll(env(fake), absentReceipts())));
+});
+
+it.effect(
+  "refuses a failover attempt when the approval was revoked after the first attempt",
+  () => {
+    resetPlanRuntimeForTests();
+    resetRolesSnapshotForTests();
+    resetLiveRolesForTests();
+    const fake = world();
+    const claude = fakeProvider({
+      instanceId: "claudeAgent",
+      models: [{ slug: "claude-opus", capabilities: { optionDescriptors: [] } }],
+    });
+    const codex = fakeProvider({
+      instanceId: "codex",
+      driver: "codex",
+      models: [{ slug: "gpt-5", capabilities: { optionDescriptors: [] } }],
+    });
+    const routing = new FakeRouting([claude, codex]);
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* saveRole("implementer", {
+        chain: [
+          { providerInstanceId: "claudeAgent", model: "claude-opus" },
+          { providerInstanceId: "codex", model: "gpt-5" },
+        ] as never,
+        expectedRevision: 1,
+      });
+      const planId = yield* approvedWorkPlan;
+      const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+      const refusal = yield* delegateNode(planId, "a", "implementation", (next) => {
+        seen.push(next);
+        return revokePlan(planId).pipe(
+          Effect.provideService(OrchStore, store),
+          Effect.orDie,
+          Effect.andThen(
+            Effect.fail(
+              new OrchestratorMcpFailure({
+                code: "provider_unavailable",
+                message: "Claude is down",
+              }),
+            ),
+          ),
+        );
+      }).pipe(Effect.flip);
+      expect(refusal.message).toContain(REQUIRE_PLAN);
+      expect(seen.map((next) => next.target?.providerInstanceId)).toEqual(["claudeAgent"]);
+    }).pipe(
+      Effect.ensuring(Effect.sync(resetRolesSnapshotForTests)),
+      Effect.provide(Layer.mergeAll(env(fake), absentReceipts(), routing.layer())),
+    );
+  },
+);
+
+it.effect("never lets an edited spec-reviewer role delegate or lead", () => {
+  resetPlanRuntimeForTests();
+  resetRolesSnapshotForTests();
+  const fake = world();
+  fake.add("rev", { parent: "root" });
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* saveRole("spec-reviewer", { chain: [], canDelegate: true, expectedRevision: 1 });
+    expect(roleRow("spec-reviewer")?.canDelegate).toBe(true);
+    yield* store.upsertMember({
+      threadId: "rev",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      source: "delegate",
+      roleSlug: "spec-reviewer",
+      roleSource: "orch_delegate",
+    });
+    yield* resolveMembership("rev");
+    expect(agentPolicyOf("rev")).toMatchObject({ kind: "worker", planReviewer: true });
+    const seen: Array<OrchestratorMcpDelegateTaskInput> = [];
+    const refusal = yield* delegateRouted(scopeOf("rev"), input(), runWith(seen)).pipe(Effect.flip);
+    expect(refusal.message).toContain("does not delegate");
+    expect(seen).toHaveLength(0);
+  }).pipe(
+    Effect.ensuring(Effect.sync(resetRolesSnapshotForTests)),
+    Effect.provide(Layer.mergeAll(env(fake), absentReceipts())),
+  );
+});

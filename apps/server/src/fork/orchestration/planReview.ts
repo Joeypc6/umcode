@@ -83,6 +83,11 @@ export const requestPlanReview = Effect.fn("OrchPlanReview.request")(function* (
             `Thread ${linkOf(args.reviewerThreadId)} is not a live spec-reviewer of this tree yet. If t3_orch_delegate just returned it, retry plan_request_review once; otherwise delegate one locally with t3_orch_delegate role "spec-reviewer" (no target.environmentId; remote children cannot review plans).`,
           );
         }
+        if (shell.deletedAt != null || shell.archivedAt != null) {
+          return yield* failInvalid(
+            `Thread ${linkOf(args.reviewerThreadId)} is ${shell.deletedAt != null ? "deleted" : "archived"} and cannot act through MCP. Delegate a new spec-reviewer with t3_orch_delegate role "spec-reviewer", then retry plan_request_review.`,
+          );
+        }
         if (isPlanApproved(plan)) {
           return yield* failInvalid(
             `Plan ${plan.planId} is already approved at structural revision ${plan.structuralRevision}; it needs review again only after a structural change.`,
@@ -338,7 +343,12 @@ export const getPlanFull = Effect.fn("OrchPlanReview.full")(function* (args: {
   if (args.cursor !== undefined && cursor === null) {
     return yield* failInvalid("cursor is not a plan_full cursor; omit it to start again.");
   }
-  const snap = yield* readActiveSnapshotChecked(args.rootThreadId, args.planId ?? cursor?.planId);
+  const store = yield* OrchStore;
+  const snap = yield* store.transaction(
+    readActiveSnapshotChecked(args.rootThreadId, args.planId ?? cursor?.planId).pipe(
+      Effect.provideService(OrchStore, store),
+    ),
+  );
   if (snap === null) {
     return { action: "plan_full", planId: null, full: null, nextCursor: null } as PlanFullResult;
   }
@@ -386,18 +396,23 @@ const requireReviewedPlanText = (plan: PlanRow | null): string =>
     ? "This tree requires a reviewed plan before implementation work starts, and it has no active plan. Create one with t3_orch_plan plan_init, delegate a spec-reviewer, run plan_request_review, and delegate implementation after it approves; the owner can also approve the plan in the Ops dock."
     : `This tree requires a reviewed plan before implementation work starts. ${planUnreviewedText(plan)}`;
 
-/** Roles that write code: the implementer family, plus any role whose upstream is implementation. An unknown role follows its upstream name. */
+const EXEMPT_ROLE_SLUGS = new Set(["speccer", "spec-reviewer", "reviewer", "researcher", "lead"]);
+const GATED_ROLE_SLUGS = new Set(["implementer", "high-reasoning-implementer", "tester"]);
+
+/** Roles that write code or run tests. Built-in slugs keep their class when their settings are edited; a custom role follows its base and upstream, and an unknown role follows its upstream name. */
 const isImplementationRole = (
   slug: string | null,
   upstream: string | undefined,
   roles: ReadonlyArray<RoleRow>,
 ): boolean => {
+  if (slug !== null && EXEMPT_ROLE_SLUGS.has(slug)) return false;
+  if (slug !== null && GATED_ROLE_SLUGS.has(slug)) return true;
   const row = slug === null ? undefined : roles.find((candidate) => candidate.slug === slug);
   if (row !== undefined) {
     return (
-      row.slug === "implementer" ||
-      row.inheritsFrom === "implementer" ||
-      row.upstreamRole === "implementation"
+      (row.inheritsFrom !== null && GATED_ROLE_SLUGS.has(row.inheritsFrom)) ||
+      row.upstreamRole === "implementation" ||
+      row.upstreamRole === "test"
     );
   }
   return (
@@ -414,30 +429,47 @@ export type Admission =
 
 const ADMITTED: Admission = { _tag: "Admitted" };
 
+const PLAN_NODE_NAMESPACE = /^fork-plan:(plan_[A-Za-z0-9_-]{1,35}):([a-z0-9][a-z0-9-]{0,47})$/;
+
 export const admitReviewedPlan = Effect.fn("OrchPlanReview.admit")(function* (input: {
   readonly root: string;
   readonly slug: string | null;
   readonly upstream: string | undefined;
   readonly commandId: string;
+  readonly namespace?: string | undefined;
 }) {
   const store = yield* OrchStore;
-  const { mode, roles, plan } = yield* store.withPlanLock(
+  const planNode = PLAN_NODE_NAMESPACE.exec(input.namespace ?? "");
+  const { mode, roles, plan, gatedNode } = yield* store.withPlanLock(
     input.root,
     store.transaction(
       Effect.gen(function* () {
+        const plan = yield* store.plans.getActive(input.root);
+        const node =
+          planNode === null || plan === null || plan.planId !== planNode[1]
+            ? null
+            : yield* store.plans.getNode(plan.planId, planNode[2]!);
         return {
           mode: yield* store.getMode(input.root),
           roles: yield* store.listRoles(),
-          plan: yield* store.plans.getActive(input.root),
+          plan,
+          gatedNode: planNode !== null && (node === null || node.kind !== "review"),
         };
       }),
     ),
   );
-  if (mode === null || !mode.enabled || mode.deletedAt !== null || !mode.requireReviewedPlan) {
+  // A plan work node never starts on an unapproved plan, whatever the tree's requireReviewedPlan says.
+  const gated =
+    gatedNode ||
+    (mode !== null &&
+      mode.enabled &&
+      mode.deletedAt === null &&
+      mode.requireReviewedPlan &&
+      isImplementationRole(input.slug, input.upstream, roles));
+  if (!gated) return ADMITTED;
+  if (plan !== null && isPlanApproved(plan) && (!gatedNode || plan.planId === planNode![1])) {
     return ADMITTED;
   }
-  if (!isImplementationRole(input.slug, input.upstream, roles)) return ADMITTED;
-  if (plan !== null && isPlanApproved(plan)) return ADMITTED;
   const receipt = yield* probeReceipt(input.commandId);
   if (receipt === "accepted") return ADMITTED;
   if (receipt === "store_error") {

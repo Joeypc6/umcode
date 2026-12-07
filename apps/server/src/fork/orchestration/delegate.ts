@@ -448,6 +448,7 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
           slug: dispatchSlug,
           upstream: input.role,
           commandId: requestKey,
+          namespace: scope.requestNamespace,
         }),
       ).pipe(storeError);
       if (admission._tag === "Refused") return yield* refuse(admission.message);

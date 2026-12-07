@@ -908,7 +908,7 @@ export const PLAN_REVIEW_MIGRATION: ReadonlyArray<string> = [
   `ALTER TABLE fork_orch_plans ADD COLUMN review_revision INTEGER`,
   `ALTER TABLE fork_orch_plans ADD COLUMN review_generation INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE fork_orch_plans ADD COLUMN reviewer_thread_id TEXT
-    CHECK (reviewer_thread_id IS NULL OR length(reviewer_thread_id) <= ${PLAN_LIMITS.maxThreadIdBytes})`,
+    CHECK (reviewer_thread_id IS NULL OR length(CAST(reviewer_thread_id AS BLOB)) <= ${PLAN_LIMITS.maxThreadIdBytes})`,
   `ALTER TABLE fork_orch_plans ADD COLUMN review_reason TEXT
     CHECK (review_reason IS NULL OR review_reason IN ('rejected', 'changed', 'revoked'))`,
   `ALTER TABLE fork_orch_plans ADD COLUMN review_note TEXT

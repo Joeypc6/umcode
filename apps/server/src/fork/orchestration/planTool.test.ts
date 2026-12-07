@@ -1236,3 +1236,63 @@ describe("t3_orch_plan shared workspace", () => {
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, vcsLayer)));
   });
 });
+
+describe("t3_orch_plan edited spec-reviewer", () => {
+  const REVIEWER = "thread:pt-edited-reviewer";
+  it.effect("keeps a spec-reviewer on the reviewer actions even when its role may delegate", () => {
+    resetPlanRuntimeForTests();
+    resetRolesSnapshotForTests();
+    resetLiveRolesForTests();
+    const world = new Phase3World().thread(ROOT).thread(REVIEWER, {
+      lineage: {
+        rootThreadId: ThreadId.make(ROOT),
+        parentThreadId: ThreadId.make(ROOT),
+        relationshipToParent: "subagent",
+      },
+    } as never);
+    return Effect.gen(function* () {
+      yield* setupTree;
+      yield* member(REVIEWER, ROOT, ROOT, {
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-edited-reviewer",
+        roleSlug: "spec-reviewer",
+        roleSource: "orch_delegate",
+      });
+      putMember(REVIEWER, {
+        rootThreadId: ROOT,
+        depth: 1,
+        kind: "subagent",
+        parentThreadId: ROOT,
+        roleSlug: "spec-reviewer",
+      });
+      yield* saveRole("spec-reviewer", { chain: [], canDelegate: true, expectedRevision: 1 });
+      const init = yield* invokePlan(ROOT, {
+        action: "plan_init",
+        title: "Reviewer Plan",
+        nodes: [{ nodeId: "a", title: "Node A", kind: "review" }],
+      });
+      const planId = (init.result as PlanToolResult).planId!;
+      expect((yield* invokePlan(REVIEWER, { action: "plan_full", planId })).isFailure).toBe(false);
+      for (const params of [
+        { action: "plan_add_node", planId, nodeId: "b", title: "B", kind: "review" },
+        { action: "decision_add", planId, question: "Ask?" },
+        { action: "finding_add", planId, severity: "P1", summary: "Bad" },
+      ] as const) {
+        const refused = yield* invokePlan(REVIEWER, params as never);
+        expect(refused.isFailure, params.action).toBe(true);
+        expect(JSON.stringify(refused.result), params.action).toContain(
+          "As a spec-reviewer you can read the plan",
+        );
+      }
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          resetRolesSnapshotForTests();
+          resetLiveRolesForTests();
+        }),
+      ),
+      Effect.provide(baseLayer(world)),
+    );
+  });
+});

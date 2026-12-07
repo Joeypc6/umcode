@@ -2842,6 +2842,37 @@ it.effect("enforces the R1 review row invariant and never lowers revisions", () 
   ),
 );
 
+it.effect("bounds reviewer_thread_id by UTF-8 bytes, not characters", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const filename = yield* tempFile;
+      yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* store.putMode("root-bytes", { enabled: true, source: "owner" }, null);
+        yield* store.plans.init({
+          planId: "plan_bytes",
+          rootThreadId: "root-bytes",
+          title: "Bytes",
+          createdBy: "root-bytes",
+          nodes: [{ nodeId: "a", title: "A", kind: "lane" }],
+        });
+      }).pipe(Effect.provide(layerFile(filename)));
+      const db = new NodeSqlite.DatabaseSync(filename);
+      try {
+        const set = (id: string) =>
+          `UPDATE fork_orch_plans SET review_state = 'in_review', review_revision = structural_revision, reviewer_thread_id = '${id}' WHERE plan_id = 'plan_bytes'`;
+        const tooLong = "é".repeat(PLAN_LIMITS.maxThreadIdBytes / 2 + 1);
+        expect(tooLong.length).toBeLessThanOrEqual(PLAN_LIMITS.maxThreadIdBytes);
+        expect(Buffer.byteLength(tooLong)).toBeGreaterThan(PLAN_LIMITS.maxThreadIdBytes);
+        expectSqlFailure(db, set(tooLong), "CHECK constraint failed");
+        db.exec(set("é".repeat(PLAN_LIMITS.maxThreadIdBytes / 2)));
+      } finally {
+        db.close();
+      }
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect(
   "migrates v11 to v12: active plans become owner-approved, archived ones stay unreviewed",
   () =>
