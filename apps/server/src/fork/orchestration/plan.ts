@@ -35,6 +35,7 @@ import {
   canonicalizeNewOwnedPatterns,
   compareUtf8,
   computeGateDelta,
+  incompletePrerequisitesForNode,
   parseOwnedPattern,
   readySet,
   validatePlanGate1,
@@ -2444,6 +2445,16 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
                 "File-owning nodes can only be marked done through plan_verify_lane with markDone: true.",
               );
             }
+            const waiting = incompletePrerequisitesForNode(
+              toGateNodes(snap.nodes),
+              toGateEdges(snap.edges),
+              node.nodeId,
+            );
+            if (waiting.length > 0) {
+              return yield* failInvalid(
+                `Node "${node.nodeId}" is waiting on prerequisites: ${waiting.join(", ")}.`,
+              );
+            }
             const openOnNode = snap.findings.filter(
               (f) => f.nodeId === node.nodeId && (f.status === "open" || f.status === "assigned"),
             );
@@ -2466,13 +2477,11 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
             }
             if (node.threadId !== null) planThreads.delete(node.threadId);
           } else if (from === "pending" && to === "done") {
-            const doneIds = new Set(
-              snap.nodes.filter((n) => n.status === "done").map((n) => n.nodeId),
+            const waiting = incompletePrerequisitesForNode(
+              toGateNodes(snap.nodes),
+              toGateEdges(snap.edges),
+              node.nodeId,
             );
-            const waiting = snap.edges
-              .filter((e) => e.nodeId === node.nodeId && !doneIds.has(e.dependsOn))
-              .map((e) => e.dependsOn)
-              .toSorted(compareUtf8);
             if (waiting.length > 0) {
               return yield* failInvalid(
                 `Node "${node.nodeId}" is waiting on prerequisites: ${waiting.join(", ")}.`,
@@ -3040,10 +3049,26 @@ export const addPlanDecision = Effect.fn("OrchPlan.addPlanDecision")(function* (
         }
         const nodeById = new Map(snap.nodes.map((n) => [n.nodeId, n] as const));
         for (const dep of deps) {
-          if (!nodeById.has(dep)) {
+          const depNode = nodeById.get(dep);
+          if (depNode === undefined) {
             return yield* failInvalid(`Prerequisite node "${dep}" does not exist in this plan.`);
           }
+          if (
+            depNode.status === "running" &&
+            (depNode.threadId === args.callerId || depNode.reuseThreadId === args.callerId)
+          ) {
+            return yield* failInvalid(
+              `Cannot list your own running node "${dep}" in dependsOn; omit "${dep}" from dependsOn or complete it first.`,
+            );
+          }
         }
+        const incompletePrereqs = deps
+          .map((dep) => nodeById.get(dep)!)
+          .filter((depNode) => depNode.status !== "done");
+        const warning =
+          incompletePrereqs.length > 0
+            ? `Prerequisites not yet done: ${incompletePrereqs.map((n) => `${n.nodeId} (${n.status})`).join(", ")}. The owner can resolve this decision immediately, while downstream nodes gated by this decision will still wait until those prerequisites finish.`
+            : undefined;
         for (const gated of gates) {
           const target = nodeById.get(gated);
           if (target === undefined) {
@@ -3143,6 +3168,7 @@ export const addPlanDecision = Effect.fn("OrchPlan.addPlanDecision")(function* (
           decision,
           node,
           view,
+          ...(warning === undefined ? {} : { warning }),
         };
       }),
     ),
@@ -3776,6 +3802,19 @@ const verifySharedPlanLane = Effect.fn("OrchPlan.verifySharedPlanLane")(function
                   .map((f) => f.findingId);
                 const wantDone = args.markDone === true;
                 const canMarkDone = wantDone && openFindings.length === 0;
+                if (canMarkDone) {
+                  const snapForDone = (yield* store.plans.getSnapshot(S.planId))!;
+                  const waiting = incompletePrerequisitesForNode(
+                    toGateNodes(snapForDone.nodes),
+                    toGateEdges(snapForDone.edges),
+                    S.nodeId,
+                  );
+                  if (waiting.length > 0) {
+                    return yield* failInvalid(
+                      `Node "${S.nodeId}" is waiting on prerequisites: ${waiting.join(", ")}.`,
+                    );
+                  }
+                }
                 yield* store.plans.attachStampToNode(
                   S.planId,
                   S.nodeId,
@@ -4226,6 +4265,19 @@ export const verifyPlanLane = Effect.fn("OrchPlan.verifyPlanLane")(function* (
                   .map((f) => f.findingId);
                 const wantDone = args.markDone === true;
                 const canMarkDone = wantDone && openFindings.length === 0;
+                if (canMarkDone) {
+                  const snapForDone = (yield* store.plans.getSnapshot(S.planId))!;
+                  const waiting = incompletePrerequisitesForNode(
+                    toGateNodes(snapForDone.nodes),
+                    toGateEdges(snapForDone.edges),
+                    S.nodeId,
+                  );
+                  if (waiting.length > 0) {
+                    return yield* failInvalid(
+                      `Node "${S.nodeId}" is waiting on prerequisites: ${waiting.join(", ")}.`,
+                    );
+                  }
+                }
                 yield* store.plans.attachStampToNode(
                   S.planId,
                   S.nodeId,
@@ -4681,10 +4733,10 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
                     `Node "${node.nodeId}" overlaps with running node "${withheld.runningNodeId}".`,
                   );
                 }
-                const incompleteDeps = snap.edges
-                  .filter((e) => e.nodeId === node.nodeId)
-                  .map((e) => snap.nodes.find((n) => n.nodeId === e.dependsOn))
-                  .filter((n): n is PlanNodeRow => n !== undefined && n.status !== "done")
+                const nodeById = new Map(snap.nodes.map((n) => [n.nodeId, n] as const));
+                const incompleteDeps = incompletePrerequisitesForNode(gNodes, gEdges, node.nodeId)
+                  .map((depId) => nodeById.get(depId))
+                  .filter((n): n is PlanNodeRow => n !== undefined)
                   .map((n) => `${n.nodeId} (${n.status})`);
                 return yield* failInvalid(
                   incompleteDeps.length > 0

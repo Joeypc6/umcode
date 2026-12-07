@@ -289,6 +289,14 @@ describe("t3_orch_plan MCP tool", () => {
             gates: ["a"],
           })).isFailure,
         ).toBe(false);
+        const warned = yield* invokePlan(ROOT, {
+          action: "decision_add",
+          planId,
+          question: "Root depends on a?",
+          dependsOn: ["a"],
+        });
+        expect(warned.isFailure).toBe(false);
+        expect((warned.result as PlanToolResult).warning).toContain("a (pending)");
       }).pipe(Effect.provide(baseLayer(world)));
     },
   );

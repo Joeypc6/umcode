@@ -433,11 +433,15 @@ describe("PlanTab pending and resolved decisions", () => {
       .toBe("");
   });
 
-  it("disables Resolve when prerequisites are incomplete, shows 400/422 Invalid and 404 NotFound, and displays Reopen 409 conflict affected nodes", async () => {
+  it("allows Resolve with incomplete prerequisites, shows option labels and calm prereq note, handles 400/422/404 errors, and displays Reopen 409 conflict affected nodes", async () => {
     const plan = activePlan({
       decisions: [
         decision("D1", {
-          question: "Blocked decision",
+          question: "Tag release?",
+          options: [
+            { id: "yes", label: "Tag v0.1.3" },
+            { id: "no", label: "Hold" },
+          ],
           prerequisites: [{ nodeId: "seam-1", status: "running" }],
         }),
         decision("D2", {
@@ -458,13 +462,51 @@ describe("PlanTab pending and resolved decisions", () => {
     const threadId = nextThread("dec-errors");
     await using _screen = await mountPlan(threadId);
 
-    await expect.element(page.getByText("Waiting on: seam-1")).toBeVisible();
+    await expect
+      .element(
+        page.getByText(
+          "seam-1 still in progress. Resolving delivers your answer now; downstream nodes wait until prerequisites finish.",
+        ),
+      )
+      .toBeVisible();
     const d1Card = document.querySelector('[data-umcode-plan-decision="D1"]')!;
-    await act(() => d1Card.querySelector<HTMLButtonElement>("button")!.click());
     const d1Resolve = [...d1Card.querySelectorAll("button")].find(
       (btn) => btn.textContent?.trim() === "Resolve",
     )!;
     expect(d1Resolve.disabled).toBe(true);
+
+    await act(() => d1Card.querySelector<HTMLButtonElement>("button")!.click());
+    await expect.element(page.getByText("Option: Tag v0.1.3")).toBeVisible();
+    expect(d1Resolve.disabled).toBe(false);
+
+    stub.mutationResponse = {
+      status: 200,
+      body: {
+        version: 1,
+        planRevision: 2,
+        decision: {
+          ...plan.decisions[0]!,
+          status: "resolved",
+          optionId: "yes",
+          answer: "Tag v0.1.3 (yes)",
+          resolvedBy: "owner",
+          resolvedAt: "2026-12-04T10:20:00.000Z",
+          revision: 2,
+        },
+        newlyReady: [],
+        notified: [threadId],
+      },
+    };
+    await act(() => d1Resolve.click());
+    await expect.poll(() => stub.posts).toHaveLength(1);
+    expect(stub.posts[0]).toEqual({
+      path: `/threads/${threadId}/plans/plan_1/decisions/D1/resolve`,
+      body: {
+        expectedRevision: 1,
+        answer: { kind: "option", optionId: "yes" },
+        deferLinkedFindings: false,
+      },
+    });
 
     const d2Input = page.getByLabelText("Custom answer for D2").element() as HTMLTextAreaElement;
     await typeInto(d2Input, "Custom answer");

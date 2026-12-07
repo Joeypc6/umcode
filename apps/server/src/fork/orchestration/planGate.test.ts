@@ -10,6 +10,7 @@ import {
   computeGateDelta,
   createGateBudget,
   gateDeltaAllowsWrite,
+  incompletePrerequisitesForNode,
   isWholeRepoPattern,
   matchesOwnedPattern,
   normalizeRepoPath,
@@ -518,6 +519,48 @@ describe("planGate budget, performance, and readySet", () => {
     expect(closed.dpCellsUsed).toBe(0);
     expect(closed.ready).toEqual(["next-b"]);
     expect(closed.withheld).toEqual([{ nodeId: "next-a", runningNodeId: "run" }]);
+  });
+
+  it("gates downstream nodes on transitive prerequisites behind resolved decision nodes", () => {
+    const runningGraph: GateNodeInput[] = [
+      makeNode("sl-perf", { status: "running", ownedFiles: ["src/perf.ts"], sortKey: 1 }),
+      makeNode("d1", {
+        kind: "decision",
+        status: "done",
+        dependsOn: ["sl-perf"],
+        sortKey: 2,
+      }),
+      makeNode("d2", {
+        kind: "decision",
+        status: "done",
+        dependsOn: ["d1"],
+        sortKey: 3,
+      }),
+      makeNode("release", {
+        status: "pending",
+        ownedFiles: ["src/release.ts"],
+        dependsOn: ["d2"],
+        sortKey: 4,
+      }),
+    ];
+    const gateWhileRunning = validatePlanGate1(runningGraph, []);
+    expect(gateWhileRunning.valid).toBe(true);
+    expect(incompletePrerequisitesForNode(runningGraph, [], "release")).toEqual(["sl-perf"]);
+    expect(readySet(runningGraph, [], gateWhileRunning).ready).toEqual([]);
+
+    const doneGraph = runningGraph.map((node) =>
+      node.nodeId === "sl-perf" ? { ...node, status: "done" as const } : node,
+    );
+    const gateWhenDone = validatePlanGate1(doneGraph, []);
+    expect(incompletePrerequisitesForNode(doneGraph, [], "release")).toEqual([]);
+    expect(readySet(doneGraph, [], gateWhenDone).ready).toEqual(["release"]);
+
+    const cyclicDecisions: GateNodeInput[] = [
+      makeNode("c1", { kind: "decision", status: "done", dependsOn: ["c2"] }),
+      makeNode("c2", { kind: "decision", status: "done", dependsOn: ["c1"] }),
+      makeNode("after-cycle", { status: "pending", dependsOn: ["c1"] }),
+    ];
+    expect(incompletePrerequisitesForNode(cyclicDecisions, [], "after-cycle")).toEqual([]);
   });
 
   it("tracks standalone segMinLen budget exhaustion cleanly", () => {

@@ -17,6 +17,7 @@ import { putMember } from "./membershipCache.ts";
 import {
   addPlanDecision,
   addPlanFinding,
+  getPlanReady,
   initPlan,
   resetPlanRuntimeForTests,
   updatePlanNode,
@@ -445,23 +446,6 @@ describe("planHttp owner routes", () => {
             currentRevision: seeded.decisionRevision,
           });
 
-          // Step 11: incomplete prerequisites -> 409 conflict with prerequisites list.
-          const prereqConflict = yield* postJson(
-            client,
-            resolveUrl(ROOT, seeded.planId, seeded.decisionId),
-            {
-              expectedRevision: seeded.decisionRevision,
-              answer: { kind: "option", optionId: "opt-a" },
-              deferLinkedFindings: false,
-            },
-          );
-          expect(prereqConflict.status).toBe(409);
-          expect(prereqConflict.body).toMatchObject({
-            error: "conflict",
-            reason: "prerequisites",
-            prerequisites: [{ nodeId: "prereq", status: "pending" }],
-          });
-
           // Step 11 on reopen: not resolved -> 409 conflict not_resolved.
           const notResolved = yield* postJson(
             client,
@@ -471,7 +455,7 @@ describe("planHttp owner routes", () => {
           expect(notResolved.status).toBe(409);
           expect(notResolved.body).toMatchObject({ error: "conflict", reason: "not_resolved" });
 
-          // Complete prerequisite so step 12 checks can run (prereq has open finding F1, so close F1 first).
+          // Complete prerequisite so resolving unlocks `after` for downstream reopen testing.
           const store = yield* OrchStore;
           yield* store.upsertMember({
             threadId: KID,
@@ -948,4 +932,101 @@ describe("planHttp owner routes", () => {
       ),
     );
   });
+
+  it.live(
+    "resolves a pending decision while its prerequisite is running, emits outbox notification, and withholds downstream nodes from newlyReady until prerequisite completes",
+    () => {
+      const fake = baseWorld();
+      return runWith({ fake }, (client) =>
+        Effect.gen(function* () {
+          const store = yield* OrchStore;
+          yield* store.upsertMember({
+            threadId: KID,
+            rootThreadId: ROOT,
+            parentThreadId: ROOT,
+            depth: 1,
+            kind: "subagent",
+            taskId: "task-kid",
+            source: "delegate",
+          });
+          putMember(KID, {
+            rootThreadId: ROOT,
+            depth: 1,
+            kind: "subagent",
+            roleSlug: null,
+            parentThreadId: ROOT,
+          });
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Early Resolve Plan",
+            nodes: [
+              { nodeId: "sl-perf", title: "Perf", kind: "review" },
+              { nodeId: "release", title: "Release", kind: "review" },
+            ],
+          });
+          const planId = view.plan!.planId;
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "sl-perf",
+            status: "running",
+            threadId: KID,
+          });
+          const dec = yield* addPlanDecision({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            canGate: true,
+            planId,
+            question: "Tag v0.1.3?",
+            options: [
+              { id: "yes", label: "Tag v0.1.3" },
+              { id: "no", label: "Hold" },
+            ],
+            dependsOn: ["sl-perf"],
+            gates: ["release"],
+          });
+
+          const resolved = yield* postJson(
+            client,
+            resolveUrl(ROOT, planId, dec.decision.decisionId),
+            {
+              expectedRevision: dec.decision.revision,
+              answer: { kind: "option", optionId: "yes" },
+              deferLinkedFindings: false,
+            },
+          );
+          expect(resolved.status).toBe(200);
+          expect(resolved.body).toMatchObject({
+            version: 1,
+            decision: {
+              decisionId: dec.decision.decisionId,
+              status: "resolved",
+              optionId: "yes",
+            },
+            newlyReady: [],
+            notified: [ROOT],
+          });
+
+          const commandId = `command:umcode-orch:plan-decision:${encodeURIComponent(planId)}:${encodeURIComponent(dec.decision.decisionId)}:${resolved.body.decision.revision}:root`;
+          const outboxRow = yield* store.getOutbox(commandId);
+          expect(outboxRow).not.toBeNull();
+          expect(outboxRow!.text).toContain("Tag v0.1.3 (yes)");
+          expect(outboxRow!.text).not.toContain("Newly ready nodes:");
+
+          const readyWhileRunning = yield* getPlanReady(ROOT, planId);
+          expect(readyWhileRunning.ready.map((n) => n.nodeId)).toEqual([]);
+
+          yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "sl-perf",
+            status: "done",
+          });
+          const readyAfterDone = yield* getPlanReady(ROOT, planId);
+          expect(readyAfterDone.ready.map((n) => n.nodeId)).toEqual(["release"]);
+        }),
+      );
+    },
+  );
 });

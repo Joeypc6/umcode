@@ -251,12 +251,15 @@ function PendingDecisionCard({
   const [affectedNodes, setAffectedNodes] = useState<ReadonlyArray<string>>([]);
 
   const incompletePrereqs = decision.prerequisites.filter((prereq) => prereq.status !== "done");
-  const blockedByPrereqs = incompletePrereqs.length > 0;
+  const selectedOption =
+    answer.kind === "option"
+      ? decision.options.find((option) => option.id === answer.optionId)
+      : undefined;
   const canSubmit =
     answer.kind === "option" || (answer.kind === "custom" && answer.text.trim().length > 0);
 
   const submit = async () => {
-    if (!canOperate || blockedByPrereqs || !canSubmit) return;
+    if (!canOperate || !canSubmit) return;
     const payloadAnswer: DecisionAnswerInput =
       answer.kind === "option"
         ? {
@@ -336,9 +339,10 @@ function PendingDecisionCard({
               </Badge>
             ))}
           </div>
-          {blockedByPrereqs ? (
-            <p className="text-xs text-muted-foreground" data-umcode-decision-waiting>
-              Waiting on: {incompletePrereqs.map((prereq) => prereq.nodeId).join(", ")}
+          {incompletePrereqs.length > 0 ? (
+            <p className="text-xs text-muted-foreground" data-umcode-decision-prereq-note>
+              {incompletePrereqs.map((prereq) => prereq.nodeId).join(", ")} still in progress.
+              Resolving delivers your answer now; downstream nodes wait until prerequisites finish.
             </p>
           ) : null}
         </div>
@@ -457,13 +461,15 @@ function PendingDecisionCard({
           <Button
             type="button"
             size="xs"
-            disabled={busy || blockedByPrereqs || !canSubmit}
+            disabled={busy || !canSubmit}
             onClick={() => void submit()}
           >
             Resolve
           </Button>
           {answer.kind === "option" ? (
-            <span className="text-xs text-muted-foreground">Option: {answer.optionId}</span>
+            <span className="text-xs text-muted-foreground">
+              Option: {selectedOption?.label ?? answer.optionId}
+            </span>
           ) : answer.kind === "custom" ? (
             <span className="text-xs text-muted-foreground">Custom answer</span>
           ) : null}

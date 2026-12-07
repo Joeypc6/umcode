@@ -5,7 +5,9 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   CommandId,
+  EnvironmentId,
   ProjectId,
+  ProviderInstanceId,
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -37,6 +39,7 @@ import {
   getPlanBrief,
   getPlanReady,
   initPlan,
+  launchPlanNode,
   planDelegateNamespace,
   removePlanNode,
   resetPlanRuntimeForTests,
@@ -397,20 +400,7 @@ describe("plan engine", () => {
           expect(stalePlan.status).toBe(409);
           expect(stalePlan.body.error).toBe("stale");
 
-          // Conflict: prerequisite prep is not done.
-          const prereqConflict = yield* postJson(
-            client,
-            `/api/fork/orchestration/threads/${ROOT}/plans/${planId}/decisions/${dec.decision.decisionId}/resolve`,
-            {
-              expectedRevision: dec.decision.revision,
-              answer: { kind: "option", optionId: "opt-a" },
-              deferLinkedFindings: true,
-            },
-          );
-          expect(prereqConflict.status).toBe(409);
-          expect(prereqConflict.body.reason).toBe("prerequisites");
-
-          // Complete prep.
+          // Complete prep before resolving so resolving unlocks `after`.
           yield* updatePlanNode({
             rootThreadId: ROOT,
             planId,
@@ -3308,4 +3298,122 @@ describe("plan review gate on manual bind", () => {
       expect(bound.node.status).toBe("running");
     }).pipe(Effect.provide(env(world)));
   });
+
+  it.effect(
+    "guards decision_add against self-running dependsOn, warns on incomplete prereqs, and gates downstream nodes behind early-resolved decisions",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).working(LEAD).idle(CHILD);
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* member(LEAD, ROOT, ROOT, { taskId: "task-lead" });
+        yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+        const init = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Early Decision Plan",
+          nodes: [
+            { nodeId: "sl-perf", title: "Perf", kind: "review" },
+            { nodeId: "done-node", title: "Done", kind: "review", status: "done" },
+            { nodeId: "release", title: "Release", kind: "review" },
+          ],
+        });
+        const planId = init.plan!.planId;
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "sl-perf",
+          status: "running",
+          threadId: LEAD,
+        });
+
+        const selfDepMsg = yield* flipMessage(
+          addPlanDecision({
+            rootThreadId: ROOT,
+            callerId: LEAD,
+            canGate: false,
+            planId,
+            question: "Should we tag?",
+            dependsOn: ["sl-perf"],
+          }),
+        );
+        expect(selfDepMsg).toContain('Cannot list your own running node "sl-perf" in dependsOn');
+
+        const warned = yield* addPlanDecision({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          canGate: true,
+          planId,
+          question: "Tag v0.1.3?",
+          dependsOn: ["sl-perf"],
+          gates: ["release"],
+        });
+        expect(warned.warning).toContain("sl-perf (running)");
+        expect(warned.warning).toContain("resolve this decision immediately");
+        expect(warned.warning).toContain("downstream nodes gated by this decision will still wait");
+
+        const noWarning = yield* addPlanDecision({
+          rootThreadId: ROOT,
+          callerId: LEAD,
+          canGate: false,
+          planId,
+          question: "After done node?",
+          dependsOn: ["done-node"],
+        });
+        expect(noWarning.warning).toBeUndefined();
+
+        yield* store.plans.resolveDecision(planId, warned.decision.decisionId, {
+          answer: "Tag v0.1.3",
+          optionId: null,
+          deferredFindingIds: [],
+          resolvedBy: "owner",
+        });
+        expect((yield* getPlanReady(ROOT, planId)).ready.map((n) => n.nodeId)).toEqual([]);
+
+        const directBlocked = yield* flipMessage(
+          updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "release", status: "done" }),
+        );
+        expect(directBlocked).toContain('Node "release" is waiting on prerequisites: sl-perf.');
+
+        const launchBlocked = yield* flipMessage(
+          launchPlanNode({
+            scope: {
+              environmentId: EnvironmentId.make("environment:test"),
+              requestNamespace: "ns-test",
+              thread: {
+                threadId: ThreadId.make(ROOT),
+                providerSessionId: "ns-test",
+                providerInstanceId: ProviderInstanceId.make("codex"),
+              },
+              client: undefined,
+              capabilities: new Set(["orchestration"]),
+              issuedAt: 1,
+            },
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "release",
+            planId,
+            task: "Ship release",
+            dispatch: () => Effect.succeed({ childThreadId: CHILD, taskId: "task-child", raw: {} }),
+          }),
+        );
+        expect(launchBlocked).toContain(
+          'Node "release" is waiting on dependencies: sl-perf (running).',
+        );
+
+        world.idle(LEAD);
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "sl-perf",
+          status: "done",
+        });
+        expect((yield* getPlanReady(ROOT, planId)).ready.map((n) => n.nodeId)).toEqual(["release"]);
+        expect(
+          (yield* updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "release", status: "done" }))
+            .node.status,
+        ).toBe("done");
+      }).pipe(Effect.provide(env(world)));
+    },
+  );
 });

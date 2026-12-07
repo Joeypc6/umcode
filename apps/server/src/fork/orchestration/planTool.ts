@@ -517,6 +517,7 @@ const handle = Effect.fn("orchestration.plan")(function* (input: PlanToolInput) 
         decision: res.decision,
         node: res.node,
         counts: res.view.counts,
+        ...(res.warning === undefined ? {} : { warning: res.warning }),
       } satisfies PlanToolResult;
     }
   }

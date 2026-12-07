@@ -17,6 +17,7 @@ import { deleteBoundRoot, setBoundRoot } from "./membershipCache.ts";
 import { publishRevision } from "./revisionFeed.ts";
 import {
   makePlanQueries,
+  PLAN_DECISION_PREREQ_MIGRATION,
   PLAN_MIGRATION,
   PLAN_REVIEW_MIGRATION,
   PLAN_V2_MIGRATION,
@@ -875,6 +876,7 @@ const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]> = [
     ),
   ],
   [13, PLAN_REVIEW_MIGRATION],
+  [14, PLAN_DECISION_PREREQ_MIGRATION],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];

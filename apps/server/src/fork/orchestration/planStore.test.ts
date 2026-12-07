@@ -12,7 +12,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { delegateRequestKey } from "./admission.ts";
-import { V13_DROP_STATEMENTS } from "./planV9.testkit.ts";
+import { V13_DROP_STATEMENTS, V14_TO_V13_STATEMENTS } from "./planV9.testkit.ts";
 import { planDelegateNamespace } from "./plan.ts";
 import { PLAN_LIMITS, PlanView, PlanViewId } from "./planWire.ts";
 import {
@@ -913,7 +913,7 @@ it.effect("enforces node triggers T-N1 through T-N11 including all 5 T-N7 bindin
 );
 
 it.effect(
-  "enforces edge, finding, decision, and stamp triggers (T-E1..4, T-F1..8, T-D1..6, T-S1..2)",
+  "enforces edge, finding, decision, and stamp triggers (T-E1..4, T-F1..8, T-D1..5, T-S1..2)",
   () =>
     withRawFile((_filename, store, db) =>
       Effect.gen(function* () {
@@ -1068,12 +1068,6 @@ it.effect(
           db,
           `DELETE FROM fork_orch_plan_decisions WHERE plan_id = 'plan_e' AND decision_id = '${decision.decisionId}'`,
           "T-D5",
-        );
-        expectSqlFailure(
-          db,
-          `UPDATE fork_orch_plan_decisions SET status = 'resolved', answer = 'Yes', resolved_by = 'owner', resolved_at = 'x'
-          WHERE plan_id = 'plan_e' AND decision_id = '${decision.decisionId}'`,
-          "T-D6",
         );
 
         yield* store.plans.transitionNodeStatus("plan_e", "pre", {
@@ -2924,4 +2918,159 @@ it.effect(
         expect((yield* store.getMode("root-live"))?.requireReviewedPlan).toBe(false);
       }).pipe(Effect.provide(layerFile(filename)));
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "allows early decision resolution while T-N15 blocks non-decision completion across resolved decisions",
+  () =>
+    withRawFile((_filename, store, db) =>
+      Effect.gen(function* () {
+        yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+        yield* store.plans.init({
+          planId: "plan_early",
+          rootThreadId: "root",
+          title: "Early Decision",
+          createdBy: "root",
+          nodes: [
+            { nodeId: "sl-perf", title: "Perf", kind: "review" },
+            { nodeId: "direct-wait", title: "Direct", kind: "review" },
+            { nodeId: "release", title: "Release", kind: "review" },
+          ],
+          edges: [{ nodeId: "direct-wait", dependsOn: "sl-perf" }],
+        });
+        yield* store.plans.claimNode("plan_early", "sl-perf", claimInput("la_perf"));
+        const d1 = yield* store.plans.addDecision("plan_early", {
+          nodeId: "decision-d1",
+          title: "D1",
+          question: "Tag v0.1.3?",
+          dependsOn: ["sl-perf"],
+          createdBy: "root",
+        });
+        const d2 = yield* store.plans.addDecision("plan_early", {
+          nodeId: "decision-d2",
+          title: "D2",
+          question: "Notify channel?",
+          dependsOn: ["decision-d1"],
+          gates: ["release"],
+          createdBy: "root",
+        });
+
+        const resolved1 = yield* store.plans.resolveDecision("plan_early", d1.decision.decisionId, {
+          answer: "Tag v0.1.3",
+          optionId: null,
+          deferredFindingIds: [],
+          resolvedBy: "owner",
+        });
+        expect(resolved1?.decision.status).toBe("resolved");
+        expect(resolved1?.node).toMatchObject({ status: "done", doneVia: "decision" });
+
+        const resolved2 = yield* store.plans.resolveDecision("plan_early", d2.decision.decisionId, {
+          answer: "Notify",
+          optionId: null,
+          deferredFindingIds: [],
+          resolvedBy: "owner",
+        });
+        expect(resolved2?.decision.status).toBe("resolved");
+        expect(resolved2?.node).toMatchObject({ status: "done", doneVia: "decision" });
+
+        expectSqlFailure(db, doneSql("plan_early", "direct-wait", "direct"), "T-N15");
+        expectSqlFailure(db, doneSql("plan_early", "release", "direct"), "T-N15");
+
+        const reopened2 = yield* store.plans.reopenDecision("plan_early", d2.decision.decisionId);
+        expect(reopened2?.decision.status).toBe("pending");
+        yield* store.plans.resolveDecision("plan_early", d2.decision.decisionId, {
+          answer: "Notify again",
+          optionId: null,
+          deferredFindingIds: [],
+          resolvedBy: "owner",
+        });
+
+        yield* store.plans.transitionNodeStatus("plan_early", "sl-perf", {
+          status: "failed",
+          notes: "flake",
+        });
+        yield* store.plans.transitionNodeToPending("plan_early", "sl-perf");
+        yield* store.plans.claimNode("plan_early", "sl-perf", claimInput("la_perf2"));
+        expectSqlFailure(db, doneSql("plan_early", "release", "direct"), "T-N15");
+
+        yield* store.plans.transitionNodeStatus("plan_early", "sl-perf", {
+          status: "done",
+          doneVia: "report",
+        });
+        const doneRelease = yield* store.plans.transitionNodeStatus("plan_early", "release", {
+          status: "done",
+          doneVia: "direct",
+        });
+        expect(doneRelease?.status).toBe("done");
+        const doneDirect = yield* store.plans.transitionNodeStatus("plan_early", "direct-wait", {
+          status: "done",
+          doneVia: "direct",
+        });
+        expect(doneDirect?.status).toBe("done");
+      }),
+    ),
+);
+
+it.effect("migrates v13 to v14 on an existing plan with pending decision", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-mig", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_mig14",
+        rootThreadId: "root-mig",
+        title: "Mig14",
+        createdBy: "root-mig",
+        nodes: [
+          { nodeId: "prep", title: "Prep", kind: "review" },
+          { nodeId: "after", title: "After", kind: "review" },
+        ],
+      });
+      yield* store.plans.addDecision("plan_mig14", {
+        nodeId: "decision-d1",
+        title: "D1",
+        question: "Proceed?",
+        dependsOn: ["prep"],
+        gates: ["after"],
+        createdBy: "root-mig",
+      });
+    }).pipe(Effect.provide(layerFile(filename)));
+
+    const db = new NodeSqlite.DatabaseSync(filename);
+    try {
+      for (const statement of V14_TO_V13_STATEMENTS) db.exec(statement);
+      expectSqlFailure(
+        db,
+        `UPDATE fork_orch_plan_decisions SET status = 'resolved', answer = 'y', resolved_by = 'owner', resolved_at = 'x' WHERE plan_id = 'plan_mig14' AND decision_id = 'D1'`,
+        "T-D6",
+      );
+    } finally {
+      db.close();
+    }
+
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const resolved = yield* store.plans.resolveDecision("plan_mig14", "D1", {
+        answer: "Proceed",
+        optionId: null,
+        deferredFindingIds: [],
+        resolvedBy: "owner",
+      });
+      expect(resolved?.decision.status).toBe("resolved");
+      const blocked = yield* Effect.flip(
+        store.plans.transitionNodeStatus("plan_mig14", "after", {
+          status: "done",
+          doneVia: "direct",
+        }),
+      );
+      expect(blocked._tag).toBe("OrchStoreError");
+    }).pipe(Effect.provide(layerFile(filename)));
+    const verifyDb = new NodeSqlite.DatabaseSync(filename);
+    try {
+      expectSqlFailure(verifyDb, doneSql("plan_mig14", "after", "direct"), "T-N15");
+    } finally {
+      verifyDb.close();
+    }
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

@@ -827,6 +827,7 @@ export const PlanToolResult = Schema.Struct({
   review: Schema.optionalKey(PlanReviewView),
   full: Schema.optionalKey(Schema.NullOr(PlanFullView)),
   nextCursor: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  warning: Schema.optionalKey(Schema.String),
 });
 export type PlanToolResult = typeof PlanToolResult.Type;
 

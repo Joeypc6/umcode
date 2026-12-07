@@ -18,6 +18,7 @@ import {
   V10_DROP_STATEMENTS,
   V10_TO_V9_STATEMENTS,
   V13_DROP_STATEMENTS,
+  V14_TO_V13_STATEMENTS,
   V9_RESTORE_STATEMENTS,
 } from "./planV9.testkit.ts";
 import { QUESTION_MIGRATION } from "./questionStore.ts";
@@ -63,7 +64,7 @@ const tempFile = Effect.gen(function* () {
   return path.join(directory, "orchestration.sqlite");
 });
 
-it.effect("migrates a fresh file to version 12 and reopens it", () =>
+it.effect("migrates a fresh file to version 14 and reopens it", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
@@ -79,7 +80,7 @@ it.effect("migrates a fresh file to version 12 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(13);
+    expect(KNOWN_VERSION).toBe(14);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -1775,5 +1776,103 @@ it.effect("opens file-backed orchestration.sqlite in WAL mode with busy_timeout"
     );
 
     expect(settings).toEqual({ journalMode: "wal", busyTimeout: 5000 });
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("migrates a v13 file to v14, dropping T-D6 and enforcing transitive T-N15", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-v14", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_v14",
+        rootThreadId: "root-v14",
+        title: "Upgrade v14",
+        createdBy: "root-v14",
+        nodes: [
+          { nodeId: "sl-perf", title: "Perf", kind: "review" },
+          { nodeId: "release", title: "Release", kind: "review" },
+        ],
+      });
+      yield* store.plans.claimNode("plan_v14", "sl-perf", {
+        launchAttemptId: "la_perf",
+        dispatchCommandId: "cmd-perf",
+        clientRequestAlias: null,
+        claimRootHead: null,
+      });
+      yield* store.plans.addDecision("plan_v14", {
+        nodeId: "decision-d1",
+        title: "Tag release?",
+        question: "Tag v0.1.3?",
+        dependsOn: ["sl-perf"],
+        gates: ["release"],
+        createdBy: "root-v14",
+      });
+    }).pipe(Effect.provide(layerFile(filename)));
+
+    execRaw(filename, ...V14_TO_V13_STATEMENTS);
+    expect(
+      readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
+    ).toBe(13);
+    const v13Db = new NodeSqlite.DatabaseSync(filename);
+    try {
+      expect(() =>
+        v13Db.exec(
+          `UPDATE fork_orch_plan_decisions SET status = 'resolved', answer = 'Yes', resolved_by = 'owner', resolved_at = 'x' WHERE plan_id = 'plan_v14' AND decision_id = 'D1'`,
+        ),
+      ).toThrow("T-D6");
+    } finally {
+      v13Db.close();
+    }
+
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const resolved = yield* store.plans.resolveDecision("plan_v14", "D1", {
+        answer: "Tag v0.1.3",
+        optionId: null,
+        deferredFindingIds: [],
+        resolvedBy: "owner",
+      });
+      expect(resolved?.decision.status).toBe("resolved");
+      expect(resolved?.node.status).toBe("done");
+      expect(resolved?.node.doneVia).toBe("decision");
+      const blocked = yield* Effect.flip(
+        store.plans.transitionNodeStatus("plan_v14", "release", {
+          status: "done",
+          doneVia: "direct",
+        }),
+      );
+      expect(blocked._tag).toBe("OrchStoreError");
+      const v14Db = new NodeSqlite.DatabaseSync(filename);
+      try {
+        expect(() =>
+          v14Db.exec(
+            `UPDATE fork_orch_plan_nodes SET status = 'done', done_via = 'direct' WHERE plan_id = 'plan_v14' AND node_id = 'release'`,
+          ),
+        ).toThrow("T-N15");
+      } finally {
+        v14Db.close();
+      }
+      yield* store.plans.transitionNodeStatus("plan_v14", "sl-perf", {
+        status: "done",
+        doneVia: "report",
+      });
+      const completed = yield* store.plans.transitionNodeStatus("plan_v14", "release", {
+        status: "done",
+        doneVia: "direct",
+      });
+      expect(completed?.status).toBe("done");
+    }).pipe(Effect.provide(layerFile(filename)));
+
+    expect(
+      readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
+    ).toBe(KNOWN_VERSION);
+    expect(
+      readRows<{ name: string }>(
+        filename,
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'fork_orch_plan_decisions_td6'",
+      ),
+    ).toEqual([]);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

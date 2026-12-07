@@ -38,7 +38,6 @@ import {
   SetPlanReviewRequest,
   type ArchivePlanResponse,
   type DecisionAnswerInput,
-  type PlanNodeStatus,
   type ReopenDecisionResponse,
   type ResolveDecisionResponse,
   type SetPlanReviewResponse,
@@ -272,25 +271,6 @@ const ownerResolveDecision = Effect.fn("OrchPlan.ownerResolveDecision")(function
           }
 
           const beforeSnap = (yield* store.plans.getSnapshot(plan.planId))!;
-          const nodeStatusById = new Map(
-            beforeSnap.nodes.map((n) => [n.nodeId, n.status] as const),
-          );
-          const incompletePrereqs = beforeSnap.edges
-            .filter((e) => e.nodeId === decision.nodeId)
-            .map((e) => ({
-              nodeId: e.dependsOn,
-              status: nodeStatusById.get(e.dependsOn) ?? ("pending" as PlanNodeStatus),
-            }))
-            .filter((p) => p.status !== "done")
-            .toSorted((a, b) => compareUtf8(a.nodeId, b.nodeId))
-            .slice(0, PLAN_LIMITS.maxConflictItems);
-          if (incompletePrereqs.length > 0) {
-            return yield* failConflict(
-              "prerequisites",
-              "Decision prerequisites are not done yet.",
-              { prerequisites: incompletePrereqs },
-            );
-          }
 
           let answerText: string;
           let optionId: string | null = null;

@@ -937,6 +937,32 @@ export const PLAN_REVIEW_MIGRATION: ReadonlyArray<string> = [
   END`,
 ];
 
+export const PLAN_DECISION_PREREQ_MIGRATION: ReadonlyArray<string> = [
+  `DROP TRIGGER IF EXISTS fork_orch_plan_decisions_td6`,
+  `DROP TRIGGER IF EXISTS fork_orch_plan_nodes_tn15`,
+  `CREATE TRIGGER fork_orch_plan_nodes_tn15 BEFORE UPDATE OF status ON fork_orch_plan_nodes
+  WHEN NEW.status = 'done' AND OLD.status <> 'done'
+    AND NOT (NEW.kind = 'decision' AND NEW.done_via IS 'decision')
+  BEGIN
+    SELECT RAISE(ABORT, 'plan invariant: T-N15 cannot complete a node while a prerequisite is not done')
+    WHERE EXISTS (
+      WITH RECURSIVE prereqs(node_id, kind, status) AS (
+        SELECT d.node_id, d.kind, d.status
+        FROM fork_orch_plan_edges e
+        JOIN fork_orch_plan_nodes d ON d.plan_id = e.plan_id AND d.node_id = e.depends_on
+        WHERE e.plan_id = NEW.plan_id AND e.node_id = NEW.node_id
+        UNION
+        SELECT d.node_id, d.kind, d.status
+        FROM prereqs p
+        JOIN fork_orch_plan_edges e ON e.plan_id = NEW.plan_id AND e.node_id = p.node_id
+        JOIN fork_orch_plan_nodes d ON d.plan_id = e.plan_id AND d.node_id = e.depends_on
+        WHERE p.kind = 'decision'
+      )
+      SELECT 1 FROM prereqs WHERE status <> 'done'
+    );
+  END`,
+];
+
 export type PlanDoneVia = "verify" | "report" | "direct" | "decision";
 
 export type PlanEvidenceKind = "commit" | "tree";
