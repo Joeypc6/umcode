@@ -12,7 +12,11 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { delegateRequestKey } from "./admission.ts";
-import { V13_DROP_STATEMENTS, V14_TO_V13_STATEMENTS } from "./planV9.testkit.ts";
+import {
+  V13_DROP_STATEMENTS,
+  V14_TO_V13_STATEMENTS,
+  V15_TO_V14_STATEMENTS,
+} from "./planV9.testkit.ts";
 import { planDelegateNamespace } from "./plan.ts";
 import { PLAN_LIMITS, PlanView, PlanViewId } from "./planWire.ts";
 import {
@@ -812,11 +816,6 @@ it.effect("enforces node triggers T-N1 through T-N11 including all 5 T-N7 bindin
         db,
         `DELETE FROM fork_orch_plan_nodes WHERE plan_id = 'plan_n' AND node_id = 'file-node'`,
         "T-N6",
-      );
-      expectSqlFailure(
-        db,
-        `UPDATE fork_orch_plan_nodes SET status = 'blocked' WHERE plan_id = 'plan_n' AND node_id = 'file-node'`,
-        "T-N9",
       );
 
       expectSqlFailure(
@@ -3153,4 +3152,154 @@ it.effect(
         PLAN_LIMITS.maxDependsOnPerNode,
       );
     }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect(
+  "persists 64 80-char interfaces per list and allows running -> blocked closing attempts on v15",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-v15", { enabled: true, source: "owner" }, null);
+      const produces = Array.from({ length: 64 }, (_, i) => `P${String(i).padStart(79, "a")}`);
+      const consumes = Array.from({ length: 64 }, (_, i) => `C${String(i).padStart(79, "b")}`);
+      expect(JSON.stringify(produces).length).toBeGreaterThan(5000);
+      expect(JSON.stringify(consumes).length).toBeGreaterThan(5000);
+
+      yield* store.plans.init({
+        planId: "plan_v15_iface",
+        rootThreadId: "root-v15",
+        title: "V15 Interfaces",
+        createdBy: "root-v15",
+        nodes: [
+          { nodeId: "producer", title: "Producer", kind: "seam", produces },
+          { nodeId: "consumer", title: "Consumer", kind: "lane", produces: [], consumes },
+        ],
+        edges: [{ nodeId: "consumer", dependsOn: "producer" }],
+      });
+      const storedProd = (yield* store.plans.getNode("plan_v15_iface", "producer"))!;
+      const storedCons = (yield* store.plans.getNode("plan_v15_iface", "consumer"))!;
+      expect(storedProd.produces).toEqual(produces);
+      expect(storedCons.consumes).toEqual(consumes);
+
+      yield* store.plans.claimNode("plan_v15_iface", "producer", claimInput("la_v15"));
+      const beforeBlock = yield* store.plans.listAttempts("plan_v15_iface", "producer");
+      expect(beforeBlock).toHaveLength(1);
+      expect(beforeBlock[0]?.endedAt).toBeNull();
+
+      const blocked = yield* store.plans.transitionNodeStatus("plan_v15_iface", "producer", {
+        status: "blocked",
+        notes: "needs review follow-up",
+      });
+      expect(blocked?.status).toBe("blocked");
+      expect(blocked?.finishedAt).not.toBeNull();
+      const afterBlock = yield* store.plans.listAttempts("plan_v15_iface", "producer");
+      expect(afterBlock[0]?.endedAt).not.toBeNull();
+    }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect("migrates a populated v14 file to v15 preserving FKs, triggers, and data", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-mig15", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_mig15",
+        rootThreadId: "root-mig15",
+        title: "Mig15",
+        createdBy: "root-mig15",
+        nodes: [
+          { nodeId: "seam-1", title: "Seam", kind: "seam", ownedFiles: ["src/a.ts"] },
+          { nodeId: "rev-1", title: "Review", kind: "review" },
+        ],
+        edges: [{ nodeId: "rev-1", dependsOn: "seam-1" }],
+      });
+      yield* store.plans.claimNode("plan_mig15", "seam-1", {
+        launchAttemptId: "la_1",
+        dispatchCommandId: "cmd-1",
+        clientRequestAlias: null,
+        claimRootHead: SHA_A,
+        threadId: "t-seam",
+        worktreePath: "/wt/seam",
+        baseCommitSha: SHA_A,
+        baseSource: "prepared",
+      });
+      const { stamp } = yield* store.plans.appendStamp("plan_mig15", "seam-1", {
+        launchAttemptId: "la_1",
+        worktreePath: "/wt/seam",
+        baseCommitSha: SHA_A,
+        verifiedHeadSha: SHA_B,
+        diffHash: HASH_A,
+        policyRevision: 1,
+        changedCount: 1,
+        statsJson: "{}",
+        verifiedBy: "root-mig15",
+      });
+      yield* store.plans.attachStampToNode("plan_mig15", "seam-1", stamp.stampId, SHA_B, false);
+      yield* store.plans.addFinding("plan_mig15", {
+        source: "review",
+        severity: "P1",
+        summary: "open issue",
+        nodeId: "rev-1",
+        status: "assigned",
+        createdBy: "root-mig15",
+      });
+      yield* store.plans.addDecision("plan_mig15", {
+        nodeId: "decision-d1",
+        title: "D1",
+        question: "Proceed?",
+        dependsOn: ["seam-1"],
+        createdBy: "root-mig15",
+      });
+    }).pipe(Effect.provide(layerFile(filename)));
+
+    const produces64 = Array.from({ length: 64 }, (_, i) => `I${String(i).padStart(79, "x")}`);
+    const db = new NodeSqlite.DatabaseSync(filename);
+    try {
+      for (const statement of V15_TO_V14_STATEMENTS) db.exec(statement);
+      expectSqlFailure(
+        db,
+        `UPDATE fork_orch_plan_nodes SET produces_json = '${JSON.stringify(produces64)}' WHERE plan_id = 'plan_mig15' AND node_id = 'seam-1'`,
+        "CHECK constraint failed",
+      );
+      expectSqlFailure(
+        db,
+        `UPDATE fork_orch_plan_nodes SET status = 'blocked' WHERE plan_id = 'plan_mig15' AND node_id = 'seam-1'`,
+        "T-N9",
+      );
+    } finally {
+      db.close();
+    }
+
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const updated = yield* store.plans.updateNode("plan_mig15", "rev-1", {
+        produces: produces64,
+        consumes: produces64,
+      });
+      expect(updated?.produces).toEqual(produces64);
+      expect(updated?.consumes).toEqual(produces64);
+      const blocked = yield* store.plans.transitionNodeStatus("plan_mig15", "seam-1", {
+        status: "blocked",
+        notes: "blocked after v15",
+      });
+      expect(blocked?.status).toBe("blocked");
+      const snap = (yield* store.plans.getSnapshot("plan_mig15"))!;
+      expect(snap.nodes).toHaveLength(3);
+      expect(snap.edges).toHaveLength(2);
+      expect(snap.stamps).toHaveLength(1);
+      expect(snap.findings).toHaveLength(1);
+      expect(snap.decisions).toHaveLength(1);
+    }).pipe(Effect.provide(layerFile(filename)));
+
+    const checkDb = new NodeSqlite.DatabaseSync(filename);
+    try {
+      expect(checkDb.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+      expect(
+        (checkDb.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
+      ).toBe(KNOWN_VERSION);
+    } finally {
+      checkDb.close();
+    }
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

@@ -23,8 +23,8 @@ export const PLAN_LIMITS = {
   maxWildcardsPerPattern: 6,
   maxLeadingWildcardPatterns: 16,
   maxPathLength: 256,
-  maxInterfacesPerList: 16,
-  maxInterfaceRefsPerPlan: 200,
+  maxInterfacesPerList: 64,
+  maxInterfaceRefsPerPlan: 512,
   maxInterfaceName: 80,
   maxFindings: 120,
   maxFindingSummary: 120,
@@ -71,7 +71,7 @@ export const PLAN_LIMITS = {
   maxAmbientFiles: 16,
   maxWorkspacePath: 1024,
   maxReviewNote: 1000,
-  maxPlanFullPageBytes: 512 * 1024,
+  maxPlanFullPageBytes: 1280 * 1024,
 } as const;
 
 /** @public */
@@ -158,6 +158,8 @@ export type PlanArchiveReason = typeof PlanArchiveReason.Type;
 
 export const PlanNodeKind = Schema.Literals(["seam", "lane", "build", "review", "decision"]);
 export type PlanNodeKind = typeof PlanNodeKind.Type;
+
+const PlanCreatableNodeKind = Schema.Literals(["seam", "lane", "build", "review"]);
 
 export const PlanNodeStatus = Schema.Literals(["pending", "running", "done", "failed", "blocked"]);
 export type PlanNodeStatus = typeof PlanNodeStatus.Type;
@@ -326,7 +328,7 @@ export type PlanEvidenceKind = typeof PlanEvidenceKind.Type;
 export const NodeInput = Schema.Struct({
   nodeId: PlanNodeId,
   title: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxNodeTitle)),
-  kind: PlanNodeKind,
+  kind: PlanCreatableNodeKind,
   dependsOn: Schema.optionalKey(
     Schema.Array(PlanNodeId).check(Schema.isMaxLength(PLAN_LIMITS.maxDependsOnPerNode)),
   ),
@@ -610,6 +612,8 @@ export const PlanFullNode = Schema.Struct({
     Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(PLAN_LIMITS.maxArtifactPath)),
   ),
   notes: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxNodeNotesStored))),
+  doneVia: Schema.NullOr(PlanDoneVia),
+  attestedSha: Schema.NullOr(PlanCommitSha),
   reviewSlot: Schema.NullOr(PlanReviewSlot),
   sortKey: Schema.Int,
 });
@@ -647,7 +651,7 @@ export const PlanFullFinding = Schema.Struct({
   ),
   nodeId: Schema.NullOr(PlanNodeId),
   status: PlanFindingStatus,
-  note: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxFindingNoteView))),
+  note: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PLAN_LIMITS.maxFindingNoteStored))),
 });
 export type PlanFullFinding = typeof PlanFullFinding.Type;
 
@@ -743,7 +747,7 @@ export const PlanToolInput = Schema.Struct({
     Schema.Array(NodeInput).check(Schema.isMaxLength(PLAN_LIMITS.maxNodes)),
   ),
   nodeId: Schema.optionalKey(PlanNodeId),
-  kind: Schema.optionalKey(PlanNodeKind),
+  kind: Schema.optionalKey(PlanCreatableNodeKind),
   status: Schema.optionalKey(Schema.Union([PlanNodeStatus, PlanFindingStatus])),
   dependsOn: Schema.optionalKey(
     Schema.Array(PlanNodeId).check(Schema.isMaxLength(PLAN_LIMITS.maxDependsOnPerNode)),
@@ -1011,13 +1015,14 @@ export const computePlanFullPageMaxBytes = (
   const metaUnits =
     limits.maxPlanTitle +
     limits.maxWorkspacePath +
+    limits.maxReviewNote +
     limits.maxAmbientFiles * limits.maxPatternLength +
     policyUnits +
     limits.maxDecisions *
       (limits.maxDecisionQuestion +
         limits.maxDecisionOptions * limits.maxDecisionOptionLabel +
         limits.maxDecisionAnswerView) +
-    limits.maxFindings * (limits.maxFindingSummary + limits.maxFindingNoteView);
+    limits.maxFindings * (limits.maxFindingSummary + limits.maxFindingNoteStored);
   const metaStructure =
     512 +
     limits.maxPolicyRules * 140 +
@@ -1031,7 +1036,7 @@ export const computePlanFullPageMaxBytes = (
     limits.maxArtifactPath +
     limits.maxOwnedFilesPerNode * limits.maxPatternLength;
   const nodeStructure =
-    400 +
+    520 +
     limits.maxDependsOnPerNode * (limits.maxViewIdBytes + 4) +
     limits.maxOwnedFilesPerNode * 4 +
     2 * limits.maxInterfacesPerList * (limits.maxInterfaceName + 4);

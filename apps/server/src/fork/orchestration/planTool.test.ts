@@ -15,6 +15,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
@@ -420,7 +421,8 @@ describe("t3_orch_plan MCP tool", () => {
           })).isFailure,
         ).toBe(true);
 
-        // 8. running -> blocked refused.
+        // 8. running -> blocked refused while bound thread is actively working.
+        world.working(CHILD);
         yield* invokePlan(ROOT, {
           action: "plan_update_node",
           planId,
@@ -644,6 +646,12 @@ describe("t3_orch_plan MCP tool", () => {
               { nodeId: "rev-1", title: "Review 1", kind: "review" },
               { nodeId: "seam-empty", title: "Fileless Seam", kind: "seam" },
               { nodeId: "lane-empty", title: "Fileless Lane", kind: "lane" },
+              {
+                nodeId: "lane-allow-empty",
+                title: "Allow Empty Lane",
+                kind: "lane",
+                allowEmpty: true,
+              },
               { nodeId: "build-empty", title: "Fileless Build", kind: "build" },
             ],
           });
@@ -669,18 +677,34 @@ describe("t3_orch_plan MCP tool", () => {
           );
           yield* approvePlanForTest(ROOT, planId);
 
-          // Ready fileless seam, lane, and build nodes are refused via t3_orch_delegate.
-          for (const emptyId of ["seam-empty", "lane-empty", "build-empty"] as const) {
-            const refused = yield* callDelegate(ROOT, {
+          // Fileless lane without allowEmpty is still refused; fileless seam, build, and allowEmpty lane succeed and complete via report.
+          const refusedLane = yield* callDelegate(ROOT, {
+            role: "reviewer",
+            planNodeId: "lane-empty",
+            task: "Do work",
+          });
+          expect(refusedLane.isFailure).toBe(true);
+          expect(String((refusedLane.result as OrchestratorMcpFailure).message)).toContain(
+            "cannot be delegated via planNodeId without ownedFiles or allowEmpty: true",
+          );
+          for (const delegatableId of ["seam-empty", "build-empty", "lane-allow-empty"] as const) {
+            const launchedEmpty = yield* callDelegate(ROOT, {
               role: "reviewer",
-              planNodeId: emptyId,
-              task: "Do work",
+              planNodeId: delegatableId,
+              task: `Run ${delegatableId}`,
             });
-            expect(refused.isFailure, emptyId).toBe(true);
-            expect(String((refused.result as OrchestratorMcpFailure).message)).toContain(
-              "Only file-owning nodes or review nodes",
-            );
+            expect(launchedEmpty.isFailure, delegatableId).toBe(false);
+            const completed = yield* invokePlan(ROOT, {
+              action: "plan_update_node",
+              planId,
+              nodeId: delegatableId,
+              status: "done",
+              notes: "completed via report",
+            });
+            expect(completed.isFailure, delegatableId).toBe(false);
+            expect((completed.result as PlanToolResult).node?.doneVia).toBe("report");
           }
+          delegatedCalls.length = 0;
 
           // Stale expectedRevision fails with stale BEFORE state checks (even on not-ready lane-b).
           const staleNotReady = yield* callDelegate(ROOT, {
@@ -1303,4 +1327,65 @@ describe("t3_orch_plan edited spec-reviewer", () => {
       Effect.provide(baseLayer(world)),
     );
   });
+
+  it.effect(
+    "rejects kind decision at the MCP input schema boundary for plan_init and plan_add_node",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().thread(ROOT);
+      return Effect.gen(function* () {
+        yield* setupTree;
+        const decodeParams = Schema.decodeUnknownExit(
+          PlanToolkit.tools.t3_orch_plan.parametersSchema,
+        );
+        expect(
+          decodeParams({
+            action: "plan_init",
+            title: "Bad Plan",
+            nodes: [{ nodeId: "d1", title: "D1", kind: "decision" }],
+          })._tag,
+        ).toBe("Failure");
+
+        const initRuntime = yield* invokePlan(ROOT, {
+          action: "plan_init",
+          title: "Bad Plan",
+          nodes: [{ nodeId: "d1", title: "D1", kind: "decision" as never }],
+        });
+        expect(initRuntime.isFailure).toBe(true);
+        expect(String((initRuntime.result as OrchestratorMcpFailure).message)).toContain(
+          'Expected "seam" | "lane" | "build" | "review"',
+        );
+
+        const valid = yield* invokePlan(ROOT, {
+          action: "plan_init",
+          title: "Good Plan",
+          nodes: [{ nodeId: "a", title: "A", kind: "build" }],
+        });
+        expect(valid.isFailure).toBe(false);
+        const planId = (valid.result as PlanToolResult).planId!;
+
+        expect(
+          decodeParams({
+            action: "plan_add_node",
+            planId,
+            nodeId: "d1",
+            title: "D1",
+            kind: "decision",
+          })._tag,
+        ).toBe("Failure");
+
+        const addRuntime = yield* invokePlan(ROOT, {
+          action: "plan_add_node",
+          planId,
+          nodeId: "d1",
+          title: "D1",
+          kind: "decision" as never,
+        });
+        expect(addRuntime.isFailure).toBe(true);
+        expect(String((addRuntime.result as OrchestratorMcpFailure).message)).toContain(
+          'Expected "seam" | "lane" | "build" | "review"',
+        );
+      }).pipe(Effect.provide(baseLayer(world)));
+    },
+  );
 });

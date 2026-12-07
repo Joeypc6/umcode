@@ -116,9 +116,8 @@ const buildWorstCasePlanView = (
       idx < PLAN_LIMITS.maxOwnedFilesPerPlan / PLAN_LIMITS.maxOwnedFilesPerNode
         ? PLAN_LIMITS.maxOwnedFilesPerNode
         : 0;
-    const producesCount = idx < 6 ? PLAN_LIMITS.maxInterfacesPerList : idx === 6 ? 4 : 0;
-    const consumesCount =
-      idx >= 7 && idx < 13 ? PLAN_LIMITS.maxInterfacesPerList : idx === 13 ? 4 : 0;
+    const producesCount = idx < 4 ? PLAN_LIMITS.maxInterfacesPerList : 0;
+    const consumesCount = idx >= 4 && idx < 8 ? PLAN_LIMITS.maxInterfacesPerList : 0;
     const threadId =
       distribution === "spread"
         ? "r".repeat(spreadChunk)
@@ -318,8 +317,8 @@ describe("planWire parity and §2.6 bounds", () => {
     const bound = computePlanViewMaxBytes(PLAN_LIMITS);
     expect(bound.freeTextUnits).toBe(251_840);
     expect(bound.freeTextBytes).toBe(1_511_040);
-    expect(bound.asciiStructureBytes).toBe(936_686);
-    expect(bound.totalBytes).toBe(2_447_726);
+    expect(bound.asciiStructureBytes).toBe(962_894);
+    expect(bound.totalBytes).toBe(2_473_934);
     expect(PLAN_VIEW_MAX_BYTES).toBe(4_194_304);
     expect(bound.totalBytes).toBeLessThanOrEqual(PLAN_VIEW_MAX_BYTES);
 
@@ -335,6 +334,8 @@ describe("planWire parity and §2.6 bounds", () => {
       maxOwnedFilesPerNode: PLAN_LIMITS.maxOwnedFilesPerNode,
       maxOwnedFilesPerPlan: PLAN_LIMITS.maxOwnedFilesPerPlan,
       maxLeadingWildcardPatterns: PLAN_LIMITS.maxLeadingWildcardPatterns,
+      maxInterfacesPerList: PLAN_LIMITS.maxInterfacesPerList,
+      maxInterfaceRefsPerPlan: PLAN_LIMITS.maxInterfaceRefsPerPlan,
     }).toEqual({
       maxNodes: 250,
       maxDependsOnPerNode: 64,
@@ -342,6 +343,8 @@ describe("planWire parity and §2.6 bounds", () => {
       maxOwnedFilesPerNode: 128,
       maxOwnedFilesPerPlan: 1024,
       maxLeadingWildcardPatterns: 16,
+      maxInterfacesPerList: 64,
+      maxInterfaceRefsPerPlan: 512,
     });
   });
 
@@ -393,6 +396,8 @@ describe("plan review wire bounds", () => {
       allowEmpty: true,
       artifactPath: fillToUnits(freeTextUnit, PLAN_LIMITS.maxArtifactPath),
       notes: fillToUnits(freeTextUnit, PLAN_LIMITS.maxNodeNotesStored),
+      doneVia: "decision" as const,
+      attestedSha: "f".repeat(64),
       reviewSlot: "s".repeat(48),
       sortKey: 99999,
     };
@@ -449,7 +454,7 @@ describe("plan review wire bounds", () => {
           summary: fillToUnits(freeTextUnit, PLAN_LIMITS.maxFindingSummary),
           nodeId: padId("n", idx % PLAN_LIMITS.maxNodes, 48),
           status: "open" as const,
-          note: fillToUnits(freeTextUnit, PLAN_LIMITS.maxFindingNoteView),
+          note: fillToUnits(freeTextUnit, PLAN_LIMITS.maxFindingNoteStored),
         })),
         nodes: [node],
         page: { structuralRevision: 99999, offset: 0, total: PLAN_LIMITS.maxNodes },
@@ -928,5 +933,78 @@ describe("planWire mixed-version decode", () => {
     ).toBe("Failure");
     expect(decodePlanToolInput({ action: "decision_add", gates: ids(64) })._tag).toBe("Success");
     expect(decodePlanToolInput({ action: "decision_add", gates: ids(65) })._tag).toBe("Failure");
+  });
+
+  it("excludes decision from plan_init and plan_add_node input schemas and enforces 64-interface caps", () => {
+    const ifaces = (n: number) => Array.from({ length: n }, (_, i) => `Iface${i}`);
+    for (const kind of ["seam", "lane", "build", "review"] as const) {
+      expect(
+        decodePlanToolInput({
+          action: "plan_init",
+          title: "p",
+          nodes: [{ nodeId: "n1", title: "t", kind }],
+        })._tag,
+      ).toBe("Success");
+      expect(
+        decodePlanToolInput({ action: "plan_add_node", nodeId: "n1", title: "t", kind })._tag,
+      ).toBe("Success");
+    }
+    expect(
+      decodePlanToolInput({
+        action: "plan_init",
+        title: "p",
+        nodes: [{ nodeId: "d1", title: "t", kind: "decision" }],
+      })._tag,
+    ).toBe("Failure");
+    expect(
+      decodePlanToolInput({
+        action: "plan_add_node",
+        nodeId: "d1",
+        title: "t",
+        kind: "decision",
+      })._tag,
+    ).toBe("Failure");
+
+    expect(
+      decodePlanToolInput({
+        action: "plan_init",
+        title: "p",
+        nodes: [
+          {
+            nodeId: "n1",
+            title: "t",
+            kind: "lane",
+            produces: ifaces(64),
+            consumes: ifaces(64),
+          },
+        ],
+      })._tag,
+    ).toBe("Success");
+    expect(
+      decodePlanToolInput({
+        action: "plan_init",
+        title: "p",
+        nodes: [{ nodeId: "n1", title: "t", kind: "lane", produces: ifaces(65) }],
+      })._tag,
+    ).toBe("Failure");
+    expect(
+      decodePlanToolInput({
+        action: "plan_add_node",
+        nodeId: "n1",
+        title: "t",
+        kind: "lane",
+        produces: ifaces(64),
+        consumes: ifaces(64),
+      })._tag,
+    ).toBe("Success");
+    expect(
+      decodePlanToolInput({
+        action: "plan_add_node",
+        nodeId: "n1",
+        title: "t",
+        kind: "lane",
+        consumes: ifaces(65),
+      })._tag,
+    ).toBe("Failure");
   });
 });

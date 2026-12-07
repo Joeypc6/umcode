@@ -963,6 +963,201 @@ export const PLAN_DECISION_PREREQ_MIGRATION: ReadonlyArray<string> = [
   END`,
 ];
 
+const findPlanDdl = (migration: ReadonlyArray<string>, prefix: string): string => {
+  const statement = migration.find((item) => item.startsWith(prefix));
+  if (statement === undefined) {
+    throw new Error(`Missing plan DDL statement for ${prefix}`);
+  }
+  return statement;
+};
+
+const PLAN_NODES_V15_COLUMNS = `plan_id, node_id, title, kind, status, allow_empty,
+  owned_json, produces_json, consumes_json,
+  launch_attempt_id, launch_count, dispatch_command_id, client_request_alias, dispatch_epoch,
+  claimed_at, claim_root_head, thread_id, task_id, worktree_path, base_commit_sha, base_source,
+  stamp_id, verified_head_sha, artifact_path, notes, sort_key, revision,
+  created_at, updated_at, started_at, finished_at,
+  last_thread_id, last_head, done_via, attested_sha, review_slot, reuse_thread_id, base_tree`;
+
+const CROSS_TABLE_NODE_TRIGGERS: ReadonlyArray<readonly [string, string]> = [
+  ["fork_orch_plans_tp4", findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plans_tp4 ")],
+  [
+    "fork_orch_plan_edges_te1",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_te1 "),
+  ],
+  [
+    "fork_orch_plan_edges_te3_ins",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_te3_ins "),
+  ],
+  [
+    "fork_orch_plan_edges_te3_del",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_te3_del "),
+  ],
+  [
+    "fork_orch_plan_edges_te4_ins",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_te4_ins "),
+  ],
+  [
+    "fork_orch_plan_edges_te4_del",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_te4_del "),
+  ],
+  [
+    "fork_orch_plan_findings_tf3_ins",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_findings_tf3_ins "),
+  ],
+  [
+    "fork_orch_plan_findings_tf3_upd",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_findings_tf3_upd "),
+  ],
+  [
+    "fork_orch_plan_findings_tf8_ins",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_findings_tf8_ins "),
+  ],
+  [
+    "fork_orch_plan_findings_tf8_upd",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_findings_tf8_upd "),
+  ],
+  [
+    "fork_orch_plan_decisions_td3",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_td3 "),
+  ],
+  [
+    "fork_orch_plan_decisions_td4",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_td4 "),
+  ],
+  [
+    "fork_orch_plan_stamps_ts2",
+    findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_stamps_ts2 "),
+  ],
+];
+
+const ARCHIVED_CHILD_TRIGGERS: ReadonlyArray<readonly [string, string]> = [
+  [
+    "fork_orch_plan_edges_tc2_ins",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_tc2_ins "),
+  ],
+  [
+    "fork_orch_plan_edges_tc2_upd",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_tc2_upd "),
+  ],
+  [
+    "fork_orch_plan_edges_tc2_del",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_edges_tc2_del "),
+  ],
+  [
+    "fork_orch_plan_findings_tc3_ins",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_findings_tc3_ins "),
+  ],
+  [
+    "fork_orch_plan_findings_tc3_upd",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_findings_tc3_upd "),
+  ],
+  [
+    "fork_orch_plan_findings_tc3_del",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_findings_tc3_del "),
+  ],
+  [
+    "fork_orch_plan_decisions_tc4_ins",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_tc4_ins "),
+  ],
+  [
+    "fork_orch_plan_decisions_tc4_upd",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_tc4_upd "),
+  ],
+  [
+    "fork_orch_plan_decisions_tc4_del",
+    findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_decisions_tc4_del "),
+  ],
+];
+
+export const PLAN_NODES_V15_MIGRATION: ReadonlyArray<string> = [
+  ...CROSS_TABLE_NODE_TRIGGERS.map(([name]) => `DROP TRIGGER IF EXISTS ${name}`),
+  ...ARCHIVED_CHILD_TRIGGERS.map(([name]) => `DROP TRIGGER IF EXISTS ${name}`),
+  `CREATE TABLE fork_orch_plan_nodes_v15 (
+    plan_id              TEXT NOT NULL REFERENCES fork_orch_plans (plan_id),
+    node_id              TEXT NOT NULL CHECK (node_id GLOB '[a-z0-9]*' AND node_id NOT GLOB '*[^a-z0-9-]*' AND length(node_id) <= 48),
+    title                TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 80),
+    kind                 TEXT NOT NULL CHECK (kind IN ('seam','lane','build','review','decision')),
+    status               TEXT NOT NULL CHECK (status IN ('pending','running','done','failed','blocked')),
+    allow_empty          INTEGER NOT NULL DEFAULT 0 CHECK (allow_empty IN (0,1)),
+    owned_json           TEXT NOT NULL DEFAULT '[]' CHECK (length(owned_json) <= 24000),
+    produces_json        TEXT NOT NULL DEFAULT '[]' CHECK (length(produces_json) <= 6000),
+    consumes_json        TEXT NOT NULL DEFAULT '[]' CHECK (length(consumes_json) <= 6000),
+    launch_attempt_id    TEXT CHECK (launch_attempt_id IS NULL OR (launch_attempt_id GLOB 'la_*' AND length(launch_attempt_id) <= 40)),
+    launch_count         INTEGER NOT NULL DEFAULT 0 CHECK (launch_count BETWEEN 0 AND 20),
+    dispatch_command_id  TEXT CHECK (dispatch_command_id IS NULL OR length(dispatch_command_id) <= 400),
+    client_request_alias TEXT CHECK (client_request_alias IS NULL OR length(client_request_alias) <= 256),
+    dispatch_epoch       INTEGER NOT NULL DEFAULT 0,
+    claimed_at           TEXT,
+    claim_root_head      TEXT CHECK (claim_root_head IS NULL OR (length(claim_root_head) IN (40,64) AND claim_root_head NOT GLOB '*[^0-9a-f]*')),
+    thread_id            TEXT,
+    task_id              TEXT,
+    worktree_path        TEXT CHECK (worktree_path IS NULL OR length(worktree_path) <= 1024),
+    base_commit_sha      TEXT CHECK (base_commit_sha IS NULL OR (length(base_commit_sha) IN (40,64) AND base_commit_sha NOT GLOB '*[^0-9a-f]*')),
+    base_source          TEXT CHECK (base_source IN ('prepared','manual','unknown')),
+    stamp_id             INTEGER,
+    verified_head_sha    TEXT CHECK (verified_head_sha IS NULL OR (length(verified_head_sha) IN (40,64) AND verified_head_sha NOT GLOB '*[^0-9a-f]*')),
+    artifact_path        TEXT CHECK (artifact_path IS NULL OR length(artifact_path) <= 100),
+    notes                TEXT CHECK (notes IS NULL OR length(notes) <= 1000),
+    sort_key             INTEGER NOT NULL,
+    revision             INTEGER NOT NULL,
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL,
+    started_at           TEXT,
+    finished_at          TEXT,
+    last_thread_id       TEXT,
+    last_head            TEXT,
+    done_via             TEXT CHECK (done_via IS NULL OR done_via IN ('verify','report','direct','decision')),
+    attested_sha         TEXT ${shaColumnCheck("attested_sha")},
+    review_slot          TEXT CHECK (review_slot IS NULL OR (length(review_slot) BETWEEN 1 AND 48 AND review_slot NOT GLOB '*[^a-z0-9._:-]*')),
+    reuse_thread_id      TEXT,
+    base_tree            TEXT ${shaColumnCheck("base_tree")},
+    PRIMARY KEY (plan_id, node_id),
+    FOREIGN KEY (plan_id, node_id, stamp_id) REFERENCES fork_orch_plan_stamps (plan_id, node_id, stamp_id),
+    CHECK (kind NOT IN ('review','decision') OR owned_json = '[]'),
+    CHECK (kind <> 'decision' OR (status IN ('pending','done') AND launch_attempt_id IS NULL AND thread_id IS NULL)),
+    CHECK (status <> 'running' OR launch_attempt_id IS NOT NULL),
+    CHECK ((launch_attempt_id IS NULL) = (claimed_at IS NULL)),
+    CHECK (launch_attempt_id IS NULL OR status IN ('running','done','failed','blocked')),
+    CHECK (
+      (base_source IS NULL AND base_commit_sha IS NULL)
+      OR (base_source = 'unknown' AND base_commit_sha IS NULL)
+      OR (base_source IN ('prepared','manual') AND base_commit_sha IS NOT NULL)
+    ),
+    CHECK ((stamp_id IS NULL) = (verified_head_sha IS NULL))
+  )`,
+  `INSERT INTO fork_orch_plan_nodes_v15 (${PLAN_NODES_V15_COLUMNS})
+    SELECT ${PLAN_NODES_V15_COLUMNS} FROM fork_orch_plan_nodes`,
+  `DROP TABLE fork_orch_plan_nodes`,
+  `ALTER TABLE fork_orch_plan_nodes_v15 RENAME TO fork_orch_plan_nodes`,
+  findPlanDdl(PLAN_MIGRATION, "CREATE INDEX fork_orch_plan_nodes_running "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE INDEX fork_orch_plan_nodes_thread "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE UNIQUE INDEX fork_orch_plan_nodes_running_slot "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn1 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn2 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn3 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn4 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn5 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn6 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn7 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn8 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn10 "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn11 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn12 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn13 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn14_ins "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn14_upd "),
+  findPlanDdl(PLAN_DECISION_PREREQ_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn15 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn16 "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn17_ins "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tn17_upd "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tc1_ins "),
+  findPlanDdl(PLAN_V2_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tc1_upd "),
+  findPlanDdl(PLAN_MIGRATION, "CREATE TRIGGER fork_orch_plan_nodes_tc1_del "),
+  ...CROSS_TABLE_NODE_TRIGGERS.map(([, ddl]) => ddl),
+  ...ARCHIVED_CHILD_TRIGGERS.map(([, ddl]) => ddl),
+];
+
 export type PlanDoneVia = "verify" | "report" | "direct" | "decision";
 
 export type PlanEvidenceKind = "commit" | "tree";
@@ -2497,7 +2692,10 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             const isDone = input.status === "done";
             const doneVia = input.status === "done" ? input.doneVia : null;
             const attestedSha = input.status === "done" ? (input.attestedSha ?? null) : null;
-            const setFinished = input.status === "done" || input.status === "failed";
+            const setFinished =
+              input.status === "done" ||
+              input.status === "failed" ||
+              (current?.status === "running" && input.status === "blocked");
             const expectedStatus = input.expectedStatus ?? null;
             const hasExpectedAttempt = input.expectedAttemptId !== undefined;
             const expectedAttempt = input.expectedAttemptId ?? null;

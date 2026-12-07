@@ -267,6 +267,8 @@ const fullNodesOf = (snap: PlanSnapshot) => {
     allowEmpty: node.allowEmpty,
     artifactPath: node.artifactPath,
     notes: node.notes,
+    doneVia: node.doneVia,
+    attestedSha: node.attestedSha,
     reviewSlot: node.reviewSlot,
     sortKey: node.sortKey,
   }));
@@ -280,12 +282,11 @@ const fullMetaOf = (snap: PlanSnapshot) => ({
   meta: {
     title: snap.plan.title,
     policy: snap.plan.policy,
-    ...(snap.plan.workspacePath === null
-      ? {}
-      : { workspace: { mode: "shared" as const, path: snap.plan.workspacePath } }),
-    ...(snap.plan.workspacePath === null || snap.plan.ambientFiles.length === 0
-      ? {}
-      : { ambientFiles: [...snap.plan.ambientFiles] }),
+    workspace:
+      snap.plan.workspacePath === null
+        ? { mode: "worktree" as const }
+        : { mode: "shared" as const, path: snap.plan.workspacePath },
+    ambientFiles: [...snap.plan.ambientFiles],
   },
   decisions: snap.decisions
     .toSorted((a, b) => numericSuffix(a.decisionId) - numericSuffix(b.decisionId))
@@ -309,10 +310,7 @@ const fullMetaOf = (snap: PlanSnapshot) => ({
       summary: finding.summary,
       nodeId: finding.nodeId,
       status: finding.status,
-      note:
-        finding.note === null
-          ? null
-          : truncateCodeUnits(finding.note, PLAN_LIMITS.maxFindingNoteView),
+      note: finding.note,
     })),
 });
 

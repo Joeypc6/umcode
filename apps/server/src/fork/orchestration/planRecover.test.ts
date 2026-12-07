@@ -903,7 +903,7 @@ describe("plan claim recovery and server-owned dispatch", () => {
   );
 
   it.effect(
-    "checks expectedRevision before state checks and refuses fileless seam/lane/build nodes in launchPlanNode",
+    "checks expectedRevision before state checks, refuses fileless lane without allowEmpty, and delegates fileless build/seam/allowEmpty lane",
     () => {
       resetPlanRuntimeForTests();
       const world = new Phase3World().idle(ROOT).idle(CHILD1);
@@ -924,27 +924,53 @@ describe("plan claim recovery and server-owned dispatch", () => {
             },
             { nodeId: "seam-empty", title: "Fileless Seam", kind: "seam" },
             { nodeId: "lane-empty", title: "Fileless Lane", kind: "lane" },
+            {
+              nodeId: "lane-allow-empty",
+              title: "Allow Empty Lane",
+              kind: "lane",
+              allowEmpty: true,
+            },
             { nodeId: "build-empty", title: "Fileless Build", kind: "build" },
           ],
         });
         const planId = view.plan!.planId;
 
-        // Fileless seam, lane, and build nodes are refused.
-        for (const id of ["seam-empty", "lane-empty", "build-empty"] as const) {
-          const res = yield* Effect.exit(
-            launchPlanNode({
-              scope: makeScope("session-elig"),
-              rootThreadId: ROOT,
-              callerKind: "root",
-              planNodeId: id,
-              task: "Do work",
-              dispatch: () => Effect.succeed({ childThreadId: CHILD1, taskId: "t", raw: "ok" }),
-            }),
-          );
-          expect(Exit.isFailure(res), id).toBe(true);
-          if (Exit.isFailure(res)) {
-            expect(String(res.cause)).toContain("PlanInvalid");
-          }
+        // Fileless lane without allowEmpty is refused even before plan approval.
+        const refusedLane = yield* Effect.exit(
+          launchPlanNode({
+            scope: makeScope("session-elig"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: "lane-empty",
+            task: "Do work",
+            dispatch: () => Effect.succeed({ childThreadId: CHILD1, taskId: "t", raw: "ok" }),
+          }),
+        );
+        expect(Exit.isFailure(refusedLane)).toBe(true);
+        if (Exit.isFailure(refusedLane)) {
+          expect(String(refusedLane.cause)).toContain("PlanInvalid");
+        }
+
+        // Fileless seam, build, and allowEmpty lane are eligible work nodes and launch once approved.
+        yield* approvePlanForTest(ROOT, planId);
+        for (const id of ["seam-empty", "build-empty", "lane-allow-empty"] as const) {
+          const ok = yield* launchPlanNode({
+            scope: makeScope("session-elig"),
+            rootThreadId: ROOT,
+            callerKind: "root",
+            planNodeId: id,
+            task: `Work on ${id}`,
+            dispatch: () => Effect.succeed({ childThreadId: CHILD1, taskId: `t-${id}`, raw: id }),
+          });
+          expect(ok).toBe(id);
+          const done = yield* updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: id,
+            status: "done",
+            notes: "reported done",
+          });
+          expect(done.node.doneVia).toBe("report");
         }
 
         // Stale expectedRevision beats not-ready state check.

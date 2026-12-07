@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 
 import { ownerSetPlanReview } from "./planReview.ts";
-import { PLAN_MIGRATION, PLAN_V2_MIGRATION } from "./planStore.ts";
+import { PLAN_MIGRATION, PLAN_NODES_V15_MIGRATION, PLAN_V2_MIGRATION } from "./planStore.ts";
 import { OrchStore } from "./store.ts";
 
 const V9_TRIGGERS = [
@@ -86,6 +86,24 @@ export const V14_TO_V13_STATEMENTS: ReadonlyArray<string> = [
   V13_TD6_TRIGGER,
   V13_TN15_TRIGGER,
   "PRAGMA user_version = 13",
+];
+
+const V14_TN9_TRIGGER =
+  PLAN_MIGRATION.find((statement) =>
+    statement.startsWith("CREATE TRIGGER fork_orch_plan_nodes_tn9 "),
+  ) ?? "missing fork_orch_plan_nodes_tn9";
+
+export const V15_TO_V14_STATEMENTS: ReadonlyArray<string> = [
+  "PRAGMA foreign_keys = OFF",
+  ...PLAN_NODES_V15_MIGRATION.map((statement) =>
+    statement
+      .replaceAll("fork_orch_plan_nodes_v15", "fork_orch_plan_nodes_v14")
+      .replace("CHECK (length(produces_json) <= 6000)", "CHECK (length(produces_json) <= 1400)")
+      .replace("CHECK (length(consumes_json) <= 6000)", "CHECK (length(consumes_json) <= 1400)"),
+  ),
+  V14_TN9_TRIGGER,
+  "PRAGMA user_version = 14",
+  "PRAGMA foreign_keys = ON",
 ];
 
 /** Owner-approves the plan at its current structural revision so launches pass the review gate. */

@@ -968,9 +968,11 @@ export const validatePlanGate1 = (
   for (let a = 0; a < n && !budget.exceeded; a++) {
     const patsA = parsedPatternsByNode[a]!;
     if (patsA.length === 0) continue;
+    if (sortedNodes[a]!.status === "done") continue;
     for (let b = a + 1; b < n && !budget.exceeded; b++) {
       const patsB = parsedPatternsByNode[b]!;
       if (patsB.length === 0) continue;
+      if (sortedNodes[b]!.status === "done") continue;
       if (isAncestor(a, b) || isAncestor(b, a)) continue;
 
       const collisions: [number, number][] = [];

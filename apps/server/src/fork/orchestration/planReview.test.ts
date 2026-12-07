@@ -398,6 +398,17 @@ it.effect("splits plan_full pages by bytes and never drops or repeats a node", (
   }));
   return Effect.gen(function* () {
     const { planId } = yield* setup(nodes);
+    for (let i = 0; i < 120; i += 1) {
+      yield* addPlanFinding({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        planId,
+        source: "review",
+        severity: "P2",
+        summary: `Finding ${i}`,
+        note: "\u0001".repeat(1000),
+      });
+    }
     const seen: Array<string> = [];
     let cursor: string | undefined;
     let pages = 0;
@@ -634,3 +645,51 @@ it.effect("reads plan_full inside one transaction", () => {
     ),
   );
 });
+
+it.effect(
+  "returns doneVia, attestedSha, workspace, ambientFiles, and untruncated finding notes in plan_full",
+  () => {
+    resetPlanRuntimeForTests();
+    const longNote = "detailed finding context ".repeat(40);
+    return Effect.gen(function* () {
+      const { store, planId } = yield* setup([
+        { nodeId: "done-direct", title: "Done Direct", kind: "build", status: "done" },
+        { nodeId: "work", title: "Work", kind: "build", dependsOn: ["done-direct"] },
+      ]);
+      const sha = "a".repeat(40);
+      yield* store.plans.transitionNodeStatus(planId, "work", {
+        status: "done",
+        doneVia: "direct",
+        attestedSha: sha,
+      });
+      yield* addPlanFinding({
+        rootThreadId: ROOT,
+        callerId: ROOT,
+        planId,
+        source: "review",
+        severity: "P1",
+        summary: "Unbound long finding",
+        note: longNote,
+      });
+
+      const full = yield* getPlanFull({ rootThreadId: ROOT, planId });
+      expect(full.full?.meta).toMatchObject({
+        title: "Reviewed",
+        workspace: { mode: "worktree" },
+        ambientFiles: [],
+      });
+      const directNode = full.full?.nodes.find((n) => n.nodeId === "done-direct");
+      const attestedNode = full.full?.nodes.find((n) => n.nodeId === "work");
+      expect(directNode).toMatchObject({ doneVia: "direct", attestedSha: null });
+      expect(attestedNode).toMatchObject({ doneVia: "direct", attestedSha: sha });
+      expect(full.full?.openFindings).toHaveLength(1);
+      expect(full.full?.openFindings?.[0]?.note).toBe(longNote);
+      expect(full.full?.openFindings?.[0]?.note?.length).toBe(1000);
+
+      // PlanView keeps finding note truncated to 80 chars for wire budgets.
+      const view = yield* store.plans.getPlanView(ROOT);
+      expect(view.findings[0]?.note?.length).toBe(80);
+      expect(view.findings[0]?.noteTruncated).toBe(true);
+    }).pipe(Effect.provide(env(world())));
+  },
+);

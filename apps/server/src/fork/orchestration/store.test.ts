@@ -19,6 +19,7 @@ import {
   V10_TO_V9_STATEMENTS,
   V13_DROP_STATEMENTS,
   V14_TO_V13_STATEMENTS,
+  V15_TO_V14_STATEMENTS,
   V9_RESTORE_STATEMENTS,
 } from "./planV9.testkit.ts";
 import { QUESTION_MIGRATION } from "./questionStore.ts";
@@ -64,7 +65,7 @@ const tempFile = Effect.gen(function* () {
   return path.join(directory, "orchestration.sqlite");
 });
 
-it.effect("migrates a fresh file to version 14 and reopens it", () =>
+it.effect("migrates a fresh file to version 15 and reopens it", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
@@ -80,7 +81,7 @@ it.effect("migrates a fresh file to version 14 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(14);
+    expect(KNOWN_VERSION).toBe(15);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -1872,6 +1873,60 @@ it.effect("migrates a v13 file to v14, dropping T-D6 and enforcing transitive T-
       readRows<{ name: string }>(
         filename,
         "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'fork_orch_plan_decisions_td6'",
+      ),
+    ).toEqual([]);
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("migrates a v14 file to v15, widening produces/consumes CHECK and dropping T-N9", () =>
+  Effect.gen(function* () {
+    const filename = yield* tempFile;
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* store.putMode("root-v15", { enabled: true, source: "owner" }, null);
+      yield* store.plans.init({
+        planId: "plan_v15",
+        rootThreadId: "root-v15",
+        title: "Upgrade v15",
+        createdBy: "root-v15",
+        nodes: [{ nodeId: "work", title: "Work", kind: "build" }],
+      });
+      yield* store.plans.claimNode("plan_v15", "work", {
+        launchAttemptId: "la_v15",
+        dispatchCommandId: "cmd-v15",
+        clientRequestAlias: null,
+        claimRootHead: null,
+      });
+    }).pipe(Effect.provide(layerFile(filename)));
+
+    execRaw(filename, ...V15_TO_V14_STATEMENTS);
+    expect(
+      readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
+    ).toBe(14);
+
+    const ifaces64 = Array.from({ length: 64 }, (_, i) => `I${String(i).padStart(79, "z")}`);
+    yield* Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const blocked = yield* store.plans.transitionNodeStatus("plan_v15", "work", {
+        status: "blocked",
+        notes: "thread finished",
+      });
+      expect(blocked?.status).toBe("blocked");
+      const updated = yield* store.plans.updateNode("plan_v15", "work", {
+        produces: ifaces64,
+        consumes: ifaces64,
+      });
+      expect(updated?.produces).toEqual(ifaces64);
+      expect(updated?.consumes).toEqual(ifaces64);
+    }).pipe(Effect.provide(layerFile(filename)));
+
+    expect(
+      readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
+    ).toBe(KNOWN_VERSION);
+    expect(
+      readRows<{ name: string }>(
+        filename,
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'fork_orch_plan_nodes_tn9'",
       ),
     ).toEqual([]);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),

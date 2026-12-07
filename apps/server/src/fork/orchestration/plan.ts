@@ -1,4 +1,4 @@
-import { CommandId, MessageId, ThreadId, type ProjectId } from "@t3tools/contracts";
+import { CommandId, MessageId, NodeId, ThreadId, type ProjectId } from "@t3tools/contracts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -192,6 +192,90 @@ const withChildCommandLock = Effect.fn("OrchPlan.withChildCommandLock")(function
   if (Option.isNone(executorOpt)) return yield* effect;
   return yield* executorOpt.value.withLock(ThreadId.make(threadId), effect);
 });
+
+const canDelegatePlanNode = (node: PlanNodeRow): boolean =>
+  node.ownedFiles.length > 0 ||
+  node.kind === "review" ||
+  node.kind === "build" ||
+  node.kind === "seam" ||
+  (node.kind === "lane" && node.allowEmpty);
+
+const isAdoptableReviewerRole = (roleSlug: string | null): boolean =>
+  roleSlug === null ||
+  roleSlug === "reviewer" ||
+  roleSlug === "spec-reviewer" ||
+  roleSlug === "review" ||
+  isReviewRole(roleSlug);
+
+const validateExplicitReviewerThread = Effect.fn("OrchPlan.validateExplicitReviewerThread")(
+  function* (rootThreadId: string, reviewerThreadId: string) {
+    const store = yield* OrchStore;
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const member =
+      reviewerThreadId === rootThreadId ? null : yield* store.getMember(reviewerThreadId);
+    if (
+      member === null ||
+      member.deletedAt !== null ||
+      member.rootThreadId !== rootThreadId ||
+      member.kind !== "subagent" ||
+      !isAdoptableReviewerRole(member.roleSlug)
+    ) {
+      return yield* failInvalid(
+        `reviewerThreadId ${reviewerThreadId} is not a live reviewer in this tree.`,
+      );
+    }
+    if (member.reservationId !== null) {
+      const reservation = yield* store.getReservation(member.reservationId);
+      if (reservation?.kind === "remote_delegate") {
+        return yield* failInvalid(
+          `reviewerThreadId ${reviewerThreadId} runs remotely and cannot be adopted.`,
+        );
+      }
+    }
+    const shell = yield* threads
+      .getThreadShell(ThreadId.make(reviewerThreadId))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (shell === null || shell === undefined || shell.deletedAt != null) {
+      return yield* failInvalid(
+        `reviewerThreadId ${reviewerThreadId} is not a live reviewer in this tree (thread is deleted).`,
+      );
+    }
+    if (shell.archivedAt != null) {
+      return yield* failInvalid(
+        `reviewerThreadId ${reviewerThreadId} is archived and cannot be adopted.`,
+      );
+    }
+    const subagents =
+      member.taskId === null
+        ? []
+        : yield* threads
+            .getThreadRecords(ThreadId.make(member.parentThreadId), ["subagents"], {
+              subagentIds: [NodeId.make(member.taskId)],
+            })
+            .pipe(
+              Effect.map((records) => records.subagents),
+              Effect.orElseSucceed(() => []),
+            );
+    const task =
+      member.taskId === null
+        ? undefined
+        : subagents.find((candidate) => candidate.id === member.taskId);
+    if (task?.remoteChild !== undefined) {
+      return yield* failInvalid(
+        `reviewerThreadId ${reviewerThreadId} runs remotely and cannot be adopted.`,
+      );
+    }
+    if (
+      task?.status === "cancelled" ||
+      shell.status === "cancelled" ||
+      shell.status === "rolled_back"
+    ) {
+      return yield* failInvalid(
+        `reviewerThreadId ${reviewerThreadId} was cancelled and cannot be adopted.`,
+      );
+    }
+  },
+);
 
 const reuseTargetOf = (node: PlanNodeRow): string | null =>
   node.reuseThreadId ??
@@ -1473,6 +1557,8 @@ const topoOrderDoneNodes = Effect.fn("OrchPlan.topoOrderDoneNodes")(function* (
   return order;
 });
 
+type PlanNodeCreateArg = Omit<NodeInput, "kind"> & { readonly kind: PlanNodeKind };
+
 export interface PlanInitArgs {
   readonly rootThreadId: string;
   readonly callerId: string;
@@ -1480,7 +1566,7 @@ export interface PlanInitArgs {
   readonly replace?: boolean | undefined;
   readonly expectedRevision?: number | undefined;
   readonly policy?: Policy | undefined;
-  readonly nodes?: ReadonlyArray<NodeInput> | undefined;
+  readonly nodes?: ReadonlyArray<PlanNodeCreateArg> | undefined;
   readonly workspace?: PlanWorkspace | undefined;
   readonly ambientFiles?: ReadonlyArray<string> | undefined;
 }
@@ -1611,7 +1697,7 @@ export const initPlan = Effect.fn("OrchPlan.initPlan")(function* (args: PlanInit
   const gateNodes: ReadonlyArray<GateNodeInput> = normalizedNodes.map((n) => ({
     nodeId: n.nodeId,
     kind: n.kind,
-    status: "pending",
+    status: n.done ? "done" : "pending",
     ownedFiles: n.ownedFiles,
     interfacesProduced: n.produces,
     interfacesConsumed: n.consumes,
@@ -1733,7 +1819,7 @@ export interface PlanAddNodeArgs {
   readonly rootThreadId: string;
   readonly planId?: string | undefined;
   readonly expectedRevision?: number | undefined;
-  readonly node: NodeInput;
+  readonly node: PlanNodeCreateArg;
 }
 
 export const addPlanNode = Effect.fn("OrchPlan.addPlanNode")(function* (args: PlanAddNodeArgs) {
@@ -1937,9 +2023,9 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
 
   const effectiveOwnedFiles = normalizedOwned ?? prelim.node.ownedFiles;
   const checkedOwnedCount = effectiveOwnedFiles.length;
-  const checkedStatus = prelim.node.status;
-  const checkedAttemptId = prelim.node.launchAttemptId;
-  const checkedEpoch = prelim.node.dispatchEpoch;
+  let checkedStatus = prelim.node.status;
+  let checkedAttemptId = prelim.node.launchAttemptId;
+  let checkedEpoch = prelim.node.dispatchEpoch;
   let checkedThreadId = prelim.node.threadId;
 
   // External checks (quiescence, recovery, manual bind worktree, explicit baseRef) run outside the plan lock.
@@ -2062,10 +2148,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
   }
 
   const leavingRunning =
-    prelim.node.status === "running" &&
-    args.status !== undefined &&
-    args.status !== "running" &&
-    args.status !== "blocked";
+    prelim.node.status === "running" && args.status !== undefined && args.status !== "running";
   const retryingFailed = prelim.node.status === "failed" && args.status === "pending";
 
   const requireQuiescent = Effect.fn("OrchPlan.requireQuiescent")(function* (
@@ -2078,7 +2161,9 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
       return yield* failInvalid(
         q.reason === "shell_unreadable"
           ? `Could not verify that ${linkOf(targetThreadId)} has stopped; retry once thread state is readable.`
-          : `${linkOf(targetThreadId)} is still running; cancel it with t3_orch_cancel first.`,
+          : prelim.node.status === "running" && args.status === "blocked"
+            ? RUNNING_TO_BLOCKED_MSG
+            : `${linkOf(targetThreadId)} is still running; cancel it with t3_orch_cancel first.`,
       );
     }
   });
@@ -2104,15 +2189,26 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
       if (recovered.outcome === "noop") {
         return yield* failStale("Node execution state changed before transition.");
       }
-      if (recovered.outcome === "released" && args.status === "pending") {
-        const snap = (yield* store.plans.getSnapshot(prelim.plan.planId))!;
-        const view = buildPlanView(snap);
-        return {
-          planId: prelim.plan.planId,
-          planRevision: snap.plan.revision,
-          node: view.nodes.find((n) => n.nodeId === args.nodeId)!,
-          view,
-        };
+      if (recovered.outcome === "released") {
+        if (args.status === "pending") {
+          const snap = (yield* store.plans.getSnapshot(prelim.plan.planId))!;
+          const view = buildPlanView(snap);
+          return {
+            planId: prelim.plan.planId,
+            planRevision: snap.plan.revision,
+            node: view.nodes.find((n) => n.nodeId === args.nodeId)!,
+            view,
+          };
+        }
+        if (args.status === "blocked") {
+          const released = yield* store.plans.getNode(prelim.plan.planId, args.nodeId);
+          if (released !== null && released.status === "pending") {
+            checkedStatus = released.status;
+            checkedAttemptId = released.launchAttemptId;
+            checkedEpoch = released.dispatchEpoch;
+            checkedThreadId = released.threadId;
+          }
+        }
       }
       if (recovered.outcome === "bound" || recovered.outcome === "already_bound") {
         yield* requireQuiescent(recovered.threadId);
@@ -2382,10 +2478,6 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
           const from = node.status;
           const to = args.status;
 
-          if (from === "running" && to === "blocked") {
-            return yield* failInvalid(RUNNING_TO_BLOCKED_MSG);
-          }
-
           if (from === "pending" && to === "running") {
             if (manualBindInfo === null || manualAttemptId === null) {
               return yield* failInvalid("Manual bind metadata missing.");
@@ -2552,7 +2644,10 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
               });
             }
             if (node.threadId !== null) planThreads.delete(node.threadId);
-          } else if ((from === "pending" || from === "failed") && to === "blocked") {
+          } else if (
+            (from === "pending" || from === "failed" || from === "running") &&
+            to === "blocked"
+          ) {
             if (args.notes === undefined || args.notes === null || args.notes.trim().length === 0) {
               return yield* failInvalid('Transitioning a node to "blocked" requires notes.');
             }
@@ -2566,6 +2661,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
                 currentRevision: node.revision,
               });
             }
+            if (from === "running" && node.threadId !== null) planThreads.delete(node.threadId);
           } else if (from === "blocked" && to === "pending") {
             const reset = yield* store.plans.transitionNodeToPending(plan.planId, node.nodeId, {
               ...(args.notes === undefined ? {} : { notes: args.notes }),
@@ -2848,7 +2944,7 @@ export const addPlanFinding = Effect.fn("OrchPlan.addPlanFinding")(function* (ar
           }
           if (target.status === "done") {
             return yield* failInvalid(
-              `Cannot attach open finding to done node "${target.nodeId}"; reopen the node first.`,
+              `Cannot attach open finding to done node "${target.nodeId}"; reopen the node first or attach the finding to the review node.`,
             );
           }
         }
@@ -2922,7 +3018,7 @@ export const updatePlanFinding = Effect.fn("OrchPlan.updatePlanFinding")(functio
           }
           if ((nextStatus === "open" || nextStatus === "assigned") && target.status === "done") {
             return yield* failInvalid(
-              `Cannot attach open finding to done node "${target.nodeId}".`,
+              `Cannot attach open finding to done node "${target.nodeId}"; reopen the node first or attach the finding to the review node.`,
             );
           }
         }
@@ -4467,9 +4563,9 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
     return yield* failInvalid("reviewerThreadId is only valid for review nodes.");
   }
   const isFileOwning = prelim.node.ownedFiles.length > 0;
-  if (!isFileOwning && prelim.node.kind !== "review") {
+  if (!canDelegatePlanNode(prelim.node)) {
     return yield* failInvalid(
-      `Only file-owning nodes or review nodes can be delegated via planNodeId (node "${prelim.node.nodeId}" is a fileless ${prelim.node.kind} node).`,
+      `Fileless ${prelim.node.kind} node "${prelim.node.nodeId}" cannot be delegated via planNodeId without ownedFiles or allowEmpty: true.`,
     );
   }
   const replayCandidate =
@@ -4527,29 +4623,21 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
     });
     if (busy !== null) return yield* failInvalid(busy);
     if (args.reviewerThreadId !== undefined) {
-      const member = yield* store.getMember(args.reviewerThreadId);
-      if (
-        member === null ||
-        member.deletedAt !== null ||
-        member.rootThreadId !== args.rootThreadId ||
-        !isReviewRole(member.roleSlug)
-      ) {
-        return yield* failInvalid(
-          `reviewerThreadId ${args.reviewerThreadId} is not a live reviewer in this tree.`,
-        );
+      yield* validateExplicitReviewerThread(args.rootThreadId, args.reviewerThreadId);
+      if (args.freshReview !== true) {
+        decision = { _tag: "Reuse", threadId: args.reviewerThreadId };
       }
-    }
-    if (args.freshReview !== true) {
+    } else if (args.freshReview !== true) {
+      const candidate = pickReviewCandidate(prelim.snap, prelim.node, undefined);
+      const candidateMember = candidate === null ? null : yield* store.getMember(candidate);
       decision = yield* decidePlanReuse({
         rootThreadId: args.rootThreadId,
-        lastThreadId: pickReviewCandidate(prelim.snap, prelim.node, args.reviewerThreadId),
-        subject:
-          args.reviewerThreadId === undefined
-            ? planReviewSubject(prelim.plan.planId, prelim.node)
-            : undefined,
+        lastThreadId: candidate,
+        subject: planReviewSubject(prelim.plan.planId, prelim.node),
         isolation: reuseIsolation,
         workspace: workspace?.path,
         ...args.reviewer,
+        ...(candidateMember?.roleSlug === null ? { roleSlug: undefined } : {}),
       });
     }
   }
@@ -4607,9 +4695,9 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
                 });
               }
               if (node.kind === "decision") return yield* failForbidden(DECISION_ONLY_OWNER);
-              if (node.ownedFiles.length === 0 && node.kind !== "review") {
+              if (!canDelegatePlanNode(node)) {
                 return yield* failInvalid(
-                  `Only file-owning nodes or review nodes can be delegated via planNodeId (node "${node.nodeId}" is a fileless ${node.kind} node).`,
+                  `Fileless ${node.kind} node "${node.nodeId}" cannot be delegated via planNodeId without ownedFiles or allowEmpty: true.`,
                 );
               }
 

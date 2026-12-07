@@ -3448,4 +3448,182 @@ describe("plan review gate on manual bind", () => {
       }).pipe(Effect.provide(env(world)));
     },
   );
+
+  it.effect(
+    "covers friction batch: runtime decision guard, done-node file collisions, 64-interface cap, review findings, and ended-thread running -> blocked",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).working(CHILD);
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* member(CHILD, ROOT, ROOT, { taskId: "task-child" });
+
+        // Runtime guard still rejects kind: "decision" on initPlan and addPlanNode.
+        const initDecision = yield* flipMessage(
+          initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Bad",
+            nodes: [{ nodeId: "d1", title: "D1", kind: "decision" }],
+          }),
+        );
+        expect(initDecision).toContain("Use decision_add to create decision nodes.");
+
+        // plan_init allows unordered file overlap when one node starts done, and accepts 64 produces/consumes.
+        const ifaces64 = Array.from({ length: 64 }, (_, i) => `Iface_${i}`);
+        const view = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Friction Plan",
+          nodes: [
+            {
+              nodeId: "done-lane",
+              title: "Done Lane",
+              kind: "lane",
+              status: "done",
+              notes: "adopted commit",
+              ownedFiles: ["src/shared.ts"],
+              produces: ifaces64,
+            },
+            {
+              nodeId: "next-lane",
+              title: "Next Lane",
+              kind: "lane",
+              ownedFiles: ["src/shared.ts"],
+              dependsOn: [],
+            },
+            {
+              nodeId: "consumer",
+              title: "Consumer",
+              kind: "build",
+              dependsOn: ["done-lane"],
+              consumes: ifaces64,
+            },
+            {
+              nodeId: "rev",
+              title: "Review",
+              kind: "review",
+              dependsOn: ["done-lane"],
+            },
+          ],
+        });
+        const planId = view.plan!.planId;
+        expect(view.gate.valid).toBe(true);
+
+        const addDecision = yield* flipMessage(
+          addPlanNode({
+            rootThreadId: ROOT,
+            planId,
+            node: { nodeId: "d2", title: "D2", kind: "decision" },
+          }),
+        );
+        expect(addDecision).toContain("Use decision_add to create decision nodes.");
+
+        const over64 = yield* flipMessage(
+          addPlanNode({
+            rootThreadId: ROOT,
+            planId,
+            node: {
+              nodeId: "too-many-ifaces",
+              title: "Too Many",
+              kind: "seam",
+              produces: Array.from({ length: 65 }, (_, i) => `Extra_${i}`),
+            },
+          }),
+        );
+        expect(over64).toContain("exceeds 64 interfaces");
+
+        // Adding a new pending node overlapping an already-done node passes Gate-1.
+        const added = yield* addPlanNode({
+          rootThreadId: ROOT,
+          planId,
+          node: {
+            nodeId: "followup-lane",
+            title: "Followup",
+            kind: "lane",
+            dependsOn: ["next-lane"],
+            ownedFiles: ["src/shared.ts"],
+          },
+        });
+        expect(added.view.gate.valid).toBe(true);
+
+        // Attaching finding to done node suggests reopening OR attaching to the review node.
+        const doneFindingErr = yield* flipMessage(
+          addPlanFinding({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            planId,
+            source: "review",
+            severity: "P1",
+            summary: "Regression found",
+            nodeId: "done-lane",
+          }),
+        );
+        expect(doneFindingErr).toContain(
+          "reopen the node first or attach the finding to the review node",
+        );
+
+        // Attaching finding to a non-done review node succeeds and blocks marking the review done until closed.
+        const revFinding = yield* addPlanFinding({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          planId,
+          source: "review",
+          severity: "P0",
+          summary: "BLOCK: missing test",
+          nodeId: "rev",
+          note: "Long review note ".repeat(20),
+        });
+        expect(revFinding.finding.nodeId).toBe("rev");
+
+        // Bind review node to actively running CHILD: running -> blocked is refused with RUNNING_TO_BLOCKED_MSG.
+        yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "rev",
+          status: "running",
+          threadId: CHILD,
+        });
+        const activeBlockErr = yield* flipMessage(
+          updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "rev",
+            status: "blocked",
+            notes: "BLOCK finding F1",
+          }),
+        );
+        expect(activeBlockErr).toContain(
+          "A running node cannot be blocked. Cancel its thread and mark it failed, then block it.",
+        );
+
+        // Once bound thread has finished, running -> blocked succeeds, closes attempts, and clears planThreads.
+        world.idle(CHILD);
+        const blankNoteErr = yield* flipMessage(
+          updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "rev",
+            status: "blocked",
+            notes: "   ",
+          }),
+        );
+        expect(blankNoteErr).toContain('Transitioning a node to "blocked" requires notes.');
+
+        const blocked = yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "rev",
+          status: "blocked",
+          notes: "Blocked on F1",
+        });
+        expect(blocked.node.status).toBe("blocked");
+        expect(blocked.node.finishedAt).not.toBeNull();
+        expect(yield* store.plans.findRunningNodeByThread(CHILD)).toBeNull();
+        const attempts = yield* store.plans.listAttempts(planId, "rev");
+        expect(attempts).toHaveLength(1);
+        expect(attempts[0]?.endedAt).not.toBeNull();
+      }).pipe(Effect.provide(env(world)));
+    },
+  );
 });

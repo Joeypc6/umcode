@@ -257,6 +257,39 @@ describe("planGate Gate-1 validator", () => {
     expect(collisions.some((c) => c.key === "file_collision|a|c")).toBe(false);
   });
 
+  it("skips file_collision when either node in an unordered pair is done while keeping non-done collisions", () => {
+    const doneVsActive = validatePlanGate1([
+      makeNode("a-done", { status: "done", ownedFiles: ["src/shared.ts"] }),
+      makeNode("b-pending", { status: "pending", ownedFiles: ["src/shared.ts"] }),
+      makeNode("c-done", { status: "done", ownedFiles: ["src/shared.ts"] }),
+    ]);
+    expect(doneVsActive.valid).toBe(true);
+    expect(doneVsActive.errors.filter((e) => e.code === "file_collision")).toEqual([]);
+
+    const doneVsRunning = validatePlanGate1([
+      makeNode("a-done", { status: "done", ownedFiles: ["src/shared.ts"] }),
+      makeNode("b-running", { status: "running", ownedFiles: ["src/shared.ts"] }),
+    ]);
+    expect(doneVsRunning.valid).toBe(true);
+
+    const activePairs = validatePlanGate1([
+      makeNode("n-pending", { status: "pending", ownedFiles: ["src/shared.ts"] }),
+      makeNode("n-running", { status: "running", ownedFiles: ["src/shared.ts"] }),
+      makeNode("n-blocked", { status: "blocked", ownedFiles: ["src/shared.ts"] }),
+      makeNode("n-failed", { status: "failed", ownedFiles: ["src/shared.ts"] }),
+      makeNode("n-done", { status: "done", ownedFiles: ["src/shared.ts"] }),
+    ]);
+    const keys = activePairs.errors.filter((e) => e.code === "file_collision").map((e) => e.key);
+    expect(keys).toEqual([
+      "file_collision|n-blocked|n-failed",
+      "file_collision|n-blocked|n-pending",
+      "file_collision|n-blocked|n-running",
+      "file_collision|n-failed|n-pending",
+      "file_collision|n-failed|n-running",
+      "file_collision|n-pending|n-running",
+    ]);
+  });
+
   it("handles interface rules and producer-pair monotonicity (3->2 repairs, 2->3 regresses)", () => {
     const threeProducers: GateNodeInput[] = [
       makeNode("p1", { interfacesProduced: ["Auth"] }),
