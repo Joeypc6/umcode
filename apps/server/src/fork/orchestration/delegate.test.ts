@@ -36,7 +36,13 @@ import { agentPolicyOf } from "./agentPolicy.ts";
 import { resetLiveRolesForTests } from "./roles/cache.ts";
 import { DEFAULT_ROLE_GUIDELINES } from "./roles/catalog.ts";
 import { resetRolesSnapshotForTests, roleRow, saveRole } from "./roles/store.ts";
-import { FakeRouting, FakeWorld, fakeProvider, layerMemoryBare, layerWithRoots } from "./testkit.ts";
+import {
+  FakeRouting,
+  FakeWorld,
+  fakeProvider,
+  layerMemoryBare,
+  layerWithRoots,
+} from "./testkit.ts";
 import { layerMemory, OrchStore, OrchStoreError } from "./store.ts";
 
 const scopeOf = (threadId: string, namespace = "ns"): McpInvocationContext.McpInvocationScope =>

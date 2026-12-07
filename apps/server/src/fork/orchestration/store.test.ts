@@ -17,7 +17,7 @@ import { PLAN_LIMITS, PLAN_VIEW_MAX_BYTES, PlanView } from "./planWire.ts";
 import {
   V10_DROP_STATEMENTS,
   V10_TO_V9_STATEMENTS,
-  V12_DROP_STATEMENTS,
+  V13_DROP_STATEMENTS,
   V9_RESTORE_STATEMENTS,
 } from "./planV9.testkit.ts";
 import { QUESTION_MIGRATION } from "./questionStore.ts";
@@ -78,7 +78,7 @@ it.effect("migrates a fresh file to version 12 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(12);
+    expect(KNOWN_VERSION).toBe(13);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -89,7 +89,7 @@ it.effect("refuses a file from a newer build", () =>
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* sql.unsafe("CREATE TABLE x (a)");
-      yield* sql.unsafe("PRAGMA user_version = 13");
+      yield* sql.unsafe(`PRAGMA user_version = ${KNOWN_VERSION + 1}`);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
     const outcome = yield* Effect.asVoid(OrchStore).pipe(
       Effect.provide(layerFile(filename)),
@@ -490,7 +490,7 @@ it.effect("migrates a version 3 file to version 10 and keeps its notes", () =>
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(12);
+    expect(seen.version).toBe(KNOWN_VERSION);
     expect(seen.old).toMatchObject({ kind: "quiet", bindingRevision: null });
     expect(seen.bindings).toEqual([]);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
@@ -890,7 +890,7 @@ it.effect("adds the role guidelines table at migration 6 and keeps an older file
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(12);
+    expect(seen.version).toBe(KNOWN_VERSION);
     expect(seen.mode).toMatchObject({ enabled: true });
     expect(seen.rows.map((row) => row.slug).sort()).toEqual(
       Object.keys(DEFAULT_ROLE_GUIDELINES).sort(),
@@ -1237,7 +1237,7 @@ it.effect("migrates a version 8 file to 10, keeping outbox rows and seeding who 
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(12);
+    expect(seen.version).toBe(KNOWN_VERSION);
     expect(seen.accepted).toBe("Success");
     expect(seen.promotions).toBe(0);
     expect(seen.indexes).toEqual([
@@ -1284,7 +1284,7 @@ it.effect("migrates a v10 file keeping flag and outbox rows and accepting worker
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       for (const statement of [
-        ...V12_DROP_STATEMENTS,
+        ...V13_DROP_STATEMENTS,
         "DROP TABLE fork_orch_flags",
         v10Flags,
         v10FlagIndex,
@@ -1328,7 +1328,7 @@ it.effect("migrates a v10 file keeping flag and outbox rows and accepting worker
     }).pipe(
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
-    expect(seen.version).toBe(12);
+    expect(seen.version).toBe(KNOWN_VERSION);
     expect(seen.flagRows).toEqual(["quiet"]);
     expect(seen.outboxRows).toEqual(["quiet"]);
     expect(seen.indexes).toEqual([
@@ -1692,6 +1692,7 @@ it.effect("seeds only the missing defaults when upgrading a v11 file", () =>
     yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
     execRaw(
       filename,
+      ...V13_DROP_STATEMENTS,
       "DELETE FROM fork_orch_role_guidelines",
       `INSERT INTO fork_orch_role_guidelines (scope_kind, root_thread_id, slug, text, revision, updated_at)
         VALUES ('global', '', 'tester', 'my tester rules', 4, 'edited')`,
@@ -1716,7 +1717,7 @@ it.effect("seeds only the missing defaults when upgrading a v11 file", () =>
     expect(seeded).toHaveLength(5);
     expect(
       readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
-    ).toBe(12);
+    ).toBe(KNOWN_VERSION);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
@@ -1731,7 +1732,7 @@ it.effect("keeps a cleared default cleared when the file is reopened or migratio
     expect(cleared.find((row) => row.slug === "lead")).toMatchObject({ text: "", revision: 2 });
     yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
     expect(guidelineRows(filename)).toEqual(cleared);
-    execRaw(filename, "PRAGMA user_version = 11");
+    execRaw(filename, ...V13_DROP_STATEMENTS, "PRAGMA user_version = 11");
     yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
     expect(guidelineRows(filename)).toEqual(cleared);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),

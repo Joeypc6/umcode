@@ -12,7 +12,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { delegateRequestKey } from "./admission.ts";
-import { V12_DROP_STATEMENTS } from "./planV9.testkit.ts";
+import { V13_DROP_STATEMENTS } from "./planV9.testkit.ts";
 import { planDelegateNamespace } from "./plan.ts";
 import { PLAN_LIMITS, PlanView, PlanViewId } from "./planWire.ts";
 import {
@@ -2874,7 +2874,7 @@ it.effect("bounds reviewer_thread_id by UTF-8 bytes, not characters", () =>
 );
 
 it.effect(
-  "migrates v11 to v12: active plans become owner-approved, archived ones stay unreviewed",
+  "migrates v12 to v13: active plans become owner-approved, archived ones stay unreviewed",
   () =>
     Effect.gen(function* () {
       const filename = yield* tempFile;
@@ -2896,7 +2896,7 @@ it.effect(
       const db = new NodeSqlite.DatabaseSync(filename);
       try {
         db.exec("PRAGMA foreign_keys = OFF;");
-        for (const statement of [...V12_DROP_STATEMENTS, "PRAGMA user_version = 11"]) {
+        for (const statement of [...V13_DROP_STATEMENTS, "PRAGMA user_version = 12"]) {
           db.exec(statement);
         }
       } finally {

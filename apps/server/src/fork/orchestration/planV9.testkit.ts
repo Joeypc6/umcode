@@ -28,7 +28,7 @@ const V10_TRIGGERS = [
   "fork_orch_plan_stamps_ts2",
 ];
 
-export const V12_DROP_STATEMENTS: ReadonlyArray<string> = [
+export const V13_DROP_STATEMENTS: ReadonlyArray<string> = [
   "DROP TRIGGER fork_orch_plans_review_ins",
   "DROP TRIGGER fork_orch_plans_review_upd",
   ...[
@@ -45,7 +45,7 @@ export const V12_DROP_STATEMENTS: ReadonlyArray<string> = [
 ];
 
 export const V10_DROP_STATEMENTS: ReadonlyArray<string> = [
-  ...V12_DROP_STATEMENTS,
+  ...V13_DROP_STATEMENTS,
   ...V10_TRIGGERS.map((name) => `DROP TRIGGER ${name}`),
   "DROP INDEX fork_orch_plan_nodes_running_slot",
   "DROP TABLE fork_orch_plan_attempts",
