@@ -700,6 +700,17 @@ it.effect(
           front: null,
         });
         expect(dropped.changed.closedAt).toEqual(expect.any(String));
+
+        const closedWithFront = yield* call({
+          action: "upsert",
+          title: "Cannot close with front",
+          status: "done",
+          front: { state: "parked", why: "waiting", unparkCondition: "later" },
+        }).pipe(
+          Effect.map((value) => JSON.stringify(value)),
+          Effect.catch((error) => Effect.succeed(String(error))),
+        );
+        expect(closedWithFront).toContain("Cannot set a front on a closed todo");
       }),
     ),
 );
@@ -770,14 +781,38 @@ it.effect(
 
         const ok = yield* call({
           action: "upsert",
-          title: "Checklist bounds",
+          title: `  ${"t".repeat(120)}  `,
+          doneCondition: `  ${"d".repeat(300)}  `,
+          ref: `  ${"r".repeat(300)}  `,
           checklist: [{ text: "x".repeat(TODO_CHECKLIST_TEXT_LIMIT), done: false }],
         });
+        expect(ok.changed.title).toHaveLength(120);
+        expect(ok.changed.doneCondition).toHaveLength(300);
+        expect(ok.changed.ref).toHaveLength(300);
         expect(ok.changed.checklist[0].text).toHaveLength(TODO_CHECKLIST_TEXT_LIMIT);
+
+        const paddedFront = yield* call({
+          action: "front",
+          id: ok.changed.id,
+          front: {
+            state: "parked",
+            why: `  ${"w".repeat(500)}  `,
+            unparkCondition: `  ${"u".repeat(300)}  `,
+          },
+        });
+        expect(paddedFront.changed.front?.why).toHaveLength(500);
+        expect(paddedFront.changed.front?.unparkCondition).toHaveLength(300);
+
+        const paddedLog = yield* call({
+          action: "log",
+          id: ok.changed.id,
+          line: `  ${"l".repeat(300)}  `,
+        });
+        expect(paddedLog.changed.journal.at(-1)?.text).toHaveLength(300);
 
         const tooLong = yield* call({
           action: "upsert",
-          id: "checklist-bounds",
+          id: ok.changed.id,
           checklist: [{ text: "x".repeat(TODO_CHECKLIST_TEXT_LIMIT + 1), done: false }],
         }).pipe(
           Effect.map((value) => JSON.stringify(value)),

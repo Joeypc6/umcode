@@ -641,6 +641,7 @@ describe("guideline context", () => {
         expect(out.shared).toEqual({
           global: { bytes: 3, revision: 1 },
           root: { bytes: 5, revision: 2 },
+          repo: { bytes: 0, fingerprint: "no_checkout" },
         });
         const summary = out.bySlug.get("tester")!;
         expect(summary.sources).toEqual(["global", "root"]);
@@ -727,6 +728,8 @@ describe("guideline context", () => {
           NodeFS.writeFileSync(NodePath.join(root, ".umcode", "roles", "_all.md"), "Shared repo");
           NodeFS.writeFileSync(NodePath.join(root, ".umcode", "roles", "tester.md"), "Repo rule");
           const context = yield* guidelineContext({ root: null, cwd: root });
+          expect(context.shared.repo.bytes).toBe(11);
+          expect(context.shared.repo.fingerprint).toEqual(expect.any(String));
           const allOut = yield* context.render({ slug: "*", base: null });
           expect(allOut.text).toContain("Shared repo");
           expect(allOut.summary.sources).toEqual(["repo"]);
@@ -735,6 +738,12 @@ describe("guideline context", () => {
           expect(out.text).toContain("Repo rule");
           expect(out.text.indexOf("Shared repo")).toBeLessThan(out.text.indexOf("Repo rule"));
           expect(out.summary.sources).toEqual(["repo"]);
+
+          // Same-length edit of _all.md changes the shared repo fingerprint so UI previews refresh.
+          NodeFS.writeFileSync(NodePath.join(root, ".umcode", "roles", "_all.md"), "Shared EDIT");
+          const updated = yield* guidelineContext({ root: null, cwd: root });
+          expect(updated.shared.repo.bytes).toBe(11);
+          expect(updated.shared.repo.fingerprint).not.toBe(context.shared.repo.fingerprint);
         } finally {
           NodeFS.rmSync(root, { recursive: true, force: true });
         }

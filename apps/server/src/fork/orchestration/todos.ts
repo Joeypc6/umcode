@@ -355,11 +355,16 @@ export const upsertTodo = (
     threadId,
     input.id,
     Effect.gen(function* () {
+      const closing = input.status === "done" || input.status === "dropped";
+      if (closing && input.front !== undefined) {
+        return yield* new TodoInvalid({
+          message: "Cannot set a front on a closed todo.",
+        });
+      }
       if (input.front !== undefined)
         yield* refuseOwnerFront(store, threadId, input.front.state, options);
       const at = yield* now;
       const existing = yield* store.todos.get(threadId, input.id);
-      const closing = input.status === "done" || input.status === "dropped";
       const fronting = input.front !== undefined && !closing;
       let base: TodoRow;
       if (existing === null) {

@@ -16,6 +16,7 @@ import type {
   RoleGuidelinesPreview,
   RoleGuidelinesState,
   SharedGuideline,
+  SharedRepoGuideline,
 } from "../wire.ts";
 
 export const ROLE_SLUG_PATTERN = /^[a-z][a-z0-9-]{1,39}$/;
@@ -357,10 +358,16 @@ export const guidelineContext = Effect.fn("OrchGuidelines.context")(function* (
     memo.set(slug, read);
     return read;
   });
+  const allRepo = yield* repoOf(ALL_ROLES);
+  const sharedRepo: SharedRepoGuideline =
+    allRepo.status === "ok" && allRepo.text !== null
+      ? { bytes: byteLength(allRepo.text), fingerprint: sha256(allRepo.text).slice(0, 16) }
+      : { bytes: 0, fingerprint: allRepo.status };
   return {
     shared: {
       global: sharedOf(rows, "global"),
       root: sharedOf(rows, "root"),
+      repo: sharedRepo,
     },
     render: Effect.fn("OrchGuidelines.render")(function* (role: GuidelineRoleInput) {
       const slugs =
@@ -397,12 +404,20 @@ export const roleGuidelinesOrNull = (input: Parameters<typeof roleGuidelinesFor>
 
 export interface GuidelineSummaries {
   readonly bySlug: ReadonlyMap<string, RoleGuidelinesState>;
-  readonly shared: { readonly global: SharedGuideline; readonly root: SharedGuideline };
+  readonly shared: {
+    readonly global: SharedGuideline;
+    readonly root: SharedGuideline;
+    readonly repo: SharedRepoGuideline;
+  };
 }
 
 const NO_SUMMARIES: GuidelineSummaries = {
   bySlug: new Map(),
-  shared: { global: { bytes: 0, revision: 0 }, root: { bytes: 0, revision: 0 } },
+  shared: {
+    global: { bytes: 0, revision: 0 },
+    root: { bytes: 0, revision: 0 },
+    repo: { bytes: 0, fingerprint: null },
+  },
 };
 
 /** Sizes and sources only, never bodies; an error yields empty summaries. */
