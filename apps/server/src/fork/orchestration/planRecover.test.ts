@@ -43,6 +43,7 @@ import {
 } from "./plan.ts";
 import { buildPlanView } from "./planStore.ts";
 import { approvePlanForTest } from "./planV9.testkit.ts";
+import { applyMode } from "./membership.ts";
 import { ownerSetPlanReview, requestPlanReview } from "./planReview.ts";
 import { runRawGit } from "./planVerify.ts";
 import { PLAN_LIMITS, PlanView } from "./planWire.ts";
@@ -2044,6 +2045,136 @@ describe("plan review gate on launch", () => {
           expect(node.status).toBe("pending");
           expect(node.threadId).toBeNull();
         }).pipe(Effect.provide(env(world, new FakeReceiptStore())));
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, vcsLayer)));
+    },
+  );
+
+  it.effect(
+    "releases the claim when approval is revoked and Orchestration Mode is disabled in beforeDispatch",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD1);
+      return Effect.gen(function* () {
+        const { repoDir, wt1Dir } = yield* makeTempGitWorktree;
+        world.idle(ROOT, { worktreePath: repoDir } as never);
+        world.idle(CHILD1, { worktreePath: wt1Dir } as never);
+        yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Revoked And Mode Disabled",
+            nodes: [{ nodeId: "lane-a", title: "Lane A", kind: "lane", ownedFiles: ["src/**"] }],
+          });
+          const planId = view.plan!.planId;
+          yield* approvePlanForTest(ROOT, planId);
+          const providerCalls: Array<string> = [];
+          const message = yield* flipMessage(
+            launchPlanNode({
+              scope: makeScope("session-revoke-disable"),
+              rootThreadId: ROOT,
+              callerKind: "root",
+              planNodeId: "lane-a",
+              task: "Build A",
+              hooks: {
+                beforeDispatch: () =>
+                  Effect.gen(function* () {
+                    const plan = (yield* store.plans.get(planId))!;
+                    yield* ownerSetPlanReview({
+                      rootThreadId: ROOT,
+                      planId,
+                      action: "revoke",
+                      structuralRevision: plan.structuralRevision,
+                      reviewGeneration: plan.reviewGeneration,
+                    });
+                    const disabled = yield* store.putMode(
+                      ROOT,
+                      { enabled: false, source: "owner" },
+                      null,
+                    );
+                    applyMode(disabled);
+                  }).pipe(Effect.provideService(OrchStore, store), Effect.orDie),
+              },
+              dispatch: ({ planScope, clientRequestId, task }) =>
+                delegateRouted(
+                  planScope,
+                  { task, role: "implementation", clientRequestId } as never,
+                  (next) => {
+                    providerCalls.push(next.clientRequestId ?? "");
+                    return Effect.die("the provider must not start");
+                  },
+                ).pipe(
+                  Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+                  Effect.map((delegated) => ({
+                    childThreadId: delegated.result.childThreadId,
+                    taskId: delegated.result.taskId,
+                    raw: "ok",
+                  })),
+                ),
+            }),
+          );
+          expect(message).toContain("This tree requires a reviewed plan");
+          expect(providerCalls).toEqual([]);
+          const node = (yield* store.plans.getNode(planId, "lane-a"))!;
+          expect(node.status).toBe("pending");
+          expect(node.threadId).toBeNull();
+        }).pipe(Effect.provide(env(world, new FakeReceiptStore())));
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, vcsLayer)));
+    },
+  );
+
+  it.effect(
+    "admits an exact-attempt accepted receipt on a plan launch even after revoke and mode disable",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT).idle(CHILD1);
+      const receipts = new FakeReceiptStore();
+      return Effect.gen(function* () {
+        const { repoDir, wt1Dir } = yield* makeTempGitWorktree;
+        world.idle(ROOT, { worktreePath: repoDir } as never);
+        world.idle(CHILD1, { worktreePath: wt1Dir } as never);
+        yield* Effect.gen(function* () {
+          const store = yield* OrchStore;
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          const view = yield* initPlan({
+            rootThreadId: ROOT,
+            callerId: ROOT,
+            title: "Accepted Receipt After Mode Disable",
+            nodes: [{ nodeId: "lane-a", title: "Lane A", kind: "lane", ownedFiles: ["src/**"] }],
+          });
+          const planId = view.plan!.planId;
+          yield* approvePlanForTest(ROOT, planId);
+          const plan = (yield* store.plans.get(planId))!;
+          yield* ownerSetPlanReview({
+            rootThreadId: ROOT,
+            planId,
+            action: "revoke",
+            structuralRevision: plan.structuralRevision,
+            reviewGeneration: plan.reviewGeneration,
+          });
+          const disabled = yield* store.putMode(ROOT, { enabled: false, source: "owner" }, null);
+          applyMode(disabled);
+          const namespace = planDelegateNamespace(planId, "lane-a");
+          const clientRequestId = "req-accepted-disabled";
+          receipts.put(delegateRequestKey(namespace, clientRequestId, false), "accepted");
+          let providerCalls = 0;
+          const delegated = yield* delegateRouted(
+            { ...makeScope("session-accepted-disabled"), requestNamespace: namespace },
+            { task: "Build A", role: "implementation", clientRequestId } as never,
+            () => {
+              providerCalls += 1;
+              return Effect.succeed({
+                taskId: "task-replayed",
+                childThreadId: CHILD1,
+                status: "running",
+                workState: "working",
+              } as never);
+            },
+          ).pipe(Effect.provideService(ThreadManagementService.ThreadManagementService, threads));
+          expect(providerCalls).toBe(1);
+          expect(delegated.result.childThreadId).toBe(CHILD1);
+        }).pipe(Effect.provide(env(world, receipts)));
       }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, vcsLayer)));
     },
   );

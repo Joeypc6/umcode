@@ -431,6 +431,9 @@ const ADMITTED: Admission = { _tag: "Admitted" };
 
 const PLAN_NODE_NAMESPACE = /^fork-plan:(plan_[A-Za-z0-9_-]{1,35}):([a-z0-9][a-z0-9-]{0,47})$/;
 
+export const isPlanNodeNamespace = (namespace: string | undefined): boolean =>
+  PLAN_NODE_NAMESPACE.test(namespace ?? "");
+
 export const admitReviewedPlan = Effect.fn("OrchPlanReview.admit")(function* (input: {
   readonly root: string;
   readonly slug: string | null;

@@ -71,7 +71,7 @@ import {
   noTargetText,
   resolveRoleTarget,
 } from "./roles/resolve.ts";
-import { admitReviewedPlan } from "./planReview.ts";
+import { admitReviewedPlan, isPlanNodeNamespace } from "./planReview.ts";
 import { replayCommitted } from "./replay.ts";
 import { OrchStore, type RequestRoute, type ReservationRow, type RoleSource } from "./store.ts";
 import { RoleTarget, SkipReason, type GuidelinesDelivery, type RoleRoute } from "./wire.ts";
@@ -721,6 +721,19 @@ export const delegateRouted = Effect.fn("OrchDelegate.routed")(function* (
     );
     const mode = membership === null ? undefined : rootModeOf(membership.rootThreadId);
     if (recorded === null && (membership === null || mode === undefined)) {
+      // Disabling Orchestration Mode evicts the tree cache; plan launches still obey the hard gate.
+      if (isPlanNodeNamespace(scope.requestNamespace)) {
+        const admission = yield* services(
+          admitReviewedPlan({
+            root: membership?.rootThreadId ?? callerId,
+            slug: role?.roleSlug ?? roleSlugFromUpstream(input.role),
+            upstream: input.role,
+            commandId: originKey,
+            namespace: scope.requestNamespace,
+          }),
+        ).pipe(storeError);
+        if (admission._tag === "Refused") return yield* refuse(admission.message);
+      }
       return yield* plain(input);
     }
     if (recorded === null && membership !== null && mode !== undefined) {
