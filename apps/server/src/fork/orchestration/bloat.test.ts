@@ -43,7 +43,7 @@ const setup = (over: Partial<Parameters<typeof member>[3]> = {}) =>
 
 interface Observed {
   readonly threadId?: string;
-  readonly context?: string;
+  readonly context?: string | null;
   readonly runId?: string;
   readonly items?: number;
   readonly tokens?: number | null;
@@ -52,7 +52,7 @@ interface Observed {
 
 const observe = (world: Phase3World, seen: Observed) => {
   const threadId = seen.threadId ?? WORKER;
-  const context = seen.context ?? "ctx-1";
+  const context = seen.context === undefined ? "ctx-1" : seen.context;
   const over = {
     activeProviderThreadId: context as never,
     itemCount: seen.items ?? 0,
@@ -83,7 +83,7 @@ const baseline = Effect.gen(function* () {
         context: string;
         runId: string | null;
         baseItemCount: number;
-        baseTokens: number;
+        baseTokens: number | null;
       });
 });
 
@@ -315,7 +315,7 @@ it.effect("a new context counts items from its own start and fires b2 150 items 
       context: "ctx-2",
       runId: `run:${WORKER}`,
       baseItemCount: 401,
-      baseTokens: 0,
+      baseTokens: null,
     });
     expect(yield* openBloat).toEqual([]);
     observe(world, { context: "ctx-2", items: 401 + 149 });
@@ -344,7 +344,7 @@ it.effect("a fresh context before any flag takes its starting item count as the 
       context: "ctx-2",
       runId: `run:${WORKER}`,
       baseItemCount: 500,
-      baseTokens: 0,
+      baseTokens: null,
     });
     expect(yield* latest).toBeNull();
     observe(world, { context: "ctx-2", items: 649 });
@@ -372,16 +372,18 @@ it.effect("a context change while idle lets the sweep clear the prior-context op
 });
 
 it.effect(
-  "an idle pass keeps the open flag and a quiet later run in the same context clears it without adding a note",
+  "an idle pass clears the open flag as recovered and a quiet later run adds no note",
   () => {
     const world = new Phase3World().idle(ROOT).working(WORKER);
     return Effect.gen(function* () {
       yield* setup();
       observe(world, { runId: "run-1", tokens: 260_000 });
       yield* quietPass();
+      expect(yield* openBloat).toHaveLength(1);
       observe(world, { tokens: 260_000, idle: true });
       yield* quietPass();
-      expect(yield* openBloat).toHaveLength(1);
+      expect(yield* openBloat).toEqual([]);
+      expect(yield* latest).toMatchObject({ episode: "b1", detail: { recovered: true } });
       observe(world, { runId: "run-2", tokens: 261_000 });
       yield* quietPass();
       expect(yield* openBloat).toEqual([]);
@@ -742,3 +744,276 @@ it.effect("mid-run compaction lowers baseTokens so subsequent +250k growth still
     expect(bloatNotes(world)).toHaveLength(1);
   }).pipe(provide(world));
 });
+
+it.effect(
+  "a pre-existing persistent reviewer first seen active in round 13 or with legacy bloat_ctx does not false-alarm",
+  () => {
+    const world = new Phase3World().idle(ROOT).working(WORKER);
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* setup(identity("reviewer"));
+      world.run(WORKER, { id: "run-12", ordinal: 12, status: "completed" });
+      world.run(WORKER, {
+        id: "run-13",
+        ordinal: 13,
+        status: "running",
+        activeAttemptId: "att-13",
+      } as never);
+      observe(world, { runId: "run-13", items: 200 });
+      world.providerTurns.set(WORKER, [
+        {
+          runAttemptId: "att-12",
+          tokenUsage: { usedTokens: 380_000, updatedAt: "2026-12-07T00:00:00.000Z" },
+        },
+        {
+          runAttemptId: "att-13",
+          tokenUsage: { usedTokens: 395_000, updatedAt: "2026-12-07T00:01:00.000Z" },
+        },
+      ] as never);
+      world.turnItems.set(
+        WORKER,
+        Array.from({ length: 12 }, () => ({ type: "tool_call", status: "completed" })),
+      );
+      yield* quietPass();
+      expect(yield* latest).toBeNull();
+      expect(bloatNotes(world)).toEqual([]);
+      expect(yield* baseline).toEqual({
+        context: "ctx-1",
+        runId: "run-13",
+        baseItemCount: 188,
+        baseTokens: 380_000,
+      });
+
+      // Legacy bloat_ctx without runId/baseTokens and without an existing flag also does not false-alarm.
+      yield* store.setMeta(
+        `bloat_ctx:${WORKER}`,
+        JSON.stringify({ context: "ctx-1", baseItemCount: 0 }),
+      );
+      yield* quietPass();
+      expect(yield* latest).toBeNull();
+      expect(bloatNotes(world)).toEqual([]);
+      expect(yield* baseline).toEqual({
+        context: "ctx-1",
+        runId: "run-13",
+        baseItemCount: 188,
+        baseTokens: 380_000,
+      });
+    }).pipe(provide(world));
+  },
+);
+
+it.effect(
+  "back-to-back run-1 to run-2 catches genuine +250k/+150 growth before the first poll of run-2",
+  () => {
+    const world = new Phase3World().idle(ROOT).working(WORKER);
+    return Effect.gen(function* () {
+      yield* setup(identity("reviewer"));
+      world.run(WORKER, {
+        id: "run-1",
+        ordinal: 1,
+        status: "running",
+        activeAttemptId: "att-1",
+      } as never);
+      observe(world, { runId: "run-1", items: 100 });
+      world.providerTurns.set(WORKER, [
+        {
+          runAttemptId: "att-1",
+          tokenUsage: { usedTokens: 120_000, updatedAt: "2026-12-07T00:00:00.000Z" },
+        },
+      ] as never);
+      yield* quietPass();
+      expect(bloatNotes(world)).toEqual([]);
+
+      // run-1 finishes at 380k/160 and run-2 immediately burns +250k tokens and +150 items before the next tick.
+      world.run(WORKER, { id: "run-1", ordinal: 1, status: "completed" });
+      world.run(WORKER, {
+        id: "run-2",
+        ordinal: 2,
+        status: "running",
+        activeAttemptId: "att-2",
+      } as never);
+      observe(world, { runId: "run-2", items: 310 });
+      world.providerTurns.set(WORKER, [
+        {
+          runAttemptId: "att-1",
+          tokenUsage: { usedTokens: 380_000, updatedAt: "2026-12-07T00:01:00.000Z" },
+        },
+        {
+          runAttemptId: "att-2",
+          tokenUsage: { usedTokens: 630_000, updatedAt: "2026-12-07T00:02:00.000Z" },
+        },
+      ] as never);
+      world.turnItems.set(
+        WORKER,
+        Array.from({ length: 150 }, () => ({ type: "tool_call", status: "completed" })),
+      );
+      yield* quietPass();
+      expect(yield* latest).toMatchObject({
+        episode: "b1",
+        clearedAt: null,
+        detail: {
+          tokens: 250_000,
+          items: 150,
+          message: "250k tokens · 150 items",
+        },
+      });
+      expect(bloatNotes(world)).toHaveLength(1);
+    }).pipe(provide(world));
+  },
+);
+
+it.effect(
+  "mid-run provider-thread attach preserves baseItemCount so items before attach are still counted",
+  () => {
+    const world = new Phase3World().idle(ROOT).working(WORKER);
+    return Effect.gen(function* () {
+      yield* setup();
+      observe(world, { context: null, runId: "run-1", items: 80, tokens: null });
+      yield* quietPass();
+      expect(yield* baseline).toEqual({
+        context: "none",
+        runId: "run-1",
+        baseItemCount: 0,
+        baseTokens: null,
+      });
+      expect(bloatNotes(world)).toEqual([]);
+
+      // Provider thread attaches mid-run on the same run-1 once itemCount hits 150.
+      observe(world, { context: "prov-1", runId: "run-1", items: 150, tokens: 90_000 });
+      yield* quietPass();
+      expect(yield* baseline).toEqual({
+        context: "prov-1",
+        runId: "run-1",
+        baseItemCount: 0,
+        baseTokens: 0,
+      });
+      expect(yield* latest).toMatchObject({
+        episode: "b1",
+        clearedAt: null,
+        detail: { tokens: 90_000, items: 150, context: "prov-1" },
+      });
+      expect(bloatNotes(world)).toHaveLength(1);
+    }).pipe(provide(world));
+  },
+);
+
+it.effect(
+  "a failed outbox enqueue on a new run rolls back bloat_ctx so retry still re-arms and raises b2",
+  () => {
+    const world = new Phase3World().idle(ROOT).working(WORKER);
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* setup(identity("reviewer"));
+      world.run(WORKER, {
+        id: "run-1",
+        ordinal: 1,
+        status: "running",
+        activeAttemptId: "att-1",
+      } as never);
+      observe(world, { runId: "run-1", items: 160 });
+      world.providerTurns.set(WORKER, [
+        {
+          runAttemptId: "att-1",
+          tokenUsage: { usedTokens: 260_000, updatedAt: "2026-12-07T00:00:00.000Z" },
+        },
+      ] as never);
+      yield* quietPass();
+      expect(yield* latest).toMatchObject({ episode: "b1", clearedAt: null });
+      expect(bloatNotes(world)).toHaveLength(1);
+
+      // Back-to-back run-2 bloats while b1 is still unrecovered, and enqueueOutbox fails on the first attempt.
+      world.run(WORKER, { id: "run-1", ordinal: 1, status: "completed" });
+      world.run(WORKER, {
+        id: "run-2",
+        ordinal: 2,
+        status: "running",
+        activeAttemptId: "att-2",
+      } as never);
+      observe(world, { runId: "run-2", items: 310 });
+      world.providerTurns.set(WORKER, [
+        {
+          runAttemptId: "att-1",
+          tokenUsage: { usedTokens: 260_000, updatedAt: "2026-12-07T00:00:00.000Z" },
+        },
+        {
+          runAttemptId: "att-2",
+          tokenUsage: { usedTokens: 520_000, updatedAt: "2026-12-07T00:01:00.000Z" },
+        },
+      ] as never);
+      world.turnItems.set(
+        WORKER,
+        Array.from({ length: 150 }, () => ({ type: "tool_call", status: "completed" })),
+      );
+      const broken = {
+        ...store,
+        enqueueOutbox: () => Effect.fail(new OrchStoreError({ message: "disk full" })),
+      };
+      yield* quietPass().pipe(Effect.provideService(OrchStore, broken));
+      expect(yield* baseline).toEqual({
+        context: "ctx-1",
+        runId: "run-1",
+        baseItemCount: 0,
+        baseTokens: 0,
+      });
+      expect((yield* latest)?.episode).toBe("b1");
+      expect(bloatNotes(world)).toHaveLength(1);
+
+      // Retry succeeds and raises b2 because bloat_ctx rolled back with the failed transaction.
+      yield* quietPass();
+      expect(yield* baseline).toEqual({
+        context: "ctx-1",
+        runId: "run-2",
+        baseItemCount: 160,
+        baseTokens: 260_000,
+      });
+      expect(yield* latest).toMatchObject({
+        episode: "b2",
+        clearedAt: null,
+        detail: { tokens: 260_000, items: 150, message: "260k tokens · 150 items" },
+      });
+      expect(bloatNotes(world)).toHaveLength(2);
+    }).pipe(provide(world));
+  },
+);
+
+it.effect(
+  "unknown token usage stays null rather than 0 and anchors cleanly when the first sample arrives on a resumed thread",
+  () => {
+    const world = new Phase3World().idle(ROOT).idle(WORKER);
+    return Effect.gen(function* () {
+      yield* setup(identity("reviewer"));
+      observe(world, { items: 160, tokens: null, idle: true });
+      yield* quietPass();
+      expect(yield* baseline).toEqual({
+        context: "ctx-1",
+        runId: null,
+        baseItemCount: 160,
+        baseTokens: null,
+      });
+
+      world.run(WORKER, { id: "run-1", ordinal: 1, status: "completed" });
+      world.run(WORKER, { id: "run-2", ordinal: 2, status: "running" });
+      observe(world, { runId: "run-2", items: 165, tokens: null });
+      yield* quietPass();
+      expect(yield* baseline).toEqual({
+        context: "ctx-1",
+        runId: "run-2",
+        baseItemCount: 160,
+        baseTokens: null,
+      });
+      expect(bloatNotes(world)).toEqual([]);
+
+      // First token sample arrives at 380k on this resumed multi-round thread: anchors to 380k, not 0.
+      observe(world, { runId: "run-2", items: 170, tokens: 380_000 });
+      yield* quietPass();
+      expect(yield* baseline).toEqual({
+        context: "ctx-1",
+        runId: "run-2",
+        baseItemCount: 160,
+        baseTokens: 380_000,
+      });
+      expect(yield* latest).toBeNull();
+      expect(bloatNotes(world)).toEqual([]);
+    }).pipe(provide(world));
+  },
+);
