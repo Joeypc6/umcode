@@ -809,12 +809,29 @@ export const TreeNode = Schema.Struct({
 });
 export type TreeNode = typeof TreeNode.Type;
 
+export const TreeProgress = Schema.Struct({
+  done: Schema.Int,
+  total: Schema.Int,
+  ownDone: Schema.Int,
+  ownTotal: Schema.Int,
+  childrenDone: Schema.Int,
+  childrenTotal: Schema.Int,
+});
+export type TreeProgress = typeof TreeProgress.Type;
+
+/** The ops tree node; the MCP tree keeps the plain TreeNode. */
+export const OpsTreeNode = Schema.Struct({
+  ...TreeNode.fields,
+  progress: Schema.optionalKey(Schema.NullOr(TreeProgress)),
+});
+export type OpsTreeNode = typeof OpsTreeNode.Type;
+
 export const OpsResponse = Schema.Struct({
   version: Schema.Literal(ORCH_API_VERSION),
   mode: ModeView,
   promotion: Schema.optionalKey(PromotionView),
   summary: Summary,
-  tree: Schema.Array(TreeNode),
+  tree: Schema.Array(OpsTreeNode),
   roles: Schema.optionalKey(RootRoles),
   burn: Schema.optionalKey(TreeBurn),
   todos: Schema.optionalKey(Schema.Array(TodoItem)),
@@ -832,7 +849,7 @@ export const OpsPartialResponse = Schema.Struct({
   mode: Schema.optionalKey(ModeView),
   promotion: Schema.optionalKey(PromotionView),
   summary: Schema.optionalKey(Summary),
-  tree: Schema.optionalKey(Schema.Array(TreeNode)),
+  tree: Schema.optionalKey(Schema.Array(OpsTreeNode)),
   roles: Schema.optionalKey(RootRoles),
   burn: Schema.optionalKey(TreeBurn),
   todos: Schema.optionalKey(Schema.Array(TodoItem)),

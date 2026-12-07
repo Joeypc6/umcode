@@ -814,6 +814,85 @@ describe("OrchestratorWorkspace", () => {
       .not.toBeNull();
   });
 
+  it("renders node todo progress without clipping at mobile and desktop viewports and opens the thread on click", async () => {
+    for (const [width, height] of [
+      [390, 844],
+      [1440, 900],
+    ] as const) {
+      const rootId = nextRootId();
+      const leadId = `${rootId}-lead-1`;
+      using stub = installStub(rootId);
+      stub.tree = [
+        treeNode(rootId, null, 0, { title: "Workspace Root", status: "working" }),
+        treeNode(leadId, rootId, 1, {
+          title: "Lead One",
+          status: "working",
+          taskId: "task-lead-1",
+          role: { slug: "implementer", label: "Implementer", glyph: "hammer", tint: "blue" },
+          todo: { id: "todo-1", title: "Wire tree progress bar", status: "in_progress" },
+          flags: [
+            { kind: "worker_bloat", tokens: 412_000, items: 183 },
+            { kind: "quiet", sinceMs: 600_000 },
+          ],
+          activeBackground: 2,
+          progress: {
+            done: 3,
+            total: 8,
+            ownDone: 1,
+            ownTotal: 2,
+            childrenDone: 2,
+            childrenTotal: 6,
+          },
+        }),
+      ];
+      localStorage.clear();
+      await page.viewport(width, height);
+      await using _screen = await render(workspace(rootId));
+
+      if (width < 640) {
+        await clickElement(page.getByRole("button", { name: "Ops", exact: true }).element());
+      }
+
+      const leadCard = () =>
+        document.querySelector<HTMLElement>(`[data-umcode-tree-node="${leadId}"]`);
+      await expect.poll(leadCard).not.toBeNull();
+
+      const rootCard = document.querySelector<HTMLElement>(`[data-umcode-tree-node="${rootId}"]`);
+      expect(rootCard).not.toBeNull();
+      expect(rootCard!.querySelector("[data-umcode-tree-progress]")).toBeNull();
+
+      const progressRow = leadCard()!.querySelector<HTMLElement>("[data-umcode-tree-progress]");
+      expect(progressRow).not.toBeNull();
+      expect(progressRow!.textContent).toBe("3/8");
+
+      const bar = progressRow!.querySelector<HTMLElement>('[role="progressbar"]');
+      expect(bar).not.toBeNull();
+      expect(bar!.getAttribute("aria-valuemin")).toBe("0");
+      expect(bar!.getAttribute("aria-valuemax")).toBe("8");
+      expect(bar!.getAttribute("aria-valuenow")).toBe("3");
+      expect(bar!.getAttribute("aria-label")).toBe("Todo progress: 3 of 8");
+
+      const articles = [
+        ...document.querySelectorAll<HTMLElement>("article[data-umcode-tree-node]"),
+      ];
+      expect(articles.length).toBeGreaterThanOrEqual(2);
+      for (const article of articles) {
+        expect(article.scrollHeight).toBeLessThanOrEqual(article.clientHeight);
+      }
+
+      const bodies = [...document.querySelectorAll<HTMLElement>("[data-umcode-tree-node-body]")];
+      expect(bodies.length).toBeGreaterThanOrEqual(2);
+      for (const body of bodies) {
+        expect(body.scrollHeight).toBeLessThanOrEqual(body.clientHeight);
+      }
+
+      await userEvent.click(progressRow!);
+      await expect
+        .poll(() => document.querySelector(`[data-umcode-agent-pane="${leadId}"]`))
+        .not.toBeNull();
+    }
+  });
+
   it("shows still-running background work on a Done card and its pane until it ends", async () => {
     const rootId = nextRootId();
     using stub = installStub(rootId);

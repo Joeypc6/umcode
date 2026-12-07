@@ -5,6 +5,7 @@ import {
   ProviderInteractionMode,
   RuntimeMode,
   ThreadId,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2Subagent,
 } from "@t3tools/contracts";
@@ -82,6 +83,7 @@ import {
   OrchStoreError,
 } from "./store.ts";
 import { dropDeletedThread } from "./todos.ts";
+import { noteTreeEvent, resetTreeCache } from "./treeCache.ts";
 import { invalidateThreadBurn } from "./usage/burn.ts";
 import { noteActivity } from "./watchdog.ts";
 import { resolveWorkerTerminalState, terminalSourcesFromContext } from "./workerTerminal.ts";
@@ -854,6 +856,33 @@ const ACTIVITY_EVENTS: ReadonlySet<string> = new Set([
   "run.updated",
 ]);
 
+const TREE_EVENTS: ReadonlySet<string> = new Set([
+  "run.created",
+  "run.updated",
+  "provider-turn.updated",
+  "node.updated",
+  "runtime-request.updated",
+  "provider-thread.updated",
+  "run.background-work-cancelled",
+  "plan.updated",
+  "thread.model-selection-updated",
+  "thread.provider-switched",
+]);
+const TREE_ITEMS: ReadonlySet<string> = new Set([
+  "user_input_request",
+  "approval_request",
+  "secret_request",
+  "link_request",
+  "todo_list",
+]);
+// Card facts and native progress change on these; assistant streaming never pings.
+const changesTreeNode = (event: OrchestrationV2DomainEvent): boolean =>
+  TREE_EVENTS.has(event.type) ||
+  (event.type === "turn-item.updated" && TREE_ITEMS.has(event.payload.type)) ||
+  (event.type === "message.updated" &&
+    event.payload.role === "user" &&
+    event.payload.createdBy === "user");
+
 const treePings = new Map<string, boolean>();
 
 const pingTree = (rootThreadId: string, withSummary: boolean) => {
@@ -965,6 +994,8 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
 ) {
   const store = yield* OrchStore;
   const event = stored.event;
+  // Every card fact changes through an event for its thread.
+  noteTreeEvent(event);
   const at = DateTime.formatIso(event.occurredAt);
   const publish = (message: Parameters<typeof Bus.publish>[0]) =>
     defer(Effect.sync(() => Bus.publish(message)));
@@ -1163,13 +1194,7 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
       defer,
     );
   }
-  if (
-    event.type === "run.updated" ||
-    event.type === "provider-turn.updated" ||
-    event.type === "node.updated" ||
-    (event.type === "turn-item.updated" &&
-      (event.payload.type === "user_input_request" || event.payload.type === "approval_request"))
-  ) {
+  if (changesTreeNode(event)) {
     const member = cachedMembership(event.threadId);
     if (event.type === "provider-turn.updated") {
       invalidateThreadBurn(event.threadId, member?.rootThreadId);
@@ -1188,6 +1213,8 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
         }),
       );
     }
+    const member = cachedMembership(event.threadId);
+    if (member !== undefined) pingTree(member.rootThreadId, false);
     return false;
   }
   if (event.type === "thread.deleted") {
@@ -1536,6 +1563,7 @@ export const follow = Effect.fn("OrchMembership.follow")(function* (afterSequenc
   let failures = 0;
   for (;;) {
     const ended = yield* Effect.gen(function* () {
+      resetTreeCache();
       const cursor = yield* persistedCursor;
       seen = Math.max(seen, cursor);
       flushed = cursor;

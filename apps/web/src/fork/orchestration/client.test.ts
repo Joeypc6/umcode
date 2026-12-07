@@ -1,5 +1,8 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -9,6 +12,7 @@ import {
   applyModesEvent,
   archivePlanAt,
   BURN_SECTIONS,
+  coalesceOpsEvents,
   deleteCooldownAt,
   DOCK_SECTIONS,
   fetchMemberAt,
@@ -385,7 +389,14 @@ interface Served {
 
 // Each events connection plays its body and closes; later ones are absent routes, so the stream ends.
 const serve = (options: {
-  readonly snapshot: (call: number, url: string) => { status: number; body: string; type?: string };
+  readonly snapshot?: (
+    call: number,
+    url: string,
+  ) => { readonly status: number; readonly body: string; readonly type?: string };
+  readonly snapshotEffect?: (
+    call: number,
+    url: string,
+  ) => Effect.Effect<{ readonly status: number; readonly body: string; readonly type?: string }>;
   readonly streams: ReadonlyArray<string>;
 }): Served => {
   const snapshots = { count: 0 };
@@ -404,15 +415,20 @@ const serve = (options: {
         ),
       );
     }
+    const call = snapshots.count++;
     snapshotUrls.push(request.url);
-    const reply = options.snapshot(snapshots.count++, request.url);
-    return Effect.succeed(
-      HttpClientResponse.fromWeb(
-        request,
-        new Response(reply.body, {
-          status: reply.status,
-          headers: { "content-type": reply.type ?? "application/json" },
-        }),
+    const replyEffect = options.snapshotEffect
+      ? options.snapshotEffect(call, request.url)
+      : Effect.succeed(options.snapshot!(call, request.url));
+    return replyEffect.pipe(
+      Effect.map((reply) =>
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(reply.body, {
+            status: reply.status,
+            headers: { "content-type": reply.type ?? "application/json" },
+          }),
+        ),
       ),
     );
   });
@@ -502,10 +518,43 @@ describe("modesStreamAt", () => {
   );
 });
 
+describe("coalesceOpsEvents", () => {
+  const wanted = ["mode", "summary", "tree"] as const;
+
+  it("treats ready as a full reload even alongside changed events", () => {
+    expect(
+      coalesceOpsEvents([{ type: "changed", sections: ["summary"] }, { type: "ready" }], wanted),
+    ).toEqual({ reload: true, sections: [] });
+    expect(
+      coalesceOpsEvents([{ type: "ready" }, { type: "changed", sections: ["tree"] }], wanted),
+    ).toEqual({ reload: true, sections: [] });
+  });
+
+  it("unions changed sections in wanted order, deduplicates, and ignores unwanted sections", () => {
+    expect(
+      coalesceOpsEvents(
+        [
+          { type: "changed", sections: ["tree", "burn"] },
+          { type: "changed", sections: ["summary", "todos", "tree"] },
+        ],
+        wanted,
+      ),
+    ).toEqual({ reload: false, sections: ["summary", "tree"] });
+    expect(coalesceOpsEvents([{ type: "changed", sections: ["burn", "todos"] }], wanted)).toEqual({
+      reload: false,
+      sections: [],
+    });
+  });
+
+  it("returns an empty dirty set for an empty batch", () => {
+    expect(coalesceOpsEvents([], wanted)).toEqual({ reload: false, sections: [] });
+  });
+});
+
 describe("opsStreamAt", () => {
   const OPS_URLS = { snapshot: "http://x/ops", events: "http://x/events" };
 
-  it.effect("reads the snapshot again on each announced change", () =>
+  it.effect("reads once per burst of announced changes", () =>
     Effect.gen(function* () {
       const served = serve({
         snapshot: (call) => ({ status: 200, body: opsBody(call) }),
@@ -515,8 +564,8 @@ describe("opsStreamAt", () => {
       const actives = seen.flatMap((state) =>
         state._tag === "Ok" ? [state.data.summary.active] : [],
       );
-      // The first read, one per event, then the reconnect's.
-      expect(actives).toEqual([0, 1, 2, 3]);
+      // The first read, the coalesced batch, then the reconnect's.
+      expect(actives).toEqual([0, 1, 2]);
     }),
   );
 
@@ -537,19 +586,114 @@ describe("opsStreamAt", () => {
           status: 200,
           body: url.includes("sections=") ? partialBody(url, 7) : opsBody(call),
         }),
-        streams: [sse({ type: "ready" }, { type: "changed", sections: ["summary"] })],
+        streams: [sse({ type: "changed", sections: ["summary"] })],
       });
       const seen: Array<OpsState> = yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client);
-      expect(served.snapshotUrls.slice(0, 3)).toEqual([
-        "http://x/ops",
+      expect(served.snapshotUrls.slice(0, 2)).toEqual([
         "http://x/ops",
         "http://x/ops?sections=summary",
       ]);
-      const partial = seen[2];
+      const partial = seen[1];
       if (partial?._tag !== "Ok") throw new Error("expected an Ok state");
       expect(partial.data.summary.active).toBe(7);
       expect(partial.data.mode).toEqual(MODE);
       expect(partial.data.tree[0]?.title).toBe("Coordinator");
+    }),
+  );
+
+  it.effect("coalesces a burst of changed events into one partial read in wanted order", () =>
+    Effect.gen(function* () {
+      const served = serve({
+        snapshot: (call, url) => ({
+          status: 200,
+          body: url.includes("sections=") ? partialBody(url, 8) : opsBody(call),
+        }),
+        streams: [
+          sse(
+            { type: "changed", sections: ["tree"] },
+            { type: "changed", sections: ["summary"] },
+            { type: "changed", sections: ["tree"] },
+          ),
+        ],
+      });
+      const seen: Array<OpsState> = yield* collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client);
+      expect(served.snapshotUrls).toEqual([
+        "http://x/ops",
+        "http://x/ops?sections=summary,tree",
+        "http://x/ops",
+      ]);
+      const partial = seen[1];
+      if (partial?._tag !== "Ok") throw new Error("expected an Ok state");
+      expect(partial.data.summary.active).toBe(8);
+      expect(partial.data.tree[0]?.title).toBe("Renamed");
+    }),
+  );
+
+  it.effect("emits the partial state and reconnects once when the stream closes mid-fetch", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const gate = yield* Deferred.make<void>();
+      const served = serve({
+        snapshotEffect: (call, url) =>
+          url.includes("sections=")
+            ? Effect.gen(function* () {
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(gate);
+                return { status: 200, body: partialBody(url, 7) };
+              })
+            : Effect.succeed({ status: 200, body: opsBody(call) }),
+        streams: [sse({ type: "changed", sections: ["summary"] })],
+      });
+      const fiber = yield* Effect.forkChild(
+        collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client),
+      );
+      yield* Deferred.await(started);
+      yield* Deferred.succeed(gate, undefined);
+      const seen = yield* Fiber.join(fiber);
+      const actives = seen.flatMap((state) =>
+        state._tag === "Ok" ? [state.data.summary.active] : [],
+      );
+      expect(actives).toEqual([0, 7, 2]);
+      expect(served.connections.count).toBe(2);
+      expect(served.snapshotUrls).toEqual([
+        "http://x/ops",
+        "http://x/ops?sections=summary",
+        "http://x/ops",
+      ]);
+    }),
+  );
+
+  it.effect("interrupts an in-flight fetch cleanly and never reconnects on consumer cancel", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const gate = yield* Deferred.make<void>();
+      let fetchInterrupted = false;
+      const served = serve({
+        snapshotEffect: (call, url) =>
+          url.includes("sections=")
+            ? Effect.gen(function* () {
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(gate);
+                return { status: 200, body: partialBody(url, 7) };
+              }).pipe(
+                Effect.onInterrupt(() =>
+                  Effect.sync(() => {
+                    fetchInterrupted = true;
+                  }),
+                ),
+              )
+            : Effect.succeed({ status: 200, body: opsBody(call) }),
+        streams: [sse({ type: "changed", sections: ["summary"] })],
+      });
+      const fiber = yield* Effect.forkChild(
+        collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client),
+      );
+      yield* Deferred.await(started);
+      yield* Fiber.interrupt(fiber);
+      const exit = yield* Fiber.await(fiber);
+      expect(Exit.hasInterrupts(exit)).toBe(true);
+      expect(fetchInterrupted).toBe(true);
+      expect(served.connections.count).toBe(1);
     }),
   );
 
@@ -1002,7 +1146,7 @@ describe("opsStreamAt with roles and burn", () => {
     Effect.gen(function* () {
       const served = serve({
         snapshot: (_call, url) => ({ status: 200, body: body(url) }),
-        streams: [sse({ type: "ready" }, { type: "changed", sections: ["roles", "burn"] })],
+        streams: [sse({ type: "changed", sections: ["roles", "burn"] })],
       });
       const seen: Array<OpsState> = yield* collect(
         opsStreamAt(OPS_URLS, NO_RETRY, DOCK_SECTIONS),
@@ -1023,7 +1167,7 @@ describe("opsStreamAt with roles and burn", () => {
     Effect.gen(function* () {
       const served = serve({
         snapshot: (_call, url) => ({ status: 200, body: body(url) }),
-        streams: [sse({ type: "ready" }, { type: "changed", sections: ["burn", "roles"] })],
+        streams: [sse({ type: "changed", sections: ["burn", "roles"] })],
       });
       const seen: Array<OpsState> = yield* collect(
         opsStreamAt(OPS_URLS, NO_RETRY, BURN_SECTIONS),
@@ -1786,6 +1930,37 @@ describe("plan opt-in client and mergeOps", () => {
         expect(plans.slice(0, 2)).toEqual(["plan_alpha", null]);
         expect(served.snapshots.count).toBe(3);
       }),
+  );
+
+  it.effect("planStreamAt coalesces a burst of plan events into one follow-up read", () =>
+    Effect.gen(function* () {
+      const served = serve({
+        snapshot: (call) => ({
+          status: 200,
+          body: JSON.stringify({
+            version: 1,
+            plan: call === 0 ? ACTIVE_PLAN : emptyPlanView(),
+          }),
+        }),
+        streams: [
+          sse(
+            { type: "changed", sections: ["plan"] },
+            { type: "changed", sections: ["plan"] },
+            { type: "changed", sections: ["plan"] },
+          ),
+        ],
+      });
+      const seen: Array<PlanState> = yield* collect(
+        planStreamAt({ snapshot: "http://x/ops", events: "http://x/ops/events" }, NO_RETRY),
+        served.client,
+      );
+      const plans = seen.flatMap((entry) =>
+        entry._tag === "Ok" ? [entry.data.plan?.planId ?? null] : [],
+      );
+      // Initial load, one coalesced follow-up read, then the reconnect load.
+      expect(plans).toEqual(["plan_alpha", null, null]);
+      expect(served.snapshots.count).toBe(3);
+    }),
   );
 });
 

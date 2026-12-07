@@ -1322,6 +1322,37 @@ it.live("emits a single plan-only ops/events SSE frame when only plan changes", 
   );
 });
 
+it.live("emits both roles and tree sections on ops/events SSE when roles change", () => {
+  const fake = world();
+  return run(fake, (client, revoked) =>
+    Effect.gen(function* () {
+      const first = yield* Deferred.make<void>();
+      const gotChanged = yield* Deferred.make<void>();
+      const response = yield* client.get(`/api/fork/orchestration/threads/${ROOT}/ops/events`);
+      const collected = yield* events(response).pipe(
+        Stream.tap((event) =>
+          event.type === "changed"
+            ? Deferred.succeed(gotChanged, undefined)
+            : Deferred.succeed(first, undefined),
+        ),
+        Stream.runCollect,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.await(first);
+      Bus.publish({ type: "roles" });
+      yield* Deferred.await(gotChanged);
+      yield* Deferred.succeed(revoked, undefined);
+      const seen = yield* Fiber.join(collected);
+      const changed = seen.filter((event: any) => event.type === "changed") as Array<{
+        readonly type: "changed";
+        readonly sections: ReadonlyArray<string>;
+      }>;
+      expect(changed).toHaveLength(1);
+      expect(changed[0]?.sections).toEqual(["roles", "tree"]);
+    }),
+  );
+});
+
 it.live("never batches questions with older ops sections in one SSE frame", () => {
   const fake = world();
   const LegacyOpsEvent = Schema.Struct({

@@ -325,6 +325,48 @@ export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) =>
       ),
     );
 
+  const progressUnits = (
+    threadIds: ReadonlyArray<string>,
+  ): StoreResult<
+    ReadonlyArray<{
+      readonly threadId: string;
+      readonly ownerThreadId: string | null;
+      readonly done: number;
+      readonly total: number;
+    }>
+  > =>
+    threadIds.length === 0
+      ? Effect.succeed([])
+      : query(
+          "Could not count todo progress.",
+          sql<{
+            readonly thread_id: string;
+            readonly owner_thread_id: string | null;
+            readonly done: number;
+            readonly total: number;
+          }>`
+            SELECT thread_id, owner_thread_id,
+              SUM(CASE WHEN json_array_length(checklist_json) > 0 THEN json_array_length(checklist_json) ELSE 1 END) AS total,
+              SUM(CASE
+                WHEN status = 'done' THEN CASE WHEN json_array_length(checklist_json) > 0 THEN json_array_length(checklist_json) ELSE 1 END
+                WHEN json_array_length(checklist_json) > 0 THEN
+                  (SELECT count(*) FROM json_each(checklist_json) WHERE json_extract(value, '$.done') = 1)
+                ELSE 0 END) AS done
+            FROM fork_orch_todos
+            WHERE thread_id IN (SELECT value FROM json_each(${ids(threadIds)})) AND status <> 'dropped'
+            GROUP BY thread_id, owner_thread_id
+          `.pipe(
+            Effect.map((rows) =>
+              rows.map((r) => ({
+                threadId: r.thread_id,
+                ownerThreadId: r.owner_thread_id,
+                done: Number(r.done),
+                total: Number(r.total),
+              })),
+            ),
+          ),
+        );
+
   const write = (row: TodoRow): StoreResult<void> =>
     query(
       "Could not write the todo.",
@@ -536,6 +578,7 @@ export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) =>
     list,
     listForThreads,
     openCounts,
+    progressUnits,
     write,
     remove,
     nextSortKey,

@@ -46,6 +46,7 @@ import {
   needsAttentionTreeNode,
 } from "./deckState";
 import { flagLabel } from "./holds";
+import { NodeProgress } from "./NodeProgress";
 import { QuestionsFromChildrenChip, WaitingOnParentMark } from "./QuestionMarks";
 import { ROLE_TINT_COLOR, RoleGlyph } from "./roles/RoleGlyph";
 import {
@@ -669,7 +670,10 @@ function AgentNodeCard({
       }}
     >
       <div className="h-0.5 w-full shrink-0" style={{ background: accent }} />
-      <div className="flex min-h-0 flex-1 flex-col justify-between gap-1 px-2 py-1.5">
+      <div
+        data-umcode-tree-node-body
+        className="flex min-h-0 flex-1 flex-col justify-between gap-1 px-2 py-1.5"
+      >
         <div className="flex items-center gap-1.5">
           {chevron}
           {isRoot ? (
@@ -714,6 +718,8 @@ function AgentNodeCard({
             ▸ {node.todo.title}
           </SharedTooltipTrigger>
         )}
+
+        <NodeProgress progress={node.progress} />
 
         <div className="flex min-h-5 items-center gap-1.5">
           <WaitingOnParentMark node={node} titleOf={titleOf} />

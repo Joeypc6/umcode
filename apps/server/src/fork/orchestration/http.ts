@@ -702,6 +702,7 @@ const opsRoute = (services: Services) =>
               rootThreadId: membership.rootThreadId,
               scopeThreadId: membership.rootThreadId,
               focus: "all",
+              progress: true,
             }).pipe(Effect.mapError(internal("Could not read the tree.")))
           : undefined;
         const summary = wants("summary")
@@ -1083,7 +1084,7 @@ const opsEventsRoute = (services: Services) =>
                 }
                 if (event.type === "roles") {
                   return event.rootThreadId === undefined || event.rootThreadId === root
-                    ? Stream.make(["roles" as const])
+                    ? Stream.make(["roles" as const, "tree" as const])
                     : Stream.empty;
                 }
                 if (event.rootThreadId !== root) return Stream.empty;

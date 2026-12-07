@@ -268,6 +268,31 @@ const READ_RETRIES = 3;
 
 class Unavailable extends Schema.TaggedError<Unavailable>()("OrchestrationUnavailable", {}) {}
 
+/** Everything announced while the last read ran, as one batch; held in memory until the next pull. */
+const pendingBatches = <A, E, R>(events: Stream.Stream<A, E, R>) =>
+  events.pipe(Stream.buffer({ capacity: "unbounded" }), Stream.chunks);
+
+export interface OpsDirty {
+  readonly reload: boolean;
+  readonly sections: ReadonlyArray<OpsSection>;
+}
+
+/** A ready anywhere means a full read; otherwise the wanted sections any event named, in wanted order. */
+export const coalesceOpsEvents = (
+  batch: ReadonlyArray<OpsEvent>,
+  wanted: ReadonlyArray<OpsSection>,
+): OpsDirty => {
+  const dirty = new Set<OpsSection>();
+  for (const event of batch) {
+    if (event.type === "ready") return { reload: true, sections: [] };
+    for (const section of event.sections) dirty.add(section);
+  }
+  return {
+    reload: false,
+    sections: wanted.filter((section) => dirty.has(section)),
+  };
+};
+
 // A 5xx or a network error is retried a few times before the stream reconnects.
 const readWithRetry = <A>(
   read: Effect.Effect<Fetched<A>, HttpClientError.HttpClientError, HttpClient.HttpClient>,
@@ -410,10 +435,11 @@ export const opsStreamAt = (
         return (last = { _tag: "Ok", data: mergeOps(held.data, result.data) });
       });
       const events = eventsAt(urls.events, OpsEvent).pipe(
-        Stream.mapEffect((event) => {
-          if (event.type === "ready") return load();
-          const named = wanted.filter((section) => event.sections.includes(section));
-          return named.length === 0 ? Effect.succeed(null) : loadSections(named);
+        pendingBatches,
+        Stream.mapEffect((batch) => {
+          const dirty = coalesceOpsEvents(batch, wanted);
+          if (dirty.reload) return load();
+          return dirty.sections.length === 0 ? Effect.succeed(null) : loadSections(dirty.sections);
         }),
         Stream.filterMap((state) => (state === null ? Result.failVoid : Result.succeed(state))),
       );
@@ -487,8 +513,9 @@ const sectionStreamAt = <A>(
         return (last = result);
       });
       const events = eventsAt(urls.events, OpsEvent).pipe(
-        Stream.mapEffect((event) =>
-          event.type === "ready" || event.sections.includes(section)
+        pendingBatches,
+        Stream.mapEffect((batch) =>
+          batch.some((event) => event.type === "ready" || event.sections.includes(section))
             ? load()
             : Effect.succeed(null),
         ),

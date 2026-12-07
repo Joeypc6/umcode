@@ -58,6 +58,12 @@ import {
 import { resetRolesSnapshotForTests, roleRow } from "./roles/store.ts";
 import { FakeWorld, layerWithRoots, withProjection } from "./testkit.ts";
 import { layerFile, OrchStore, OrchStoreError } from "./store.ts";
+import {
+  nativeProgressCache,
+  resetTreeCacheForTests,
+  shellFactsCache,
+  treeCacheRetainedForTests,
+} from "./treeCache.ts";
 
 const rootMode = {
   enabledAt: "2026-01-01T00:00:00.000Z",
@@ -764,6 +770,102 @@ it.effect("pings the tree of a member thread whose run, turn or question changed
       { type: "summary", rootThreadId: "root" },
       { type: "ops", rootThreadId: "root", sections: ["tree", "summary", "holds"] },
     ]);
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+it.effect("pings the tree for every card change", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  const cases: ReadonlyArray<readonly [string, object]> = [
+    ["thread.metadata-updated", {}],
+    ["thread.model-selection-updated", {}],
+    ["thread.provider-switched", {}],
+    ["provider-thread.updated", {}],
+    ["run.background-work-cancelled", {}],
+    ["runtime-request.updated", {}],
+    ["run.created", {}],
+    ["turn-item.updated", { type: "secret_request", status: "in_progress" }],
+    ["turn-item.updated", { type: "secret_request", status: "completed" }],
+    ["turn-item.updated", { type: "link_request", status: "in_progress" }],
+    ["turn-item.updated", { type: "link_request", status: "completed" }],
+    ["message.updated", { role: "user", createdBy: "user" }],
+    ["plan.updated", { kind: "proposed_plan" }],
+    ["turn-item.updated", { type: "todo_list" }],
+  ];
+  return Effect.gen(function* () {
+    yield* handleStoredEvent(created("c1", "root"));
+    let seq = 10;
+    for (const [type, payload] of cases) {
+      const feed = yield* collectBus(1);
+      expect(yield* handleStoredEvent(stored(seq++, type, "c1", payload))).toBe(false);
+      yield* flushTreePings;
+      expect([...(yield* Fiber.join(feed))]).toEqual([
+        { type: "ops", rootThreadId: "root", sections: ["tree", "holds"] },
+      ]);
+    }
+    const strangerFeed = yield* collectBus(1);
+    expect(yield* handleStoredEvent(stored(seq++, "run.created", "stranger"))).toBe(false);
+    expect(yield* handleStoredEvent(stored(seq++, "thread.metadata-updated", "stranger"))).toBe(
+      false,
+    );
+    yield* flushTreePings;
+    Bus.publish({ type: "roles" });
+    expect([...(yield* Fiber.join(strangerFeed))]).toEqual([{ type: "roles" }]);
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+it.effect("does not ping on assistant streaming or non-user messages", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  return Effect.gen(function* () {
+    yield* handleStoredEvent(created("c1", "root"));
+    const feed = yield* collectBus(1);
+    yield* handleStoredEvent(
+      stored(20, "message.updated", "c1", { role: "assistant", createdBy: "agent" }),
+    );
+    yield* handleStoredEvent(
+      stored(21, "message.updated", "c1", { role: "user", createdBy: "agent" }),
+    );
+    yield* handleStoredEvent(stored(22, "turn-item.updated", "c1", { type: "assistant_message" }));
+    yield* flushTreePings;
+    Bus.publish({ type: "roles" });
+    expect([...(yield* Fiber.join(feed))]).toEqual([{ type: "roles" }]);
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+it.effect("drops cached card facts and native progress on stored events", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  const sampleFacts = {
+    title: "Worker",
+    providerInstanceId: "p1",
+    model: "m1",
+    status: "idle",
+    activityRunStatus: null,
+    pendingRequestKind: null,
+    activeBackground: 0,
+  };
+  const sampleProgress = { done: 1, total: 3 };
+  return Effect.gen(function* () {
+    resetTreeCacheForTests();
+    yield* handleStoredEvent(created("c1", "root"));
+    yield* shellFactsCache.get("c1", Effect.succeed(sampleFacts), () => true);
+    yield* nativeProgressCache.get("c1", Effect.succeed(sampleProgress), () => true);
+    expect(treeCacheRetainedForTests()).toEqual({
+      shell: { entries: 1, inFlight: 0 },
+      native: { entries: 1, inFlight: 0 },
+    });
+
+    yield* handleStoredEvent(stored(30, "run.updated", "c1"));
+    expect(treeCacheRetainedForTests().shell.entries).toBe(0);
+    expect(treeCacheRetainedForTests().native.entries).toBe(0);
+
+    yield* shellFactsCache.get("c1", Effect.succeed(sampleFacts), () => true);
+    yield* nativeProgressCache.get("c1", Effect.succeed(sampleProgress), () => true);
+    yield* handleStoredEvent(stored(31, "provider-thread.updated", "c1"));
+    expect(treeCacheRetainedForTests().shell.entries).toBe(0);
+    expect(treeCacheRetainedForTests().native.entries).toBe(1);
+    resetTreeCacheForTests();
   }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
 });
 

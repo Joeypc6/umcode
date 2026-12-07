@@ -1,7 +1,8 @@
 import type { AgentViewNode } from "./tree";
 
 export const AGENT_NODE_WIDTH = 256;
-export const AGENT_NODE_HEIGHT = 124;
+// Fits the five card rows plus 2px borders at the below-`sm` 28px footer height with slack.
+export const AGENT_NODE_HEIGHT = 136;
 export const SCRIPT_NODE_HEIGHT = 56;
 
 const RANK_GAP = 64;

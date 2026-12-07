@@ -26,6 +26,7 @@ import { applyMode } from "./membership.ts";
 import { openFallback, resetForTests } from "./membershipCache.ts";
 import { resetBarriers } from "./admission.ts";
 import { layerFromSql, layerMemory, OrchStore } from "./store.ts";
+import { resetTreeCacheForTests } from "./treeCache.ts";
 
 /** An in-memory store with the migration-seeded role guidelines removed, for tests of guideline mechanics. */
 export const layerMemoryBare = Layer.effectDiscard(
@@ -48,6 +49,7 @@ export const layerWithRoots = (
     Effect.gen(function* () {
       const store = yield* OrchStore;
       resetForTests();
+      resetTreeCacheForTests();
       resetBarriers();
       for (const threadId of threadIds) {
         const mode = yield* store.putMode(threadId, { enabled: true, source: "owner" }, null);
@@ -213,6 +215,7 @@ export class FakeWorld {
             completionDelivery: task.disposed === true ? { state: "disposed" } : undefined,
           })),
           providerTurns: [],
+          plans: [],
           runs: [],
           turnItems: [],
           attempts: [],

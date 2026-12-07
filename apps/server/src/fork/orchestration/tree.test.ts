@@ -1,13 +1,41 @@
 import { expect, it } from "@effect/vitest";
+import { ThreadId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
-import { buildTree } from "./tree.ts";
+import { handleStoredEvent } from "./membership.ts";
 import { OrchStore } from "./store.ts";
 import { FakeWorld, layerWithRoots } from "./testkit.ts";
+import type { TodoRow } from "./todoStore.ts";
+import { buildTree } from "./tree.ts";
+import { noteTreeEvent } from "./treeCache.ts";
 import { TREE_NODE_LIMIT } from "./wire.ts";
 
 const env = (fake: FakeWorld) => Layer.mergeAll(layerWithRoots(["root"]), fake.layer);
+
+const todoRow = (over: Pick<TodoRow, "threadId" | "id" | "title"> & Partial<TodoRow>): TodoRow => ({
+  status: "pending",
+  frontState: null,
+  why: null,
+  unparkCondition: null,
+  doneCondition: null,
+  ref: null,
+  ownerThreadId: null,
+  originThreadId: over.threadId,
+  checklist: [],
+  journal: [],
+  sortKey: 0,
+  revision: 1,
+  createdAt: "2026-01-01T00:00:00.000Z",
+  updatedAt: "2026-01-01T00:00:00.000Z",
+  closedAt: null,
+  closedBy: null,
+  closeReason: null,
+  lastFrontState: null,
+  handedUpFrom: null,
+  ...over,
+});
 
 it.effect("returns the subtree with role identity, status and token objects only", () => {
   const fake = new FakeWorld();
@@ -341,6 +369,7 @@ it.effect("reports the kind of a pending runtime request and lets it outrank wai
       pendingRequestKind: "user_input",
     });
     fake.pendingRequests.set("kid", "approval");
+    noteTreeEvent({ type: "runtime-request.updated", threadId: ThreadId.make("kid") } as never);
     const approval = yield* buildTree({
       rootThreadId: "root",
       scopeThreadId: "root",
@@ -348,6 +377,7 @@ it.effect("reports the kind of a pending runtime request and lets it outrank wai
     });
     expect(approval.nodes[1]).toMatchObject({ pendingRequestKind: "approval" });
     fake.pendingRequests.delete("kid");
+    noteTreeEvent({ type: "runtime-request.updated", threadId: ThreadId.make("kid") } as never);
     const none = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
     expect(none.nodes[1]).toMatchObject({ pendingQuestion: false, pendingRequestKind: null });
   }).pipe(Effect.provide(env(fake)));
@@ -384,5 +414,302 @@ it.effect("a bloat flag carries its tokens and items and ignores malformed numbe
       }),
     ]);
     expect(flags?.[0]).not.toHaveProperty("items");
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect(
+  "rolls own and child progress up and leaves out a todo assigned to a child that reports its own",
+  () => {
+    const fake = new FakeWorld();
+    fake.add("root");
+    fake.child("root", "lead", "task-lead");
+    fake.child("lead", "leaf", "task-leaf");
+    fake.child("root", "idle", "task-idle");
+    fake.records.set("leaf", {
+      plans: [
+        {
+          id: "plan-leaf",
+          threadId: "leaf",
+          runId: "run-leaf",
+          kind: "todo_list",
+          status: "active",
+          steps: [
+            { text: "step 1", status: "completed" },
+            { text: "step 2", status: "completed" },
+          ],
+        },
+      ],
+      runs: [{ id: "run-leaf", ordinal: 1 }],
+    });
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      for (const [threadId, parentThreadId, depth, taskId] of [
+        ["lead", "root", 1, "task-lead"],
+        ["leaf", "lead", 2, "task-leaf"],
+        ["idle", "root", 1, "task-idle"],
+      ] as const) {
+        yield* store.upsertMember({
+          threadId,
+          rootThreadId: "root",
+          parentThreadId,
+          depth,
+          kind: "subagent",
+          taskId,
+          source: "delegate",
+        });
+      }
+      yield* store.todos.write(todoRow({ threadId: "root", id: "open-1", title: "Root open" }));
+      yield* store.todos.write(
+        todoRow({
+          threadId: "root",
+          id: "to-lead",
+          title: "Delegated to lead",
+          status: "in_progress",
+          ownerThreadId: "lead",
+          sortKey: 1,
+        }),
+      );
+      yield* store.todos.write(
+        todoRow({
+          threadId: "lead",
+          id: "lead-check",
+          title: "Lead work",
+          status: "in_progress",
+          checklist: [
+            { id: "c1", text: "first", done: true },
+            { id: "c2", text: "second", done: false },
+            { id: "c3", text: "third", done: false },
+          ],
+        }),
+      );
+
+      const tree = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+        progress: true,
+      });
+      const byId = new Map(tree.nodes.map((node) => [node.threadId as string, node]));
+      expect(byId.get("leaf")?.progress).toEqual({
+        done: 2,
+        total: 2,
+        ownDone: 2,
+        ownTotal: 2,
+        childrenDone: 0,
+        childrenTotal: 0,
+      });
+      expect(byId.get("lead")?.progress).toEqual({
+        done: 3,
+        total: 5,
+        ownDone: 1,
+        ownTotal: 3,
+        childrenDone: 2,
+        childrenTotal: 2,
+      });
+      expect(byId.get("root")?.progress).toEqual({
+        done: 3,
+        total: 6,
+        ownDone: 0,
+        ownTotal: 1,
+        childrenDone: 3,
+        childrenTotal: 5,
+      });
+      const idleNode = byId.get("idle")!;
+      expect("progress" in idleNode).toBe(false);
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect("counts the assigned todo while the child has nothing of its own", () => {
+  const fake = new FakeWorld();
+  fake.add("root");
+  fake.child("root", "lead", "task-lead");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.upsertMember({
+      threadId: "lead",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      taskId: "task-lead",
+      source: "delegate",
+    });
+    yield* store.todos.write(
+      todoRow({
+        threadId: "root",
+        id: "assigned",
+        title: "Assigned to lead",
+        status: "in_progress",
+        ownerThreadId: "lead",
+      }),
+    );
+
+    const tree = yield* buildTree({
+      rootThreadId: "root",
+      scopeThreadId: "root",
+      focus: "all",
+      progress: true,
+    });
+    const rootNode = tree.nodes.find((node) => node.threadId === "root")!;
+    const leadNode = tree.nodes.find((node) => node.threadId === "lead")!;
+    expect(rootNode.progress).toEqual({
+      done: 0,
+      total: 1,
+      ownDone: 0,
+      ownTotal: 1,
+      childrenDone: 0,
+      childrenTotal: 0,
+    });
+    expect("progress" in leadNode).toBe(false);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("caches card facts until the thread's next event", () => {
+  const fake = new FakeWorld();
+  fake.add("root");
+  fake.child("root", "lead", "task-lead");
+  let leadTitle = "Original lead";
+  let leadReads = 0;
+  const origShellOf = fake.shellOf.bind(fake);
+  fake.shellOf = (id) => {
+    if (id === "lead") leadReads += 1;
+    const shell = origShellOf(id) as Record<string, unknown> | null;
+    return (shell !== null && id === "lead" ? { ...shell, title: leadTitle } : shell) as never;
+  };
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.upsertMember({
+      threadId: "lead",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      taskId: "task-lead",
+      source: "delegate",
+    });
+
+    const first = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
+    expect(first.nodes.find((node) => node.threadId === "lead")?.title).toBe("Original lead");
+    expect(leadReads).toBe(1);
+
+    leadTitle = "Renamed lead";
+    const second = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
+    expect(second.nodes.find((node) => node.threadId === "lead")?.title).toBe("Original lead");
+    expect(leadReads).toBe(1);
+
+    noteTreeEvent({
+      type: "thread.metadata-updated",
+      threadId: ThreadId.make("lead"),
+    } as never);
+    const third = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
+    expect(third.nodes.find((node) => node.threadId === "lead")?.title).toBe("Renamed lead");
+    expect(leadReads).toBe(2);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("drops a deleted child and its progress on the next build", () => {
+  const fake = new FakeWorld();
+  fake.add("root");
+  fake.child("root", "child", "task-child");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.upsertMember({
+      threadId: "child",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      taskId: "task-child",
+      source: "delegate",
+    });
+    yield* store.todos.write(
+      todoRow({
+        threadId: "child",
+        id: "child-work",
+        title: "Child work",
+        status: "in_progress",
+        checklist: [
+          { id: "c1", text: "a", done: true },
+          { id: "c2", text: "b", done: true },
+          { id: "c3", text: "c", done: false },
+        ],
+      }),
+    );
+
+    const before = yield* buildTree({
+      rootThreadId: "root",
+      scopeThreadId: "root",
+      focus: "all",
+      progress: true,
+    });
+    expect(before.nodes.find((node) => node.threadId === "root")?.progress).toEqual({
+      done: 2,
+      total: 3,
+      ownDone: 0,
+      ownTotal: 0,
+      childrenDone: 2,
+      childrenTotal: 3,
+    });
+
+    yield* handleStoredEvent({
+      sequence: 1,
+      commandId: null,
+      event: {
+        type: "thread.deleted",
+        threadId: ThreadId.make("child"),
+        occurredAt: yield* DateTime.now,
+        payload: {},
+      },
+    } as never);
+
+    const after = yield* buildTree({
+      rootThreadId: "root",
+      scopeThreadId: "root",
+      focus: "all",
+      progress: true,
+    });
+    expect(after.nodes.find((node) => node.threadId === "child")).toBeUndefined();
+    const rootNode = after.nodes.find((node) => node.threadId === "root")!;
+    expect("progress" in rootNode).toBe(false);
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect("the MCP tree reads no progress", () => {
+  const fake = new FakeWorld();
+  fake.add("root");
+  fake.child("root", "lead", "task-lead");
+  fake.records.set("lead", {
+    plans: [
+      {
+        id: "plan-lead",
+        threadId: "lead",
+        runId: "run-lead",
+        kind: "todo_list",
+        status: "active",
+        steps: [{ text: "step 1", status: "completed" }],
+      },
+    ],
+    runs: [{ id: "run-lead", ordinal: 1 }],
+  });
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.upsertMember({
+      threadId: "lead",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      taskId: "task-lead",
+      source: "delegate",
+    });
+    yield* store.todos.write(todoRow({ threadId: "root", id: "root-work", title: "Root work" }));
+
+    fake.calls.length = 0;
+    const tree = yield* buildTree({ rootThreadId: "root", scopeThreadId: "root", focus: "all" });
+    expect(fake.calls.some((call) => call.includes(":plans"))).toBe(false);
+    for (const node of tree.nodes) {
+      expect("progress" in node).toBe(false);
+    }
   }).pipe(Effect.provide(env(fake)));
 });

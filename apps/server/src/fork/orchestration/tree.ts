@@ -6,16 +6,20 @@ import * as ThreadManagementService from "../../orchestration-v2/ThreadManagemen
 import { num } from "./bloat.ts";
 import { linkOf } from "./context.ts";
 import { MAX_WALK_HOPS } from "./membershipCache.ts";
+import { readNativeProgress } from "./nativePlan.ts";
+import { rollupProgress } from "./progress.ts";
 import { routeOf } from "./roles/intake.ts";
 import { liveRoleView } from "./roles/store.ts";
 import type { QuestionRow } from "./questionStore.ts";
 import { OrchStore, type MemberRow } from "./store.ts";
 import type { FlagRow } from "./todoStore.ts";
+import { shellFactsCache, shellFactsOf } from "./treeCache.ts";
 import { threadBurn } from "./usage/burn.ts";
 import {
   QUESTION_OPEN_PER_ROOT,
   TREE_NODE_LIMIT,
   type NodeStatus,
+  type OpsTreeNode,
   type TreeFlag,
   type TreeNode,
 } from "./wire.ts";
@@ -58,6 +62,7 @@ export interface TreeRequest {
   readonly rootThreadId: string;
   readonly scopeThreadId: string;
   readonly focus: TreeFocus;
+  readonly progress?: boolean;
 }
 
 type Threads = ThreadManagementService.ThreadManagementService["Service"];
@@ -85,6 +90,33 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
     limit: MEMBER_READ_LIMIT,
     liveFirst: true,
   });
+  const progress =
+    request.progress === true
+      ? yield* Effect.gen(function* () {
+          const allIds = [
+            request.rootThreadId,
+            ...members.map((row) => row.threadId).filter((id) => id !== request.rootThreadId),
+          ];
+          const units = yield* store.todos.progressUnits(allIds);
+          const withTodos = new Set(units.map((u) => u.threadId));
+          const native = new Map(
+            yield* Effect.forEach(
+              allIds.filter((id) => !withTodos.has(id)),
+              (id) => Effect.map(readNativeProgress(id), (p) => [id, p] as const),
+              { concurrency: 8 },
+            ),
+          );
+          return rollupProgress({
+            rootThreadId: request.rootThreadId,
+            members: members.map((row) => ({
+              threadId: row.threadId,
+              parentThreadId: row.parentThreadId,
+            })),
+            todoUnits: units,
+            native,
+          });
+        })
+      : null;
   const byThread = new Map(members.map((row) => [row.threadId, row] as const));
   const children = new Map<string, Array<string>>();
   for (const row of members) {
@@ -168,16 +200,21 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
         asked.get(id) ?? null,
         toAnswer.get(id) ?? 0,
       ).pipe(
-        Effect.map((node): TreeNode | null =>
-          node === null
-            ? null
-            : { ...node, todo: marks.todos.get(id) ?? null, flags: marks.flags.get(id) ?? [] },
-        ),
+        Effect.map((node): OpsTreeNode | null => {
+          if (node === null) return null;
+          const nodeProgress = progress?.get(id);
+          return {
+            ...node,
+            todo: marks.todos.get(id) ?? null,
+            flags: marks.flags.get(id) ?? [],
+            ...(nodeProgress === undefined ? {} : { progress: nodeProgress }),
+          };
+        }),
       ),
     { concurrency: 8 },
   );
   const active = yield* store.activeCount(request.rootThreadId);
-  return { nodes: nodes.filter((node): node is TreeNode => node !== null), truncated, active };
+  return { nodes: nodes.filter((node): node is OpsTreeNode => node !== null), truncated, active };
 });
 
 /** Tier 1: the scope and live members; tier 2: members with open questions or flags; tier 3: history, shallow and newest first. Each tier brings its ancestors, and one that does not fit whole is skipped. */
@@ -255,8 +292,17 @@ const nodeOf = Effect.fn("OrchTree.node")(function* (
   questionsToAnswer: number,
 ) {
   const id = ThreadId.make(threadId);
-  const shell = yield* threads.getThreadShell(id).pipe(Effect.orElseSucceed(() => null));
-  if (shell === null) return null;
+  const facts = yield* shellFactsCache.get(
+    threadId,
+    Effect.suspend(() =>
+      threads.getThreadShell(id).pipe(
+        Effect.map((shell) => (shell === null ? null : shellFactsOf(shell))),
+        Effect.orElseSucceed(() => null),
+      ),
+    ),
+    (value) => value !== null,
+  );
+  if (facts === null) return null;
   const usage = yield* threadBurn(threadId);
   const taskStatus = row?.taskId == null ? undefined : taskStatuses.get(row.taskId);
   const ended = row?.endedAt != null;
@@ -264,15 +310,11 @@ const nodeOf = Effect.fn("OrchTree.node")(function* (
     taskStatus !== undefined
       ? (TASK_STATUS[taskStatus] ?? "idle")
       : ended
-        ? (RUN_STATUS[shell.status] ?? "completed")
-        : (RUN_STATUS[shell.activityRunStatus ?? shell.status] ?? "idle");
+        ? (RUN_STATUS[facts.status] ?? "completed")
+        : (RUN_STATUS[facts.activityRunStatus ?? facts.status] ?? "idle");
   const waitingOnParent = openQuestion?.blocking === true && TERMINAL_STATUS.has(settled);
   const status: NodeStatus =
-    shell.pendingRuntimeRequest !== null && !ended
-      ? "input"
-      : waitingOnParent
-        ? "waiting"
-        : settled;
+    facts.pendingRequestKind !== null && !ended ? "input" : waitingOnParent ? "waiting" : settled;
   const role = liveRoleView(row?.roleSlug ?? null);
   const route = routeOf(row?.routeJson ?? null) ?? null;
   const node: TreeNode = {
@@ -281,11 +323,11 @@ const nodeOf = Effect.fn("OrchTree.node")(function* (
     parentThreadId: row === null ? null : ThreadId.make(row.parentThreadId),
     depth: memberDepth(row),
     kind: row === null ? "root" : row.kind,
-    title: shell.title,
+    title: facts.title,
     link: linkOf(threadId),
     status,
-    providerInstanceId: shell.providerInstanceId,
-    model: shell.modelSelection.model ?? null,
+    providerInstanceId: facts.providerInstanceId,
+    model: facts.model,
     effort: route?.target?.effort ?? null,
     tokens: { total: usage.tokens, unknown: usage.unknown },
     role:
@@ -296,14 +338,9 @@ const nodeOf = Effect.fn("OrchTree.node")(function* (
     route,
     todo: null,
     flags: [],
-    activeBackground: shell.pendingBackgroundTasks?.length ?? 0,
-    pendingQuestion: shell.pendingRuntimeRequest !== null,
-    pendingRequestKind:
-      shell.pendingRuntimeRequest === null
-        ? null
-        : shell.pendingRuntimeRequest.kind === "user_input"
-          ? "user_input"
-          : "approval",
+    activeBackground: facts.activeBackground,
+    pendingQuestion: facts.pendingRequestKind !== null,
+    pendingRequestKind: facts.pendingRequestKind,
     openQuestion:
       openQuestion === null
         ? null

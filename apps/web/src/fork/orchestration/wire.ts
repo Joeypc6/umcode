@@ -517,6 +517,16 @@ const TreeOpenQuestion = Schema.Struct({
   createdAt: Schema.String,
 });
 
+export const TreeProgress = Schema.Struct({
+  done: Schema.Int,
+  total: Schema.Int,
+  ownDone: Schema.Int,
+  ownTotal: Schema.Int,
+  childrenDone: Schema.Int,
+  childrenTotal: Schema.Int,
+});
+export type TreeProgress = typeof TreeProgress.Type;
+
 export const TreeNode = Schema.Struct({
   threadId: ThreadId,
   taskId: Schema.NullOr(Schema.String),
@@ -548,6 +558,7 @@ export const TreeNode = Schema.Struct({
   label: Schema.optionalKey(Schema.String),
   startedAt: Schema.NullOr(Schema.String),
   endedAt: Schema.NullOr(Schema.String),
+  progress: Schema.optionalKey(Schema.NullOr(TreeProgress)),
 });
 export type TreeNode = typeof TreeNode.Type;
 
