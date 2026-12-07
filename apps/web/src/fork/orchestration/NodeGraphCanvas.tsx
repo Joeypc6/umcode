@@ -289,7 +289,6 @@ export function NodeGraphCanvas({
 
   const outerRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  const restoreFocusOnExitRef = useRef(false);
   const hoveredRef = useRef(false);
   const spaceHeldRef = useRef(false);
   const scrollbarMeasuredRef = useRef(false);
@@ -594,10 +593,12 @@ export function NodeGraphCanvas({
     return () => {
       stopResize();
       node.removeEventListener("click", onViewportClickCapture, true);
-      cancelPendingWheelZoom();
-      abortDrag();
-      clearClickSuppression();
-      viewportRef.current = null;
+      if (viewportRef.current === node) {
+        cancelPendingWheelZoom();
+        abortDrag();
+        clearClickSuppression();
+        viewportRef.current = null;
+      }
     };
   });
 
@@ -663,7 +664,6 @@ export function NodeGraphCanvas({
     spaceHeldRef.current = false;
     touchedRef.current = false;
     initialFitAppliedRef.current = false;
-    restoreFocusOnExitRef.current = !next;
     setPanning(false);
     setSpaceHeld(false);
     setFitViewport(ZERO_SIZE);
@@ -1000,15 +1000,11 @@ export function NodeGraphCanvas({
               <DialogPrimitive.Popup
                 aria-label={`${label} fullscreen`}
                 initialFocus={() => viewportRef.current ?? true}
-                finalFocus={() => {
-                  if (!restoreFocusOnExitRef.current) return false;
-                  restoreFocusOnExitRef.current = false;
-                  return (
-                    outerRef.current?.querySelector<HTMLButtonElement>(
-                      'button[aria-label="Fullscreen"]',
-                    ) ?? false
-                  );
-                }}
+                finalFocus={() =>
+                  outerRef.current?.querySelector<HTMLButtonElement>(
+                    'button[aria-label="Fullscreen"]',
+                  ) ?? false
+                }
                 className="flex size-full min-h-0 flex-col bg-background outline-none [-webkit-app-region:no-drag]"
                 style={nativeTitlebarHeight > 0 ? { paddingTop: nativeTitlebarHeight } : undefined}
               >
@@ -1029,7 +1025,7 @@ export function NodeGraphCanvas({
                   </Button>
                 </div>
                 <div className="flex min-h-0 flex-1 overflow-hidden">
-                  {canvas}
+                  {isFullscreen ? canvas : null}
                   {fullscreenAside ? (
                     <aside
                       data-node-graph-fullscreen-aside

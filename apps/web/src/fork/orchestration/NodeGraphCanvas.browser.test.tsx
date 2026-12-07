@@ -1463,6 +1463,60 @@ describe("NodeGraphCanvas", () => {
         ).toBeNull();
         expect(document.activeElement).toBe(getFullscreenButton(screen.container));
       });
+
+      // Verify restored inline viewport still owns viewportRef (pan + anchored zoom work after portal closes).
+      const restoredViewport = screen.container.querySelector<HTMLDivElement>(
+        "[data-node-graph-viewport]",
+      )!;
+      const restoredReadout = getZoomReadout(screen.container);
+      const scaleBeforeInlineZoom = restoredReadout.textContent;
+      await userEvent.click(getZoomInButton(screen.container));
+      await vi.waitFor(() => {
+        expect(restoredReadout.textContent).not.toBe(scaleBeforeInlineZoom);
+      });
+      await userEvent.click(getZoomInButton(screen.container));
+      await userEvent.click(getZoomInButton(screen.container));
+      await vi.waitFor(() => {
+        expect(restoredViewport.scrollWidth).toBeGreaterThan(restoredViewport.clientWidth);
+      });
+      const rectBeforePan = restoredViewport.getBoundingClientRect();
+      const scrollLeftBeforePan = restoredViewport.scrollLeft;
+      restoredViewport.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 7,
+          pointerType: "mouse",
+          button: 0,
+          buttons: 1,
+          clientX: rectBeforePan.left + 80,
+          clientY: rectBeforePan.top + 80,
+        }),
+      );
+      window.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 7,
+          pointerType: "mouse",
+          buttons: 1,
+          clientX: rectBeforePan.left + 30,
+          clientY: rectBeforePan.top + 80,
+        }),
+      );
+      window.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 7,
+          pointerType: "mouse",
+          button: 0,
+          buttons: 0,
+          clientX: rectBeforePan.left + 30,
+          clientY: rectBeforePan.top + 80,
+        }),
+      );
+      expect(restoredViewport.scrollLeft).toBeGreaterThan(scrollLeftBeforePan);
     } finally {
       window.removeEventListener("keydown", onParentKeyDown);
     }
@@ -1519,6 +1573,7 @@ describe("NodeGraphCanvas", () => {
       expect(
         document.body.querySelector('[role="dialog"][aria-label="Test graph fullscreen"]'),
       ).toBeNull();
+      expect(document.activeElement).toBe(getFullscreenButton(screen.container));
     });
     expect(screen.container.querySelector("[data-node-graph]")).not.toBeNull();
   });
