@@ -12,7 +12,7 @@ import {
   applyModesEvent,
   archivePlanAt,
   BURN_SECTIONS,
-  coalesceOpsEvents,
+  coalesceDirtyOps,
   deleteCooldownAt,
   DOCK_SECTIONS,
   fetchMemberAt,
@@ -59,6 +59,7 @@ import {
   FlagView,
   HoldsView,
   ModeResponse,
+  type OpsEvent,
   OpsPartialResponse,
   OpsResponse,
   RoleConfigView,
@@ -397,7 +398,7 @@ const serve = (options: {
     call: number,
     url: string,
   ) => Effect.Effect<{ readonly status: number; readonly body: string; readonly type?: string }>;
-  readonly streams: ReadonlyArray<string>;
+  readonly streams: ReadonlyArray<string | ReadableStream<Uint8Array>>;
 }): Served => {
   const snapshots = { count: 0 };
   const snapshotUrls: Array<string> = [];
@@ -518,37 +519,41 @@ describe("modesStreamAt", () => {
   );
 });
 
-describe("coalesceOpsEvents", () => {
+describe("coalesceDirtyOps", () => {
   const wanted = ["mode", "summary", "tree"] as const;
+  const run = (events: ReadonlyArray<OpsEvent>) =>
+    Stream.runCollect(coalesceDirtyOps(Stream.fromIterable(events), wanted));
 
-  it("treats ready as a full reload even alongside changed events", () => {
-    expect(
-      coalesceOpsEvents([{ type: "changed", sections: ["summary"] }, { type: "ready" }], wanted),
-    ).toEqual({ reload: true, sections: [] });
-    expect(
-      coalesceOpsEvents([{ type: "ready" }, { type: "changed", sections: ["tree"] }], wanted),
-    ).toEqual({ reload: true, sections: [] });
-  });
+  it.effect("treats ready as a full reload even alongside changed events", () =>
+    Effect.gen(function* () {
+      expect(yield* run([{ type: "changed", sections: ["summary"] }, { type: "ready" }])).toEqual([
+        { reload: true, sections: [] },
+      ]);
+      expect(yield* run([{ type: "ready" }, { type: "changed", sections: ["tree"] }])).toEqual([
+        { reload: true, sections: [] },
+      ]);
+    }),
+  );
 
-  it("unions changed sections in wanted order, deduplicates, and ignores unwanted sections", () => {
-    expect(
-      coalesceOpsEvents(
-        [
-          { type: "changed", sections: ["tree", "burn"] },
-          { type: "changed", sections: ["summary", "todos", "tree"] },
-        ],
-        wanted,
-      ),
-    ).toEqual({ reload: false, sections: ["summary", "tree"] });
-    expect(coalesceOpsEvents([{ type: "changed", sections: ["burn", "todos"] }], wanted)).toEqual({
-      reload: false,
-      sections: [],
-    });
-  });
+  it.effect(
+    "unions changed sections in wanted order, deduplicates, and ignores unwanted sections",
+    () =>
+      Effect.gen(function* () {
+        expect(
+          yield* run([
+            { type: "changed", sections: ["tree", "burn"] },
+            { type: "changed", sections: ["summary", "todos", "tree"] },
+          ]),
+        ).toEqual([{ reload: false, sections: ["summary", "tree"] }]);
+        expect(yield* run([{ type: "changed", sections: ["burn", "todos"] }])).toEqual([]);
+      }),
+  );
 
-  it("returns an empty dirty set for an empty batch", () => {
-    expect(coalesceOpsEvents([], wanted)).toEqual({ reload: false, sections: [] });
-  });
+  it.effect("emits nothing for an empty event stream", () =>
+    Effect.gen(function* () {
+      expect(yield* run([])).toEqual([]);
+    }),
+  );
 });
 
 describe("opsStreamAt", () => {
@@ -627,6 +632,82 @@ describe("opsStreamAt", () => {
       expect(partial.data.summary.active).toBe(8);
       expect(partial.data.tree[0]?.title).toBe("Renamed");
     }),
+  );
+
+  it.effect(
+    "coalesces duplicate and distinct events arriving while a partial read is blocked",
+    () =>
+      Effect.gen(function* () {
+        const encoder = new TextEncoder();
+        const firstStarted = yield* Deferred.make<void>();
+        const pushBurst = Promise.withResolvers<void>();
+        const burstConsumed = Promise.withResolvers<void>();
+        const gate = yield* Deferred.make<void>();
+        let step = 0;
+        const liveStream = new ReadableStream<Uint8Array>({
+          async pull(ctrl) {
+            if (step === 0) {
+              step = 1;
+              ctrl.enqueue(encoder.encode(sse({ type: "changed", sections: ["mode"] })));
+              return;
+            }
+            if (step === 1) {
+              step = 2;
+              await pushBurst.promise;
+              ctrl.enqueue(
+                encoder.encode(
+                  sse(
+                    { type: "changed", sections: ["tree"] },
+                    { type: "changed", sections: ["tree"] },
+                    { type: "changed", sections: ["summary"] },
+                    { type: "changed", sections: ["tree"] },
+                    { type: "changed", sections: ["summary"] },
+                  ),
+                ),
+              );
+              return;
+            }
+            if (step === 2) {
+              step = 3;
+              ctrl.close();
+              burstConsumed.resolve();
+            }
+          },
+        });
+        const served = serve({
+          snapshotEffect: (call, url) =>
+            url === "http://x/ops?sections=mode"
+              ? Effect.gen(function* () {
+                  yield* Deferred.succeed(firstStarted, undefined);
+                  yield* Deferred.await(gate);
+                  return { status: 200, body: partialBody(url, 4) };
+                })
+              : Effect.succeed({
+                  status: 200,
+                  body: url.includes("sections=") ? partialBody(url, 9) : opsBody(call),
+                }),
+          streams: [liveStream],
+        });
+        const fiber = yield* Effect.forkChild(
+          collect(opsStreamAt(OPS_URLS, NO_RETRY), served.client),
+        );
+        yield* Deferred.await(firstStarted);
+        pushBurst.resolve();
+        yield* Effect.promise(() => burstConsumed.promise);
+        yield* Deferred.succeed(gate, undefined);
+        const seen = yield* Fiber.join(fiber);
+        expect(served.snapshotUrls).toEqual([
+          "http://x/ops",
+          "http://x/ops?sections=mode",
+          "http://x/ops?sections=summary,tree",
+          "http://x/ops",
+        ]);
+        const coalesced = seen[2];
+        if (coalesced?._tag !== "Ok") throw new Error("expected coalesced Ok state");
+        expect(coalesced.data.mode.revision).toBe(9);
+        expect(coalesced.data.summary.active).toBe(9);
+        expect(coalesced.data.tree[0]?.title).toBe("Renamed");
+      }),
   );
 
   it.effect("emits the partial state and reconnects once when the stream closes mid-fetch", () =>

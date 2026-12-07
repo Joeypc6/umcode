@@ -867,6 +867,7 @@ const TREE_EVENTS: ReadonlySet<string> = new Set([
   "plan.updated",
   "thread.model-selection-updated",
   "thread.provider-switched",
+  "thread.pull-request-link-updated",
 ]);
 const TREE_ITEMS: ReadonlySet<string> = new Set([
   "user_input_request",
@@ -874,6 +875,9 @@ const TREE_ITEMS: ReadonlySet<string> = new Set([
   "secret_request",
   "link_request",
   "todo_list",
+  "command_execution",
+  "dynamic_tool",
+  "subagent",
 ]);
 // Card facts and native progress change on these; assistant streaming never pings.
 const changesTreeNode = (event: OrchestrationV2DomainEvent): boolean =>

@@ -791,6 +791,24 @@ it.effect("pings the tree for every card change", () => {
     ["message.updated", { role: "user", createdBy: "user" }],
     ["plan.updated", { kind: "proposed_plan" }],
     ["turn-item.updated", { type: "todo_list" }],
+    [
+      "thread.pull-request-link-updated",
+      {
+        host: "github.com",
+        repository: "acme/app",
+        number: 42,
+        source: "agent",
+        watch: { checksPending: true },
+      },
+    ],
+    [
+      "thread.pull-request-link-updated",
+      { host: "github.com", repository: "acme/app", number: 42, source: "agent" },
+    ],
+    ["turn-item.updated", { type: "command_execution", status: "running" }],
+    ["turn-item.updated", { type: "command_execution", status: "completed" }],
+    ["turn-item.updated", { type: "dynamic_tool", status: "running" }],
+    ["turn-item.updated", { type: "subagent", status: "running" }],
   ];
   return Effect.gen(function* () {
     yield* handleStoredEvent(created("c1", "root"));

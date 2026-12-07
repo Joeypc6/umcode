@@ -1,5 +1,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Latch from "effect/Latch";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
@@ -268,30 +270,91 @@ const READ_RETRIES = 3;
 
 class Unavailable extends Schema.TaggedError<Unavailable>()("OrchestrationUnavailable", {}) {}
 
-/** Everything announced while the last read ran, as one batch; held in memory until the next pull. */
-const pendingBatches = <A, E, R>(events: Stream.Stream<A, E, R>) =>
-  events.pipe(Stream.buffer({ capacity: "unbounded" }), Stream.chunks);
-
 export interface OpsDirty {
   readonly reload: boolean;
   readonly sections: ReadonlyArray<OpsSection>;
 }
 
-/** A ready anywhere means a full read; otherwise the wanted sections any event named, in wanted order. */
-export const coalesceOpsEvents = (
-  batch: ReadonlyArray<OpsEvent>,
+/** Coalesces ops SSE events into a bounded dirty state (a ready bit + wanted section set) between consumer pulls. */
+export const coalesceDirtyOps = <E, R>(
+  events: Stream.Stream<OpsEvent, E, R>,
   wanted: ReadonlyArray<OpsSection>,
-): OpsDirty => {
-  const dirty = new Set<OpsSection>();
-  for (const event of batch) {
-    if (event.type === "ready") return { reload: true, sections: [] };
-    for (const section of event.sections) dirty.add(section);
-  }
-  return {
-    reload: false,
-    sections: wanted.filter((section) => dirty.has(section)),
-  };
-};
+): Stream.Stream<OpsDirty, E, R> =>
+  Stream.unwrap(
+    Effect.gen(function* () {
+      const wantedSet = new Set<OpsSection>(wanted);
+      let reload = false;
+      const dirty = new Set<OpsSection>();
+      let done = false;
+      let failure: Cause.Cause<E> | null = null;
+      const wakeup = Latch.makeUnsafe(false);
+
+      const record = (batch: ReadonlyArray<OpsEvent>) => {
+        let changed = false;
+        for (const event of batch) {
+          if (event.type === "ready") {
+            if (!reload) {
+              reload = true;
+              dirty.clear();
+              changed = true;
+            }
+          } else if (!reload) {
+            for (const section of event.sections) {
+              if (wantedSet.has(section) && !dirty.has(section)) {
+                dirty.add(section);
+                changed = true;
+              }
+            }
+          }
+        }
+        if (changed) wakeup.openUnsafe();
+      };
+
+      const takeDirty = (): OpsDirty | null => {
+        if (reload) {
+          reload = false;
+          dirty.clear();
+          return { reload: true, sections: [] };
+        }
+        if (dirty.size === 0) return null;
+        const sections = wanted.filter((section) => dirty.has(section));
+        dirty.clear();
+        return { reload: false, sections };
+      };
+
+      yield* events.pipe(
+        Stream.chunks,
+        Stream.runForEach((batch) => Effect.sync(() => record(batch))),
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            if (exit._tag === "Failure") failure = exit.cause;
+            done = true;
+            wakeup.openUnsafe();
+          }),
+        ),
+        Effect.forkScoped,
+      );
+
+      return Stream.unfold(undefined, () =>
+        Effect.gen(function* () {
+          for (;;) {
+            const next = takeDirty();
+            if (next !== null) return [next, undefined] as const;
+            if (done) {
+              if (failure !== null) return yield* Effect.failCause(failure);
+              return undefined;
+            }
+            wakeup.closeUnsafe();
+            if (reload || dirty.size > 0 || done) {
+              wakeup.openUnsafe();
+              continue;
+            }
+            yield* wakeup.await;
+          }
+        }),
+      );
+    }),
+  );
 
 // A 5xx or a network error is retried a few times before the stream reconnects.
 const readWithRetry = <A>(
@@ -434,13 +497,8 @@ export const opsStreamAt = (
         if (result._tag !== "Ok") return (last = result);
         return (last = { _tag: "Ok", data: mergeOps(held.data, result.data) });
       });
-      const events = eventsAt(urls.events, OpsEvent).pipe(
-        pendingBatches,
-        Stream.mapEffect((batch) => {
-          const dirty = coalesceOpsEvents(batch, wanted);
-          if (dirty.reload) return load();
-          return dirty.sections.length === 0 ? Effect.succeed(null) : loadSections(dirty.sections);
-        }),
+      const events = coalesceDirtyOps(eventsAt(urls.events, OpsEvent), wanted).pipe(
+        Stream.mapEffect((dirty) => (dirty.reload ? load() : loadSections(dirty.sections))),
         Stream.filterMap((state) => (state === null ? Result.failVoid : Result.succeed(state))),
       );
       return Stream.unwrap(
@@ -512,13 +570,8 @@ const sectionStreamAt = <A>(
         if (result._tag === "Failed") return last;
         return (last = result);
       });
-      const events = eventsAt(urls.events, OpsEvent).pipe(
-        pendingBatches,
-        Stream.mapEffect((batch) =>
-          batch.some((event) => event.type === "ready" || event.sections.includes(section))
-            ? load()
-            : Effect.succeed(null),
-        ),
+      const events = coalesceDirtyOps(eventsAt(urls.events, OpsEvent), [section]).pipe(
+        Stream.mapEffect(() => load()),
         Stream.filterMap((state) => (state === null ? Result.failVoid : Result.succeed(state))),
       );
       return Stream.unwrap(
