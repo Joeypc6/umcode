@@ -8,6 +8,9 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ServerConfig from "./config.ts";
 import * as ServerSettings from "./serverSettings.ts";
 
+// win32 calls a lone leading slash absolute and resolves it on the current drive.
+const WINDOWS_FULL_PATH = /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/]+[^\\/])/i;
+
 /** Null for filesystem roots or settings not absolute on this host, including synced foreign-platform paths. */
 export function resolveWorktreesDirectory(
   setting: string,
@@ -18,6 +21,7 @@ export function resolveWorktreesDirectory(
   if (setting === "") return defaultDir;
   const expanded = expandHomePath(setting, home);
   if (!path.isAbsolute(expanded)) return null;
+  if (path.sep === "\\" && !WINDOWS_FULL_PATH.test(expanded)) return null;
   const resolved = path.resolve(expanded);
   return isFilesystemRoot(resolved, path) ? null : resolved;
 }
@@ -36,12 +40,16 @@ export function managedWorktreesDirectories(
   path: Path.Path,
   home: string,
 ): ReadonlyArray<string> {
-  const directories = new Set([defaultDir]);
+  // Windows paths differ in case alone for one folder; the first spelling wins.
+  const key = (directory: string) => (path.sep === "\\" ? directory.toLowerCase() : directory);
+  const directories = new Map([[key(defaultDir), defaultDir]]);
   for (const setting of [settings.worktreesDirectory, ...settings.previousWorktreesDirectories]) {
     const directory = resolveWorktreesDirectory(setting, defaultDir, path, home);
-    if (directory !== null) directories.add(directory);
+    if (directory !== null && !directories.has(key(directory))) {
+      directories.set(key(directory), directory);
+    }
   }
-  return [...directories];
+  return [...directories.values()];
 }
 
 /** The default, current, and previous worktree folders, read from the settings on each run. */

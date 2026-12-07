@@ -1411,9 +1411,33 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
             yield* makeTempDir("t3code-scanner-custom-"),
           );
 
-          const sandbox = path.join(worktreesDirectory, "t3code", "wt-5");
+          // A handoff's worktree is named after the branch, so only its gitfile marks it.
+          const mainCheckout = yield* makeTempDir("t3code-scanner-main-");
+          const handoffGitDir = path.join(mainCheckout, ".git", "worktrees", "handoff");
+          yield* fileSystem.makeDirectory(handoffGitDir, { recursive: true });
+          yield* fileSystem.writeFileString(path.join(handoffGitDir, "commondir"), "../..\n");
+          yield* fileSystem.writeFileString(path.join(mainCheckout, ".git", "config"), "[core]\n");
+          const handoff = path.join(worktreesDirectory, "t3code", "handoff");
+          yield* fileSystem.makeDirectory(handoff, { recursive: true });
+          yield* fileSystem.writeFileString(
+            path.join(handoff, ".git"),
+            `gitdir: ${handoffGitDir}\n`,
+          );
+          const named = path.join(worktreesDirectory, "t3code", "feature-0123456789abcdef");
+          // A task folder holds one checkout per repository.
+          const inTaskFolder = path.join(
+            worktreesDirectory,
+            "shop",
+            "main-0123456789abcdef-2",
+            "api",
+          );
+
           const project = path.join(worktreesDirectory, "my-project");
-          for (const [index, cwd] of [sandbox, project].entries()) {
+          const nested = path.join(worktreesDirectory, "acme", "app");
+          const deeper = path.join(nested, "packages", "web");
+          yield* fileSystem.makeDirectory(path.join(nested, ".git"), { recursive: true });
+          const cwds = [handoff, named, inTaskFolder, project, nested, deeper];
+          for (const [index, cwd] of cwds.entries()) {
             yield* fileSystem.makeDirectory(cwd, { recursive: true });
             yield* writeTranscript({
               filePath: path.join(claudeHomePath, "projects", `-slug-${index}`, "a.jsonl"),
@@ -1424,7 +1448,9 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
           const result = yield* runScan({ claudeHomePath, codexHomePath, worktreesDirectory });
 
-          expect(result.candidates.map((candidate) => candidate.path)).toEqual([project]);
+          expect(result.candidates.map((candidate) => candidate.path).toSorted()).toEqual(
+            [project, nested, deeper].toSorted(),
+          );
         }),
     );
 

@@ -35,6 +35,9 @@ vi.mock("node:fs/promises", async (importOriginal) => ({
   statfs: (path: string) => {
     host.statfsCalls++;
     if (host.hangStatfs) return new Promise(() => {});
+    if (path.includes("/not-created")) {
+      return Promise.reject(Object.assign(new Error("missing"), { code: "ENOENT" }));
+    }
     if (path.endsWith("custom-volume") && host.customDisk) {
       return Promise.resolve({ ...host.customDisk });
     }
@@ -94,11 +97,13 @@ const unlimitedCgroup = {
   [`${cgroup}/memory.stat`]: [`anon ${450 * MiB}\ninactive_file ${100 * MiB}\n`],
 };
 
-const layerSettings = (worktreesDirectory = "") =>
-  Layer.mergeAll(ServerSettings.layerTest({ worktreesDirectory }), Path.layer);
+type WorktreeSettings = Parameters<typeof ServerSettings.layerTest>[0];
+
+const layerSettings = (settings: WorktreeSettings = {}) =>
+  Layer.mergeAll(ServerSettings.layerTest(settings), Path.layer);
 
 // Each path serves its values in order and repeats the last one.
-const linuxHost = (files: Record<string, ReadonlyArray<string>>, worktreesDirectory?: string) => {
+const linuxHost = (files: Record<string, ReadonlyArray<string>>, settings?: WorktreeSettings) => {
   const reads = new Map<string, number>();
   return HostResources.layer.pipe(
     Layer.provide(
@@ -124,7 +129,7 @@ const linuxHost = (files: Record<string, ReadonlyArray<string>>, worktreesDirect
         Layer.succeed(HostProcess.Platform, "linux"),
         NativeTelemetryClient.layerTest(),
         layerConfig,
-        layerSettings(worktreesDirectory),
+        layerSettings(settings),
         Layer.succeed(
           ChildProcessSpawner.ChildProcessSpawner,
           ChildProcessSpawner.make(() => Effect.die("HostResources spawned on linux")),
@@ -503,7 +508,7 @@ describe("HostResources pressure on Linux", () => {
   const scope = "/agents/owned/t3code-claude-0123abcd.scope";
   const pressured = (
     overrides: Record<string, ReadonlyArray<string>>,
-    worktreesDirectory?: string,
+    settings?: WorktreeSettings,
   ) =>
     linuxHost(
       {
@@ -515,7 +520,7 @@ describe("HostResources pressure on Linux", () => {
         [`/sys/fs/cgroup${scope}/cpu.stat`]: ["usage_usec 0\n", "usage_usec 15000000\n"],
         ...overrides,
       },
-      worktreesDirectory,
+      settings,
     ).pipe(
       Layer.provide(
         Layer.succeed(AgentScope.AgentScope, {
@@ -661,7 +666,39 @@ describe("HostResources pressure on Linux", () => {
       Effect.provide(
         pressured(
           { "/proc/pressure/cpu": ["some avg10=0.00 avg60=0.00\nfull avg10=0.00 avg60=0.00\n"] },
-          "/mnt/custom-volume",
+          { worktreesDirectory: "/mnt/custom-volume" },
+        ),
+      ),
+    ),
+  );
+
+  it.effect("measures the parent of a worktree location that does not exist yet", () =>
+    Effect.gen(function* () {
+      setup();
+      host.customDisk = { bavail: 4 * 1024 * 1024, blocks: 2048 * 1024 * 1024, bsize: 512 };
+      const pressure = yield* (yield* HostResources.HostResources).readPressure;
+      expect(pressure).toMatchObject({ disk: "severe", diskFreeBytes: 2 * GiB });
+    }).pipe(
+      Effect.provide(
+        pressured(
+          { "/proc/pressure/cpu": ["some avg10=0.00 avg60=0.00\nfull avg10=0.00 avg60=0.00\n"] },
+          { worktreesDirectory: "/mnt/custom-volume/not-created/trees" },
+        ),
+      ),
+    ),
+  );
+
+  it.effect("ignores the volume of an earlier worktree location", () =>
+    Effect.gen(function* () {
+      setup();
+      host.customDisk = { bavail: 4 * 1024 * 1024, blocks: 2048 * 1024 * 1024, bsize: 512 };
+      const pressure = yield* (yield* HostResources.HostResources).readPressure;
+      expect(pressure).toMatchObject({ disk: "none" });
+    }).pipe(
+      Effect.provide(
+        pressured(
+          { "/proc/pressure/cpu": ["some avg10=0.00 avg60=0.00\nfull avg10=0.00 avg60=0.00\n"] },
+          { previousWorktreesDirectories: ["/mnt/custom-volume"] },
         ),
       ),
     ),
