@@ -2,6 +2,7 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import {
   BLOAT_ITEMS,
   BLOAT_TOKENS,
@@ -1015,5 +1016,127 @@ it.effect(
       expect(yield* latest).toBeNull();
       expect(bloatNotes(world)).toEqual([]);
     }).pipe(provide(world));
+  },
+);
+
+it.effect(
+  "mid-run compaction with prior-run provider turns keeps baseTokens clamped downward and catches subsequent +250k growth",
+  () => {
+    const world = new Phase3World().idle(ROOT).working(WORKER);
+    return Effect.gen(function* () {
+      yield* setup(identity("reviewer"));
+      world.run(WORKER, { id: "run-1", ordinal: 1, status: "completed" });
+      world.run(WORKER, {
+        id: "run-2",
+        ordinal: 2,
+        status: "running",
+        activeAttemptId: "att-2",
+      } as never);
+      observe(world, { runId: "run-2", items: 165 });
+      world.providerTurns.set(WORKER, [
+        {
+          runAttemptId: "att-1",
+          tokenUsage: { usedTokens: 380_000, updatedAt: "2026-12-07T00:00:00.000Z" },
+        },
+        {
+          runAttemptId: "att-2",
+          tokenUsage: { usedTokens: 60_000, updatedAt: "2026-12-07T00:01:00.000Z" },
+        },
+      ] as never);
+      world.turnItems.set(
+        WORKER,
+        Array.from({ length: 5 }, () => ({ type: "tool_call", status: "completed" })),
+      );
+      yield* quietPass();
+      expect(yield* baseline).toEqual({
+        context: "ctx-1",
+        runId: "run-2",
+        baseItemCount: 160,
+        baseTokens: 60_000,
+      });
+      expect(bloatNotes(world)).toEqual([]);
+
+      // Later in the same run, context grows from 60k to 310k (+250k): priorRunTokens (380k) must NOT raise baseTokens.
+      observe(world, { runId: "run-2", items: 180 });
+      world.providerTurns.set(WORKER, [
+        {
+          runAttemptId: "att-2",
+          tokenUsage: { usedTokens: 310_000, updatedAt: "2026-12-07T00:02:00.000Z" },
+        },
+        {
+          runAttemptId: "att-1",
+          tokenUsage: { usedTokens: 380_000, updatedAt: "2026-12-07T00:00:00.000Z" },
+        },
+      ] as never);
+      yield* quietPass();
+      expect(yield* baseline).toEqual({
+        context: "ctx-1",
+        runId: "run-2",
+        baseItemCount: 160,
+        baseTokens: 60_000,
+      });
+      expect(yield* latest).toMatchObject({
+        episode: "b1",
+        detail: { tokens: 250_000, items: 20, message: "250k tokens · 20 items" },
+      });
+      expect(bloatNotes(world)).toHaveLength(1);
+    }).pipe(provide(world));
+  },
+);
+
+it.effect(
+  "omits providerTurns when activeProviderThreadId is null and uses single-row usage polling in steady state",
+  () => {
+    const world = new Phase3World().idle(ROOT).working(WORKER);
+    const calls: Array<{
+      readonly slices: ReadonlyArray<string>;
+      readonly latestOnly: boolean | undefined;
+    }> = [];
+    const baseLayer = Layer.mergeAll(layerWithRoots([ROOT]), world.layer);
+    const spyLayer = Layer.effect(
+      ThreadManagementService.ThreadManagementService,
+      Effect.gen(function* () {
+        const inner = yield* ThreadManagementService.ThreadManagementService;
+        return {
+          ...inner,
+          getThreadRecords: (threadId, slices, opts) => {
+            calls.push({
+              slices: [...slices],
+              latestOnly: opts?.latestProviderTurnUsageOnly,
+            });
+            return inner.getThreadRecords(threadId, slices, opts);
+          },
+        };
+      }),
+    ).pipe(Layer.provide(baseLayer));
+
+    return Effect.gen(function* () {
+      yield* setup(identity("reviewer"));
+      // Historical provider turns exist on the thread, but activeProviderThreadId is null.
+      observe(world, { runId: "run-1", context: null, items: 10 });
+      world.providerTurns.set(WORKER, [
+        {
+          runAttemptId: "att-old",
+          tokenUsage: { usedTokens: 380_000, updatedAt: "2026-12-07T00:00:00.000Z" },
+        },
+      ] as never);
+
+      yield* quietPass();
+      expect(yield* baseline).toEqual({
+        context: "none",
+        runId: "run-1",
+        baseItemCount: 0,
+        baseTokens: null,
+      });
+      expect(calls.at(-1)?.slices).not.toContain("providerTurns");
+
+      // Attach provider thread: initializes tokens once, then steady-state poll uses O(1) latestProviderTurnUsageOnly.
+      observe(world, { runId: "run-1", context: "ctx-1", items: 15, tokens: 40_000 });
+      yield* quietPass();
+      calls.length = 0;
+      observe(world, { runId: "run-1", context: "ctx-1", items: 20, tokens: 55_000 });
+      yield* quietPass();
+      expect(calls).toEqual([{ slices: ["providerTurns"], latestOnly: true }]);
+    }).pipe(Effect.provide(Layer.merge(baseLayer, spyLayer)));
   },
 );

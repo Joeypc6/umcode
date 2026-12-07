@@ -231,7 +231,14 @@ const nextBaseline = (
       context,
       runId,
       baseItemCount: Math.min(prev.baseItemCount, exactBaseItemCount ?? itemCount),
-      baseTokens: resolveBaseTokens(prev.baseTokens, obs),
+      // Once baseTokens is initialized for this run, only clamp downward (e.g. after compaction);
+      // never let priorRunTokens pull it back up later in the same run.
+      baseTokens:
+        prev.baseTokens === null
+          ? resolveBaseTokens(null, obs)
+          : currentTokens === null
+            ? prev.baseTokens
+            : Math.min(prev.baseTokens, currentTokens),
     },
     runChanged: false,
   };
@@ -262,7 +269,7 @@ const inspectActiveRun = (
   const runId = shell.activeRunId!;
   const runs = records.runs ?? [];
   const attempts = records.attempts ?? [];
-  const providerTurns = records.providerTurns ?? [];
+  const providerTurns = shell.activeProviderThreadId === null ? [] : (records.providerTurns ?? []);
   const turnItems = records.turnItems ?? [];
   const activeRun = runs.find((run) => run.id === runId);
   const hasPriorRuns =
@@ -357,18 +364,50 @@ export const evaluateBloat = Effect.fn("OrchBloat.evaluate")(function* (member: 
     return { raised: false, keepContext: context, deleted: false } satisfies BloatResult;
   }
 
-  const records = yield* threads.getThreadRecords(
-    ThreadId.make(id),
-    ["runs", "attempts", "providerTurns", "turnItems"],
-    {
-      latestRunLimit: 2,
-      turnItemRunId: shell.activeRunId,
-      ...(shell.activeProviderThreadId === null
-        ? {}
-        : { providerTurnThreadIds: [shell.activeProviderThreadId] }),
-    },
-  );
-  const inspected = inspectActiveRun(shell, records);
+  const saved = parseCtx(yield* store.getMeta(key));
+  const needsRunInspection =
+    saved === null ||
+    saved.legacy === true ||
+    saved.runId !== shell.activeRunId ||
+    saved.context !== context ||
+    (saved.baseTokens === null && shell.activeProviderThreadId !== null);
+
+  let inspected: {
+    readonly currentTokens: number | null;
+    readonly hasPriorRuns: boolean;
+    readonly exactBaseItemCount: number | null;
+    readonly priorRunTokens: number | null;
+  };
+  if (needsRunInspection) {
+    const records = yield* threads.getThreadRecords(
+      ThreadId.make(id),
+      shell.activeProviderThreadId === null
+        ? ["runs", "attempts", "turnItems"]
+        : ["runs", "attempts", "providerTurns", "turnItems"],
+      {
+        latestRunLimit: 2,
+        turnItemRunId: shell.activeRunId,
+        ...(shell.activeProviderThreadId === null
+          ? {}
+          : { providerTurnThreadIds: [shell.activeProviderThreadId] }),
+      },
+    );
+    inspected = inspectActiveRun(shell, records);
+  } else {
+    const currentTokens =
+      shell.activeProviderThreadId === null
+        ? null
+        : ((yield* threads.getThreadRecords(ThreadId.make(id), ["providerTurns"], {
+            providerTurnThreadIds: [shell.activeProviderThreadId],
+            latestProviderTurnUsageOnly: true,
+          })).providerTurns[0]?.tokenUsage?.usedTokens ?? null);
+    inspected = {
+      currentTokens,
+      hasPriorRuns: false,
+      exactBaseItemCount: null,
+      priorRunTokens: null,
+    };
+  }
   const outcome = yield* store.transaction(
     Effect.gen(function* () {
       const prev = parseCtx(yield* store.getMeta(key));
