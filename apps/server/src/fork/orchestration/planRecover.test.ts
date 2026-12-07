@@ -60,6 +60,7 @@ const decodePlanView = Schema.decodeEffect(PlanView);
 class FakeReceiptStore {
   readonly receipts = new Map<string, CommandReceiptStore.CommandReceiptV2>();
   failReads = false;
+  onRead: ((commandId: string) => Effect.Effect<void>) | null = null;
 
   put(commandId: string, status: "accepted" | "rejected", threadId = ROOT) {
     this.receipts.set(commandId, {
@@ -77,9 +78,13 @@ class FakeReceiptStore {
     const self = this;
     return Layer.mock(CommandReceiptStore.CommandReceiptStoreV2)({
       getByCommandId: (commandId) =>
-        self.failReads
-          ? Effect.fail(new CommandReceiptStore.CommandReceiptStoreReadError({ commandId }))
-          : Effect.succeed(Option.fromNullishOr(self.receipts.get(commandId))),
+        Effect.gen(function* () {
+          if (self.onRead !== null) yield* self.onRead(commandId);
+          if (self.failReads) {
+            return yield* new CommandReceiptStore.CommandReceiptStoreReadError({ commandId });
+          }
+          return Option.fromNullishOr(self.receipts.get(commandId));
+        }),
       getProjectByCommandId: () => Effect.succeedNone,
       insertIfAbsent: () => Effect.succeed(true),
       upsert: () => Effect.void,
@@ -2217,7 +2222,10 @@ describe("plan review gate on launch", () => {
           rootThreadId: ROOT,
           callerId: ROOT,
           title: "Dead Claim Block",
-          nodes: [{ nodeId: "dead-claim-rev", title: "Dead Claim Review", kind: "review" }],
+          nodes: [
+            { nodeId: "dead-claim-rev", title: "Dead Claim Review", kind: "review" },
+            { nodeId: "raced-claim-rev", title: "Raced Claim Review", kind: "review" },
+          ],
         });
         const planId = view.plan!.planId;
         const cmdId = delegateRequestKey(
@@ -2243,6 +2251,45 @@ describe("plan review gate on launch", () => {
         });
         expect(blocked.node.status).toBe("blocked");
         expect(blocked.node.notes).toBe("Blocked after dead claim recovery");
+
+        // Concurrent edit during receipt lookup with the same starting revision must reject
+        // the recovery-assisted block as stale and preserve the concurrent edit's notes.
+        const racedCmd = delegateRequestKey(
+          planDelegateNamespace(planId, "raced-claim-rev"),
+          "r-race",
+          false,
+        );
+        const racedClaim = yield* store.plans.claimNode(planId, "raced-claim-rev", {
+          launchAttemptId: "la_raced_block",
+          dispatchCommandId: racedCmd,
+          clientRequestAlias: null,
+          claimRootHead: null,
+        });
+        expect(racedClaim?.status).toBe("running");
+        const startRev = racedClaim!.revision;
+        let injected = false;
+        receipts.onRead = () => {
+          if (injected) return Effect.void;
+          injected = true;
+          return store.plans
+            .updateNode(planId, "raced-claim-rev", { notes: "concurrent newer notes" })
+            .pipe(Effect.asVoid, Effect.orDie);
+        };
+        const staleErr = yield* Effect.flip(
+          updatePlanNode({
+            rootThreadId: ROOT,
+            planId,
+            nodeId: "raced-claim-rev",
+            status: "blocked",
+            notes: "stale block notes",
+            expectedRevision: startRev,
+          }),
+        );
+        receipts.onRead = null;
+        expect(staleErr._tag).toBe("PlanStale");
+        const afterRace = (yield* store.plans.getNode(planId, "raced-claim-rev"))!;
+        expect(afterRace.status).toBe("running");
+        expect(afterRace.notes).toBe("concurrent newer notes");
       }).pipe(Effect.provide(env(world, receipts)));
     },
   );

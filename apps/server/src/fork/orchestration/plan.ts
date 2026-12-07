@@ -160,6 +160,19 @@ export type RecoverOutcome =
   | { readonly outcome: "released" }
   | { readonly outcome: "unknown"; readonly reason: string };
 
+type RecoverClaimDetail =
+  | { readonly outcome: "noop" }
+  | { readonly outcome: "live" }
+  | { readonly outcome: "already_bound"; readonly threadId: string }
+  | {
+      readonly outcome: "bound";
+      readonly threadId: string;
+      readonly taskId: string | null;
+      readonly revision: number;
+    }
+  | { readonly outcome: "released"; readonly revision: number; readonly epoch: number }
+  | { readonly outcome: "unknown"; readonly reason: string };
+
 const DECISION_ONLY_OWNER = "Decision nodes are resolved or reopened by the owner in the Ops dock.";
 const FINDING_ON_DECISION_MSG =
   "Findings belong to work nodes. Link this finding to the decision with decision_add linkedFindingIds instead.";
@@ -1138,13 +1151,14 @@ export const handlePlanMetadataUpdate = Effect.fn("OrchPlan.handlePlanMetadataUp
   });
 });
 
-export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function* (
+const recoverPlanClaimDetail = Effect.fn("OrchPlan.recoverPlanClaim")(function* (
   rootThreadId: string,
   planId: string,
   nodeId: string,
   launchAttemptId: string,
+  expectedRevision?: number,
 ): Effect.fn.Return<
-  RecoverOutcome,
+  RecoverClaimDetail,
   OrchStoreError,
   OrchStore | ThreadManagementService.ThreadManagementService
 > {
@@ -1157,7 +1171,12 @@ export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function*
       const active = yield* store.plans.getActive(rootThreadId);
       if (active === null || active.planId !== planId) return { kind: "noop" as const };
       const node = yield* store.plans.getNode(planId, nodeId);
-      if (node === null || node.status !== "running" || node.launchAttemptId !== launchAttemptId) {
+      if (
+        node === null ||
+        node.status !== "running" ||
+        node.launchAttemptId !== launchAttemptId ||
+        (expectedRevision !== undefined && node.revision !== expectedRevision)
+      ) {
         return { kind: "noop" as const };
       }
       if (inFlightLaunches.has(launchAttemptId)) return { kind: "live" as const };
@@ -1237,11 +1256,11 @@ export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function*
       rootThreadId,
       store.transaction(
         Effect.gen(function* () {
-          if (inFlightLaunches.has(launchAttemptId)) return "noop" as const;
+          if (inFlightLaunches.has(launchAttemptId)) return { tag: "noop" as const };
           const mode = yield* store.getMode(rootThreadId);
-          if (mode === null || mode.deletedAt !== null) return "noop" as const;
+          if (mode === null || mode.deletedAt !== null) return { tag: "noop" as const };
           const active = yield* store.plans.getActive(rootThreadId);
-          if (active === null || active.planId !== planId) return "noop" as const;
+          if (active === null || active.planId !== planId) return { tag: "noop" as const };
           const snap = yield* store.plans.getSnapshot(planId);
           const node = snap?.nodes.find((n) => n.nodeId === nodeId) ?? null;
           if (
@@ -1249,17 +1268,18 @@ export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function*
             node === null ||
             node.status !== "running" ||
             node.launchAttemptId !== launchAttemptId ||
-            node.dispatchEpoch !== snapshot.epoch
+            node.dispatchEpoch !== snapshot.epoch ||
+            (expectedRevision !== undefined && node.revision !== expectedRevision)
           ) {
-            return "noop" as const;
+            return { tag: "noop" as const };
           }
           if (!isPlanThreadId(resolved.threadId)) {
-            return "invalid_thread_id" as const;
+            return { tag: "invalid_thread_id" as const };
           }
           const totalThreadIdBytes =
             planNodeThreadIdBytesExcluding(snap.nodes, nodeId) + resolved.threadId.length;
           if (totalThreadIdBytes > PLAN_LIMITS.maxPlanNodeThreadIdBytesTotal) {
-            return "budget_exceeded" as const;
+            return { tag: "budget_exceeded" as const };
           }
           const alreadyBound =
             node.threadId === resolved.threadId &&
@@ -1267,7 +1287,7 @@ export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function*
             (node.ownedFiles.length === 0 || node.baseSource !== null);
           if (alreadyBound) {
             planThreads.set(resolved.threadId, rootThreadId);
-            return "noop" as const;
+            return { tag: "noop" as const };
           }
           const worktreeToBind =
             !sharedBind &&
@@ -1295,20 +1315,25 @@ export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function*
               ? { baseCommitSha: null, baseSource: "unknown" as PlanBaseSource }
               : {}),
           });
-          if (updated === null) return "noop" as const;
+          if (updated === null) return { tag: "noop" as const };
           planThreads.set(resolved.threadId, rootThreadId);
-          return "bound" as const;
+          return { tag: "bound" as const, revision: updated.revision };
         }),
       ),
     );
-    if (boundResult === "bound") {
+    if (boundResult.tag === "bound") {
       publishPlan(rootThreadId);
-      return { outcome: "bound", threadId: resolved.threadId, taskId: resolved.taskId };
+      return {
+        outcome: "bound",
+        threadId: resolved.threadId,
+        taskId: resolved.taskId,
+        revision: boundResult.revision,
+      };
     }
-    if (boundResult === "budget_exceeded") {
+    if (boundResult.tag === "budget_exceeded") {
       return { outcome: "unknown", reason: "thread_id_budget_exceeded" };
     }
-    if (boundResult === "invalid_thread_id") {
+    if (boundResult.tag === "invalid_thread_id") {
       return { outcome: "unknown", reason: "invalid_thread_id" };
     }
     return { outcome: "noop" };
@@ -1341,34 +1366,58 @@ export const recoverPlanClaim = Effect.fn("OrchPlan.recoverPlanClaim")(function*
     rootThreadId,
     store.transaction(
       Effect.gen(function* () {
-        if (inFlightLaunches.has(launchAttemptId)) return false;
+        if (inFlightLaunches.has(launchAttemptId)) return null;
         const mode = yield* store.getMode(rootThreadId);
-        if (mode === null || mode.deletedAt !== null) return false;
+        if (mode === null || mode.deletedAt !== null) return null;
         const active = yield* store.plans.getActive(rootThreadId);
-        if (active === null || active.planId !== planId) return false;
+        if (active === null || active.planId !== planId) return null;
         const node = yield* store.plans.getNode(planId, nodeId);
         if (
           node === null ||
           node.status !== "running" ||
           node.launchAttemptId !== launchAttemptId ||
-          node.dispatchEpoch !== snapshot.epoch
+          node.dispatchEpoch !== snapshot.epoch ||
+          (expectedRevision !== undefined && node.revision !== expectedRevision)
         ) {
-          return false;
+          return null;
         }
-        const reset = yield* store.plans.transitionNodeToPending(planId, nodeId, {
+        return yield* store.plans.transitionNodeToPending(planId, nodeId, {
           expectedAttemptId: launchAttemptId,
           expectedEpoch: snapshot.epoch,
         });
-        return reset !== null;
       }),
     ),
   );
-  if (released) {
+  if (released !== null) {
     publishPlan(rootThreadId);
-    return { outcome: "released" };
+    return {
+      outcome: "released",
+      revision: released.revision,
+      epoch: released.dispatchEpoch,
+    };
   }
   return { outcome: "noop" };
 });
+
+export const recoverPlanClaim = (
+  rootThreadId: string,
+  planId: string,
+  nodeId: string,
+  launchAttemptId: string,
+): Effect.Effect<
+  RecoverOutcome,
+  OrchStoreError,
+  OrchStore | ThreadManagementService.ThreadManagementService
+> =>
+  recoverPlanClaimDetail(rootThreadId, planId, nodeId, launchAttemptId).pipe(
+    Effect.map((result): RecoverOutcome => {
+      if (result.outcome === "bound") {
+        return { outcome: "bound", threadId: result.threadId, taskId: result.taskId };
+      }
+      if (result.outcome === "released") return { outcome: "released" };
+      return result;
+    }),
+  );
 
 const recoverStalePlanClaimsForRoot = Effect.fn("OrchPlan.recoverStalePlanClaimsForRoot")(
   function* (rootThreadId: string) {
@@ -2099,11 +2148,12 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
       );
     }
     if (prelim.node.threadId === null && prelim.node.launchAttemptId !== null) {
-      const recovered = yield* recoverPlanClaim(
+      const recovered = yield* recoverPlanClaimDetail(
         args.rootThreadId,
         prelim.plan.planId,
         prelim.node.nodeId,
         prelim.node.launchAttemptId,
+        args.expectedRevision,
       );
       if (recovered.outcome === "live" || recovered.outcome === "unknown") {
         return yield* failInvalid(
@@ -2125,22 +2175,18 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
           };
         }
         if (args.status === "blocked") {
-          const released = yield* store.plans.getNode(prelim.plan.planId, args.nodeId);
-          if (released !== null && released.status === "pending") {
-            checkedStatus = released.status;
-            checkedAttemptId = released.launchAttemptId;
-            checkedEpoch = released.dispatchEpoch;
-            checkedThreadId = released.threadId;
-            if (checkedRevision !== undefined) checkedRevision = released.revision;
-          }
+          checkedStatus = "pending";
+          checkedAttemptId = null;
+          checkedEpoch = recovered.epoch;
+          checkedThreadId = null;
+          if (checkedRevision !== undefined) checkedRevision = recovered.revision;
         }
       }
       if (recovered.outcome === "bound" || recovered.outcome === "already_bound") {
         yield* requireQuiescent(recovered.threadId);
         checkedThreadId = recovered.threadId;
         if (recovered.outcome === "bound" && checkedRevision !== undefined) {
-          const rebound = yield* store.plans.getNode(prelim.plan.planId, args.nodeId);
-          if (rebound !== null) checkedRevision = rebound.revision;
+          checkedRevision = recovered.revision;
         }
       }
     } else if (prelim.node.threadId !== null) {
