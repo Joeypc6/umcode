@@ -7,7 +7,7 @@ import { num } from "./bloat.ts";
 import { linkOf } from "./context.ts";
 import { MAX_WALK_HOPS } from "./membershipCache.ts";
 import { readNativeProgress } from "./nativePlan.ts";
-import { rollupProgress } from "./progress.ts";
+import { PROGRESS_RECENT_MS, rollupProgress } from "./progress.ts";
 import { routeOf } from "./roles/intake.ts";
 import { liveRoleView } from "./roles/store.ts";
 import type { QuestionRow } from "./questionStore.ts";
@@ -90,33 +90,6 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
     limit: MEMBER_READ_LIMIT,
     liveFirst: true,
   });
-  const progress =
-    request.progress === true
-      ? yield* Effect.gen(function* () {
-          const allIds = [
-            request.rootThreadId,
-            ...members.map((row) => row.threadId).filter((id) => id !== request.rootThreadId),
-          ];
-          const units = yield* store.todos.progressUnits(allIds);
-          const withTodos = new Set(units.map((u) => u.threadId));
-          const native = new Map(
-            yield* Effect.forEach(
-              allIds.filter((id) => !withTodos.has(id)),
-              (id) => Effect.map(readNativeProgress(id), (p) => [id, p] as const),
-              { concurrency: 8 },
-            ),
-          );
-          return rollupProgress({
-            rootThreadId: request.rootThreadId,
-            members: members.map((row) => ({
-              threadId: row.threadId,
-              parentThreadId: row.parentThreadId,
-            })),
-            todoUnits: units,
-            native,
-          });
-        })
-      : null;
   const byThread = new Map(members.map((row) => [row.threadId, row] as const));
   const children = new Map<string, Array<string>>();
   for (const row of members) {
@@ -188,7 +161,7 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
     { concurrency: 8, discard: true },
   );
   const marks = yield* treeMarks(picked);
-  const nodes = yield* Effect.forEach(
+  const rawNodes = yield* Effect.forEach(
     picked,
     (id) =>
       nodeOf(
@@ -200,21 +173,144 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
         asked.get(id) ?? null,
         toAnswer.get(id) ?? 0,
       ).pipe(
-        Effect.map((node): OpsTreeNode | null => {
-          if (node === null) return null;
-          const nodeProgress = progress?.get(id);
-          return {
-            ...node,
-            todo: marks.todos.get(id) ?? null,
-            flags: marks.flags.get(id) ?? [],
-            ...(nodeProgress === undefined ? {} : { progress: nodeProgress }),
-          };
-        }),
+        Effect.map((node): OpsTreeNode | null =>
+          node === null
+            ? null
+            : {
+                ...node,
+                todo: marks.todos.get(id) ?? null,
+                flags: marks.flags.get(id) ?? [],
+              },
+        ),
       ),
     { concurrency: 8 },
   );
+  const builtNodes = rawNodes.filter((node): node is OpsTreeNode => node !== null);
+  const progress =
+    request.progress === true
+      ? yield* buildProgress({
+          store,
+          rootThreadId: request.rootThreadId,
+          members,
+          byThread,
+          children,
+          picked,
+          builtNodes,
+        })
+      : null;
+  const nodes =
+    progress === null
+      ? builtNodes
+      : builtNodes.map((node) => {
+          const nodeProgress = progress.get(node.threadId);
+          return nodeProgress === undefined ? node : { ...node, progress: nodeProgress };
+        });
   const active = yield* store.activeCount(request.rootThreadId);
-  return { nodes: nodes.filter((node): node is OpsTreeNode => node !== null), truncated, active };
+  return { nodes, truncated, active };
+});
+
+const buildProgress = Effect.fn("OrchTree.progress")(function* (input: {
+  readonly store: OrchStore["Service"];
+  readonly rootThreadId: string;
+  readonly members: ReadonlyArray<MemberRow>;
+  readonly byThread: ReadonlyMap<string, MemberRow>;
+  readonly children: ReadonlyMap<string, ReadonlyArray<string>>;
+  readonly picked: ReadonlyArray<string>;
+  readonly builtNodes: ReadonlyArray<OpsTreeNode>;
+}) {
+  const { store, rootThreadId, members, byThread, children, picked, builtNodes } = input;
+  const now = yield* DateTime.now;
+  const recentCutoff = DateTime.subtract(now, { milliseconds: PROGRESS_RECENT_MS });
+  const recentCutoffMs = DateTime.toEpochMillis(recentCutoff);
+  const recentSinceIso = DateTime.formatIso(recentCutoff);
+  const rootOpenOwners = new Set<string>();
+  for (const todo of yield* store.todos.list(rootThreadId, true)) {
+    if (todo.ownerThreadId !== null) rootOpenOwners.add(todo.ownerThreadId);
+  }
+  const nodeById = new Map(builtNodes.map((node) => [node.threadId as string, node] as const));
+  const isRecentIso = (iso: string | null): boolean => {
+    if (iso === null) return false;
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) && ms >= recentCutoffMs;
+  };
+  const isMemberLiveOrRecent = (row: MemberRow): boolean => {
+    const node = nodeById.get(row.threadId);
+    if (row.endedAt !== null) {
+      if (node !== undefined && (node.status === "waiting" || node.activeBackground > 0)) {
+        return true;
+      }
+      return isRecentIso(row.endedAt);
+    }
+    // Legacy terminal rows without endedAt fall back to createdAt so ancient stopped nodes do not inflate root.
+    if (node !== undefined && TERMINAL_STATUS.has(node.status) && node.activeBackground === 0) {
+      return isRecentIso(row.createdAt);
+    }
+    return true;
+  };
+  const hasLiveOrRecentInSubtree = (startId: string): boolean => {
+    const stack = [startId];
+    const seen = new Set<string>(stack);
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      const row = byThread.get(id);
+      if (row !== undefined && isMemberLiveOrRecent(row)) return true;
+      for (const childId of children.get(id) ?? []) {
+        if (seen.has(childId)) continue;
+        seen.add(childId);
+        stack.push(childId);
+      }
+    }
+    return false;
+  };
+  const includedRootChildren = new Set<string>();
+  for (const childId of children.get(rootThreadId) ?? []) {
+    if (rootOpenOwners.has(childId) || hasLiveOrRecentInSubtree(childId)) {
+      includedRootChildren.add(childId);
+    }
+  }
+  const relevantIds = new Set<string>();
+  const collectRelevant = (startId: string) => {
+    if (relevantIds.has(startId)) return;
+    const stack = [startId];
+    relevantIds.add(startId);
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      for (const childId of children.get(current) ?? []) {
+        if (current === rootThreadId && !includedRootChildren.has(childId)) continue;
+        if (relevantIds.has(childId)) continue;
+        relevantIds.add(childId);
+        stack.push(childId);
+      }
+    }
+  };
+  for (const id of picked) collectRelevant(id);
+
+  const progressIds = [...relevantIds];
+  const units = yield* store.todos.progressUnits(progressIds, {
+    rootThreadId,
+    recentClosedSince: recentSinceIso,
+  });
+  const withTodos = new Set(units.map((u) => u.threadId));
+  const native = new Map(
+    yield* Effect.forEach(
+      progressIds.filter((id) => !withTodos.has(id)),
+      (id) => Effect.map(readNativeProgress(id), (p) => [id, p] as const),
+      { concurrency: 8 },
+    ),
+  );
+  return rollupProgress({
+    rootThreadId,
+    members: members
+      .filter((row) => relevantIds.has(row.threadId))
+      .map((row) => ({
+        threadId: row.threadId,
+        parentThreadId: row.parentThreadId,
+        includeInParent:
+          row.parentThreadId === rootThreadId ? includedRootChildren.has(row.threadId) : true,
+      })),
+    todoUnits: units,
+    native,
+  });
 });
 
 /** Tier 1: the scope and live members; tier 2: members with open questions or flags; tier 3: history, shallow and newest first. Each tier brings its ancestors, and one that does not fit whole is skipped. */

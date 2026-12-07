@@ -277,4 +277,54 @@ describe("rollupProgress", () => {
     });
     expect(afterChildFallsToZero.has("child")).toBe(false);
   });
+
+  it("excludes includeInParent: false children from parent rollup while keeping the child's own progress", () => {
+    const actual = rollupProgress({
+      rootThreadId: "root",
+      members: [
+        { threadId: "ancient-lead", parentThreadId: "root", includeInParent: false },
+        { threadId: "ancient-leaf", parentThreadId: "ancient-lead" },
+        { threadId: "live-child", parentThreadId: "root", includeInParent: true },
+      ],
+      todoUnits: [
+        { threadId: "root", ownerThreadId: null, done: 0, total: 1 },
+        { threadId: "ancient-lead", ownerThreadId: null, done: 2, total: 2 },
+        { threadId: "ancient-leaf", ownerThreadId: null, done: 3, total: 3 },
+        { threadId: "live-child", ownerThreadId: null, done: 1, total: 2 },
+      ],
+      native: new Map(),
+    });
+    expect(actual.get("ancient-leaf")).toEqual({
+      done: 3,
+      total: 3,
+      ownDone: 3,
+      ownTotal: 3,
+      childrenDone: 0,
+      childrenTotal: 0,
+    });
+    expect(actual.get("ancient-lead")).toEqual({
+      done: 5,
+      total: 5,
+      ownDone: 2,
+      ownTotal: 2,
+      childrenDone: 3,
+      childrenTotal: 3,
+    });
+    expect(actual.get("live-child")).toEqual({
+      done: 1,
+      total: 2,
+      ownDone: 1,
+      ownTotal: 2,
+      childrenDone: 0,
+      childrenTotal: 0,
+    });
+    expect(actual.get("root")).toEqual({
+      done: 1,
+      total: 3,
+      ownDone: 0,
+      ownTotal: 1,
+      childrenDone: 1,
+      childrenTotal: 2,
+    });
+  });
 });

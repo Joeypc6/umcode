@@ -2,9 +2,12 @@ import { MAX_WALK_HOPS } from "./membershipCache.ts";
 import type { TodoUnits, UnitCount } from "./treeCache.ts";
 import type { TreeProgress } from "./wire.ts";
 
+export const PROGRESS_RECENT_MS = 60_000;
+
 export interface ProgressMember {
   readonly threadId: string;
   readonly parentThreadId: string | null;
+  readonly includeInParent?: boolean;
 }
 
 interface MutableUnitCount {
@@ -27,9 +30,13 @@ export const rollupProgress = (input: {
   readonly native: ReadonlyMap<string, UnitCount | null>;
 }): ReadonlyMap<string, TreeProgress> => {
   const nodes = new Map<string, string | null>([[input.rootThreadId, null]]);
+  const excludedFromParent = new Set<string>();
   for (const member of input.members) {
     if (member.threadId === input.rootThreadId || nodes.has(member.threadId)) continue;
     nodes.set(member.threadId, member.parentThreadId);
+    if (member.includeInParent === false) {
+      excludedFromParent.add(member.threadId);
+    }
   }
 
   const childrenByParent = new Map<string, Array<string>>();
@@ -71,6 +78,7 @@ export const rollupProgress = (input: {
     let childrenTotal = 0;
     let activeDirectChildren: Set<string> | undefined;
     for (const childId of directChildren) {
+      if (excludedFromParent.has(childId)) continue;
       const childProgress = result.get(childId);
       if (childProgress !== undefined) {
         childrenDone += childProgress.done;

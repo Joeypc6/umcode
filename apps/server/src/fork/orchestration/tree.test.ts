@@ -3,6 +3,7 @@ import { ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 
 import { handleStoredEvent } from "./membership.ts";
 import { OrchStore } from "./store.ts";
@@ -711,5 +712,231 @@ it.effect("the MCP tree reads no progress", () => {
     for (const node of tree.nodes) {
       expect("progress" in node).toBe(false);
     }
+  }).pipe(Effect.provide(env(fake)));
+});
+
+it.effect(
+  "excludes ancient completed/stopped direct children and ancient root todos from root progress while keeping live, recent, and lead subtrees",
+  () => {
+    const fake = new FakeWorld();
+    fake.add("root");
+    fake.child("root", "ancient-done", "task-ancient-done");
+    fake.child("root", "ancient-stopped", "task-ancient-stopped");
+    fake.child("root", "recent-done", "task-recent-done");
+    fake.child("root", "live-lead", "task-live-lead");
+    fake.child("live-lead", "old-worker", "task-old-worker");
+    fake.threads.get("root")!.tasks[0]!.status = "completed";
+    fake.threads.get("root")!.tasks[1]!.status = "interrupted";
+    fake.threads.get("root")!.tasks[2]!.status = "completed";
+    fake.threads.get("live-lead")!.tasks[0]!.status = "completed";
+
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const startMs = Date.parse("2026-12-05T10:00:00.000Z");
+      yield* TestClock.setTime(startMs);
+
+      for (const [threadId, parentThreadId, depth, taskId] of [
+        ["ancient-done", "root", 1, "task-ancient-done"],
+        ["ancient-stopped", "root", 1, "task-ancient-stopped"],
+        ["live-lead", "root", 1, "task-live-lead"],
+        ["old-worker", "live-lead", 2, "task-old-worker"],
+      ] as const) {
+        yield* store.upsertMember({
+          threadId,
+          rootThreadId: "root",
+          parentThreadId,
+          depth,
+          kind: "subagent",
+          taskId,
+          source: "delegate",
+        });
+      }
+      // ancient-done has an old endedAt; ancient-stopped is a legacy row with endedAt: null and old createdAt.
+      yield* store.markEnded("ancient-done", "2026-12-05T10:05:00.000Z");
+      yield* store.markEnded("old-worker", "2026-12-05T10:05:00.000Z");
+
+      // Advance clock by 2 hours so those children and ancient root todos are outside the 1m window.
+      yield* TestClock.setTime(Date.parse("2026-12-05T12:00:00.000Z"));
+      yield* store.upsertMember({
+        threadId: "recent-done",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-recent-done",
+        source: "delegate",
+      });
+      yield* store.markEnded("recent-done", "2026-12-05T11:59:30.000Z");
+
+      yield* store.todos.write(
+        todoRow({
+          threadId: "root",
+          id: "root-ancient",
+          title: "Ancient root todo",
+          status: "done",
+          closedAt: "2026-12-05T10:05:00.000Z",
+          closedBy: "agent",
+        }),
+      );
+      yield* store.todos.write(
+        todoRow({
+          threadId: "root",
+          id: "root-recent",
+          title: "Recent root todo",
+          status: "done",
+          closedAt: "2026-12-05T11:59:40.000Z",
+          closedBy: "agent",
+        }),
+      );
+      yield* store.todos.write(
+        todoRow({
+          threadId: "root",
+          id: "root-open",
+          title: "Open root todo",
+          status: "in_progress",
+        }),
+      );
+      yield* store.todos.write(
+        todoRow({
+          threadId: "ancient-done",
+          id: "ad-1",
+          title: "Ancient done work",
+          status: "done",
+          closedAt: "2026-12-05T10:05:00.000Z",
+          closedBy: "agent",
+          checklist: [
+            { id: "c1", text: "1", done: true },
+            { id: "c2", text: "2", done: true },
+            { id: "c3", text: "3", done: true },
+          ],
+        }),
+      );
+      yield* store.todos.write(
+        todoRow({
+          threadId: "ancient-stopped",
+          id: "as-1",
+          title: "Ancient stopped work",
+          status: "in_progress",
+          checklist: [
+            { id: "c1", text: "1", done: true },
+            { id: "c2", text: "2", done: false },
+          ],
+        }),
+      );
+      yield* store.todos.write(
+        todoRow({
+          threadId: "recent-done",
+          id: "rd-1",
+          title: "Recent done work",
+          status: "done",
+          closedAt: "2026-12-05T11:59:30.000Z",
+          closedBy: "agent",
+        }),
+      );
+      yield* store.todos.write(
+        todoRow({
+          threadId: "live-lead",
+          id: "ll-1",
+          title: "Lead work",
+          status: "in_progress",
+        }),
+      );
+      yield* store.todos.write(
+        todoRow({
+          threadId: "old-worker",
+          id: "ow-1",
+          title: "Lead's completed worker",
+          status: "done",
+          closedAt: "2026-12-05T10:05:00.000Z",
+          closedBy: "agent",
+        }),
+      );
+
+      const tree = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+        progress: true,
+      });
+      const byId = new Map(tree.nodes.map((node) => [node.threadId as string, node]));
+
+      // Ancient direct children still keep their own progress when rendered in All view.
+      expect(byId.get("ancient-done")?.progress).toEqual({
+        done: 3,
+        total: 3,
+        ownDone: 3,
+        ownTotal: 3,
+        childrenDone: 0,
+        childrenTotal: 0,
+      });
+      expect(byId.get("ancient-stopped")?.progress).toEqual({
+        done: 1,
+        total: 2,
+        ownDone: 1,
+        ownTotal: 2,
+        childrenDone: 0,
+        childrenTotal: 0,
+      });
+      // Non-root Lead still rolls up its own completed worker from 2h ago (1/1 + 0/1 = 1/2).
+      expect(byId.get("live-lead")?.progress).toEqual({
+        done: 1,
+        total: 2,
+        ownDone: 0,
+        ownTotal: 1,
+        childrenDone: 1,
+        childrenTotal: 1,
+      });
+      // Root sums only its own open + recent todo (1/2) plus recent-done (1/1) and live-lead (1/2) = 3/5.
+      expect(byId.get("root")?.progress).toEqual({
+        done: 3,
+        total: 5,
+        ownDone: 1,
+        ownTotal: 2,
+        childrenDone: 2,
+        childrenTotal: 3,
+      });
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect("skips native progress reads for ancient ended direct children outside picked", () => {
+  const fake = new FakeWorld();
+  fake.add("root");
+  const count = TREE_NODE_LIMIT + 5;
+  for (let index = 0; index < count; index++) {
+    fake.child("root", `old${index}`, `task-old${index}`);
+    fake.threads.get("root")!.tasks[index]!.status = "completed";
+  }
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* TestClock.setTime(Date.parse("2026-12-05T10:00:00.000Z"));
+    for (let index = 0; index < count; index++) {
+      yield* store.upsertMember({
+        threadId: `old${index}`,
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: `task-old${index}`,
+        source: "delegate",
+      });
+      yield* store.markEnded(`old${index}`, "2026-12-05T10:05:00.000Z");
+    }
+    yield* TestClock.setTime(Date.parse("2026-12-05T12:00:00.000Z"));
+    fake.calls.length = 0;
+
+    const tree = yield* buildTree({
+      rootThreadId: "root",
+      scopeThreadId: "root",
+      focus: "all",
+      progress: true,
+    });
+    const pickedIds = new Set(tree.nodes.map((node) => node.threadId as string));
+    const planReads = fake.calls
+      .filter((call) => call.includes(":plans"))
+      .map((call) => call.split(":")[1]!);
+    expect(planReads.length).toBeGreaterThan(0);
+    expect(planReads.every((id) => pickedIds.has(id))).toBe(true);
+    expect(planReads.length).toBeLessThanOrEqual(TREE_NODE_LIMIT);
   }).pipe(Effect.provide(env(fake)));
 });

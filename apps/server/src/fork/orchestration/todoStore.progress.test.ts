@@ -209,3 +209,63 @@ it.effect("groups by (threadId, ownerThreadId) across multiple threads in one ba
     }),
   ),
 );
+
+it.effect(
+  "excludes ancient done todos on rootThreadId while keeping open, recently closed, and non-root done todos",
+  () =>
+    inMemory(
+      Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const ancient = "2026-12-05T10:00:00.000Z";
+        const cutoff = "2026-12-05T11:59:00.000Z";
+        const recent = "2026-12-05T11:59:30.000Z";
+
+        yield* store.todos.write(
+          makeTodo("root", "old-done", {
+            status: "done",
+            closedAt: ancient,
+            checklist: [
+              { id: "c1", text: "a", done: true },
+              { id: "c2", text: "b", done: true },
+            ],
+          }),
+        );
+        yield* store.todos.write(
+          makeTodo("root", "recent-done", { status: "done", closedAt: recent }),
+        );
+        yield* store.todos.write(makeTodo("root", "open-todo", { status: "in_progress" }));
+
+        yield* store.todos.write(
+          makeTodo("lead", "lead-old-done", { status: "done", closedAt: ancient }),
+        );
+        yield* store.todos.write(makeTodo("lead", "lead-open", { status: "pending" }));
+
+        const scoped = yield* store.todos.progressUnits(["root", "lead"], {
+          rootThreadId: "root",
+          recentClosedSince: cutoff,
+        });
+        const byThread = new Map(scoped.map((r) => [r.threadId, r]));
+        expect(byThread.get("root")).toEqual({
+          threadId: "root",
+          ownerThreadId: null,
+          done: 1,
+          total: 2,
+        });
+        expect(byThread.get("lead")).toEqual({
+          threadId: "lead",
+          ownerThreadId: null,
+          done: 1,
+          total: 2,
+        });
+
+        const unscoped = yield* store.todos.progressUnits(["root", "lead"]);
+        const unscopedByThread = new Map(unscoped.map((r) => [r.threadId, r]));
+        expect(unscopedByThread.get("root")).toEqual({
+          threadId: "root",
+          ownerThreadId: null,
+          done: 3,
+          total: 4,
+        });
+      }),
+    ),
+);

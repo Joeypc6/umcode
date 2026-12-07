@@ -278,6 +278,11 @@ export interface FlagMatch {
   readonly todoId?: string | undefined;
 }
 
+export interface ProgressUnitsOptions {
+  readonly rootThreadId?: string | undefined;
+  readonly recentClosedSince?: string | undefined;
+}
+
 export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) => {
   const ids = (values: ReadonlyArray<string>) => JSON.stringify(values);
   const detailJson = (detail: FlagDetail) => JSON.stringify(detail);
@@ -327,6 +332,7 @@ export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) =>
 
   const progressUnits = (
     threadIds: ReadonlyArray<string>,
+    options?: ProgressUnitsOptions,
   ): StoreResult<
     ReadonlyArray<{
       readonly threadId: string;
@@ -334,38 +340,48 @@ export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) =>
       readonly done: number;
       readonly total: number;
     }>
-  > =>
-    threadIds.length === 0
-      ? Effect.succeed([])
-      : query(
-          "Could not count todo progress.",
-          sql<{
-            readonly thread_id: string;
-            readonly owner_thread_id: string | null;
-            readonly done: number;
-            readonly total: number;
-          }>`
-            SELECT thread_id, owner_thread_id,
-              SUM(CASE WHEN json_array_length(checklist_json) > 0 THEN json_array_length(checklist_json) ELSE 1 END) AS total,
-              SUM(CASE
-                WHEN status = 'done' THEN CASE WHEN json_array_length(checklist_json) > 0 THEN json_array_length(checklist_json) ELSE 1 END
-                WHEN json_array_length(checklist_json) > 0 THEN
-                  (SELECT count(*) FROM json_each(checklist_json) WHERE json_extract(value, '$.done') = 1)
-                ELSE 0 END) AS done
-            FROM fork_orch_todos
-            WHERE thread_id IN (SELECT value FROM json_each(${ids(threadIds)})) AND status <> 'dropped'
-            GROUP BY thread_id, owner_thread_id
-          `.pipe(
-            Effect.map((rows) =>
-              rows.map((r) => ({
-                threadId: r.thread_id,
-                ownerThreadId: r.owner_thread_id,
-                done: Number(r.done),
-                total: Number(r.total),
-              })),
-            ),
-          ),
-        );
+  > => {
+    if (threadIds.length === 0) return Effect.succeed([]);
+    const rootThreadId = options?.rootThreadId ?? null;
+    const recentClosedSince = options?.recentClosedSince ?? null;
+    return query(
+      "Could not count todo progress.",
+      sql<{
+        readonly thread_id: string;
+        readonly owner_thread_id: string | null;
+        readonly done: number;
+        readonly total: number;
+      }>`
+        SELECT thread_id, owner_thread_id,
+          SUM(CASE WHEN json_array_length(checklist_json) > 0 THEN json_array_length(checklist_json) ELSE 1 END) AS total,
+          SUM(CASE
+            WHEN status = 'done' THEN CASE WHEN json_array_length(checklist_json) > 0 THEN json_array_length(checklist_json) ELSE 1 END
+            WHEN json_array_length(checklist_json) > 0 THEN
+              (SELECT count(*) FROM json_each(checklist_json) WHERE json_extract(value, '$.done') = 1)
+            ELSE 0 END) AS done
+        FROM fork_orch_todos
+        WHERE thread_id IN (SELECT value FROM json_each(${ids(threadIds)}))
+          AND status <> 'dropped'
+          AND (
+            ${rootThreadId} IS NULL
+            OR ${recentClosedSince} IS NULL
+            OR thread_id <> ${rootThreadId}
+            OR status IN ('pending','in_progress')
+            OR closed_at >= ${recentClosedSince}
+          )
+        GROUP BY thread_id, owner_thread_id
+      `.pipe(
+        Effect.map((rows) =>
+          rows.map((r) => ({
+            threadId: r.thread_id,
+            ownerThreadId: r.owner_thread_id,
+            done: Number(r.done),
+            total: Number(r.total),
+          })),
+        ),
+      ),
+    );
+  };
 
   const write = (row: TodoRow): StoreResult<void> =>
     query(
