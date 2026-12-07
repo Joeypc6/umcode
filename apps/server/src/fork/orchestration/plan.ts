@@ -2445,9 +2445,10 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
                 "File-owning nodes can only be marked done through plan_verify_lane with markDone: true.",
               );
             }
+            const currentSnap = (yield* store.plans.getSnapshot(plan.planId))!;
             const waiting = incompletePrerequisitesForNode(
-              toGateNodes(snap.nodes),
-              toGateEdges(snap.edges),
+              toGateNodes(currentSnap.nodes),
+              toGateEdges(currentSnap.edges),
               node.nodeId,
             );
             if (waiting.length > 0) {
@@ -2455,7 +2456,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
                 `Node "${node.nodeId}" is waiting on prerequisites: ${waiting.join(", ")}.`,
               );
             }
-            const openOnNode = snap.findings.filter(
+            const openOnNode = currentSnap.findings.filter(
               (f) => f.nodeId === node.nodeId && (f.status === "open" || f.status === "assigned"),
             );
             if (openOnNode.length > 0) {
@@ -2477,9 +2478,10 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
             }
             if (node.threadId !== null) planThreads.delete(node.threadId);
           } else if (from === "pending" && to === "done") {
+            const currentSnap = (yield* store.plans.getSnapshot(plan.planId))!;
             const waiting = incompletePrerequisitesForNode(
-              toGateNodes(snap.nodes),
-              toGateEdges(snap.edges),
+              toGateNodes(currentSnap.nodes),
+              toGateEdges(currentSnap.edges),
               node.nodeId,
             );
             if (waiting.length > 0) {
@@ -2487,7 +2489,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
                 `Node "${node.nodeId}" is waiting on prerequisites: ${waiting.join(", ")}.`,
               );
             }
-            const openOnNode = snap.findings.filter(
+            const openOnNode = currentSnap.findings.filter(
               (f) => f.nodeId === node.nodeId && (f.status === "open" || f.status === "assigned"),
             );
             if (openOnNode.length > 0) {
@@ -3062,9 +3064,21 @@ export const addPlanDecision = Effect.fn("OrchPlan.addPlanDecision")(function* (
             );
           }
         }
-        const incompletePrereqs = deps
-          .map((dep) => nodeById.get(dep)!)
-          .filter((depNode) => depNode.status !== "done");
+        const incompletePrereqIds = incompletePrerequisitesForNode(
+          [
+            ...toGateNodes(snap.nodes),
+            {
+              nodeId,
+              kind: "decision",
+              status: "pending",
+            },
+          ],
+          [...toGateEdges(snap.edges), ...deps.map((dependsOn) => ({ nodeId, dependsOn }))],
+          nodeId,
+        );
+        const incompletePrereqs = incompletePrereqIds
+          .map((depId) => nodeById.get(depId))
+          .filter((depNode): depNode is PlanNodeRow => depNode !== undefined);
         const warning =
           incompletePrereqs.length > 0
             ? `Prerequisites not yet done: ${incompletePrereqs.map((n) => `${n.nodeId} (${n.status})`).join(", ")}. The owner can resolve this decision immediately, while downstream nodes gated by this decision will still wait until those prerequisites finish.`

@@ -2964,6 +2964,17 @@ it.effect(
         expect(resolved1?.decision.status).toBe("resolved");
         expect(resolved1?.node).toMatchObject({ status: "done", doneVia: "decision" });
 
+        // Chained pending decision D2 (sl-perf -> D1 [done] -> D2 [pending]) must still surface sl-perf
+        // in PlanView prerequisites and pending decision holds while sl-perf is running.
+        const viewBeforeD2 = yield* store.plans.getPlanView("root");
+        const d2View = viewBeforeD2.decisions.find((d) => d.decisionId === d2.decision.decisionId);
+        expect(d2View?.prerequisites).toContainEqual({ nodeId: "sl-perf", status: "running" });
+        expect(viewBeforeD2.counts.decisionsAwaitingPrerequisites).toBe(1);
+        const holdsBeforeD2 = yield* store.plans.listPendingDecisionHolds("root");
+        expect(
+          holdsBeforeD2.find((h) => h.decisionId === d2.decision.decisionId)?.prerequisitesPending,
+        ).toBe(1);
+
         const resolved2 = yield* store.plans.resolveDecision("plan_early", d2.decision.decisionId, {
           answer: "Notify",
           optionId: null,
@@ -2972,6 +2983,19 @@ it.effect(
         });
         expect(resolved2?.decision.status).toBe("resolved");
         expect(resolved2?.node).toMatchObject({ status: "done", doneVia: "decision" });
+
+        // Direct store claimNode must also refuse claiming downstream nodes with incomplete
+        // transitive prerequisites behind resolved decisions.
+        expect(
+          yield* store.plans.claimNode(
+            "plan_early",
+            "direct-wait",
+            claimInput("la_direct_blocked"),
+          ),
+        ).toBeNull();
+        expect(
+          yield* store.plans.claimNode("plan_early", "release", claimInput("la_release_blocked")),
+        ).toBeNull();
 
         expectSqlFailure(db, doneSql("plan_early", "direct-wait", "direct"), "T-N15");
         expectSqlFailure(db, doneSql("plan_early", "release", "direct"), "T-N15");

@@ -3370,10 +3370,42 @@ describe("plan review gate on manual bind", () => {
         });
         expect((yield* getPlanReady(ROOT, planId)).ready.map((n) => n.nodeId)).toEqual([]);
 
+        // Chained decision D2 depending on resolved D1 still warns about unfinished sl-perf.
+        const chainedWarned = yield* addPlanDecision({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          canGate: false,
+          planId,
+          question: "Post release notes?",
+          dependsOn: [warned.decision.nodeId],
+        });
+        expect(chainedWarned.warning).toContain("sl-perf (running)");
+
         const directBlocked = yield* flipMessage(
           updatePlanNode({ rootThreadId: ROOT, planId, nodeId: "release", status: "done" }),
         );
         expect(directBlocked).toContain('Node "release" is waiting on prerequisites: sl-perf.');
+
+        // A single plan_update_node call that removes the resolved decision gate and marks the
+        // node done evaluates prerequisites against the post-edit graph and succeeds.
+        yield* addPlanNode({
+          rootThreadId: ROOT,
+          planId,
+          node: {
+            nodeId: "ungated-done",
+            title: "Ungated Done",
+            kind: "review",
+            dependsOn: [warned.decision.nodeId],
+          },
+        });
+        const unblockedAfterEdit = yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "ungated-done",
+          dependsOn: [],
+          status: "done",
+        });
+        expect(unblockedAfterEdit.node.status).toBe("done");
 
         const launchBlocked = yield* flipMessage(
           launchPlanNode({

@@ -1718,8 +1718,8 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
     });
   }
 
-  const nodeStatusById = new Map<string, PlanNodeStatus>();
-  for (const node of sortedNodes) nodeStatusById.set(node.nodeId, node.status);
+  const nodeById = new Map<string, PlanNodeRow>();
+  for (const node of sortedNodes) nodeById.set(node.nodeId, node);
 
   const depsByNode = new Map<string, Array<string>>();
   for (const edge of sortedEdges) {
@@ -1797,12 +1797,41 @@ export const buildPlanView = (snapshot: PlanSnapshot | null): PlanView => {
   let decisionsAwaitingPrerequisites = 0;
   const decisionViews: Array<DecisionView> = sortedDecisions.map((decision) => {
     const answer = truncateCodeUnits(decision.answer, PLAN_LIMITS.maxDecisionAnswerView);
-    const prerequisites: Array<DecisionPrerequisite> = (depsByNode.get(decision.nodeId) ?? []).map(
-      (depId) => ({
-        nodeId: depId,
-        status: nodeStatusById.get(depId) ?? "pending",
-      }),
-    );
+    const prerequisites: Array<DecisionPrerequisite> = [];
+    const listed = new Set<string>();
+    const walked = new Set<string>([decision.nodeId]);
+    const decisionQueue: Array<string> = [];
+    for (const depId of depsByNode.get(decision.nodeId) ?? []) {
+      const depNode = nodeById.get(depId);
+      if (!listed.has(depId)) {
+        listed.add(depId);
+        prerequisites.push({
+          nodeId: depId,
+          status: depNode?.status ?? "pending",
+        });
+      }
+      if (depNode?.kind === "decision" && !walked.has(depId)) {
+        walked.add(depId);
+        decisionQueue.push(depId);
+      }
+    }
+    while (decisionQueue.length > 0) {
+      const currentId = decisionQueue.shift()!;
+      for (const upId of depsByNode.get(currentId) ?? []) {
+        const upNode = nodeById.get(upId);
+        if (upNode !== undefined && upNode.status !== "done" && !listed.has(upId)) {
+          listed.add(upId);
+          prerequisites.push({
+            nodeId: upId,
+            status: upNode.status,
+          });
+        }
+        if (upNode?.kind === "decision" && !walked.has(upId)) {
+          walked.add(upId);
+          decisionQueue.push(upId);
+        }
+      }
+    }
     if (
       decision.status === "pending" &&
       prerequisites.some((prerequisite) => prerequisite.status !== "done")
@@ -2521,6 +2550,25 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
             revision = revision + 1,
             updated_at = ${at}
           WHERE plan_id = ${planId} AND node_id = ${nodeId} AND status = 'pending'
+            AND NOT EXISTS (
+              WITH RECURSIVE prereq(node_id) AS (
+                SELECT e.depends_on
+                FROM fork_orch_plan_edges e
+                WHERE e.plan_id = ${planId} AND e.node_id = ${nodeId}
+                UNION
+                SELECT e.depends_on
+                FROM prereq p
+                JOIN fork_orch_plan_nodes pn
+                  ON pn.plan_id = ${planId} AND pn.node_id = p.node_id AND pn.kind = 'decision'
+                JOIN fork_orch_plan_edges e
+                  ON e.plan_id = ${planId} AND e.node_id = p.node_id
+              )
+              SELECT 1
+              FROM prereq p
+              JOIN fork_orch_plan_nodes d
+                ON d.plan_id = ${planId} AND d.node_id = p.node_id
+              WHERE d.status <> 'done'
+            )
           RETURNING *`;
         if (rows[0] === undefined) return null;
         yield* sql`INSERT INTO fork_orch_plan_attempts (
@@ -2939,10 +2987,22 @@ export const makePlanQueries = ({ sql, now, query }: PlanStoreDeps) => {
           p.root_thread_id,
           d.question,
           d.created_at,
-          (SELECT count(*)
-            FROM fork_orch_plan_edges e
-            JOIN fork_orch_plan_nodes n ON n.plan_id = e.plan_id AND n.node_id = e.depends_on
-            WHERE e.plan_id = d.plan_id AND e.node_id = d.node_id AND n.status <> 'done'
+          (WITH RECURSIVE prereq(node_id) AS (
+              SELECT e.depends_on
+              FROM fork_orch_plan_edges e
+              WHERE e.plan_id = d.plan_id AND e.node_id = d.node_id
+              UNION
+              SELECT e.depends_on
+              FROM prereq p
+              JOIN fork_orch_plan_nodes pn
+                ON pn.plan_id = d.plan_id AND pn.node_id = p.node_id AND pn.kind = 'decision'
+              JOIN fork_orch_plan_edges e
+                ON e.plan_id = d.plan_id AND e.node_id = p.node_id
+            )
+            SELECT count(*)
+            FROM prereq p
+            JOIN fork_orch_plan_nodes n ON n.plan_id = d.plan_id AND n.node_id = p.node_id
+            WHERE n.status <> 'done'
           ) AS prerequisites_pending
         FROM fork_orch_plan_decisions d
         JOIN fork_orch_plans p ON p.plan_id = d.plan_id
