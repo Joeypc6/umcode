@@ -327,4 +327,49 @@ describe("rollupProgress", () => {
       childrenTotal: 2,
     });
   });
+
+  it("keeps root's assigned todo when child is excluded, and deduplicates it when child is included", () => {
+    const todoUnits: ReadonlyArray<TodoUnits> = [
+      { threadId: "root", ownerThreadId: "child", done: 0, total: 1 },
+      { threadId: "child", ownerThreadId: null, done: 2, total: 4 },
+    ];
+
+    const excluded = rollupProgress({
+      rootThreadId: "root",
+      members: [{ threadId: "child", parentThreadId: "root", includeInParent: false }],
+      todoUnits,
+      native: new Map(),
+    });
+    expect(excluded.get("child")).toEqual({
+      done: 2,
+      total: 4,
+      ownDone: 2,
+      ownTotal: 4,
+      childrenDone: 0,
+      childrenTotal: 0,
+    });
+    expect(excluded.get("root")).toEqual({
+      done: 0,
+      total: 1,
+      ownDone: 0,
+      ownTotal: 1,
+      childrenDone: 0,
+      childrenTotal: 0,
+    });
+
+    const included = rollupProgress({
+      rootThreadId: "root",
+      members: [{ threadId: "child", parentThreadId: "root", includeInParent: true }],
+      todoUnits,
+      native: new Map(),
+    });
+    expect(included.get("root")).toEqual({
+      done: 2,
+      total: 4,
+      ownDone: 0,
+      ownTotal: 0,
+      childrenDone: 2,
+      childrenTotal: 4,
+    });
+  });
 });

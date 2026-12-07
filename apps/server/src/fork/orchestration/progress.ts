@@ -3,6 +3,7 @@ import type { TodoUnits, UnitCount } from "./treeCache.ts";
 import type { TreeProgress } from "./wire.ts";
 
 export const PROGRESS_RECENT_MS = 60_000;
+export const PROGRESS_FUTURE_SKEW_MS = 5_000;
 
 export interface ProgressMember {
   readonly threadId: string;

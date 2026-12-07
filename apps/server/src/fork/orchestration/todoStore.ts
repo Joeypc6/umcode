@@ -281,6 +281,7 @@ export interface FlagMatch {
 export interface ProgressUnitsOptions {
   readonly rootThreadId?: string | undefined;
   readonly recentClosedSince?: string | undefined;
+  readonly recentClosedUntil?: string | undefined;
 }
 
 export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) => {
@@ -344,6 +345,7 @@ export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) =>
     if (threadIds.length === 0) return Effect.succeed([]);
     const rootThreadId = options?.rootThreadId ?? null;
     const recentClosedSince = options?.recentClosedSince ?? null;
+    const recentClosedUntil = options?.recentClosedUntil ?? null;
     return query(
       "Could not count todo progress.",
       sql<{
@@ -367,7 +369,10 @@ export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) =>
             OR ${recentClosedSince} IS NULL
             OR thread_id <> ${rootThreadId}
             OR status IN ('pending','in_progress')
-            OR closed_at >= ${recentClosedSince}
+            OR (
+              closed_at >= ${recentClosedSince}
+              AND (${recentClosedUntil} IS NULL OR closed_at <= ${recentClosedUntil})
+            )
           )
         GROUP BY thread_id, owner_thread_id
       `.pipe(
@@ -382,6 +387,15 @@ export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) =>
       ),
     );
   };
+
+  const hasNonDroppedTodo = (threadId: string): StoreResult<boolean> =>
+    query(
+      "Could not check todo history.",
+      sql<{ readonly present: number }>`SELECT 1 AS present FROM fork_orch_todos
+        WHERE thread_id = ${threadId} AND status <> 'dropped' LIMIT 1`.pipe(
+        Effect.map((rows) => rows.length > 0),
+      ),
+    );
 
   const write = (row: TodoRow): StoreResult<void> =>
     query(
@@ -595,6 +609,7 @@ export const makeTodoQueries = ({ sql, now, query, toOutbox, ...deps }: Deps) =>
     listForThreads,
     openCounts,
     progressUnits,
+    hasNonDroppedTodo,
     write,
     remove,
     nextSortKey,

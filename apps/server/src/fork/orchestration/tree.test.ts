@@ -940,3 +940,288 @@ it.effect("skips native progress reads for ancient ended direct children outside
     expect(planReads.length).toBeLessThanOrEqual(TREE_NODE_LIMIT);
   }).pipe(Effect.provide(env(fake)));
 });
+
+it.effect(
+  "does not fall back to a stale root native todo list when the last recent root todo expires",
+  () => {
+    const fake = new FakeWorld();
+    fake.add("root");
+    fake.records.set("root", {
+      plans: [
+        {
+          id: "plan-root-old",
+          threadId: "root",
+          runId: "run-root-old",
+          kind: "todo_list",
+          status: "active",
+          steps: [
+            { text: "old 1", status: "completed" },
+            { text: "old 2", status: "completed" },
+          ],
+        },
+      ],
+      runs: [{ id: "run-root-old", ordinal: 1 }],
+    });
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* TestClock.setTime(Date.parse("2026-12-05T12:00:00.000Z"));
+      yield* store.todos.write(
+        todoRow({
+          threadId: "root",
+          id: "last-recent",
+          title: "Just finished",
+          status: "done",
+          closedAt: "2026-12-05T11:59:30.000Z",
+          closedBy: "agent",
+        }),
+      );
+
+      const beforeExpiry = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+        progress: true,
+      });
+      expect(beforeExpiry.nodes.find((n) => n.threadId === "root")?.progress).toEqual({
+        done: 1,
+        total: 1,
+        ownDone: 1,
+        ownTotal: 1,
+        childrenDone: 0,
+        childrenTotal: 0,
+      });
+
+      // Advance past 60s from closedAt so the last recent root todo expires.
+      yield* TestClock.setTime(Date.parse("2026-12-05T12:00:31.000Z"));
+      fake.calls.length = 0;
+      const afterExpiry = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+        progress: true,
+      });
+      const rootNode = afterExpiry.nodes.find((n) => n.threadId === "root")!;
+      expect("progress" in rootNode).toBe(false);
+      expect(fake.calls.some((call) => call.startsWith("getThreadRecords:root:plans"))).toBe(false);
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "bounds future timestamps and honors exact 60s cutoff for root todos and direct children",
+  () => {
+    const fake = new FakeWorld();
+    fake.add("root");
+    fake.child("root", "at-cutoff", "task-at-cutoff");
+    fake.child("root", "past-cutoff", "task-past-cutoff");
+    fake.child("root", "future-ended", "task-future-ended");
+    for (const task of fake.threads.get("root")!.tasks) task.status = "completed";
+
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* TestClock.setTime(Date.parse("2026-12-05T12:00:00.000Z"));
+      for (const id of ["at-cutoff", "past-cutoff", "future-ended"] as const) {
+        yield* store.upsertMember({
+          threadId: id,
+          rootThreadId: "root",
+          parentThreadId: "root",
+          depth: 1,
+          kind: "subagent",
+          taskId: `task-${id}`,
+          source: "delegate",
+        });
+        yield* store.todos.write(
+          todoRow({
+            threadId: id,
+            id: `${id}-t`,
+            title: id,
+            status: "done",
+            closedAt: "2026-12-05T11:59:00.000Z",
+            closedBy: "agent",
+          }),
+        );
+      }
+      yield* store.markEnded("at-cutoff", "2026-12-05T11:59:00.000Z");
+      yield* store.markEnded("past-cutoff", "2026-12-05T11:58:59.999Z");
+      yield* store.markEnded("future-ended", "2026-12-05T12:10:00.000Z");
+
+      yield* store.todos.write(
+        todoRow({
+          threadId: "root",
+          id: "root-cutoff",
+          title: "Exact cutoff",
+          status: "done",
+          closedAt: "2026-12-05T11:59:00.000Z",
+          closedBy: "agent",
+        }),
+      );
+      yield* store.todos.write(
+        todoRow({
+          threadId: "root",
+          id: "root-future",
+          title: "Future closed",
+          status: "done",
+          closedAt: "2026-12-05T12:10:00.000Z",
+          closedBy: "agent",
+        }),
+      );
+
+      const tree = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+        progress: true,
+      });
+      // Only root-cutoff (1/1) + at-cutoff (1/1) = 2/2; past-cutoff and +10m future timestamps are excluded.
+      expect(tree.nodes.find((n) => n.threadId === "root")?.progress).toEqual({
+        done: 2,
+        total: 2,
+        ownDone: 1,
+        ownTotal: 1,
+        childrenDone: 1,
+        childrenTotal: 1,
+      });
+    }).pipe(Effect.provide(env(fake)));
+  },
+);
+
+it.effect(
+  "evaluates rollup eligibility independently of the 200-node display cut for unpicked legacy terminal and activeBackground descendants",
+  () => {
+    const fake = new FakeWorld();
+    fake.add("root");
+    // Fill >200 live direct children so additional descendants fall outside picked.
+    const fillerCount = TREE_NODE_LIMIT + 2;
+    for (let i = 0; i < fillerCount; i++) {
+      fake.child("root", `live${i}`, `task-live${i}`);
+    }
+    fake.child("root", "legacy-branch", "task-legacy-branch");
+    fake.child("legacy-branch", "legacy-unpicked", "task-legacy-unpicked");
+    fake.child("root", "bg-branch", "task-bg-branch");
+    fake.child("bg-branch", "bg-unpicked", "task-bg-unpicked");
+
+    fake.threads.get("root")!.tasks[fillerCount]!.status = "completed";
+    fake.threads.get("legacy-branch")!.tasks[0]!.status = "interrupted";
+    fake.threads.get("root")!.tasks[fillerCount + 1]!.status = "completed";
+    fake.threads.get("bg-branch")!.tasks[0]!.status = "completed";
+
+    const origShellOf = fake.shellOf.bind(fake);
+    fake.shellOf = (id) => {
+      const shell = origShellOf(id) as Record<string, unknown> | null;
+      return (
+        shell !== null && id === "bg-unpicked"
+          ? { ...shell, pendingBackgroundTasks: [{ id: "bg-1" }] }
+          : shell
+      ) as never;
+    };
+
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* TestClock.setTime(Date.parse("2026-12-05T10:00:00.000Z"));
+
+      for (let i = 0; i < fillerCount; i++) {
+        yield* store.upsertMember({
+          threadId: `live${i}`,
+          rootThreadId: "root",
+          parentThreadId: "root",
+          depth: 1,
+          kind: "subagent",
+          taskId: `task-live${i}`,
+          source: "delegate",
+        });
+      }
+      // legacy-branch ended long ago; legacy-unpicked has endedAt: null + interrupted status + old createdAt.
+      yield* store.upsertMember({
+        threadId: "legacy-branch",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-legacy-branch",
+        source: "delegate",
+      });
+      yield* store.markEnded("legacy-branch", "2026-12-05T10:05:00.000Z");
+      yield* store.upsertMember({
+        threadId: "legacy-unpicked",
+        rootThreadId: "root",
+        parentThreadId: "legacy-branch",
+        depth: 2,
+        kind: "subagent",
+        taskId: "task-legacy-unpicked",
+        source: "delegate",
+      });
+
+      // bg-branch and bg-unpicked both ended long ago, but bg-unpicked still has activeBackground > 0.
+      yield* store.upsertMember({
+        threadId: "bg-branch",
+        rootThreadId: "root",
+        parentThreadId: "root",
+        depth: 1,
+        kind: "subagent",
+        taskId: "task-bg-branch",
+        source: "delegate",
+      });
+      yield* store.markEnded("bg-branch", "2026-12-05T10:05:00.000Z");
+      yield* store.upsertMember({
+        threadId: "bg-unpicked",
+        rootThreadId: "root",
+        parentThreadId: "bg-branch",
+        depth: 2,
+        kind: "subagent",
+        taskId: "task-bg-unpicked",
+        source: "delegate",
+      });
+      yield* store.markEnded("bg-unpicked", "2026-12-05T10:05:00.000Z");
+
+      yield* store.todos.write(
+        todoRow({
+          threadId: "legacy-branch",
+          id: "lb-1",
+          title: "Old legacy branch work",
+          status: "done",
+          closedAt: "2026-12-05T10:05:00.000Z",
+          closedBy: "agent",
+          checklist: [
+            { id: "c1", text: "1", done: true },
+            { id: "c2", text: "2", done: true },
+            { id: "c3", text: "3", done: true },
+          ],
+        }),
+      );
+      yield* store.todos.write(
+        todoRow({
+          threadId: "bg-unpicked",
+          id: "bg-1",
+          title: "Background job progress",
+          status: "in_progress",
+          checklist: [
+            { id: "c1", text: "1", done: true },
+            { id: "c2", text: "2", done: false },
+          ],
+        }),
+      );
+
+      yield* TestClock.setTime(Date.parse("2026-12-05T12:00:00.000Z"));
+      const tree = yield* buildTree({
+        rootThreadId: "root",
+        scopeThreadId: "root",
+        focus: "all",
+        progress: true,
+      });
+      const pickedIds = new Set(tree.nodes.map((n) => n.threadId as string));
+      expect(tree.truncated).toBe(true);
+      expect(pickedIds.has("legacy-unpicked")).toBe(false);
+      expect(pickedIds.has("bg-unpicked")).toBe(false);
+
+      // Root rolls up bg-unpicked (1/2) even though unpicked, and excludes legacy-branch (3/3).
+      expect(tree.nodes.find((n) => n.threadId === "root")?.progress).toEqual({
+        done: 1,
+        total: 2,
+        ownDone: 0,
+        ownTotal: 0,
+        childrenDone: 1,
+        childrenTotal: 2,
+      });
+    }).pipe(Effect.provide(env(fake)));
+  },
+);

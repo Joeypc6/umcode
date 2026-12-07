@@ -269,3 +269,39 @@ it.effect(
       }),
     ),
 );
+
+it.effect("enforces exact 60s lower bound, upper future bound, and hasNonDroppedTodo on root", () =>
+  inMemory(
+    Effect.gen(function* () {
+      const store = yield* OrchStore;
+      const cutoff = "2026-12-05T11:59:00.000Z";
+      const justBefore = "2026-12-05T11:58:59.999Z";
+      const until = "2026-12-05T12:00:05.000Z";
+      const future = "2026-12-05T12:10:00.000Z";
+
+      expect(yield* store.todos.hasNonDroppedTodo("root")).toBe(false);
+      yield* store.todos.write(
+        makeTodo("root", "dropped-only", { status: "dropped", closedAt: cutoff }),
+      );
+      expect(yield* store.todos.hasNonDroppedTodo("root")).toBe(false);
+
+      yield* store.todos.write(
+        makeTodo("root", "exact-cutoff", { status: "done", closedAt: cutoff }),
+      );
+      yield* store.todos.write(
+        makeTodo("root", "before-cutoff", { status: "done", closedAt: justBefore }),
+      );
+      yield* store.todos.write(
+        makeTodo("root", "future-done", { status: "done", closedAt: future }),
+      );
+
+      expect(yield* store.todos.hasNonDroppedTodo("root")).toBe(true);
+      const rows = yield* store.todos.progressUnits(["root"], {
+        rootThreadId: "root",
+        recentClosedSince: cutoff,
+        recentClosedUntil: until,
+      });
+      expect(rows).toEqual([{ threadId: "root", ownerThreadId: null, done: 1, total: 1 }]);
+    }),
+  ),
+);

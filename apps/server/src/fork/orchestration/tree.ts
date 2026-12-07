@@ -7,13 +7,13 @@ import { num } from "./bloat.ts";
 import { linkOf } from "./context.ts";
 import { MAX_WALK_HOPS } from "./membershipCache.ts";
 import { readNativeProgress } from "./nativePlan.ts";
-import { PROGRESS_RECENT_MS, rollupProgress } from "./progress.ts";
+import { PROGRESS_FUTURE_SKEW_MS, PROGRESS_RECENT_MS, rollupProgress } from "./progress.ts";
 import { routeOf } from "./roles/intake.ts";
 import { liveRoleView } from "./roles/store.ts";
 import type { QuestionRow } from "./questionStore.ts";
 import { OrchStore, type MemberRow } from "./store.ts";
 import type { FlagRow } from "./todoStore.ts";
-import { shellFactsCache, shellFactsOf } from "./treeCache.ts";
+import { shellFactsCache, shellFactsOf, type NodeShellFacts } from "./treeCache.ts";
 import { threadBurn } from "./usage/burn.ts";
 import {
   QUESTION_OPEN_PER_ROOT,
@@ -190,12 +190,15 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
     request.progress === true
       ? yield* buildProgress({
           store,
+          threads,
           rootThreadId: request.rootThreadId,
           members,
           byThread,
           children,
           picked,
           builtNodes,
+          records,
+          asked,
         })
       : null;
   const nodes =
@@ -211,18 +214,35 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
 
 const buildProgress = Effect.fn("OrchTree.progress")(function* (input: {
   readonly store: OrchStore["Service"];
+  readonly threads: Threads;
   readonly rootThreadId: string;
   readonly members: ReadonlyArray<MemberRow>;
   readonly byThread: ReadonlyMap<string, MemberRow>;
   readonly children: ReadonlyMap<string, ReadonlyArray<string>>;
   readonly picked: ReadonlyArray<string>;
   readonly builtNodes: ReadonlyArray<OpsTreeNode>;
+  readonly records: ReadonlyMap<string, string>;
+  readonly asked: ReadonlyMap<string, QuestionRow>;
 }) {
-  const { store, rootThreadId, members, byThread, children, picked, builtNodes } = input;
+  const {
+    store,
+    threads,
+    rootThreadId,
+    members,
+    byThread,
+    children,
+    picked,
+    builtNodes,
+    records,
+    asked,
+  } = input;
   const now = yield* DateTime.now;
   const recentCutoff = DateTime.subtract(now, { milliseconds: PROGRESS_RECENT_MS });
+  const recentUpper = DateTime.add(now, { milliseconds: PROGRESS_FUTURE_SKEW_MS });
   const recentCutoffMs = DateTime.toEpochMillis(recentCutoff);
+  const recentUpperMs = DateTime.toEpochMillis(recentUpper);
   const recentSinceIso = DateTime.formatIso(recentCutoff);
+  const recentUntilIso = DateTime.formatIso(recentUpper);
   const rootOpenOwners = new Set<string>();
   for (const todo of yield* store.todos.list(rootThreadId, true)) {
     if (todo.ownerThreadId !== null) rootOpenOwners.add(todo.ownerThreadId);
@@ -231,43 +251,116 @@ const buildProgress = Effect.fn("OrchTree.progress")(function* (input: {
   const isRecentIso = (iso: string | null): boolean => {
     if (iso === null) return false;
     const ms = Date.parse(iso);
-    return Number.isFinite(ms) && ms >= recentCutoffMs;
+    return Number.isFinite(ms) && ms >= recentCutoffMs && ms <= recentUpperMs;
   };
-  const isMemberLiveOrRecent = (row: MemberRow): boolean => {
+  const isKnownMemberLiveOrRecent = (row: MemberRow): boolean | undefined => {
+    if (asked.get(row.threadId)?.blocking === true) return true;
     const node = nodeById.get(row.threadId);
     if (row.endedAt !== null) {
-      if (node !== undefined && (node.status === "waiting" || node.activeBackground > 0)) {
-        return true;
+      if (isRecentIso(row.endedAt)) return true;
+      if (node !== undefined) {
+        return node.status === "waiting" || node.activeBackground > 0;
       }
-      return isRecentIso(row.endedAt);
+      return undefined;
     }
-    // Legacy terminal rows without endedAt fall back to createdAt so ancient stopped nodes do not inflate root.
-    if (node !== undefined && TERMINAL_STATUS.has(node.status) && node.activeBackground === 0) {
-      return isRecentIso(row.createdAt);
+    if (node !== undefined) {
+      // Legacy terminal rows without endedAt fall back to createdAt so ancient stopped nodes do not inflate root.
+      if (TERMINAL_STATUS.has(node.status) && node.activeBackground === 0) {
+        return isRecentIso(row.createdAt);
+      }
+      return true;
     }
-    return true;
+    return undefined;
   };
-  const hasLiveOrRecentInSubtree = (startId: string): boolean => {
-    const stack = [startId];
+  const includedRootChildren = new Set<string>();
+  const undecidedByRootChild = new Map<string, Array<MemberRow>>();
+  for (const childId of children.get(rootThreadId) ?? []) {
+    if (rootOpenOwners.has(childId)) {
+      includedRootChildren.add(childId);
+      continue;
+    }
+    const stack = [childId];
     const seen = new Set<string>(stack);
+    const undecided: Array<MemberRow> = [];
+    let included = false;
     while (stack.length > 0) {
       const id = stack.pop()!;
       const row = byThread.get(id);
-      if (row !== undefined && isMemberLiveOrRecent(row)) return true;
-      for (const childId of children.get(id) ?? []) {
-        if (seen.has(childId)) continue;
-        seen.add(childId);
-        stack.push(childId);
+      if (row !== undefined) {
+        const verdict = isKnownMemberLiveOrRecent(row);
+        if (verdict === true) {
+          included = true;
+          break;
+        }
+        if (verdict === undefined) undecided.push(row);
+      }
+      for (const nextId of children.get(id) ?? []) {
+        if (seen.has(nextId)) continue;
+        seen.add(nextId);
+        stack.push(nextId);
       }
     }
-    return false;
-  };
-  const includedRootChildren = new Set<string>();
-  for (const childId of children.get(rootThreadId) ?? []) {
-    if (rootOpenOwners.has(childId) || hasLiveOrRecentInSubtree(childId)) {
+    if (included) {
       includedRootChildren.add(childId);
+    } else if (undecided.length > 0) {
+      undecidedByRootChild.set(childId, undecided);
     }
   }
+
+  // Resolve unpicked candidates so eligibility does not depend on the 200-node display cut.
+  if (undecidedByRootChild.size > 0) {
+    const allUndecided = [...undecidedByRootChild.values()].flat();
+    const extraRecords = new Map(records);
+    const missingOwners = new Map<string, Array<string>>();
+    for (const row of allUndecided) {
+      if (row.endedAt !== null || row.taskId === null || extraRecords.has(row.taskId)) continue;
+      const list = missingOwners.get(row.parentThreadId) ?? [];
+      list.push(row.taskId);
+      missingOwners.set(row.parentThreadId, list);
+    }
+    yield* Effect.forEach(
+      missingOwners,
+      ([owner, taskIds]) =>
+        threads
+          .getThreadRecords(ThreadId.make(owner), ["subagents"], {
+            subagentIds: taskIds.map((task) => NodeId.make(task)),
+          })
+          .pipe(
+            Effect.map(({ subagents }) => {
+              for (const task of subagents) extraRecords.set(task.id, task.status);
+            }),
+            Effect.ignore,
+          ),
+      { concurrency: 8, discard: true },
+    );
+    const extraFacts = new Map(
+      yield* Effect.forEach(
+        allUndecided,
+        (row) =>
+          Effect.map(readShellFacts(threads, row.threadId), (f) => [row.threadId, f] as const),
+        { concurrency: 8 },
+      ),
+    );
+    for (const [rootChildId, rows] of undecidedByRootChild) {
+      const live = rows.some((row) => {
+        const facts = extraFacts.get(row.threadId) ?? null;
+        if (facts === null) return false;
+        if (row.endedAt !== null) return facts.activeBackground > 0;
+        const status = resolveNodeStatus({
+          taskStatus: row.taskId === null ? undefined : extraRecords.get(row.taskId),
+          ended: false,
+          facts,
+          openQuestion: asked.get(row.threadId) ?? null,
+        });
+        if (TERMINAL_STATUS.has(status) && facts.activeBackground === 0) {
+          return isRecentIso(row.createdAt);
+        }
+        return true;
+      });
+      if (live) includedRootChildren.add(rootChildId);
+    }
+  }
+
   const relevantIds = new Set<string>();
   const collectRelevant = (startId: string) => {
     if (relevantIds.has(startId)) return;
@@ -289,11 +382,23 @@ const buildProgress = Effect.fn("OrchTree.progress")(function* (input: {
   const units = yield* store.todos.progressUnits(progressIds, {
     rootThreadId,
     recentClosedSince: recentSinceIso,
+    recentClosedUntil: recentUntilIso,
   });
   const withTodos = new Set(units.map((u) => u.threadId));
+  const rootNode = nodeById.get(rootThreadId);
+  const rootLiveForNative =
+    rootNode !== undefined &&
+    (!TERMINAL_STATUS.has(rootNode.status) ||
+      rootNode.activeBackground > 0 ||
+      isRecentIso(rootNode.endedAt));
+  // Never fall back to stale native plans on root once root has t3_todos history or is terminal.
+  const rootHasTodoHistory =
+    withTodos.has(rootThreadId) ||
+    (relevantIds.has(rootThreadId) && (yield* store.todos.hasNonDroppedTodo(rootThreadId)));
+  const allowRootNative = !rootHasTodoHistory && rootLiveForNative;
   const native = new Map(
     yield* Effect.forEach(
-      progressIds.filter((id) => !withTodos.has(id)),
+      progressIds.filter((id) => !withTodos.has(id) && (id !== rootThreadId || allowRootNative)),
       (id) => Effect.map(readNativeProgress(id), (p) => [id, p] as const),
       { concurrency: 8 },
     ),
@@ -378,6 +483,39 @@ const treeFlagOf = (flag: FlagRow, nowMs: number): TreeFlag => {
   };
 };
 
+const readShellFacts = (threads: Threads, threadId: string) =>
+  shellFactsCache.get(
+    threadId,
+    Effect.suspend(() =>
+      threads.getThreadShell(ThreadId.make(threadId)).pipe(
+        Effect.map((shell) => (shell === null ? null : shellFactsOf(shell))),
+        Effect.orElseSucceed(() => null),
+      ),
+    ),
+    (value) => value !== null,
+  );
+
+const resolveNodeStatus = (input: {
+  readonly taskStatus: string | undefined;
+  readonly ended: boolean;
+  readonly facts: NodeShellFacts;
+  readonly openQuestion: QuestionRow | null;
+}): NodeStatus => {
+  const { taskStatus, ended, facts, openQuestion } = input;
+  const settled: NodeStatus =
+    taskStatus !== undefined
+      ? (TASK_STATUS[taskStatus] ?? "idle")
+      : ended
+        ? (RUN_STATUS[facts.status] ?? "completed")
+        : (RUN_STATUS[facts.activityRunStatus ?? facts.status] ?? "idle");
+  const waitingOnParent = openQuestion?.blocking === true && TERMINAL_STATUS.has(settled);
+  return facts.pendingRequestKind !== null && !ended
+    ? "input"
+    : waitingOnParent
+      ? "waiting"
+      : settled;
+};
+
 const nodeOf = Effect.fn("OrchTree.node")(function* (
   threads: Threads,
   threadId: string,
@@ -388,29 +526,15 @@ const nodeOf = Effect.fn("OrchTree.node")(function* (
   questionsToAnswer: number,
 ) {
   const id = ThreadId.make(threadId);
-  const facts = yield* shellFactsCache.get(
-    threadId,
-    Effect.suspend(() =>
-      threads.getThreadShell(id).pipe(
-        Effect.map((shell) => (shell === null ? null : shellFactsOf(shell))),
-        Effect.orElseSucceed(() => null),
-      ),
-    ),
-    (value) => value !== null,
-  );
+  const facts = yield* readShellFacts(threads, threadId);
   if (facts === null) return null;
   const usage = yield* threadBurn(threadId);
-  const taskStatus = row?.taskId == null ? undefined : taskStatuses.get(row.taskId);
-  const ended = row?.endedAt != null;
-  const settled: NodeStatus =
-    taskStatus !== undefined
-      ? (TASK_STATUS[taskStatus] ?? "idle")
-      : ended
-        ? (RUN_STATUS[facts.status] ?? "completed")
-        : (RUN_STATUS[facts.activityRunStatus ?? facts.status] ?? "idle");
-  const waitingOnParent = openQuestion?.blocking === true && TERMINAL_STATUS.has(settled);
-  const status: NodeStatus =
-    facts.pendingRequestKind !== null && !ended ? "input" : waitingOnParent ? "waiting" : settled;
+  const status = resolveNodeStatus({
+    taskStatus: row?.taskId == null ? undefined : taskStatuses.get(row.taskId),
+    ended: row?.endedAt != null,
+    facts,
+    openQuestion,
+  });
   const role = liveRoleView(row?.roleSlug ?? null);
   const route = routeOf(row?.routeJson ?? null) ?? null;
   const node: TreeNode = {
