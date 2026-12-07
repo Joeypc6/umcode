@@ -2,13 +2,15 @@ import type { ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  activePlanScope,
   type AgentViewNode,
   buildForest,
   viewAgentTree,
   filterFocus,
   type ForestNode,
   formatTokens,
+  isRecentlyEndedTreeNode,
+  nextRecentlyEndedExpiryMs,
+  RECENTLY_ENDED_MS,
   subtreeOf,
   type TreeFocus,
 } from "./tree";
@@ -174,19 +176,21 @@ describe("viewAgentTree", () => {
     }),
     node("lead-failed", "root", 1, { status: "failed", startedAt: "2026-01-01T00:00:05.000Z" }),
   ];
+  const NOW_MS = Date.parse("2026-01-01T00:05:00.000Z");
   const view = (
     nodes: ReadonlyArray<TreeNode>,
     over: Partial<{
       filter: "active" | "failed" | "all";
       query: string;
       expanded: Set<string>;
-      plan: ReturnType<typeof activePlanScope>;
+      nowMs: number;
     }> = {},
   ) =>
     viewAgentTree(buildForest(nodes), "root", {
       filter: "active",
       query: "",
       expanded: new Set(),
+      nowMs: NOW_MS,
       ...over,
     });
   const keys = (entry: AgentViewNode | null): Array<string> =>
@@ -201,18 +205,31 @@ describe("viewAgentTree", () => {
     expect(result.totals).toEqual({ all: 5, active: 1, failed: 1, stopped: 0 });
   });
 
-  it("keeps stopped agents under Active, counts them and leaves them out of hidden", () => {
+  it("keeps recently stopped agents under Active, counts them, and expires old ones", () => {
+    const recentEnd = new Date(NOW_MS - 10_000).toISOString();
+    const expiredEnd = new Date(NOW_MS - RECENTLY_ENDED_MS).toISOString();
     const nodes = history.map((entry) =>
       entry.threadId === "lead-done"
-        ? { ...entry, status: "interrupted" as const }
+        ? { ...entry, status: "interrupted" as const, endedAt: recentEnd }
         : entry.threadId === "mid-done"
-          ? { ...entry, status: "cancelled" as const }
+          ? { ...entry, status: "cancelled" as const, endedAt: recentEnd }
           : entry,
     );
-    const result = view(nodes);
-    expect(keys(result.root)).toEqual(["root", "lead-live", "lead-done", "mid-done"]);
-    expect(result.root?.hidden).toBe(1);
-    expect(result.totals.stopped).toBe(2);
+    const recent = view(nodes);
+    expect(keys(recent.root)).toEqual(["root", "lead-live", "lead-done", "mid-done"]);
+    expect(recent.root?.hidden).toBe(1);
+    expect(recent.totals.stopped).toBe(2);
+
+    const expired = view(
+      nodes.map((entry) =>
+        entry.threadId === "lead-done" || entry.threadId === "mid-done"
+          ? { ...entry, endedAt: expiredEnd }
+          : entry,
+      ),
+    );
+    expect(keys(expired.root)).toEqual(["root", "lead-live"]);
+    expect(expired.root?.hidden).toBe(3);
+    expect(expired.totals.stopped).toBe(0);
   });
 
   it("keeps a done agent under Active only while its background work runs", () => {
@@ -320,95 +337,156 @@ describe("viewAgentTree", () => {
     expect(view([node("lead", "root", 1)]).root).toBeNull();
   });
 
-  describe("active plan", () => {
-    const planned = (
-      threadIds: ReadonlyArray<string | null>,
-      createdAt: string,
-      state = "active",
-    ) =>
-      activePlanScope({
-        plan: { state, createdAt },
-        nodes: threadIds.map((threadId) => ({ threadId })),
-      });
-    const nodes = [
-      node("root", null, 0),
-      node("live", "root", 1, { startedAt: "2026-01-01T00:00:50.000Z" }),
-      node("old", "root", 1, { status: "completed", startedAt: "2026-01-01T00:00:01.000Z" }),
-      node("bound", "root", 1, { status: "completed", startedAt: "2026-01-01T00:00:02.000Z" }),
-      node("bound-child", "bound", 2, {
-        status: "completed",
-        startedAt: "2026-01-01T00:00:03.000Z",
-      }),
-      node("bound-failed", "bound", 2, {
-        status: "failed",
-        startedAt: "2026-01-01T00:00:03.500Z",
-      }),
-      node("late", "root", 1, { status: "completed", startedAt: "2026-01-01T00:00:20.000Z" }),
-      node("late-cancelled", "root", 1, {
-        status: "cancelled",
-        startedAt: "2026-01-01T00:00:21.000Z",
-      }),
-    ];
-    const withPlan = (
-      plan: ReturnType<typeof activePlanScope>,
-      over: Parameters<typeof view>[1] = {},
-    ) => view(nodes, { plan, ...over });
+  describe("recently ended window", () => {
+    const endedAt = Date.parse("2026-01-01T00:05:00.000Z");
+    const iso = (ms: number) => new Date(ms).toISOString();
 
-    it("keeps the old behavior without a plan", () => {
-      expect(keys(withPlan(null).root)).toEqual(["root", "late-cancelled", "live"]);
-      expect(withPlan(null).root?.hidden).toBe(5);
-    });
+    it("keeps completed, cancelled, interrupted and failed nodes under Active for < 60s and hides them at >= 60s", () => {
+      const nodes = [
+        node("root", null, 0),
+        node("done", "root", 1, { status: "completed", endedAt: iso(endedAt) }),
+        node("cancelled", "root", 1, { status: "cancelled", endedAt: iso(endedAt) }),
+        node("interrupted", "root", 1, { status: "interrupted", endedAt: iso(endedAt) }),
+        node("failed", "root", 1, { status: "failed", endedAt: iso(endedAt) }),
+      ];
 
-    it("ignores an archived plan and preserves bindings when createdAt is malformed", () => {
-      expect(planned(["bound"], "2026-01-01T00:00:10.000Z", "archived")).toBeNull();
-      const malformed = planned(["bound"], "not a date");
-      expect(malformed).toEqual({ threadIds: new Set(["bound"]), createdAt: null });
-      expect(keys(withPlan(malformed).root)).toEqual([
+      const beforeExpiry = view(nodes, { nowMs: endedAt + RECENTLY_ENDED_MS - 1 });
+      expect(keys(beforeExpiry.root)).toEqual([
         "root",
-        "bound",
-        "bound-child",
-        "late-cancelled",
-        "live",
+        "cancelled",
+        "done",
+        "failed",
+        "interrupted",
       ]);
-      expect(activePlanScope({ plan: null, nodes: [] })).toBeNull();
-      expect(activePlanScope(null)).toBeNull();
+      expect(beforeExpiry.root?.hidden).toBe(0);
+      expect(beforeExpiry.totals).toEqual({ all: 4, active: 0, failed: 1, stopped: 2 });
+
+      const atExpiry = view(nodes, { nowMs: endedAt + RECENTLY_ENDED_MS });
+      expect(keys(atExpiry.root)).toEqual(["root"]);
+      expect(atExpiry.root?.hidden).toBe(4);
+      expect(atExpiry.totals).toEqual({ all: 4, active: 0, failed: 1, stopped: 0 });
     });
 
-    it("keeps completed agents bound to a plan node, under one, or started since the plan", () => {
-      const result = withPlan(planned(["bound", null], "2026-01-01T00:00:10.000Z"));
-      expect(keys(result.root)).toEqual([
-        "root",
-        "bound",
-        "bound-child",
-        "late",
-        "late-cancelled",
-        "live",
-      ]);
-      expect(result.root?.hidden).toBe(1);
-      expect(result.root?.children.find((child) => child.key === "bound")?.hidden).toBe(1);
-    });
+    it("falls back to startedAt only when endedAt is null, and expires ancient null-endedAt nodes", () => {
+      const recentStart = iso(endedAt - 10_000);
+      const oldStart = iso(endedAt - 120_000);
+      const nodes = [
+        node("root", null, 0),
+        node("fresh-null", "root", 1, {
+          status: "interrupted",
+          startedAt: recentStart,
+          endedAt: null,
+        }),
+        node("ancient-null", "root", 1, {
+          status: "interrupted",
+          startedAt: oldStart,
+          endedAt: null,
+        }),
+        node("bad-ended", "root", 1, {
+          status: "completed",
+          startedAt: recentStart,
+          endedAt: "not-a-date",
+        }),
+      ];
 
-    it("folds the previous plan's agents away once a newer plan replaces it", () => {
-      const next = withPlan(planned(["live"], "2026-01-01T00:00:40.000Z"));
-      expect(keys(next.root)).toEqual(["root", "late-cancelled", "live"]);
-      expect(next.root?.hidden).toBe(5);
-    });
-
-    it("leaves Failed, All and search as they were", () => {
-      const plan = planned(["bound"], "2026-01-01T00:00:10.000Z");
-      expect(keys(withPlan(plan, { filter: "failed" }).root)).toEqual([
-        "root",
-        "bound",
-        "bound-failed",
-      ]);
-      expect(keys(withPlan(plan, { filter: "all" }).root)).toHaveLength(8);
-      expect(keys(withPlan(plan, { query: "old" }).root)).toEqual(["root", "old"]);
-    });
-
-    it("pulls in the ancestors of a kept agent and counts only what stays hidden", () => {
-      const result = withPlan(planned(["bound-child"], "2026-01-01T00:01:00.000Z"));
-      expect(keys(result.root)).toEqual(["root", "bound", "bound-child", "late-cancelled", "live"]);
+      const result = view(nodes, { nowMs: endedAt });
+      expect(keys(result.root)).toEqual(["root", "fresh-null"]);
       expect(result.root?.hidden).toBe(2);
+      expect(result.totals.stopped).toBe(1);
+      expect(isRecentlyEndedTreeNode(nodes[1]!, endedAt)).toBe(true);
+      expect(isRecentlyEndedTreeNode(nodes[2]!, endedAt)).toBe(false);
+      expect(isRecentlyEndedTreeNode(nodes[3]!, endedAt)).toBe(false);
+    });
+
+    it("keeps live, attention and flagged nodes pinned in Active regardless of age", () => {
+      const ancient = iso(endedAt - 86_400_000);
+      const nodes = [
+        node("root", null, 0),
+        node("working", "root", 1, { status: "working", startedAt: ancient }),
+        node("bg", "root", 1, {
+          status: "interrupted",
+          activeBackground: 1,
+          startedAt: ancient,
+          endedAt: ancient,
+        }),
+        node("question", "root", 1, {
+          status: "completed",
+          pendingQuestion: true,
+          startedAt: ancient,
+          endedAt: ancient,
+        }),
+        node("flagged", "root", 1, {
+          status: "completed",
+          flags: [{ kind: "quiet", episode: "e1" } as never],
+          startedAt: ancient,
+          endedAt: ancient,
+        }),
+        node("old-done", "root", 1, {
+          status: "completed",
+          startedAt: ancient,
+          endedAt: ancient,
+        }),
+      ];
+
+      const result = view(nodes, { nowMs: endedAt });
+      expect(keys(result.root)).toEqual(["root", "bg", "flagged", "question", "working"]);
+      expect(result.root?.hidden).toBe(1);
+      expect(result.totals).toEqual({ all: 5, active: 2, failed: 1, stopped: 0 });
+    });
+
+    it("pulls in the ancestor chain of a recently ended child until it expires", () => {
+      const ancient = iso(endedAt - 3_600_000);
+      const nodes = [
+        node("root", null, 0),
+        node("parent-done", "root", 1, {
+          status: "completed",
+          startedAt: ancient,
+          endedAt: ancient,
+        }),
+        node("child-recent", "parent-done", 2, {
+          status: "completed",
+          startedAt: iso(endedAt - 5_000),
+          endedAt: iso(endedAt),
+        }),
+      ];
+
+      expect(keys(view(nodes, { nowMs: endedAt + 30_000 }).root)).toEqual([
+        "root",
+        "parent-done",
+        "child-recent",
+      ]);
+      const expired = view(nodes, { nowMs: endedAt + RECENTLY_ENDED_MS });
+      expect(keys(expired.root)).toEqual(["root"]);
+      expect(expired.root?.hidden).toBe(2);
+    });
+
+    it("computes the earliest non-root expiry timestamp and ignores permanently kept or expired nodes", () => {
+      const nodes = [
+        node("root", null, 0, { status: "completed", endedAt: iso(endedAt - 55_000) }),
+        node("live", "root", 1, { status: "working", startedAt: iso(endedAt - 50_000) }),
+        node("attention", "root", 1, {
+          status: "completed",
+          pendingQuestion: true,
+          endedAt: iso(endedAt - 50_000),
+        }),
+        node("flagged", "root", 1, {
+          status: "completed",
+          flags: [{ kind: "quiet", episode: "e1" } as never],
+          endedAt: iso(endedAt - 50_000),
+        }),
+        node("already-expired", "root", 1, {
+          status: "completed",
+          endedAt: iso(endedAt - RECENTLY_ENDED_MS),
+        }),
+        node("later", "root", 1, { status: "completed", endedAt: iso(endedAt - 10_000) }),
+        node("sooner", "root", 1, { status: "cancelled", endedAt: iso(endedAt - 40_000) }),
+      ];
+
+      expect(nextRecentlyEndedExpiryMs(nodes, endedAt)).toBe(endedAt - 40_000 + RECENTLY_ENDED_MS);
+      expect(nextRecentlyEndedExpiryMs(nodes, endedAt + 20_000)).toBe(
+        endedAt - 10_000 + RECENTLY_ENDED_MS,
+      );
+      expect(nextRecentlyEndedExpiryMs(nodes, endedAt + 50_000)).toBeNull();
     });
   });
 });

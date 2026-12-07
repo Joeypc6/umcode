@@ -1,9 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
-import { useAtomValue } from "@effect/atom-react";
-import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
-import * as Option from "effect/Option";
-import { AsyncResult } from "effect/reactivity";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -18,7 +14,7 @@ import {
   ZoomInIcon,
   ZoomOutIcon,
 } from "lucide-react";
-import { type PointerEvent, useRef, useState } from "react";
+import { type PointerEvent, useEffect, useRef, useState } from "react";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -37,7 +33,7 @@ import {
   layoutAgentTree,
   type PositionedAgentNode,
 } from "./agentTreeLayout";
-import { cancelAgentNow, planOpsAtomFamily, resumeMemberNow } from "./clientAtoms";
+import { cancelAgentNow, resumeMemberNow } from "./clientAtoms";
 import {
   formatRelativeTime,
   isActiveTreeNode,
@@ -50,11 +46,11 @@ import { NodeProgress } from "./NodeProgress";
 import { QuestionsFromChildrenChip, WaitingOnParentMark } from "./QuestionMarks";
 import { ROLE_TINT_COLOR, RoleGlyph } from "./roles/RoleGlyph";
 import {
-  activePlanScope,
   type AgentTreeFilter,
   type AgentViewNode,
   buildForest,
   formatTokens,
+  nextRecentlyEndedExpiryMs,
   viewAgentTree,
 } from "./tree";
 import type { TreeNode } from "./wire";
@@ -131,6 +127,7 @@ export function AgentTreeTab({
   const [resuming, setResuming] = useState<ReadonlySet<string>>(() => new Set());
   const [zoom, setZoom] = useState<"fit" | number>("fit");
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const pan = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
 
   const attachViewport = useStableCallback((node: HTMLDivElement | null) => {
@@ -147,11 +144,16 @@ export function AgentTreeTab({
   };
 
   const searching = query.trim().length > 0;
-  const planState = Option.getOrUndefined(
-    AsyncResult.value(useAtomValue(planOpsAtomFamily(threadKey(root)))),
-  );
-  const plan = activePlanScope(planState?._tag === "Ok" ? planState.data : null);
-  const view = viewAgentTree(buildForest(tree), root.threadId, { filter, query, expanded, plan });
+  const nextExpiry =
+    filter === "active" && !searching ? nextRecentlyEndedExpiryMs(tree, nowMs) : null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- schedules one timer to clear recently ended nodes once their 1-minute window expires
+  useEffect(() => {
+    if (nextExpiry === null) return;
+    const delay = Math.max(0, nextExpiry - Date.now()) + 25;
+    const timer = window.setTimeout(() => setNowMs(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [nextExpiry]);
+  const view = viewAgentTree(buildForest(tree), root.threadId, { filter, query, expanded, nowMs });
   const layout = layoutAgentTree(view.root, searching ? new Set() : collapsed);
   const liveRoot = view.root;
   const lonelyRoot = liveRoot !== null && liveRoot.children.length === 0;
@@ -279,7 +281,10 @@ export function AgentTreeTab({
                     ? "bg-secondary text-foreground"
                     : "text-muted-foreground hover:text-foreground",
                 )}
-                onClick={() => setFilter(option.id)}
+                onClick={() => {
+                  setFilter(option.id);
+                  if (option.id === "active") setNowMs(Date.now());
+                }}
               >
                 {option.id === "all"
                   ? `All (${count})`

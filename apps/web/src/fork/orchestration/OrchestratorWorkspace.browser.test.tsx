@@ -590,33 +590,62 @@ describe("OrchestratorWorkspace", () => {
     await expect.poll(() => card("worker-1")).toBeNull();
   });
 
-  it("keeps the active plan's completed agents green until a new plan folds them away", async () => {
+  it("keeps recently ended agents in Active for 1 minute, expires them automatically, and keeps expired stopped agents resumable in All", async () => {
     const rootId = nextRootId();
+    const now = Date.parse("2026-12-05T12:00:00.000Z");
+    vi.setSystemTime(new Date(now));
+    using _clock = { [Symbol.dispose]: () => vi.useRealTimers() };
     using stub = installStub(rootId);
     const id = (name: string) => `${rootId}-${name}`;
-    const done = (name: string, parent: string, startedAt: string) =>
-      treeNode(id(name), parent, 1, { title: name, status: "completed", startedAt });
+    const ago = (ms: number) => new Date(now - ms).toISOString();
     stub.tree = [
       treeNode(rootId, null, 0, { title: "Workspace Root" }),
-      treeNode(id("live"), rootId, 1, { title: "live", startedAt: "2026-01-01T00:40:00.000Z" }),
-      done("old-done", rootId, "2026-01-01T00:01:00.000Z"),
-      done("plan-lead", rootId, "2026-01-01T00:02:00.000Z"),
-      { ...done("plan-child", id("plan-lead"), "2026-01-01T00:03:00.000Z"), depth: 2 },
-      done("late-done", rootId, "2026-01-01T00:20:00.000Z"),
+      treeNode(id("live"), rootId, 1, { title: "live", startedAt: ago(120_000) }),
+      treeNode(id("recent-done"), rootId, 1, {
+        title: "recent-done",
+        status: "completed",
+        startedAt: ago(30_000),
+        endedAt: ago(10_000),
+      }),
+      treeNode(id("recent-stopped"), rootId, 1, {
+        title: "recent-stopped",
+        status: "cancelled",
+        startedAt: ago(30_000),
+        endedAt: ago(10_000),
+      }),
+      treeNode(id("expiring-done"), rootId, 1, {
+        title: "expiring-done",
+        status: "completed",
+        startedAt: ago(90_000),
+        endedAt: ago(59_750),
+      }),
+      treeNode(id("old-done"), rootId, 1, {
+        title: "old-done",
+        status: "completed",
+        startedAt: ago(300_000),
+        endedAt: ago(120_000),
+      }),
+      treeNode(id("old-stopped"), rootId, 1, {
+        title: "old-stopped",
+        status: "interrupted",
+        startedAt: ago(300_000),
+        endedAt: ago(120_000),
+      }),
     ];
-    const planOf = (planId: string, createdAt: string, threadId: string | null): PlanView => ({
+    const planCreatedAt = ago(600_000);
+    stub.plan = {
       ...emptyPlanView(),
       plan: {
-        planId,
+        planId: "plan_done",
         rootThreadId: rootId,
-        title: planId,
+        title: "plan_done",
         state: "active",
         policy: { rules: [], builtins: [] },
         policyRevision: 1,
         revision: 1,
         createdBy: "root",
-        createdAt,
-        updatedAt: createdAt,
+        createdAt: planCreatedAt,
+        updatedAt: planCreatedAt,
       },
       nodes: [
         {
@@ -630,7 +659,7 @@ describe("OrchestratorWorkspace", () => {
           consumes: [],
           launchAttemptId: null,
           launchCount: 1,
-          threadId,
+          threadId: id("old-done"),
           taskId: null,
           threadEnded: true,
           worktreeBound: false,
@@ -643,14 +672,13 @@ describe("OrchestratorWorkspace", () => {
           notesTruncated: false,
           sortKey: 1,
           revision: 1,
-          createdAt,
-          updatedAt: createdAt,
+          createdAt: planCreatedAt,
+          updatedAt: planCreatedAt,
           startedAt: null,
           finishedAt: null,
         },
       ],
-    });
-    stub.plan = planOf("plan_old", "2026-01-01T00:10:00.000Z", id("plan-lead"));
+    };
     localStorage.clear();
     await page.viewport(1440, 900);
     await using _screen = await render(workspace(rootId));
@@ -658,27 +686,32 @@ describe("OrchestratorWorkspace", () => {
     const card = (name: string) => document.querySelector(`[data-umcode-tree-node="${id(name)}"]`);
     const pill = () =>
       document.querySelector(`[data-umcode-tree-history="${rootId}"]`)?.textContent ?? null;
-    await expect.poll(() => card("late-done")).not.toBeNull();
-    expect(card("plan-lead")).not.toBeNull();
-    expect(card("plan-child")).not.toBeNull();
-    expect(card("old-done")).toBeNull();
-    expect(pill()).toBe("+1 done");
-    for (const name of ["plan-lead", "plan-child", "late-done"]) {
-      expect(card(name)?.getAttribute("data-status")).toBe("completed");
-      expect(card(name)?.querySelector("[data-umcode-tree-status]")?.textContent).toBe("Done");
-      expect(card(name)?.className).toContain("border-success");
-    }
 
-    stub.plan = planOf("plan_new", "2026-01-01T00:30:00.000Z", id("live"));
-    stub.pushPlanChanged();
-    await expect.poll(() => card("late-done")).toBeNull();
-    expect(card("plan-lead")).toBeNull();
-    expect(card("plan-child")).toBeNull();
+    await expect.poll(() => card("recent-done")).not.toBeNull();
     expect(card("live")).not.toBeNull();
-    expect(pill()).toBe("+4 done");
+    expect(card("recent-stopped")).not.toBeNull();
+    expect(card("old-done")).toBeNull();
+    expect(card("old-stopped")).toBeNull();
+    expect(card("recent-done")?.getAttribute("data-status")).toBe("completed");
+    expect(card("recent-done")?.querySelector("[data-umcode-tree-status]")?.textContent).toBe(
+      "Done",
+    );
+    expect(card("recent-done")?.className).toContain("border-success");
+    await expect.element(page.getByRole("button", { name: "Resume recent-stopped" })).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Active 2" }))
+      .toHaveAttribute("aria-pressed", "true");
 
-    await userEvent.click(page.getByRole("button", { name: "All (5)" }));
-    await expect.poll(() => card("plan-child")).not.toBeNull();
+    vi.setSystemTime(new Date(now + 1_000));
+    await expect.poll(() => card("expiring-done")).toBeNull();
+    expect(card("recent-done")).not.toBeNull();
+    expect(card("recent-stopped")).not.toBeNull();
+    expect(pill()).toBe("+3 done");
+
+    await userEvent.click(page.getByRole("button", { name: "All (6)" }));
+    await expect.poll(() => card("old-stopped")).not.toBeNull();
+    expect(card("old-done")).not.toBeNull();
+    await expect.element(page.getByRole("button", { name: "Resume old-stopped" })).toBeVisible();
   });
 
   it("searches under a collapsed ancestor without losing the saved collapse", async () => {
@@ -1059,6 +1092,9 @@ describe("OrchestratorWorkspace", () => {
 
   it("shows exactly one of Stop or Resume on every live or stopped card", async () => {
     const rootId = nextRootId();
+    const now = Date.parse("2026-12-05T12:00:00.000Z");
+    vi.setSystemTime(new Date(now));
+    using _clock = { [Symbol.dispose]: () => vi.useRealTimers() };
     using stub = installStub(rootId);
     stub.tree = [
       treeNode(rootId, null, 0, { title: "Workspace Root", status: "idle", activeBackground: 2 }),
@@ -1077,6 +1113,7 @@ describe("OrchestratorWorkspace", () => {
         title: "Lead Three",
         status: "cancelled",
         taskId: "task-lead-3",
+        endedAt: new Date(now - 5_000).toISOString(),
       }),
     ];
     localStorage.clear();
@@ -1110,10 +1147,13 @@ describe("OrchestratorWorkspace", () => {
 
   it("resumes a stopped child, toasts a 409 message and keeps Resume usable", async () => {
     const rootId = nextRootId();
+    const now = Date.parse("2026-12-05T12:00:00.000Z");
+    vi.setSystemTime(new Date(now));
+    using _clock = { [Symbol.dispose]: () => vi.useRealTimers() };
     using stub = installStub(rootId);
     stub.tree = stub.tree.map((entry) =>
       (entry as { threadId: string }).threadId === `${rootId}-lead-1`
-        ? { ...entry, status: "interrupted" }
+        ? { ...entry, status: "interrupted", endedAt: new Date(now - 5_000).toISOString() }
         : entry,
     );
     stub.resumeReply = {
