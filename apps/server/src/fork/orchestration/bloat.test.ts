@@ -42,22 +42,26 @@ const setup = (over: Partial<Parameters<typeof member>[3]> = {}) =>
   });
 
 interface Observed {
+  readonly threadId?: string;
   readonly context?: string;
+  readonly runId?: string;
   readonly items?: number;
   readonly tokens?: number | null;
   readonly idle?: boolean;
 }
 
 const observe = (world: Phase3World, seen: Observed) => {
+  const threadId = seen.threadId ?? WORKER;
   const context = seen.context ?? "ctx-1";
   const over = {
     activeProviderThreadId: context as never,
     itemCount: seen.items ?? 0,
+    ...(seen.runId === undefined ? {} : { activeRunId: seen.runId as never }),
   };
-  if (seen.idle === true) world.idle(WORKER, over);
-  else world.working(WORKER, over);
-  if (seen.tokens === undefined || seen.tokens === null) world.providerTurns.delete(WORKER);
-  else world.providerTurns.set(WORKER, [{ tokenUsage: { usedTokens: seen.tokens } }]);
+  if (seen.idle === true) world.idle(threadId, over);
+  else world.working(threadId, over);
+  if (seen.tokens === undefined || seen.tokens === null) world.providerTurns.delete(threadId);
+  else world.providerTurns.set(threadId, [{ tokenUsage: { usedTokens: seen.tokens } }]);
 };
 
 const latest = Effect.gen(function* () {
@@ -73,7 +77,14 @@ const openBloat = Effect.gen(function* () {
 const baseline = Effect.gen(function* () {
   const store = yield* OrchStore;
   const raw = yield* store.getMeta(`bloat_ctx:${WORKER}`);
-  return raw === null ? null : (JSON.parse(raw) as { context: string; baseItemCount: number });
+  return raw === null
+    ? null
+    : (JSON.parse(raw) as {
+        context: string;
+        runId: string | null;
+        baseItemCount: number;
+        baseTokens: number;
+      });
 });
 
 const bloatNotes = (world: Phase3World) =>
@@ -300,7 +311,12 @@ it.effect("a new context counts items from its own start and fires b2 150 items 
     yield* quietPass();
     observe(world, { context: "ctx-2", items: 401 });
     yield* quietPass();
-    expect(yield* baseline).toEqual({ context: "ctx-2", baseItemCount: 401 });
+    expect(yield* baseline).toEqual({
+      context: "ctx-2",
+      runId: `run:${WORKER}`,
+      baseItemCount: 401,
+      baseTokens: 0,
+    });
     expect(yield* openBloat).toEqual([]);
     observe(world, { context: "ctx-2", items: 401 + 149 });
     yield* quietPass();
@@ -324,7 +340,12 @@ it.effect("a fresh context before any flag takes its starting item count as the 
     yield* quietPass();
     observe(world, { context: "ctx-2", items: 500 });
     yield* quietPass();
-    expect(yield* baseline).toEqual({ context: "ctx-2", baseItemCount: 500 });
+    expect(yield* baseline).toEqual({
+      context: "ctx-2",
+      runId: `run:${WORKER}`,
+      baseItemCount: 500,
+      baseTokens: 0,
+    });
     expect(yield* latest).toBeNull();
     observe(world, { context: "ctx-2", items: 649 });
     yield* quietPass();
@@ -351,20 +372,20 @@ it.effect("a context change while idle lets the sweep clear the prior-context op
 });
 
 it.effect(
-  "an idle pass keeps the open flag and a later run in the same context adds no note",
+  "an idle pass keeps the open flag and a quiet later run in the same context clears it without adding a note",
   () => {
     const world = new Phase3World().idle(ROOT).working(WORKER);
     return Effect.gen(function* () {
       yield* setup();
-      observe(world, { tokens: 260_000 });
+      observe(world, { runId: "run-1", tokens: 260_000 });
       yield* quietPass();
       observe(world, { tokens: 260_000, idle: true });
       yield* quietPass();
       expect(yield* openBloat).toHaveLength(1);
-      observe(world, { tokens: 261_000 });
+      observe(world, { runId: "run-2", tokens: 261_000 });
       yield* quietPass();
-      expect(yield* openBloat).toHaveLength(1);
-      expect((yield* latest)?.episode).toBe("b1");
+      expect(yield* openBloat).toEqual([]);
+      expect(yield* latest).toMatchObject({ episode: "b1", detail: { recovered: true } });
       expect(bloatNotes(world)).toHaveLength(1);
     }).pipe(provide(world));
   },
@@ -401,7 +422,12 @@ it.effect("a transient shell read failure preserves the flag and the baseline", 
     yield* quietPass();
     expect(world.shellFailOnce.size).toBe(0);
     expect(yield* openBloat).toHaveLength(1);
-    expect(yield* baseline).toEqual({ context: "ctx-1", baseItemCount: 0 });
+    expect(yield* baseline).toEqual({
+      context: "ctx-1",
+      runId: `run:${WORKER}`,
+      baseItemCount: 0,
+      baseTokens: 0,
+    });
     expect(bloatNotes(world)).toHaveLength(1);
   }).pipe(provide(world));
 });
@@ -446,7 +472,12 @@ it.effect(
       observe(world, { tokens: 260_000, items: 30 });
       yield* quietPass();
       const original = yield* baseline;
-      expect(original).toEqual({ context: "ctx-1", baseItemCount: 0 });
+      expect(original).toEqual({
+        context: "ctx-1",
+        runId: `run:${WORKER}`,
+        baseItemCount: 0,
+        baseTokens: 0,
+      });
       const asLead = yield* store.putRole({ ...write, canDelegate: true }, created.revision);
       yield* quietPass();
       expect(yield* openBloat).toEqual([]);
@@ -513,4 +544,201 @@ it("formats metrics and leaf eligibility without any store", () => {
   const mode = { maxDepth: 3, unassignedCanDelegate: false } as never;
   const worker = { kind: "subagent", depth: 1, roleSlug: null } as never;
   expect(isLeafWorker(worker, mode, new Map())).toBe(true);
+});
+
+it.effect(
+  "a persistent reviewer finishing round 1 at 380k tokens and 160 items does not false-alarm in round 2",
+  () => {
+    const world = new Phase3World().idle(ROOT).idle(WORKER);
+    return Effect.gen(function* () {
+      yield* setup(identity("reviewer"));
+      observe(world, { tokens: 380_000, items: 160, idle: true });
+      yield* quietPass();
+      expect(yield* baseline).toEqual({
+        context: "ctx-1",
+        runId: null,
+        baseItemCount: 160,
+        baseTokens: 380_000,
+      });
+      expect(bloatNotes(world)).toEqual([]);
+
+      // Round 2 launches on the same provider thread: stale 380k/160 must not alarm.
+      observe(world, { runId: "run-2", tokens: 380_000, items: 160 });
+      yield* quietPass();
+      expect(yield* latest).toBeNull();
+      expect(bloatNotes(world)).toEqual([]);
+
+      // Normal round 2 (+30k tokens, +20 items) stays quiet.
+      observe(world, { runId: "run-2", tokens: 410_000, items: 180 });
+      yield* quietPass();
+      expect(yield* latest).toBeNull();
+      expect(bloatNotes(world)).toEqual([]);
+
+      // Back-to-back round 3 without an idle pass snapshots round 3's start and stays quiet.
+      observe(world, { runId: "run-3", tokens: 415_000, items: 185 });
+      yield* quietPass();
+      expect(yield* baseline).toEqual({
+        context: "ctx-1",
+        runId: "run-3",
+        baseItemCount: 185,
+        baseTokens: 415_000,
+      });
+      expect(yield* latest).toBeNull();
+      expect(bloatNotes(world)).toEqual([]);
+    }).pipe(provide(world));
+  },
+);
+
+it.effect(
+  "a persistent reviewer whose round 2 genuinely runs heavy fires with the current-run delta",
+  () => {
+    const world = new Phase3World().idle(ROOT).working(WORKER);
+    return Effect.gen(function* () {
+      yield* setup(identity("reviewer"));
+      // Round 1 bloats and raises b1.
+      observe(world, { runId: "run-1", tokens: 380_000, items: 160 });
+      yield* quietPass();
+      expect(yield* latest).toMatchObject({ episode: "b1", clearedAt: null });
+      expect(bloatNotes(world)).toHaveLength(1);
+
+      // Round 1 ends idle; no delayed note is sent.
+      observe(world, { tokens: 380_000, items: 160, idle: true });
+      yield* quietPass();
+      expect(bloatNotes(world)).toHaveLength(1);
+
+      // Round 2 starts light (+10k tokens, +5 items), clearing b1 as recovered.
+      observe(world, { runId: "run-2", tokens: 390_000, items: 165 });
+      yield* quietPass();
+      expect(yield* openBloat).toEqual([]);
+      expect(bloatNotes(world)).toHaveLength(1);
+
+      // Round 2 then burns +250k tokens inside round 2 -> raises b2 with current-run delta.
+      observe(world, { runId: "run-2", tokens: 630_000, items: 195 });
+      yield* quietPass();
+      expect(yield* latest).toMatchObject({
+        episode: "b2",
+        clearedAt: null,
+        detail: {
+          tokens: 250_000,
+          items: 35,
+          context: "ctx-1",
+          message: "250k tokens · 35 items",
+        },
+      });
+      expect(bloatNotes(world)).toHaveLength(2);
+
+      // Round 2 ends idle, then round 3 immediately runs +150 items before the first tick -> raises b3.
+      observe(world, { tokens: 630_000, items: 195, idle: true });
+      yield* quietPass();
+      observe(world, { runId: "run-3", tokens: 650_000, items: 345 });
+      yield* quietPass();
+      expect(yield* latest).toMatchObject({
+        episode: "b3",
+        clearedAt: null,
+        detail: {
+          tokens: 20_000,
+          items: 150,
+          context: "ctx-1",
+          message: "20k tokens · 150 items",
+        },
+      });
+      expect(bloatNotes(world)).toHaveLength(3);
+    }).pipe(provide(world));
+  },
+);
+
+it.effect(
+  "four persistent reviewers starting new rounds simultaneously produce zero wakeups",
+  () => {
+    const reviewers = ["thread:rev-1", "thread:rev-2", "thread:rev-3", "thread:rev-4"] as const;
+    const world = new Phase3World().idle(ROOT);
+    return Effect.gen(function* () {
+      resetWatchdogForTests();
+      resetLiveRolesForTests();
+      for (const [idx, threadId] of reviewers.entries()) {
+        yield* member(threadId, ROOT, ROOT, {
+          taskId: `task-rev-${idx + 1}`,
+          ...identity("reviewer"),
+        });
+        noteActivity(threadId, 1);
+        observe(world, {
+          threadId,
+          context: `ctx-rev-${idx + 1}`,
+          tokens: 347_000 + idx * 25_000,
+          items: 160 + idx * 15,
+          idle: true,
+        });
+      }
+      yield* quietPass();
+      expect(bloatNotes(world)).toEqual([]);
+
+      for (const [idx, threadId] of reviewers.entries()) {
+        observe(world, {
+          threadId,
+          context: `ctx-rev-${idx + 1}`,
+          runId: `run-13-${idx + 1}`,
+          tokens: 347_000 + idx * 25_000 + 28_000,
+          items: 160 + idx * 15 + 18,
+        });
+      }
+      yield* quietPass();
+      expect(bloatNotes(world)).toEqual([]);
+    }).pipe(provide(world));
+  },
+);
+
+it.effect(
+  "legacy bloat_ctx JSON without runId or baseTokens upgrades without double-alerting",
+  () => {
+    const world = new Phase3World().idle(ROOT).working(WORKER);
+    return Effect.gen(function* () {
+      const store = yield* OrchStore;
+      yield* setup();
+      yield* store.setMeta(
+        `bloat_ctx:${WORKER}`,
+        JSON.stringify({ context: "ctx-1", baseItemCount: 0 }),
+      );
+      yield* store.todos.raiseFlag({
+        threadId: WORKER,
+        kind: KIND,
+        episode: "b1",
+        detail: { tokens: 260_000, items: 10, context: "ctx-1", message: "260k tokens · 10 items" },
+      });
+      observe(world, { runId: "run-legacy", tokens: 270_000, items: 15 });
+      yield* quietPass();
+      expect(yield* baseline).toEqual({
+        context: "ctx-1",
+        runId: "run-legacy",
+        baseItemCount: 0,
+        baseTokens: 0,
+      });
+      expect((yield* latest)?.episode).toBe("b1");
+      expect(bloatNotes(world)).toEqual([]);
+    }).pipe(provide(world));
+  },
+);
+
+it.effect("mid-run compaction lowers baseTokens so subsequent +250k growth still fires", () => {
+  const world = new Phase3World().idle(ROOT).idle(WORKER);
+  return Effect.gen(function* () {
+    yield* setup(identity("reviewer"));
+    observe(world, { tokens: 380_000, items: 160, idle: true });
+    yield* quietPass();
+    observe(world, { runId: "run-2", tokens: 60_000, items: 165 });
+    yield* quietPass();
+    expect(yield* baseline).toEqual({
+      context: "ctx-1",
+      runId: "run-2",
+      baseItemCount: 160,
+      baseTokens: 60_000,
+    });
+    expect(bloatNotes(world)).toEqual([]);
+    observe(world, { runId: "run-2", tokens: 310_000, items: 180 });
+    yield* quietPass();
+    expect(yield* latest).toMatchObject({
+      episode: "b1",
+      detail: { tokens: 250_000, items: 20, message: "250k tokens · 20 items" },
+    });
+    expect(bloatNotes(world)).toHaveLength(1);
+  }).pipe(provide(world));
 });

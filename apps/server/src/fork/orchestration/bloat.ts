@@ -1,5 +1,6 @@
 import { ThreadId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { linkOf } from "./context.ts";
@@ -53,50 +54,136 @@ export const bloatNoteText = (input: {
   return `[Umcode watchdog] ${input.link} is running heavy (${input.metric}) and is still working. Consider steering it to wrap up, splitting the remaining work into a new task, or stopping it${stop}. No action is needed if this is expected.`;
 };
 
-interface Baseline {
-  readonly context: string;
-  readonly baseItemCount: number;
+const BaselineSchema = Schema.Struct({
+  context: Schema.String,
+  runId: Schema.NullOr(Schema.String),
+  baseItemCount: Schema.Number,
+  baseTokens: Schema.Number,
+});
+type Baseline = typeof BaselineSchema.Type;
+const encodeBaseline = Schema.encodeSync(Schema.fromJsonString(BaselineSchema));
+
+interface ParsedBaseline extends Baseline {
+  readonly legacy?: boolean;
 }
 
-const parseCtx = (value: string | null): Baseline | null => {
+const parseCtx = (value: string | null): ParsedBaseline | null => {
   if (value === null) return null;
   try {
     const parsed: unknown = JSON.parse(value);
     if (typeof parsed !== "object" || parsed === null) return null;
-    const { context, baseItemCount } = parsed as Record<string, unknown>;
-    const base = num(baseItemCount);
-    return typeof context === "string" && base !== undefined && base >= 0
-      ? { context, baseItemCount: base }
+    const { context, runId, baseItemCount, baseTokens } = parsed as Record<string, unknown>;
+    const items = num(baseItemCount);
+    const tokens = baseTokens === undefined ? 0 : num(baseTokens);
+    const legacy = runId === undefined;
+    const run = legacy || runId === null ? null : typeof runId === "string" ? runId : undefined;
+    return typeof context === "string" &&
+      run !== undefined &&
+      items !== undefined &&
+      items >= 0 &&
+      tokens !== undefined &&
+      tokens >= 0
+      ? {
+          context,
+          runId: run,
+          baseItemCount: items,
+          baseTokens: tokens,
+          ...(legacy ? { legacy: true } : {}),
+        }
       : null;
   } catch {
     return null;
   }
 };
 
+const sameBaseline = (a: ParsedBaseline, b: Baseline): boolean =>
+  a.legacy !== true &&
+  a.context === b.context &&
+  a.runId === b.runId &&
+  a.baseItemCount === b.baseItemCount &&
+  a.baseTokens === b.baseTokens;
+
+const nextBaseline = (
+  prev: ParsedBaseline | null,
+  context: string,
+  runId: string | null,
+  itemCount: number,
+  currentTokens: number | null,
+): { readonly next: Baseline; readonly runChanged: boolean } => {
+  if (prev === null) {
+    // First tick: idle snapshots resting state; running starts at 0 so a fresh runaway is caught.
+    return {
+      next: {
+        context,
+        runId,
+        baseItemCount: runId === null ? itemCount : 0,
+        baseTokens: runId === null ? (currentTokens ?? 0) : 0,
+      },
+      runChanged: false,
+    };
+  }
+  if (prev.context !== context) {
+    return {
+      next: { context, runId, baseItemCount: itemCount, baseTokens: currentTokens ?? 0 },
+      runChanged: true,
+    };
+  }
+  if (runId === null) {
+    return {
+      next: { context, runId: null, baseItemCount: itemCount, baseTokens: currentTokens ?? 0 },
+      runChanged: false,
+    };
+  }
+  if (prev.runId === null) {
+    return {
+      next: {
+        context,
+        runId,
+        baseItemCount: Math.min(prev.baseItemCount, itemCount),
+        baseTokens:
+          currentTokens === null ? prev.baseTokens : Math.min(prev.baseTokens, currentTokens),
+      },
+      runChanged: prev.legacy !== true,
+    };
+  }
+  if (prev.runId !== runId) {
+    return {
+      next: { context, runId, baseItemCount: itemCount, baseTokens: currentTokens ?? 0 },
+      runChanged: true,
+    };
+  }
+  return {
+    next: {
+      context,
+      runId,
+      baseItemCount: Math.min(prev.baseItemCount, itemCount),
+      baseTokens:
+        currentTokens === null ? prev.baseTokens : Math.min(prev.baseTokens, currentTokens),
+    },
+    runChanged: false,
+  };
+};
+
 const syncBaseline = Effect.fn("OrchBloat.syncBaseline")(function* (
   threadId: string,
   shell: OrchestrationV2ThreadShell,
+  currentTokens: number | null,
 ) {
   const store = yield* OrchStore;
   const context = shell.activeProviderThreadId ?? "none";
   const key = `${CTX_PREFIX}${threadId}`;
   const prev = parseCtx(yield* store.getMeta(key));
-  const write = (base: number) =>
-    store.setMeta(key, JSON.stringify({ context, baseItemCount: base }));
-  if (prev === null) {
-    yield* write(0);
-    return { context, base: 0 };
+  const { next, runChanged } = nextBaseline(
+    prev,
+    context,
+    shell.activeRunId,
+    Math.max(0, shell.itemCount),
+    currentTokens,
+  );
+  if (prev === null || !sameBaseline(prev, next)) {
+    yield* store.setMeta(key, encodeBaseline(next));
   }
-  if (prev.context !== context) {
-    const base = Math.max(0, shell.itemCount);
-    yield* write(base);
-    return { context, base };
-  }
-  if (shell.itemCount < prev.baseItemCount) {
-    yield* write(shell.itemCount);
-    return { context, base: shell.itemCount };
-  }
-  return { context, base: prev.baseItemCount };
+  return { ...next, runChanged };
 });
 
 export interface BloatResult {
@@ -113,25 +200,30 @@ export const evaluateBloat = Effect.fn("OrchBloat.evaluate")(function* (member: 
   if (shell === null || shell.deletedAt !== null) {
     return { raised: false, keepContext: null, deleted: true } satisfies BloatResult;
   }
-  const { context, base } = yield* syncBaseline(id, shell);
-  if (shell.activeRunId === null) {
-    return { raised: false, keepContext: context, deleted: false } satisfies BloatResult;
-  }
-  const tokens =
+  const currentTokens =
     shell.activeProviderThreadId === null
       ? null
       : ((yield* threads.getThreadRecords(ThreadId.make(id), ["providerTurns"], {
           providerTurnThreadIds: [shell.activeProviderThreadId],
           latestProviderTurnUsageOnly: true,
         })).providerTurns[0]?.tokenUsage?.usedTokens ?? null);
-  const items = Math.max(0, shell.itemCount - base);
+  const { context, baseItemCount, baseTokens, runChanged } = yield* syncBaseline(
+    id,
+    shell,
+    currentTokens,
+  );
+  if (shell.activeRunId === null) {
+    return { raised: false, keepContext: context, deleted: false } satisfies BloatResult;
+  }
+  const tokens = currentTokens === null ? null : Math.max(0, currentTokens - baseTokens);
+  const items = Math.max(0, shell.itemCount - baseItemCount);
   const over = (tokens !== null && tokens >= BLOAT_TOKENS) || items >= BLOAT_ITEMS;
   const metric = bloatMetricText({ tokens, items });
   const outcome = yield* store.transaction(
     Effect.gen(function* () {
       const found = yield* store.todos.latestFlag(id, "worker_bloat");
       const same = found !== null && found.detail.context === context ? found : null;
-      const armed = same === null || same.detail.recovered === true;
+      const armed = same === null || same.detail.recovered === true || runChanged;
       if (over) {
         if (!armed) return { row: null, changed: false };
         const episode = `b${(found === null ? 0 : parseBloatSeq(found.episode)) + 1}`;
