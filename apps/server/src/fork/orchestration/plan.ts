@@ -1,4 +1,4 @@
-import { CommandId, MessageId, NodeId, ThreadId, type ProjectId } from "@t3tools/contracts";
+import { CommandId, MessageId, ThreadId, type ProjectId } from "@t3tools/contracts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -21,8 +21,8 @@ import { linkOf } from "./context.ts";
 import { MEMBER_TASK_LIMIT } from "./instructions.ts";
 import type { PlanMetadataUpdate } from "./membership.ts";
 import {
+  assessExplicitPlanReviewer,
   decidePlanReuse,
-  isReviewRole,
   PLAN_REUSE_PREFIX,
   planCrossNodeHeader,
   planRecheckHeader,
@@ -199,83 +199,6 @@ const canDelegatePlanNode = (node: PlanNodeRow): boolean =>
   node.kind === "build" ||
   node.kind === "seam" ||
   (node.kind === "lane" && node.allowEmpty);
-
-const isAdoptableReviewerRole = (roleSlug: string | null): boolean =>
-  roleSlug === null ||
-  roleSlug === "reviewer" ||
-  roleSlug === "spec-reviewer" ||
-  roleSlug === "review" ||
-  isReviewRole(roleSlug);
-
-const validateExplicitReviewerThread = Effect.fn("OrchPlan.validateExplicitReviewerThread")(
-  function* (rootThreadId: string, reviewerThreadId: string) {
-    const store = yield* OrchStore;
-    const threads = yield* ThreadManagementService.ThreadManagementService;
-    const member =
-      reviewerThreadId === rootThreadId ? null : yield* store.getMember(reviewerThreadId);
-    if (
-      member === null ||
-      member.deletedAt !== null ||
-      member.rootThreadId !== rootThreadId ||
-      member.kind !== "subagent" ||
-      !isAdoptableReviewerRole(member.roleSlug)
-    ) {
-      return yield* failInvalid(
-        `reviewerThreadId ${reviewerThreadId} is not a live reviewer in this tree.`,
-      );
-    }
-    if (member.reservationId !== null) {
-      const reservation = yield* store.getReservation(member.reservationId);
-      if (reservation?.kind === "remote_delegate") {
-        return yield* failInvalid(
-          `reviewerThreadId ${reviewerThreadId} runs remotely and cannot be adopted.`,
-        );
-      }
-    }
-    const shell = yield* threads
-      .getThreadShell(ThreadId.make(reviewerThreadId))
-      .pipe(Effect.orElseSucceed(() => null));
-    if (shell === null || shell === undefined || shell.deletedAt != null) {
-      return yield* failInvalid(
-        `reviewerThreadId ${reviewerThreadId} is not a live reviewer in this tree (thread is deleted).`,
-      );
-    }
-    if (shell.archivedAt != null) {
-      return yield* failInvalid(
-        `reviewerThreadId ${reviewerThreadId} is archived and cannot be adopted.`,
-      );
-    }
-    const subagents =
-      member.taskId === null
-        ? []
-        : yield* threads
-            .getThreadRecords(ThreadId.make(member.parentThreadId), ["subagents"], {
-              subagentIds: [NodeId.make(member.taskId)],
-            })
-            .pipe(
-              Effect.map((records) => records.subagents),
-              Effect.orElseSucceed(() => []),
-            );
-    const task =
-      member.taskId === null
-        ? undefined
-        : subagents.find((candidate) => candidate.id === member.taskId);
-    if (task?.remoteChild !== undefined) {
-      return yield* failInvalid(
-        `reviewerThreadId ${reviewerThreadId} runs remotely and cannot be adopted.`,
-      );
-    }
-    if (
-      task?.status === "cancelled" ||
-      shell.status === "cancelled" ||
-      shell.status === "rolled_back"
-    ) {
-      return yield* failInvalid(
-        `reviewerThreadId ${reviewerThreadId} was cancelled and cannot be adopted.`,
-      );
-    }
-  },
-);
 
 const reuseTargetOf = (node: PlanNodeRow): string | null =>
   node.reuseThreadId ??
@@ -2027,6 +1950,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
   let checkedAttemptId = prelim.node.launchAttemptId;
   let checkedEpoch = prelim.node.dispatchEpoch;
   let checkedThreadId = prelim.node.threadId;
+  let checkedRevision = args.expectedRevision;
 
   // External checks (quiescence, recovery, manual bind worktree, explicit baseRef) run outside the plan lock.
   let manualBindInfo: {
@@ -2207,12 +2131,17 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
             checkedAttemptId = released.launchAttemptId;
             checkedEpoch = released.dispatchEpoch;
             checkedThreadId = released.threadId;
+            if (checkedRevision !== undefined) checkedRevision = released.revision;
           }
         }
       }
       if (recovered.outcome === "bound" || recovered.outcome === "already_bound") {
         yield* requireQuiescent(recovered.threadId);
         checkedThreadId = recovered.threadId;
+        if (recovered.outcome === "bound" && checkedRevision !== undefined) {
+          const rebound = yield* store.plans.getNode(prelim.plan.planId, args.nodeId);
+          if (rebound !== null) checkedRevision = rebound.revision;
+        }
       }
     } else if (prelim.node.threadId !== null) {
       yield* requireQuiescent(prelim.node.threadId);
@@ -2244,7 +2173,7 @@ export const updatePlanNode = Effect.fn("OrchPlan.updatePlanNode")(function* (
         if (node === null || node === undefined) {
           return yield* failNotFound(`Node "${args.nodeId}" not found.`);
         }
-        if (args.expectedRevision !== undefined && node.revision !== args.expectedRevision) {
+        if (checkedRevision !== undefined && node.revision !== checkedRevision) {
           return yield* failStale("Node changed since you read it.", {
             currentRevision: node.revision,
           });
@@ -4623,7 +4552,13 @@ export const launchPlanNode = Effect.fn("OrchPlan.launchPlanNode")(function* <
     });
     if (busy !== null) return yield* failInvalid(busy);
     if (args.reviewerThreadId !== undefined) {
-      yield* validateExplicitReviewerThread(args.rootThreadId, args.reviewerThreadId);
+      const adoptionError = yield* assessExplicitPlanReviewer({
+        rootThreadId: args.rootThreadId,
+        threadId: args.reviewerThreadId,
+        isolation: reuseIsolation,
+        workspace: workspace?.path,
+      });
+      if (adoptionError !== null) return yield* failInvalid(adoptionError);
       if (args.freshReview !== true) {
         decision = { _tag: "Reuse", threadId: args.reviewerThreadId };
       }

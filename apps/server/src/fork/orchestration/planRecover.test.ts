@@ -2204,4 +2204,46 @@ describe("plan review gate on launch", () => {
       }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, vcsLayer)));
     },
   );
+
+  it.effect(
+    "preserves expectedRevision when running -> blocked recovers and releases a dead unbound claim",
+    () => {
+      resetPlanRuntimeForTests();
+      const world = new Phase3World().idle(ROOT);
+      const receipts = new FakeReceiptStore();
+      return Effect.gen(function* () {
+        const store = yield* OrchStore;
+        const view = yield* initPlan({
+          rootThreadId: ROOT,
+          callerId: ROOT,
+          title: "Dead Claim Block",
+          nodes: [{ nodeId: "dead-claim-rev", title: "Dead Claim Review", kind: "review" }],
+        });
+        const planId = view.plan!.planId;
+        const cmdId = delegateRequestKey(
+          planDelegateNamespace(planId, "dead-claim-rev"),
+          "r-blk",
+          false,
+        );
+        const claimed = yield* store.plans.claimNode(planId, "dead-claim-rev", {
+          launchAttemptId: "la_dead_block",
+          dispatchCommandId: cmdId,
+          clientRequestAlias: null,
+          claimRootHead: null,
+        });
+        expect(claimed?.status).toBe("running");
+
+        const blocked = yield* updatePlanNode({
+          rootThreadId: ROOT,
+          planId,
+          nodeId: "dead-claim-rev",
+          status: "blocked",
+          notes: "Blocked after dead claim recovery",
+          expectedRevision: claimed!.revision,
+        });
+        expect(blocked.node.status).toBe("blocked");
+        expect(blocked.node.notes).toBe("Blocked after dead claim recovery");
+      }).pipe(Effect.provide(env(world, receipts)));
+    },
+  );
 });

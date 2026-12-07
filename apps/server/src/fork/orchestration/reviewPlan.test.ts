@@ -1176,15 +1176,14 @@ describe("t3_orch_delegate reviewerThreadId", () => {
           reused: { previousThreadId: preUmcode, round: 1 },
         });
 
-        // Waiting spec-reviewer thread and depth-2 role:null descendant are also adoptable.
+        // Waiting reviewer thread, depth-2 descendant, and different-checkout reviewer are rejected before sending.
         const adoptedWait = yield* callDelegate({
           role: "reviewer",
           planNodeId: "rv-wait",
           task: "Review waiting.",
           reviewerThreadId: waitingRev,
         });
-        expect(adoptedWait.isFailure).toBe(false);
-        expect(adoptedWait.result).toMatchObject({ childThreadId: waitingRev });
+        expect(failureOf(adoptedWait)).toContain("still active (waiting)");
 
         const adoptedDepth2 = yield* callDelegate({
           role: "reviewer",
@@ -1192,8 +1191,30 @@ describe("t3_orch_delegate reviewerThreadId", () => {
           task: "Review depth-2.",
           reviewerThreadId: depth2Rev,
         });
-        expect(adoptedDepth2.isFailure).toBe(false);
-        expect(adoptedDepth2.result).toMatchObject({ childThreadId: depth2Rev });
+        expect(failureOf(adoptedDepth2)).toContain("is not a live reviewer in this tree");
+
+        const wrongCheckoutRev = "thread:rp-wrong-checkout";
+        world
+          .idle(wrongCheckoutRev, { projectId: PROJECT_ID, worktreePath: "/wt/other" } as never)
+          .task(ROOT, {
+            id: "task-wrong-co",
+            childThreadId: wrongCheckoutRev,
+            status: "completed",
+          });
+        yield* member(wrongCheckoutRev, ROOT, ROOT, {
+          roleSlug: null,
+          roleSource: null,
+          taskId: "task-wrong-co",
+        });
+        const adoptedWrongCheckout = yield* callDelegate({
+          role: "reviewer",
+          planNodeId: "rv-d2",
+          task: "Review wrong checkout.",
+          reviewerThreadId: wrongCheckoutRev,
+        });
+        expect(failureOf(adoptedWrongCheckout)).toContain("different checkout");
+        // No extra messages were sent for the three rejected adoptions.
+        expect(sent).toHaveLength(2);
       }).pipe(Effect.provide(layer));
     },
   );
