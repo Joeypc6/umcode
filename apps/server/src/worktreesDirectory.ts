@@ -44,12 +44,33 @@ export function managedWorktreesDirectories(
   return [...directories];
 }
 
+/** The default, current, and previous worktree folders, read from the settings on each run. */
+export const makeReadManagedWorktreesDirectories = Effect.gen(function* () {
+  const path = yield* Path.Path;
+  const serverConfig = yield* ServerConfig.ServerConfig;
+  const serverSettings = yield* ServerSettings.ServerSettingsService;
+
+  return Effect.gen(function* () {
+    const settings = yield* serverSettings.getSettings.pipe(
+      Effect.orElseSucceed(() => ({
+        worktreesDirectory: "",
+        previousWorktreesDirectories: [],
+      })),
+    );
+    return managedWorktreesDirectories(
+      settings,
+      serverConfig.worktreesDir,
+      path,
+      yield* HostProcess.HomeDirectory,
+    );
+  });
+});
+
 // Client paths/branches are untrusted; recreate only real paths matching managed-folder/repo/branch.
 export const makeIsManagedWorktreePath = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const serverConfig = yield* ServerConfig.ServerConfig;
-  const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const readManagedWorktreesDirectories = yield* makeReadManagedWorktreesDirectories;
 
   // Match Git's symlink-following location: nearest real ancestor plus missing path components.
   const realLocation = (target: string): Effect.Effect<string> =>
@@ -67,21 +88,7 @@ export const makeIsManagedWorktreePath = Effect.gen(function* () {
     if (!path.isAbsolute(worktreePath)) return false;
     // Require normalized paths; Git and realPath disagree on .. after symlink traversal.
     if (path.resolve(worktreePath) !== worktreePath) return false;
-    const settings = yield* serverSettings.getSettings.pipe(
-      Effect.orElseSucceed(() => ({
-        worktreesDirectory: "",
-        previousWorktreesDirectories: [],
-      })),
-    );
-    const roots = yield* Effect.forEach(
-      managedWorktreesDirectories(
-        settings,
-        serverConfig.worktreesDir,
-        path,
-        yield* HostProcess.HomeDirectory,
-      ),
-      realLocation,
-    );
+    const roots = yield* Effect.forEach(yield* readManagedWorktreesDirectories, realLocation);
     const candidate = yield* realLocation(worktreePath);
     return roots.some((root) => {
       if (isFilesystemRoot(root, path)) return false;

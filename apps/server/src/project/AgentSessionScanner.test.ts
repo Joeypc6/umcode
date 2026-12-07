@@ -76,6 +76,7 @@ interface ScannerTestInput {
   readonly piAgentDir?: string;
   readonly importedWorkspaceRoots?: ReadonlyArray<string>;
   readonly configBaseDir?: string;
+  readonly worktreesDirectory?: string;
   readonly providerInstances?: ContractServerSettings["providerInstances"];
   readonly importedTranscripts?: {
     readonly cwd: string;
@@ -114,6 +115,7 @@ const layerScannerTest = (input: ScannerTestInput) =>
     Layer.provide(
       Layer.mergeAll(
         ServerSettings.layerTest({
+          worktreesDirectory: input.worktreesDirectory ?? "",
           providerInstances: {
             [ProviderInstanceId.make("claudeAgent")]: {
               driver: ProviderDriverKind.make("claudeAgent"),
@@ -1394,6 +1396,36 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
         expect(result.candidates).toEqual([]);
       }),
+    );
+
+    it.effect(
+      "excludes sandboxes in the custom worktree location but offers its own projects",
+      () =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+          const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+          // The OS temp folder is a link on macOS, and scratch roots are excluded by name.
+          const worktreesDirectory = yield* fileSystem.realPath(
+            yield* makeTempDir("t3code-scanner-custom-"),
+          );
+
+          const sandbox = path.join(worktreesDirectory, "t3code", "wt-5");
+          const project = path.join(worktreesDirectory, "my-project");
+          for (const [index, cwd] of [sandbox, project].entries()) {
+            yield* fileSystem.makeDirectory(cwd, { recursive: true });
+            yield* writeTranscript({
+              filePath: path.join(claudeHomePath, "projects", `-slug-${index}`, "a.jsonl"),
+              contents: claudeSessionLine(cwd),
+              mtimeMs: Date.parse("2026-01-01T00:00:00.000Z"),
+            });
+          }
+
+          const result = yield* runScan({ claudeHomePath, codexHomePath, worktreesDirectory });
+
+          expect(result.candidates.map((candidate) => candidate.path)).toEqual([project]);
+        }),
     );
 
     it.effect("excludes sandboxes reached through a symlink into the worktrees dir", () =>

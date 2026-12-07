@@ -24,6 +24,7 @@ import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as Config from "../config.ts";
+import { makeReadManagedWorktreesDirectories } from "../worktreesDirectory.ts";
 import * as NativeTelemetryClient from "./NativeTelemetryClient.ts";
 
 export class HostResources extends Context.Service<
@@ -332,6 +333,7 @@ const make = Effect.fn("makeHostResources")(function* () {
   const agentScope = yield* AgentScope.AgentScope;
   const nativeTelemetry = yield* NativeTelemetryClient.NativeTelemetryClient;
   const config = yield* Config.ServerConfig;
+  const readManagedWorktreesDirectories = yield* makeReadManagedWorktreesDirectories;
   const levels = yield* Ref.make(CALM);
   const severeSince = yield* Ref.make<HostPressureSevereSince>({});
   const lastSampledAt = yield* Ref.make<number | null>(null);
@@ -424,7 +426,7 @@ const make = Effect.fn("makeHostResources")(function* () {
   const diskSpace = Effect.gen(function* () {
     const previous = (yield* Ref.get(levels)).disk;
     const volumes = yield* Effect.forEach(
-      [...new Set([config.baseDir, config.worktreesDir])],
+      [...new Set([config.baseDir, ...(yield* readManagedWorktreesDirectories)])],
       readDiskSpace,
       { concurrency: "unbounded" },
     );

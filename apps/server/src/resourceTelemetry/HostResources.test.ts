@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
@@ -14,6 +15,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as Config from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as HostResources from "./HostResources.ts";
 import * as NativeTelemetryClient from "./NativeTelemetryClient.ts";
 
@@ -24,6 +26,7 @@ const host = vi.hoisted(() => ({
   load: 0,
   disk: { bavail: 512 * 1024 * 1024, blocks: 1024 * 1024 * 1024, bsize: 512 },
   worktreesDisk: null as { bavail: number; blocks: number; bsize: number } | null,
+  customDisk: null as { bavail: number; blocks: number; bsize: number } | null,
   hangStatfs: false,
   statfsCalls: 0,
 }));
@@ -32,6 +35,9 @@ vi.mock("node:fs/promises", async (importOriginal) => ({
   statfs: (path: string) => {
     host.statfsCalls++;
     if (host.hangStatfs) return new Promise(() => {});
+    if (path.endsWith("custom-volume") && host.customDisk) {
+      return Promise.resolve({ ...host.customDisk });
+    }
     const disk = path.endsWith("/worktrees") && host.worktreesDisk ? host.worktreesDisk : host.disk;
     return Promise.resolve({ ...disk });
   },
@@ -62,6 +68,7 @@ const setup = (busy = 0) => {
   host.load = 0;
   host.disk = { bavail: 512 * 1024 * 1024, blocks: 1024 * 1024 * 1024, bsize: 512 };
   host.worktreesDisk = null;
+  host.customDisk = null;
   host.hangStatfs = false;
   host.statfsCalls = 0;
 };
@@ -87,8 +94,11 @@ const unlimitedCgroup = {
   [`${cgroup}/memory.stat`]: [`anon ${450 * MiB}\ninactive_file ${100 * MiB}\n`],
 };
 
+const layerSettings = (worktreesDirectory = "") =>
+  Layer.mergeAll(ServerSettings.layerTest({ worktreesDirectory }), Path.layer);
+
 // Each path serves its values in order and repeats the last one.
-const linuxHost = (files: Record<string, ReadonlyArray<string>>) => {
+const linuxHost = (files: Record<string, ReadonlyArray<string>>, worktreesDirectory?: string) => {
   const reads = new Map<string, number>();
   return HostResources.layer.pipe(
     Layer.provide(
@@ -114,6 +124,7 @@ const linuxHost = (files: Record<string, ReadonlyArray<string>>) => {
         Layer.succeed(HostProcess.Platform, "linux"),
         NativeTelemetryClient.layerTest(),
         layerConfig,
+        layerSettings(worktreesDirectory),
         Layer.succeed(
           ChildProcessSpawner.ChildProcessSpawner,
           ChildProcessSpawner.make(() => Effect.die("HostResources spawned on linux")),
@@ -490,16 +501,22 @@ describe("pressure levels", () => {
 
 describe("HostResources pressure on Linux", () => {
   const scope = "/agents/owned/t3code-claude-0123abcd.scope";
-  const pressured = (overrides: Record<string, ReadonlyArray<string>>) =>
-    linuxHost({
-      "/proc/pressure/memory": ["some avg10=0.00 avg60=0.00\nfull avg10=0.00 avg60=0.00\n"],
-      "/proc/pressure/cpu": ["some avg10=90.00 avg60=75.00\nfull avg10=0.00 avg60=0.00\n"],
-      "/proc/pressure/io": ["some avg10=0.00 avg60=0.00\nfull avg10=0.00 avg60=0.00\n"],
-      "/sys/fs/cgroup/agents/memory.pressure": ["some avg10=0.00\nfull avg10=0.00\n"],
-      [`/sys/fs/cgroup${scope}/memory.current`]: [`${900 * MiB}\n`],
-      [`/sys/fs/cgroup${scope}/cpu.stat`]: ["usage_usec 0\n", "usage_usec 15000000\n"],
-      ...overrides,
-    }).pipe(
+  const pressured = (
+    overrides: Record<string, ReadonlyArray<string>>,
+    worktreesDirectory?: string,
+  ) =>
+    linuxHost(
+      {
+        "/proc/pressure/memory": ["some avg10=0.00 avg60=0.00\nfull avg10=0.00 avg60=0.00\n"],
+        "/proc/pressure/cpu": ["some avg10=90.00 avg60=75.00\nfull avg10=0.00 avg60=0.00\n"],
+        "/proc/pressure/io": ["some avg10=0.00 avg60=0.00\nfull avg10=0.00 avg60=0.00\n"],
+        "/sys/fs/cgroup/agents/memory.pressure": ["some avg10=0.00\nfull avg10=0.00\n"],
+        [`/sys/fs/cgroup${scope}/memory.current`]: [`${900 * MiB}\n`],
+        [`/sys/fs/cgroup${scope}/cpu.stat`]: ["usage_usec 0\n", "usage_usec 15000000\n"],
+        ...overrides,
+      },
+      worktreesDirectory,
+    ).pipe(
       Layer.provide(
         Layer.succeed(AgentScope.AgentScope, {
           ...AgentScope.AgentScope.defaultValue(),
@@ -634,6 +651,22 @@ describe("HostResources pressure on Linux", () => {
     ),
   );
 
+  it.effect("warns about a nearly full volume that holds the custom worktree location", () =>
+    Effect.gen(function* () {
+      setup();
+      host.customDisk = { bavail: 4 * 1024 * 1024, blocks: 2048 * 1024 * 1024, bsize: 512 };
+      const pressure = yield* (yield* HostResources.HostResources).readPressure;
+      expect(pressure).toMatchObject({ disk: "severe", diskFreeBytes: 2 * GiB });
+    }).pipe(
+      Effect.provide(
+        pressured(
+          { "/proc/pressure/cpu": ["some avg10=0.00 avg60=0.00\nfull avg10=0.00 avg60=0.00\n"] },
+          "/mnt/custom-volume",
+        ),
+      ),
+    ),
+  );
+
   it.effect("keeps one statfs in flight per directory while a mount hangs", () =>
     Effect.gen(function* () {
       setup();
@@ -691,6 +724,7 @@ const layerDarwin = (memoryPressureLevel: Effect.Effect<number | null>) =>
         Layer.succeed(HostProcess.Platform, "darwin"),
         FileSystem.layerNoop({}),
         layerConfig,
+        layerSettings(),
         // Under pressure a new process may never start, so sampling must not spawn one.
         Layer.succeed(
           ChildProcessSpawner.ChildProcessSpawner,
