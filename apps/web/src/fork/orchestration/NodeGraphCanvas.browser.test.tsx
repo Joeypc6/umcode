@@ -1324,125 +1324,202 @@ describe("NodeGraphCanvas", () => {
     }).not.toThrow();
   });
 
-  it("renders Fit text on the Fit to view control and toggles fullscreen portal with Escape isolation", async () => {
-    const host = createSizedHost(320, 260);
-    // Canvas interaction tests do not use routing.
-    await using screen = await render(
-      <NodeGraphCanvas
-        variant="embedded"
-        label="Plan dependency graph canvas"
-        content={{ width: 1200, height: 800 }}
-        className="rounded-lg border"
-        style={{ height: 240 }}
-      >
-        <div
-          data-testid="plan-node"
-          style={{ position: "absolute", left: 100, top: 80, width: 140, height: 60 }}
-        />
-      </NodeGraphCanvas>,
-      { container: host, router: false },
-    );
-
-    const inlineFitButton = getFitButton(screen.container);
-    expect(inlineFitButton.textContent?.trim()).toBe("Fit");
-    expect(inlineFitButton.getAttribute("aria-label")).toBe("Fit to view");
-
-    const inlineViewport = screen.container.querySelector<HTMLDivElement>(
-      "[data-node-graph-viewport]",
-    )!;
-    await vi.waitFor(() => {
-      expect(inlineViewport.offsetHeight).toBeGreaterThan(0);
-      expect(inlineViewport.offsetHeight).toBeLessThanOrEqual(240);
-    });
-    const inlineHeight = inlineViewport.offsetHeight;
-
-    const enterButton = getFullscreenButton(screen.container);
-    expect(enterButton).not.toBeNull();
-
-    await act(() => {
-      enterButton!.click();
-    });
-
-    const dialog = document.body.querySelector<HTMLDivElement>(
-      '[role="dialog"][aria-modal="true"][aria-label="Plan dependency graph canvas fullscreen"]',
-    );
-    expect(dialog).not.toBeNull();
-    expect(screen.container.querySelector("[data-node-graph]")).toBeNull();
-
-    const fsOuter = dialog!.querySelector<HTMLDivElement>("[data-node-graph]")!;
-    const fsViewport = dialog!.querySelector<HTMLDivElement>("[data-node-graph-viewport]")!;
-    expect(fsOuter.style.height).toBe("");
-    await vi.waitFor(() => {
-      expect(fsViewport.offsetHeight).toBeGreaterThan(inlineHeight);
-    });
-
-    const exitToggle = getExitFullscreenButton(dialog!);
-    expect(exitToggle).not.toBeNull();
-    expect(getFullscreenButton(dialog!)).toBeNull();
-
-    const fsReadout = getZoomReadout(dialog!);
-    const beforeZoomText = fsReadout.textContent;
-    await act(() => {
-      getZoomInButton(dialog!).click();
-    });
-    expect(fsReadout.textContent).not.toBe(beforeZoomText);
-
-    const fsWheel = new WheelEvent("wheel", {
-      deltaY: -100,
-      ctrlKey: true,
-      clientX: 200,
-      clientY: 200,
-      bubbles: true,
-      cancelable: true,
-    });
-    fsViewport.dispatchEvent(fsWheel);
-    expect(fsWheel.defaultPrevented).toBe(true);
-    const afterClickZoom = fsReadout.textContent;
-    await vi.waitFor(() => {
-      expect(fsReadout.textContent).not.toBe(afterClickZoom);
-    });
-
+  it("renders Fit text, traps Tab and restores focus in Base UI fullscreen dialog, isolates Escape, and renders fullscreenAside", async () => {
+    const host = createSizedHost(320, 300);
     const parentEscapeSpy = vi.fn();
-    window.addEventListener("keydown", parentEscapeSpy);
+    const onParentKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") parentEscapeSpy(event);
+    };
+    window.addEventListener("keydown", onParentKeyDown);
     try {
-      const escEvent = new KeyboardEvent("keydown", {
-        key: "Escape",
+      // Canvas interaction tests do not use routing.
+      await using screen = await render(
+        <div className="flex min-h-0 flex-1 flex-col">
+          <button type="button" data-testid="background-button">
+            Background action
+          </button>
+          <NodeGraphCanvas
+            variant="embedded"
+            label="Plan dependency graph canvas"
+            content={{ width: 1200, height: 800 }}
+            className="rounded-lg border"
+            style={{ height: 240 }}
+            fullscreenAside={
+              <div data-testid="aside-panel" style={{ width: 200 }}>
+                <button type="button">Aside detail</button>
+              </div>
+            }
+          >
+            <div
+              data-testid="plan-node"
+              style={{ position: "absolute", left: 100, top: 80, width: 140, height: 60 }}
+            />
+          </NodeGraphCanvas>
+        </div>,
+        { container: host, router: false },
+      );
+
+      const backgroundButton = screen.container.querySelector<HTMLButtonElement>(
+        '[data-testid="background-button"]',
+      )!;
+      const inlineFitButton = getFitButton(screen.container);
+      expect(inlineFitButton.textContent?.trim()).toBe("Fit");
+      expect(inlineFitButton.getAttribute("aria-label")).toBe("Fit to view");
+      expect(document.body.querySelector('[data-testid="aside-panel"]')).toBeNull();
+
+      const inlineViewport = screen.container.querySelector<HTMLDivElement>(
+        "[data-node-graph-viewport]",
+      )!;
+      await vi.waitFor(() => {
+        expect(inlineViewport.offsetHeight).toBeGreaterThan(0);
+        expect(inlineViewport.offsetHeight).toBeLessThanOrEqual(240);
+      });
+      const inlineHeight = inlineViewport.offsetHeight;
+
+      const enterButton = getFullscreenButton(screen.container)!;
+      expect(enterButton).not.toBeNull();
+      await userEvent.click(enterButton);
+
+      let dialog: HTMLDivElement | null = null;
+      await vi.waitFor(() => {
+        dialog = document.body.querySelector<HTMLDivElement>(
+          '[role="dialog"][aria-label="Plan dependency graph canvas fullscreen"]',
+        );
+        expect(dialog).not.toBeNull();
+      });
+      expect(screen.container.querySelector("[data-node-graph]")).toBeNull();
+      expect(dialog!.querySelector('[data-testid="aside-panel"]')).not.toBeNull();
+
+      const fsOuter = dialog!.querySelector<HTMLDivElement>("[data-node-graph]")!;
+      const fsViewport = dialog!.querySelector<HTMLDivElement>("[data-node-graph-viewport]")!;
+      expect(fsOuter.style.height).toBe("");
+      await vi.waitFor(() => {
+        expect(fsViewport.offsetHeight).toBeGreaterThan(inlineHeight);
+        expect(document.activeElement).toBe(fsViewport);
+      });
+
+      const fsReadout = getZoomReadout(dialog!);
+      const initialFsZoom = fsReadout.textContent;
+      await userEvent.keyboard("+");
+      await vi.waitFor(() => {
+        expect(fsReadout.textContent).not.toBe(initialFsZoom);
+      });
+
+      const fsWheel = new WheelEvent("wheel", {
+        deltaY: -100,
+        ctrlKey: true,
+        clientX: 200,
+        clientY: 200,
         bubbles: true,
         cancelable: true,
       });
-      await act(() => {
-        fsViewport.dispatchEvent(escEvent);
+      fsViewport.dispatchEvent(fsWheel);
+      expect(fsWheel.defaultPrevented).toBe(true);
+      const afterKeyZoom = fsReadout.textContent;
+      await vi.waitFor(() => {
+        expect(fsReadout.textContent).not.toBe(afterKeyZoom);
       });
-      expect(escEvent.defaultPrevented).toBe(true);
+
+      for (let step = 0; step < 12; step += 1) {
+        await userEvent.tab();
+        expect(dialog!.contains(document.activeElement)).toBe(true);
+        expect(document.activeElement).not.toBe(backgroundButton);
+      }
+
+      await userEvent.keyboard("{Escape}");
+      await vi.waitFor(() => {
+        expect(
+          document.body.querySelector(
+            '[role="dialog"][aria-label="Plan dependency graph canvas fullscreen"]',
+          ),
+        ).toBeNull();
+      });
       expect(parentEscapeSpy).not.toHaveBeenCalled();
+
+      const restoredTrigger = getFullscreenButton(screen.container)!;
+      expect(restoredTrigger).not.toBeNull();
+      await vi.waitFor(() => {
+        expect(document.activeElement).toBe(restoredTrigger);
+      });
+      const restoredOuter = screen.container.querySelector<HTMLDivElement>("[data-node-graph]")!;
+      expect(restoredOuter.style.height).toBe("240px");
+      expect(document.body.querySelector('[data-testid="aside-panel"]')).toBeNull();
+
+      await userEvent.click(restoredTrigger);
+      let reopenedDialog: HTMLDivElement | null = null;
+      await vi.waitFor(() => {
+        reopenedDialog = document.body.querySelector<HTMLDivElement>(
+          '[role="dialog"][aria-label="Plan dependency graph canvas fullscreen"]',
+        );
+        expect(reopenedDialog).not.toBeNull();
+      });
+
+      await userEvent.click(getExitFullscreenButton(reopenedDialog!)!);
+      await vi.waitFor(() => {
+        expect(
+          document.body.querySelector(
+            '[role="dialog"][aria-label="Plan dependency graph canvas fullscreen"]',
+          ),
+        ).toBeNull();
+        expect(document.activeElement).toBe(getFullscreenButton(screen.container));
+      });
     } finally {
-      window.removeEventListener("keydown", parentEscapeSpy);
+      window.removeEventListener("keydown", onParentKeyDown);
     }
+  });
 
-    expect(
-      document.body.querySelector(
-        '[role="dialog"][aria-label="Plan dependency graph canvas fullscreen"]',
-      ),
-    ).toBeNull();
-    const restoredOuter = screen.container.querySelector<HTMLDivElement>("[data-node-graph]")!;
-    expect(restoredOuter.style.height).toBe("240px");
+  it("re-applies fitAnchor with new fullscreen viewport dimensions for overflowing fill graphs and exits on resetKey change", async () => {
+    const { screen, viewport } = await mountCanvasWithExactViewport(
+      { width: 320, height: 240 },
+      {
+        variant: "fill",
+        resetKey: "graph-1",
+        content: { width: 4000, height: 800 },
+        fitAnchor: { x: 0.5, y: 0.5 },
+        children: <div />,
+      },
+    );
+    await using _screen = screen;
 
-    await act(() => {
-      getFullscreenButton(screen.container)!.click();
+    const inlineScrollLeft = viewport.scrollLeft;
+    const expectedInlineScrollLeft = (viewport.scrollWidth - viewport.clientWidth) * 0.5;
+    expect(Math.abs(inlineScrollLeft - expectedInlineScrollLeft)).toBeLessThanOrEqual(1);
+
+    await userEvent.click(getFullscreenButton(screen.container)!);
+
+    let dialog: HTMLDivElement | null = null;
+    await vi.waitFor(() => {
+      dialog = document.body.querySelector<HTMLDivElement>(
+        '[role="dialog"][aria-label="Test graph fullscreen"]',
+      );
+      expect(dialog).not.toBeNull();
     });
-    const reopenedDialog = document.body.querySelector<HTMLDivElement>(
-      '[role="dialog"][aria-label="Plan dependency graph canvas fullscreen"]',
-    )!;
-    expect(reopenedDialog).not.toBeNull();
 
-    await act(() => {
-      getExitFullscreenButton(reopenedDialog)!.click();
+    const fsViewport = dialog!.querySelector<HTMLDivElement>("[data-node-graph-viewport]")!;
+    await vi.waitFor(() => {
+      expect(fsViewport.offsetWidth).toBeGreaterThan(320);
+      const expectedFsScrollLeft = (fsViewport.scrollWidth - fsViewport.clientWidth) * 0.5;
+      expect(expectedFsScrollLeft).not.toBe(expectedInlineScrollLeft);
+      expect(Math.abs(fsViewport.scrollLeft - expectedFsScrollLeft)).toBeLessThanOrEqual(1);
     });
-    expect(
-      document.body.querySelector(
-        '[role="dialog"][aria-label="Plan dependency graph canvas fullscreen"]',
-      ),
-    ).toBeNull();
+
+    await screen.rerender(
+      <NodeGraphCanvas
+        variant="fill"
+        label="Test graph"
+        resetKey="graph-2"
+        content={{ width: 4000, height: 800 }}
+        fitAnchor={{ x: 0.5, y: 0.5 }}
+      >
+        <div />
+      </NodeGraphCanvas>,
+    );
+
+    await vi.waitFor(() => {
+      expect(
+        document.body.querySelector('[role="dialog"][aria-label="Test graph fullscreen"]'),
+      ).toBeNull();
+    });
     expect(screen.container.querySelector("[data-node-graph]")).not.toBeNull();
   });
 

@@ -1,4 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English; GT catalogs are upstream-owned */
+import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
 import { Maximize2Icon, Minimize2Icon, XIcon, ZoomInIcon, ZoomOutIcon } from "lucide-react";
 import {
   type CSSProperties,
@@ -11,7 +12,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { createPortal, flushSync } from "react-dom";
+import { flushSync } from "react-dom";
 
 import { Button } from "~/components/ui/button";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
@@ -19,6 +20,7 @@ import { useStableCallback } from "~/hooks/useStableCallback";
 import { isEditableFocused } from "~/lib/editableFocus";
 import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
+import { useNativeTitlebarHeight } from "~/lib/windowControlsOverlay";
 import {
   anchoredScroll,
   clampPointToSize,
@@ -48,6 +50,7 @@ export interface NodeGraphCanvasProps {
   readonly resetKey?: string;
   readonly variant?: "fill" | "embedded";
   readonly allowFullscreen?: boolean;
+  readonly fullscreenAside?: ReactNode;
   readonly fitAnchor?: Point;
   readonly limits?: ZoomLimits;
   readonly className?: string;
@@ -240,12 +243,14 @@ export function NodeGraphCanvas({
   resetKey,
   variant = "fill",
   allowFullscreen = true,
+  fullscreenAside,
   fitAnchor = DEFAULT_FIT_ANCHOR,
   limits = NODE_GRAPH_ZOOM_LIMITS,
   className,
   style,
   children,
 }: NodeGraphCanvasProps) {
+  const nativeTitlebarHeight = useNativeTitlebarHeight();
   const [fitViewport, setFitViewport] = useState<Size>(ZERO_SIZE);
   const [scrollbar, setScrollbar] = useState<Size | null>(null);
   const [prevResetKey, setPrevResetKey] = useState(resetKey);
@@ -262,6 +267,15 @@ export function NodeGraphCanvas({
   }
 
   const isFullscreen = allowFullscreen && fullscreen;
+  const [prevIsFullscreen, setPrevIsFullscreen] = useState(isFullscreen);
+  if (prevIsFullscreen !== isFullscreen) {
+    setPrevIsFullscreen(isFullscreen);
+    setFitViewport(ZERO_SIZE);
+    setMode({ kind: "fit" });
+    if (panning) setPanning(false);
+    if (spaceHeld) setSpaceHeld(false);
+  }
+
   const effectiveVariant = isFullscreen ? "fill" : variant;
 
   const effectiveScrollbar = scrollbar ?? ZERO_SIZE;
@@ -273,7 +287,9 @@ export function NodeGraphCanvas({
     scrollbar: effectiveScrollbar,
   });
 
+  const outerRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const restoreFocusOnExitRef = useRef(false);
   const hoveredRef = useRef(false);
   const spaceHeldRef = useRef(false);
   const scrollbarMeasuredRef = useRef(false);
@@ -542,6 +558,7 @@ export function NodeGraphCanvas({
   });
 
   const attachOuter = useStableCallback((node: HTMLDivElement | null) => {
+    outerRef.current = node;
     if (node === null) return undefined;
     node.addEventListener("wheel", onWheel, { passive: false });
     node.addEventListener("gesturestart", onGestureStart, { passive: false });
@@ -555,6 +572,9 @@ export function NodeGraphCanvas({
       cancelPendingWheelZoom();
       gestureRef.current = { active: false, lastScale: 1 };
       hoveredRef.current = false;
+      if (outerRef.current === node) {
+        outerRef.current = null;
+      }
     };
   });
 
@@ -643,8 +663,10 @@ export function NodeGraphCanvas({
     spaceHeldRef.current = false;
     touchedRef.current = false;
     initialFitAppliedRef.current = false;
+    restoreFocusOnExitRef.current = !next;
     setPanning(false);
     setSpaceHeld(false);
+    setFitViewport(ZERO_SIZE);
     setMode({ kind: "fit" });
     setFullscreen(next);
   });
@@ -962,34 +984,67 @@ export function NodeGraphCanvas({
     </div>
   );
 
-  if (isFullscreen && typeof document !== "undefined") {
-    return createPortal(
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={`${label} fullscreen`}
-        className="fixed inset-0 z-50 flex flex-col bg-background"
-      >
-        <div
-          data-node-graph-no-pan
-          className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/95 px-3 py-1.5"
+  return (
+    <>
+      {isFullscreen ? null : canvas}
+      {allowFullscreen ? (
+        <DialogPrimitive.Root
+          open={isFullscreen}
+          modal
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setFullscreenMode(false);
+          }}
         >
-          <span className="truncate text-xs font-medium text-foreground">{label}</span>
-          <Button
-            size="xs"
-            variant="ghost"
-            aria-label="Close fullscreen"
-            onClick={() => setFullscreenMode(false)}
-          >
-            <XIcon className="size-3.5" />
-            Close
-          </Button>
-        </div>
-        {canvas}
-      </div>,
-      document.body,
-    );
-  }
-
-  return canvas;
+          <DialogPrimitive.Portal>
+            <DialogPrimitive.Viewport className="fixed inset-0 z-50 flex flex-col [-webkit-app-region:no-drag]">
+              <DialogPrimitive.Popup
+                aria-label={`${label} fullscreen`}
+                initialFocus={() => viewportRef.current ?? true}
+                finalFocus={() => {
+                  if (!restoreFocusOnExitRef.current) return false;
+                  restoreFocusOnExitRef.current = false;
+                  return (
+                    outerRef.current?.querySelector<HTMLButtonElement>(
+                      'button[aria-label="Fullscreen"]',
+                    ) ?? false
+                  );
+                }}
+                className="flex size-full min-h-0 flex-col bg-background outline-none [-webkit-app-region:no-drag]"
+                style={nativeTitlebarHeight > 0 ? { paddingTop: nativeTitlebarHeight } : undefined}
+              >
+                <div
+                  data-node-graph-fullscreen-header
+                  data-node-graph-no-pan
+                  className="flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/95 pl-(--workspace-gutter-start) pr-(--workspace-gutter-end) wco:pr-(--workspace-native-controls-inset) [-webkit-app-region:no-drag]"
+                >
+                  <span className="truncate text-xs font-medium text-foreground">{label}</span>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    aria-label="Close fullscreen"
+                    onClick={() => setFullscreenMode(false)}
+                  >
+                    <XIcon className="size-3.5" />
+                    Close
+                  </Button>
+                </div>
+                <div className="flex min-h-0 flex-1 overflow-hidden">
+                  {canvas}
+                  {fullscreenAside ? (
+                    <aside
+                      data-node-graph-fullscreen-aside
+                      data-node-graph-no-pan
+                      className="min-h-0 shrink-0 overflow-y-auto border-l border-border/70 bg-background"
+                    >
+                      {fullscreenAside}
+                    </aside>
+                  ) : null}
+                </div>
+              </DialogPrimitive.Popup>
+            </DialogPrimitive.Viewport>
+          </DialogPrimitive.Portal>
+        </DialogPrimitive.Root>
+      ) : null}
+    </>
+  );
 }
