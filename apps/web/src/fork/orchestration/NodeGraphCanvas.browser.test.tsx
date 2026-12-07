@@ -80,6 +80,14 @@ function getZoomOutButton(container: HTMLElement): HTMLButtonElement {
   return container.querySelector<HTMLButtonElement>('button[aria-label="Zoom out"]')!;
 }
 
+function getFullscreenButton(container: HTMLElement): HTMLButtonElement | null {
+  return container.querySelector<HTMLButtonElement>('button[aria-label="Fullscreen"]');
+}
+
+function getExitFullscreenButton(container: HTMLElement): HTMLButtonElement | null {
+  return container.querySelector<HTMLButtonElement>('button[aria-label="Exit fullscreen"]');
+}
+
 describe("NodeGraphCanvas", () => {
   it("zooms on Ctrl+wheel and Meta+wheel, stops propagation, anchors cursor, and consumes at limits or zero deltaY", async () => {
     const outerWheel = vi.fn();
@@ -1314,5 +1322,142 @@ describe("NodeGraphCanvas", () => {
         }),
       );
     }).not.toThrow();
+  });
+
+  it("renders Fit text on the Fit to view control and toggles fullscreen portal with Escape isolation", async () => {
+    const host = createSizedHost(320, 260);
+    // Canvas interaction tests do not use routing.
+    await using screen = await render(
+      <NodeGraphCanvas
+        variant="embedded"
+        label="Plan dependency graph canvas"
+        content={{ width: 1200, height: 800 }}
+        className="rounded-lg border"
+        style={{ height: 240 }}
+      >
+        <div
+          data-testid="plan-node"
+          style={{ position: "absolute", left: 100, top: 80, width: 140, height: 60 }}
+        />
+      </NodeGraphCanvas>,
+      { container: host, router: false },
+    );
+
+    const inlineFitButton = getFitButton(screen.container);
+    expect(inlineFitButton.textContent?.trim()).toBe("Fit");
+    expect(inlineFitButton.getAttribute("aria-label")).toBe("Fit to view");
+
+    const inlineViewport = screen.container.querySelector<HTMLDivElement>(
+      "[data-node-graph-viewport]",
+    )!;
+    await vi.waitFor(() => {
+      expect(inlineViewport.offsetHeight).toBeGreaterThan(0);
+      expect(inlineViewport.offsetHeight).toBeLessThanOrEqual(240);
+    });
+    const inlineHeight = inlineViewport.offsetHeight;
+
+    const enterButton = getFullscreenButton(screen.container);
+    expect(enterButton).not.toBeNull();
+
+    await act(() => {
+      enterButton!.click();
+    });
+
+    const dialog = document.body.querySelector<HTMLDivElement>(
+      '[role="dialog"][aria-modal="true"][aria-label="Plan dependency graph canvas fullscreen"]',
+    );
+    expect(dialog).not.toBeNull();
+    expect(screen.container.querySelector("[data-node-graph]")).toBeNull();
+
+    const fsOuter = dialog!.querySelector<HTMLDivElement>("[data-node-graph]")!;
+    const fsViewport = dialog!.querySelector<HTMLDivElement>("[data-node-graph-viewport]")!;
+    expect(fsOuter.style.height).toBe("");
+    await vi.waitFor(() => {
+      expect(fsViewport.offsetHeight).toBeGreaterThan(inlineHeight);
+    });
+
+    const exitToggle = getExitFullscreenButton(dialog!);
+    expect(exitToggle).not.toBeNull();
+    expect(getFullscreenButton(dialog!)).toBeNull();
+
+    const fsReadout = getZoomReadout(dialog!);
+    const beforeZoomText = fsReadout.textContent;
+    await act(() => {
+      getZoomInButton(dialog!).click();
+    });
+    expect(fsReadout.textContent).not.toBe(beforeZoomText);
+
+    const fsWheel = new WheelEvent("wheel", {
+      deltaY: -100,
+      ctrlKey: true,
+      clientX: 200,
+      clientY: 200,
+      bubbles: true,
+      cancelable: true,
+    });
+    fsViewport.dispatchEvent(fsWheel);
+    expect(fsWheel.defaultPrevented).toBe(true);
+    const afterClickZoom = fsReadout.textContent;
+    await vi.waitFor(() => {
+      expect(fsReadout.textContent).not.toBe(afterClickZoom);
+    });
+
+    const parentEscapeSpy = vi.fn();
+    window.addEventListener("keydown", parentEscapeSpy);
+    try {
+      const escEvent = new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      });
+      await act(() => {
+        fsViewport.dispatchEvent(escEvent);
+      });
+      expect(escEvent.defaultPrevented).toBe(true);
+      expect(parentEscapeSpy).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("keydown", parentEscapeSpy);
+    }
+
+    expect(
+      document.body.querySelector(
+        '[role="dialog"][aria-label="Plan dependency graph canvas fullscreen"]',
+      ),
+    ).toBeNull();
+    const restoredOuter = screen.container.querySelector<HTMLDivElement>("[data-node-graph]")!;
+    expect(restoredOuter.style.height).toBe("240px");
+
+    await act(() => {
+      getFullscreenButton(screen.container)!.click();
+    });
+    const reopenedDialog = document.body.querySelector<HTMLDivElement>(
+      '[role="dialog"][aria-label="Plan dependency graph canvas fullscreen"]',
+    )!;
+    expect(reopenedDialog).not.toBeNull();
+
+    await act(() => {
+      getExitFullscreenButton(reopenedDialog)!.click();
+    });
+    expect(
+      document.body.querySelector(
+        '[role="dialog"][aria-label="Plan dependency graph canvas fullscreen"]',
+      ),
+    ).toBeNull();
+    expect(screen.container.querySelector("[data-node-graph]")).not.toBeNull();
+  });
+
+  it("hides the fullscreen button when allowFullscreen is false", async () => {
+    const { screen } = await mountCanvasWithExactViewport(
+      { width: 400, height: 300 },
+      {
+        allowFullscreen: false,
+        content: { width: 800, height: 600 },
+        children: <div />,
+      },
+    );
+    await using _screen = screen;
+
+    expect(getFullscreenButton(screen.container)).toBeNull();
+    expect(getFitButton(screen.container).textContent?.trim()).toBe("Fit");
   });
 });
