@@ -301,6 +301,7 @@ export interface FrontInput {
 export interface UpsertInput {
   readonly id: string;
   readonly title: string | undefined;
+  readonly status?: TodoRow["status"] | undefined;
   readonly doneCondition?: string | null | undefined;
   readonly ref?: string | null | undefined;
   readonly checklist?: TodosToolInput["checklist"];
@@ -358,7 +359,8 @@ export const upsertTodo = (
         yield* refuseOwnerFront(store, threadId, input.front.state, options);
       const at = yield* now;
       const existing = yield* store.todos.get(threadId, input.id);
-      const fronting = input.front !== undefined;
+      const closing = input.status === "done" || input.status === "dropped";
+      const fronting = input.front !== undefined && !closing;
       let base: TodoRow;
       if (existing === null) {
         if (input.title === undefined) {
@@ -366,7 +368,7 @@ export const upsertTodo = (
             message: `No todo "${input.id}"; upsert needs a title to create it.`,
           });
         }
-        yield* ensureCapacity(store, threadId, true, fronting);
+        if (!closing) yield* ensureCapacity(store, threadId, true, fronting);
         base = blank(threadId, input.id, input.title, at, yield* store.todos.nextSortKey(threadId));
       } else if (isHandedUpTombstone(existing)) {
         if (input.title === undefined) {
@@ -374,23 +376,24 @@ export const upsertTodo = (
             message: `No todo "${input.id}"; upsert needs a title to create it.`,
           });
         }
-        yield* ensureCapacity(store, threadId, true, fronting);
+        if (!closing) yield* ensureCapacity(store, threadId, true, fronting);
         yield* store.todos.abandonUnpark(threadId, input.id, REVIVED);
         base = {
           ...blank(threadId, input.id, input.title, at, yield* store.todos.nextSortKey(threadId)),
           revision: existing.revision,
         };
       } else if (!isOpenTodo(existing)) {
-        base = yield* revive(store, existing, fronting);
+        base = closing ? reopened(existing) : yield* revive(store, existing, fronting);
       } else {
         if (fronting && existing.frontState === null) {
           yield* ensureCapacity(store, threadId, false, true);
         }
         base = existing;
       }
-      const next: TodoRow = {
+      const drafted: TodoRow = {
         ...base,
         title: input.title ?? base.title,
+        status: input.status ?? base.status,
         doneCondition: input.doneCondition === undefined ? base.doneCondition : input.doneCondition,
         ref: input.ref === undefined ? base.ref : input.ref,
         checklist:
@@ -403,6 +406,7 @@ export const upsertTodo = (
               unparkCondition: input.front.unparkCondition,
             }),
       };
+      const next = closing ? closed(drafted, input.status, "agent", null, at) : drafted;
       return yield* commit(store, next, at);
     }),
   );

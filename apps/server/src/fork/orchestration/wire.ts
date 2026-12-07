@@ -71,6 +71,7 @@ export type PutAChatBindingResponse = typeof PutAChatBindingResponse.Type;
 
 export const TODO_OPEN_LIMIT = 200;
 const TODO_CHECKLIST_LIMIT = 20;
+export const TODO_CHECKLIST_TEXT_LIMIT = 200;
 export const TODO_JOURNAL_LIMIT = 5;
 export const TODO_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/;
 
@@ -234,7 +235,10 @@ export const FlagDismissResponse = Schema.Struct({
 });
 export type FlagDismissResponse = typeof FlagDismissResponse.Type;
 
-const todoText = (max: number) => TrimmedNonEmptyString.check(Schema.isMaxLength(max));
+const todoText = (max: number) =>
+  Schema.String.check(Schema.isMaxLength(max)).pipe(
+    Schema.decodeTo(TrimmedNonEmptyString.check(Schema.isMaxLength(max))),
+  );
 
 export const TodosToolInput = Schema.Struct({
   action: Schema.Literals(["list", "upsert", "status", "front", "assign", "log"]),
@@ -246,7 +250,7 @@ export const TodosToolInput = Schema.Struct({
     Schema.Array(
       Schema.Struct({
         id: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(48))),
-        text: todoText(200),
+        text: todoText(TODO_CHECKLIST_TEXT_LIMIT),
         done: Schema.Boolean,
       }),
     ).check(Schema.isMaxLength(TODO_CHECKLIST_LIMIT)),
@@ -279,7 +283,7 @@ export const TodoOpenCount = Schema.Struct({
 export type TodoOpenCount = typeof TodoOpenCount.Type;
 
 export const TodosToolResult = Schema.Struct({
-  items: Schema.Array(TodoItem),
+  items: Schema.optionalKey(Schema.Array(TodoItem)),
   open: TodoOpenCount,
   changed: Schema.optionalKey(TodoItem),
 });
