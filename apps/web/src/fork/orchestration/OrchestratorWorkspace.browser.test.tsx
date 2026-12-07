@@ -7,7 +7,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 
-import { act, render } from "../../../test/render";
+import { act, fakeTimers, render } from "../../../test/render";
 import { SharedTooltipProvider } from "~/components/ui/shared-tooltip";
 import { SidebarProvider } from "~/components/ui/sidebar";
 import { ToastProvider } from "~/components/ui/toast";
@@ -593,8 +593,8 @@ describe("OrchestratorWorkspace", () => {
   it("keeps recently ended agents in Active for 1 minute, expires them automatically, and keeps expired stopped agents resumable in All", async () => {
     const rootId = nextRootId();
     const now = Date.parse("2026-12-05T12:00:00.000Z");
+    using _timers = fakeTimers();
     vi.setSystemTime(new Date(now));
-    using _clock = { [Symbol.dispose]: () => vi.useRealTimers() };
     using stub = installStub(rootId);
     const id = (name: string) => `${rootId}-${name}`;
     const ago = (ms: number) => new Date(now - ms).toISOString();
@@ -617,7 +617,7 @@ describe("OrchestratorWorkspace", () => {
         title: "expiring-done",
         status: "completed",
         startedAt: ago(90_000),
-        endedAt: ago(59_750),
+        endedAt: ago(50_000),
       }),
       treeNode(id("old-done"), rootId, 1, {
         title: "old-done",
@@ -686,32 +686,102 @@ describe("OrchestratorWorkspace", () => {
     const card = (name: string) => document.querySelector(`[data-umcode-tree-node="${id(name)}"]`);
     const pill = () =>
       document.querySelector(`[data-umcode-tree-history="${rootId}"]`)?.textContent ?? null;
+    const advance = async (ms: number) => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    };
 
-    await expect.poll(() => card("recent-done")).not.toBeNull();
+    await advance(0);
     expect(card("live")).not.toBeNull();
+    expect(card("recent-done")).not.toBeNull();
     expect(card("recent-stopped")).not.toBeNull();
+    expect(card("expiring-done")).not.toBeNull();
     expect(card("old-done")).toBeNull();
     expect(card("old-stopped")).toBeNull();
+    expect(pill()).toBe("+2 done");
     expect(card("recent-done")?.getAttribute("data-status")).toBe("completed");
     expect(card("recent-done")?.querySelector("[data-umcode-tree-status]")?.textContent).toBe(
       "Done",
     );
     expect(card("recent-done")?.className).toContain("border-success");
-    await expect.element(page.getByRole("button", { name: "Resume recent-stopped" })).toBeVisible();
-    await expect
-      .element(page.getByRole("button", { name: "Active 2" }))
-      .toHaveAttribute("aria-pressed", "true");
+    expect(page.getByRole("button", { name: "Resume recent-stopped" }).elements()).toHaveLength(1);
+    expect(
+      page.getByRole("button", { name: "Active 2" }).element().getAttribute("aria-pressed"),
+    ).toBe("true");
 
-    vi.setSystemTime(new Date(now + 1_000));
-    await expect.poll(() => card("expiring-done")).toBeNull();
+    await advance(9_999);
+    expect(card("expiring-done")).not.toBeNull();
+
+    await advance(1);
+    expect(card("expiring-done")).toBeNull();
     expect(card("recent-done")).not.toBeNull();
     expect(card("recent-stopped")).not.toBeNull();
     expect(pill()).toBe("+3 done");
 
-    await userEvent.click(page.getByRole("button", { name: "All (6)" }));
-    await expect.poll(() => card("old-stopped")).not.toBeNull();
+    await advance(40_000);
+    expect(card("recent-done")).toBeNull();
+    expect(card("recent-stopped")).toBeNull();
+    expect(pill()).toBe("+5 done");
+    expect(page.getByRole("button", { name: "Active 1" }).elements()).toHaveLength(1);
+
+    await clickElement(page.getByRole("button", { name: "All (6)" }).element());
+    expect(card("old-stopped")).not.toBeNull();
     expect(card("old-done")).not.toBeNull();
-    await expect.element(page.getByRole("button", { name: "Resume old-stopped" })).toBeVisible();
+    expect(page.getByRole("button", { name: "Resume old-stopped" }).elements()).toHaveLength(1);
+  });
+
+  it("arms the 1-minute expiry timer when a live agent transitions to ended after mount", async () => {
+    const rootId = nextRootId();
+    const now = Date.parse("2026-12-05T12:00:00.000Z");
+    using _timers = fakeTimers();
+    vi.setSystemTime(new Date(now));
+    using stub = installStub(rootId);
+    const id = (name: string) => `${rootId}-${name}`;
+    stub.tree = [
+      treeNode(rootId, null, 0, { title: "Workspace Root" }),
+      treeNode(id("worker"), rootId, 1, {
+        title: "worker",
+        status: "working",
+        startedAt: new Date(now).toISOString(),
+      }),
+    ];
+    localStorage.clear();
+    await page.viewport(1440, 900);
+    await using _screen = await render(workspace(rootId));
+
+    const card = (name: string) => document.querySelector(`[data-umcode-tree-node="${id(name)}"]`);
+    const advance = async (ms: number) => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    };
+
+    await advance(0);
+    expect(card("worker")?.getAttribute("data-status")).toBe("working");
+
+    await advance(300_000);
+    stub.tree = [
+      treeNode(rootId, null, 0, { title: "Workspace Root" }),
+      treeNode(id("worker"), rootId, 1, {
+        title: "worker",
+        status: "completed",
+        startedAt: new Date(now).toISOString(),
+        endedAt: new Date(now + 300_000).toISOString(),
+      }),
+    ];
+    stub.pushTreeChanged();
+    await advance(0);
+    expect(card("worker")?.getAttribute("data-status")).toBe("completed");
+
+    await advance(59_999);
+    expect(card("worker")).not.toBeNull();
+
+    await advance(1);
+    expect(card("worker")).toBeNull();
+    expect(
+      document.querySelector(`[data-umcode-tree-history="${rootId}"]`)?.textContent ?? null,
+    ).toBe("+1 done");
   });
 
   it("searches under a collapsed ancestor without losing the saved collapse", async () => {

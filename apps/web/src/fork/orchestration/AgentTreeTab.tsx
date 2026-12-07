@@ -14,13 +14,14 @@ import {
   ZoomInIcon,
   ZoomOutIcon,
 } from "lucide-react";
-import { type PointerEvent, useEffect, useRef, useState } from "react";
+import { type PointerEvent, useRef, useState } from "react";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { toastManager } from "~/components/ui/toast";
+import { useDeadlinePassed } from "~/hooks/useDeadline";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { threadEnvironment } from "~/state/threads";
@@ -127,7 +128,6 @@ export function AgentTreeTab({
   const [resuming, setResuming] = useState<ReadonlySet<string>>(() => new Set());
   const [zoom, setZoom] = useState<"fit" | number>("fit");
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
-  const [nowMs, setNowMs] = useState(() => Date.now());
   const pan = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
 
   const attachViewport = useStableCallback((node: HTMLDivElement | null) => {
@@ -144,16 +144,31 @@ export function AgentTreeTab({
   };
 
   const searching = query.trim().length > 0;
+  const readClock = (expiry: number | null) => ({
+    tree,
+    filter,
+    searching,
+    expiry,
+    nowMs: Date.now(),
+  });
+  const [clock, setClock] = useState(() => readClock(null));
   const nextExpiry =
-    filter === "active" && !searching ? nextRecentlyEndedExpiryMs(tree, nowMs) : null;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- schedules one timer to clear recently ended nodes once their 1-minute window expires
-  useEffect(() => {
-    if (nextExpiry === null) return;
-    const delay = Math.max(0, nextExpiry - Date.now()) + 25;
-    const timer = window.setTimeout(() => setNowMs(Date.now()), delay);
-    return () => window.clearTimeout(timer);
-  }, [nextExpiry]);
-  const view = viewAgentTree(buildForest(tree), root.threadId, { filter, query, expanded, nowMs });
+    filter === "active" && !searching ? nextRecentlyEndedExpiryMs(tree, clock.nowMs) : null;
+  const expired = useDeadlinePassed(nextExpiry);
+  if (
+    clock.tree !== tree ||
+    clock.filter !== filter ||
+    clock.searching !== searching ||
+    (expired && clock.expiry !== nextExpiry)
+  ) {
+    setClock(() => readClock(expired ? nextExpiry : null));
+  }
+  const view = viewAgentTree(buildForest(tree), root.threadId, {
+    filter,
+    query,
+    expanded,
+    nowMs: clock.nowMs,
+  });
   const layout = layoutAgentTree(view.root, searching ? new Set() : collapsed);
   const liveRoot = view.root;
   const lonelyRoot = liveRoot !== null && liveRoot.children.length === 0;
@@ -281,10 +296,7 @@ export function AgentTreeTab({
                     ? "bg-secondary text-foreground"
                     : "text-muted-foreground hover:text-foreground",
                 )}
-                onClick={() => {
-                  setFilter(option.id);
-                  if (option.id === "active") setNowMs(Date.now());
-                }}
+                onClick={() => setFilter(option.id)}
               >
                 {option.id === "all"
                   ? `All (${count})`

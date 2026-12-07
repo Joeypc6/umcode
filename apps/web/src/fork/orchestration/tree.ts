@@ -142,6 +142,7 @@ export type AgentViewNode =
     };
 
 export const RECENTLY_ENDED_MS = 60_000;
+const MAX_FUTURE_SKEW_MS = 5_000;
 
 export interface AgentTreeTotals {
   readonly all: number;
@@ -162,6 +163,12 @@ export interface AgentTreeViewOptions {
   readonly nowMs?: number;
 }
 
+const isTerminalTreeNode = (node: TreeNode): boolean =>
+  node.status === "completed" ||
+  node.status === "cancelled" ||
+  node.status === "interrupted" ||
+  node.status === "failed";
+
 function endedTimestampMs(node: TreeNode): number | null {
   if (node.endedAt !== null) {
     const parsed = Date.parse(node.endedAt);
@@ -173,9 +180,11 @@ function endedTimestampMs(node: TreeNode): number | null {
 }
 
 export function isRecentlyEndedTreeNode(node: TreeNode, nowMs: number): boolean {
-  if (isActiveTreeNode(node)) return false;
+  if (!isTerminalTreeNode(node) || isActiveTreeNode(node)) return false;
   const ts = endedTimestampMs(node);
-  return ts !== null && nowMs - ts < RECENTLY_ENDED_MS;
+  if (ts === null) return false;
+  const age = nowMs - ts;
+  return age >= -MAX_FUTURE_SKEW_MS && age < RECENTLY_ENDED_MS;
 }
 
 export function nextRecentlyEndedExpiryMs(
@@ -184,16 +193,13 @@ export function nextRecentlyEndedExpiryMs(
 ): number | null {
   let earliest: number | null = null;
   for (const node of nodes) {
-    if (
-      node.kind === "root" ||
-      isActiveTreeNode(node) ||
-      needsAttention(node) ||
-      node.flags.length > 0
-    ) {
-      continue;
-    }
+    if (node.kind === "root" || !isTerminalTreeNode(node) || isActiveTreeNode(node)) continue;
+    const pinned = needsAttention(node) || node.flags.length > 0;
+    if (pinned && !isStoppedTreeNode(node)) continue;
     const ts = endedTimestampMs(node);
-    if (ts === null || nowMs - ts >= RECENTLY_ENDED_MS) continue;
+    if (ts === null) continue;
+    const age = nowMs - ts;
+    if (age < -MAX_FUTURE_SKEW_MS || age >= RECENTLY_ENDED_MS) continue;
     const expiry = ts + RECENTLY_ENDED_MS;
     if (earliest === null || expiry < earliest) earliest = expiry;
   }

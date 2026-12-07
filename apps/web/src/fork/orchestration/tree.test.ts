@@ -460,19 +460,51 @@ describe("viewAgentTree", () => {
       expect(expired.root?.hidden).toBe(2);
     });
 
-    it("computes the earliest non-root expiry timestamp and ignores permanently kept or expired nodes", () => {
+    it("rejects idle nodes and wildly future timestamps while tolerating minor future clock skew", () => {
+      const nodes = [
+        node("root", null, 0),
+        node("idle-recent", "root", 1, {
+          status: "idle",
+          startedAt: iso(endedAt - 5_000),
+          endedAt: null,
+        }),
+        node("minor-future", "root", 1, {
+          status: "completed",
+          endedAt: iso(endedAt + 2_000),
+        }),
+        node("far-future", "root", 1, {
+          status: "completed",
+          endedAt: iso(endedAt + 3_600_000),
+        }),
+      ];
+
+      expect(isRecentlyEndedTreeNode(nodes[1]!, endedAt)).toBe(false);
+      expect(isRecentlyEndedTreeNode(nodes[2]!, endedAt)).toBe(true);
+      expect(isRecentlyEndedTreeNode(nodes[3]!, endedAt)).toBe(false);
+      const result = view(nodes, { nowMs: endedAt });
+      expect(keys(result.root)).toEqual(["root", "minor-future"]);
+      expect(result.root?.hidden).toBe(2);
+      expect(nextRecentlyEndedExpiryMs(nodes, endedAt)).toBe(endedAt + 2_000 + RECENTLY_ENDED_MS);
+    });
+
+    it("computes the earliest non-root expiry timestamp, including pinned stopped nodes for totals.stopped", () => {
       const nodes = [
         node("root", null, 0, { status: "completed", endedAt: iso(endedAt - 55_000) }),
         node("live", "root", 1, { status: "working", startedAt: iso(endedAt - 50_000) }),
-        node("attention", "root", 1, {
+        node("attention-done", "root", 1, {
           status: "completed",
           pendingQuestion: true,
           endedAt: iso(endedAt - 50_000),
         }),
-        node("flagged", "root", 1, {
+        node("flagged-done", "root", 1, {
           status: "completed",
           flags: [{ kind: "quiet", episode: "e1" } as never],
           endedAt: iso(endedAt - 50_000),
+        }),
+        node("flagged-stopped", "root", 1, {
+          status: "interrupted",
+          flags: [{ kind: "quiet", episode: "e2" } as never],
+          endedAt: iso(endedAt - 45_000),
         }),
         node("already-expired", "root", 1, {
           status: "completed",
@@ -482,7 +514,12 @@ describe("viewAgentTree", () => {
         node("sooner", "root", 1, { status: "cancelled", endedAt: iso(endedAt - 40_000) }),
       ];
 
-      expect(nextRecentlyEndedExpiryMs(nodes, endedAt)).toBe(endedAt - 40_000 + RECENTLY_ENDED_MS);
+      expect(view(nodes, { nowMs: endedAt }).totals.stopped).toBe(2);
+      expect(nextRecentlyEndedExpiryMs(nodes, endedAt)).toBe(endedAt - 45_000 + RECENTLY_ENDED_MS);
+      expect(view(nodes, { nowMs: endedAt + 15_000 }).totals.stopped).toBe(1);
+      expect(nextRecentlyEndedExpiryMs(nodes, endedAt + 15_000)).toBe(
+        endedAt - 40_000 + RECENTLY_ENDED_MS,
+      );
       expect(nextRecentlyEndedExpiryMs(nodes, endedAt + 20_000)).toBe(
         endedAt - 10_000 + RECENTLY_ENDED_MS,
       );
