@@ -45,7 +45,7 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { piHome, resolvePiSessionsDir } from "@t3tools/provider-pi/server/usage";
 import * as ServerSettings from "../serverSettings.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
-import { makeReadManagedWorktreesDirectories } from "../worktreesDirectory.ts";
+import { isFilesystemRoot, makeReadManagedWorktreesDirectories } from "../worktreesDirectory.ts";
 import { parseGitfileTarget } from "./worktreeContainer.ts";
 import {
   createTranscriptJsonReader,
@@ -895,6 +895,7 @@ interface T3Dirs {
 interface ScanT3Dirs {
   readonly configured: T3Dirs;
   readonly real: T3Dirs;
+  readonly customGitfiles: Map<string, boolean>;
 }
 
 // T3 names its worktree and task folders `<branch>-<16 hex>`, with `-<n>` when that is taken.
@@ -997,12 +998,18 @@ export const make = Effect.gen(function* () {
         (directory) => directory !== serverConfig.worktreesDir,
       ),
     };
+    const realCustomDirs = new Map<string, string>();
+    for (const directory of yield* Effect.forEach(configured.customWorktreesDirs, realPathOf)) {
+      if (isFilesystemRoot(directory, path)) continue;
+      const key = normalizeForWorktreeMatch(directory, path.sep === "\\");
+      if (!realCustomDirs.has(key)) realCustomDirs.set(key, directory);
+    }
     const real: T3Dirs = {
       baseDir: yield* realPathOf(configured.baseDir),
       worktreesDir: yield* realPathOf(configured.worktreesDir),
-      customWorktreesDirs: yield* Effect.forEach(configured.customWorktreesDirs, realPathOf),
+      customWorktreesDirs: [...realCustomDirs.values()],
     };
-    return { configured, real };
+    return { configured, real, customGitfiles: new Map() };
   });
   const platform = yield* HostProcess.Platform;
   const isWindows = platform === "win32";
@@ -1068,18 +1075,32 @@ export const make = Effect.gen(function* () {
   const isInCustomWorktree = Effect.fnUntraced(function* (
     candidatePath: string,
     directory: string,
+    customGitfiles: Map<string, boolean>,
   ) {
     const relative = path.relative(directory, candidatePath);
     const [repo, name] = relative.split(path.sep);
     if (path.isAbsolute(relative) || repo === ".." || name === undefined) return false;
     if (T3_WORKTREE_NAME.test(name)) return true;
-    const gitPath = path.join(directory, repo!, name, ".git");
+    const worktree = path.join(directory, repo!, name);
+    const gitPath = path.join(worktree, ".git");
+    const key = normalizeForWorktreeMatch(gitPath, foldWorktreeCase);
+    const cached = customGitfiles.get(key);
+    if (cached !== undefined) return cached;
     const stats = yield* statOption(gitPath);
-    if (Option.isNone(stats) || stats.value.type !== "File") return false;
-    const target = parseGitfileTarget((yield* readGitFiles([gitPath])).get(gitPath) ?? "");
-    return target !== undefined && LINKED_WORKTREE_GIT_DIR.test(target);
+    const target =
+      Option.isSome(stats) && stats.value.type === "File"
+        ? parseGitfileTarget((yield* readGitFiles([gitPath])).get(gitPath) ?? "")
+        : undefined;
+    const linked =
+      target !== undefined && LINKED_WORKTREE_GIT_DIR.test(path.resolve(worktree, target));
+    customGitfiles.set(key, linked);
+    return linked;
   });
-  const isT3OwnedPath = Effect.fnUntraced(function* (candidatePath: string, dirs: T3Dirs) {
+  const isT3OwnedPath = Effect.fnUntraced(function* (
+    candidatePath: string,
+    dirs: T3Dirs,
+    customGitfiles: Map<string, boolean>,
+  ) {
     const normalized = normalizeForWorktreeMatch(candidatePath, foldWorktreeCase);
     if (
       normalized.startsWith(normalizeForWorktreeMatch(dirs.baseDir, foldWorktreeCase)) ||
@@ -1089,12 +1110,18 @@ export const make = Effect.gen(function* () {
       return true;
     }
     for (const directory of dirs.customWorktreesDirs) {
-      if (yield* isInCustomWorktree(candidatePath, directory)) return true;
+      if (yield* isInCustomWorktree(candidatePath, directory, customGitfiles)) return true;
     }
     return false;
   });
-  const isExcludedProjectPath = Effect.fnUntraced(function* (candidatePath: string, dirs: T3Dirs) {
-    return isScratchPath(candidatePath) || (yield* isT3OwnedPath(candidatePath, dirs));
+  const isExcludedProjectPath = Effect.fnUntraced(function* (
+    candidatePath: string,
+    dirs: T3Dirs,
+    customGitfiles: Map<string, boolean>,
+  ) {
+    return (
+      isScratchPath(candidatePath) || (yield* isT3OwnedPath(candidatePath, dirs, customGitfiles))
+    );
   });
 
   const directoryIdentity = Effect.fn("AgentSessionScanner.directoryIdentity")(function* (
@@ -1117,7 +1144,7 @@ export const make = Effect.gen(function* () {
     directory: string,
     t3Dirs: ScanT3Dirs,
   ) {
-    if (yield* isExcludedProjectPath(directory, t3Dirs.configured)) {
+    if (yield* isExcludedProjectPath(directory, t3Dirs.configured, t3Dirs.customGitfiles)) {
       return Option.none<FileSystem.File.Info>();
     }
     const stats = yield* statOption(directory);
@@ -1126,7 +1153,9 @@ export const make = Effect.gen(function* () {
       .realPath(directory)
       .pipe(Effect.orElseSucceed(() => directory));
     // Symlinks can disguise excluded worktree paths; re-check their targets.
-    return (yield* isExcludedProjectPath(realPath, t3Dirs.real)) ? Option.none() : stats;
+    return (yield* isExcludedProjectPath(realPath, t3Dirs.real, t3Dirs.customGitfiles))
+      ? Option.none()
+      : stats;
   });
 
   // Paths whose own read outlived the deadline, mapped to when they may be read
@@ -1759,9 +1788,15 @@ export const make = Effect.gen(function* () {
   ) {
     if (projectRoots === undefined) return cwd;
     const resolved = path.resolve(expandHomePath(cwd.trim(), homeDir));
-    if (!isScratchPath(resolved) || (yield* isT3OwnedPath(resolved, t3Dirs.configured))) return cwd;
+    if (
+      !isScratchPath(resolved) ||
+      (yield* isT3OwnedPath(resolved, t3Dirs.configured, t3Dirs.customGitfiles))
+    )
+      return cwd;
     const realCwd = yield* realPathOf(resolved);
-    return (yield* isT3OwnedPath(realCwd, t3Dirs.real)) ? cwd : projectRoots[0]!;
+    return (yield* isT3OwnedPath(realCwd, t3Dirs.real, t3Dirs.customGitfiles))
+      ? cwd
+      : projectRoots[0]!;
   });
 
   const discoverCodexTranscripts = Effect.fn("AgentSessionScanner.discoverCodexTranscripts")(
@@ -2249,8 +2284,8 @@ export const make = Effect.gen(function* () {
     const root = path.resolve(expandHomePath(workspaceRoot, homeDir));
     const realRoot = yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root));
     if (
-      (yield* isExcludedProjectPath(root, t3Dirs.configured)) ||
-      (yield* isExcludedProjectPath(realRoot, t3Dirs.real))
+      (yield* isExcludedProjectPath(root, t3Dirs.configured, t3Dirs.customGitfiles)) ||
+      (yield* isExcludedProjectPath(realRoot, t3Dirs.real, t3Dirs.customGitfiles))
     ) {
       return Stream.empty;
     }

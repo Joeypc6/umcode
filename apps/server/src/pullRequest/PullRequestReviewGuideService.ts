@@ -153,6 +153,19 @@ const make = Effect.gen(function* () {
     runId: string,
     worktreesDirectory: string,
   ) {
+    const parent = resolveWorktreesDirectory(
+      worktreesDirectory,
+      config.worktreesDir,
+      hostPath,
+      yield* HostProcess.HomeDirectory,
+    );
+    if (parent === null) {
+      return yield* new PullRequestOperationError({
+        operation: "generateReviewGuide",
+        detail: `The worktree location "${worktreesDirectory}" must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.`,
+      });
+    }
+
     // Identity names can be stale; the identity keeps a remote's URL before or after insteadOf.
     const names = yield* git
       .execute({
@@ -304,18 +317,6 @@ const make = Effect.gen(function* () {
       },
       { concurrency: 4 },
     );
-    const parent = resolveWorktreesDirectory(
-      worktreesDirectory,
-      config.worktreesDir,
-      hostPath,
-      yield* HostProcess.HomeDirectory,
-    );
-    if (parent === null) {
-      return yield* new PullRequestOperationError({
-        operation: "generateReviewGuide",
-        detail: `The worktree location "${worktreesDirectory}" must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.`,
-      });
-    }
     yield* fileSystem.makeDirectory(parent, { recursive: true });
     const directory = yield* fileSystem.makeTempDirectoryScoped({
       directory: parent,

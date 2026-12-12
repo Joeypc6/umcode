@@ -584,6 +584,43 @@ it.layer(layerBase, { excludeTestServices: true })("PullRequestReviewGuideServic
     }),
   );
 
+  it.effect("rejects an invalid worktree location before running Git", () =>
+    Effect.gen(function* () {
+      const repositories = yield* makeRepositories;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const stored = yield* Deferred.make<void>();
+      const operations: Array<string> = [];
+      const context = yield* Layer.build(
+        makeLayer({
+          ...repositories,
+          stored,
+          worktreesDirectory: "relative",
+          generate: () => Effect.die("Invalid worktree location reached generation."),
+        }).pipe(
+          Layer.provide(
+            Layer.succeed(GitVcsDriver.GitVcsDriver, {
+              ...driver,
+              execute: (call) => {
+                operations.push(call.operation);
+                return driver.execute(call);
+              },
+            }),
+          ),
+        ),
+      );
+      const service = Context.get(
+        context,
+        PullRequestReviewGuideService.PullRequestReviewGuideService,
+      );
+      const runs = yield* watchRuns;
+      yield* runs.generate(service, reference);
+      const result = yield* runs.settled(service, reference);
+      assert.strictEqual(result.run?._tag, "Failed");
+      assert.include(result.run?._tag === "Failed" ? result.run.detail : "", "absolute folder");
+      assert.deepStrictEqual(operations, []);
+    }),
+  );
+
   it.effect("removes the temporary base ref when shutdown interrupts the fetch", () =>
     Effect.gen(function* () {
       const repositories = yield* makeRepositories;

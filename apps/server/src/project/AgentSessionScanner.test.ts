@@ -1436,7 +1436,15 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           const nested = path.join(worktreesDirectory, "acme", "app");
           const deeper = path.join(nested, "packages", "web");
           yield* fileSystem.makeDirectory(path.join(nested, ".git"), { recursive: true });
-          const cwds = [handoff, named, inTaskFolder, project, nested, deeper];
+          const cwds = [
+            handoff,
+            path.join(handoff, "src"),
+            named,
+            inTaskFolder,
+            project,
+            nested,
+            deeper,
+          ];
           for (const [index, cwd] of cwds.entries()) {
             yield* fileSystem.makeDirectory(cwd, { recursive: true });
             yield* writeTranscript({
@@ -1446,12 +1454,58 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
             });
           }
 
-          const result = yield* runScan({ claudeHomePath, codexHomePath, worktreesDirectory });
+          let handoffGitProbes = 0;
+          const result = yield* runScan({ claudeHomePath, codexHomePath, worktreesDirectory }).pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fileSystem,
+              stat: (target) => {
+                if (target === path.join(handoff, ".git")) handoffGitProbes += 1;
+                return fileSystem.stat(target);
+              },
+            }),
+          );
+          expect(handoffGitProbes).toBe(1);
 
           expect(result.candidates.map((candidate) => candidate.path).toSorted()).toEqual(
             [project, nested, deeper].toSorted(),
           );
         }),
+    );
+
+    it.effect("does not probe a custom worktree location that resolves to a filesystem root", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+        const worktreesDirectory = yield* makeTempDir("t3code-root-alias-");
+        const project = yield* fileSystem.realPath(yield* makeTempDir("t3code-project-"));
+        const root = path.parse(project).root;
+        const probe = path.join(
+          root,
+          ...path.relative(root, project).split(path.sep).slice(0, 2),
+          ".git",
+        );
+        let probes = 0;
+        yield* writeTranscript({
+          filePath: path.join(claudeHomePath, "projects", "-slug", "a.jsonl"),
+          contents: claudeSessionLine(project),
+          mtimeMs: Date.parse("2026-01-01T00:00:00.000Z"),
+        });
+        const result = yield* runScan({ claudeHomePath, codexHomePath, worktreesDirectory }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fileSystem,
+            realPath: (target) =>
+              target === worktreesDirectory ? Effect.succeed(root) : fileSystem.realPath(target),
+            stat: (target) => {
+              if (target === probe) probes += 1;
+              return fileSystem.stat(target);
+            },
+          }),
+        );
+        expect(result.candidates.map((candidate) => candidate.path)).toContain(project);
+        expect(probes).toBe(0);
+      }),
     );
 
     it.effect("excludes sandboxes reached through a symlink into the worktrees dir", () =>
